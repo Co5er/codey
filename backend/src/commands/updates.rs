@@ -251,7 +251,7 @@ async fn get_device_machine_no(state: &AppState) -> Result<Value, String> {
             return Ok(json!(identity.machine_no));
         }
     }
-    let Some(base_url) = configured_release_admin_url(state).await? else {
+    let Some(base_url) = configured_release_admin_url(state)? else {
         return Ok(Value::Null);
     };
     let identity = load_or_register_device(state, &base_url).await?;
@@ -324,7 +324,7 @@ async fn update_candidate_with_ttl(
     mode: UpdateRequestMode,
 ) -> Result<UpdateCandidate, String> {
     let policy = update_policy(state, mode).await?;
-    let release_admin_url = configured_release_admin_url(state).await?;
+    let release_admin_url = configured_release_admin_url(state)?;
     let manifest_url = if let Some(base) = &release_admin_url {
         format!("release-admin:{base}")
     } else {
@@ -395,23 +395,11 @@ fn filter_update_policy(
     Ok(check)
 }
 
-async fn configured_release_admin_url(state: &AppState) -> Result<Option<String>, String> {
-    let value = state
-        .config
-        .read()
-        .await
-        .release_admin_url
-        .trim()
-        .to_string();
-    if value.is_empty() {
-        return Ok(None);
-    }
-    let url = reqwest::Url::parse(&value)
-        .map_err(|_| "发布管理服务地址必须是有效的 HTTPS URL".to_string())?;
-    if url.scheme() != "https" {
-        return Err("发布管理服务地址必须使用 HTTPS".to_string());
-    }
-    Ok(Some(value.trim_end_matches('/').to_string()))
+fn configured_release_admin_url(_state: &AppState) -> Result<Option<String>, String> {
+    // 本地版本永久关闭设备登记、身份上报和定向发布入口。
+    // 即使旧配置或构建环境带有管理地址，也只走不携带设备身份的公开更新清单。
+    // 保留旧身份文件及只读查询，避免删除已有凭据；不影响模型/OAuth 网络。
+    Ok(None)
 }
 
 async fn device_identity_path(store: &ConfigStore) -> Result<PathBuf, String> {
@@ -789,7 +777,7 @@ async fn download_update_candidate_with_mode(
     if !filter_update_policy(candidate.check.clone(), policy)?.update_available {
         return Err("更新目标不符合当前更新策略".to_string());
     }
-    if let Some(base_url) = configured_release_admin_url(state).await? {
+    if let Some(base_url) = configured_release_admin_url(state)? {
         let fresh = fetch_release_admin_update(state, &base_url, mode).await?;
         validate_same_update(&candidate.check, &fresh)?;
     }
@@ -854,7 +842,7 @@ async fn report_publish_event(
     status: &str,
     error_message: Option<&str>,
 ) -> Result<(), String> {
-    let Some(base_url) = configured_release_admin_url(state).await? else {
+    let Some(base_url) = configured_release_admin_url(state)? else {
         return Ok(());
     };
     let identity = load_or_register_device(state, &base_url).await?;
@@ -960,7 +948,7 @@ async fn start_downloaded_update_with_mode(
 ) -> Result<(), String> {
     let expected_update = resolve_expected_update(state, mode).await?;
     let verified = verify_downloaded_update(&state.store, file_path, &expected_update).await?;
-    if configured_release_admin_url(state).await?.is_some() {
+    if configured_release_admin_url(state)?.is_some() {
         let bytes = tokio::fs::read(verified.path.with_extension("approval.json"))
             .await
             .map_err(|_| "缺少更新确认信息，请重新下载并确认更新".to_string())?;
@@ -983,7 +971,7 @@ async fn resolve_expected_update(
     mode: UpdateRequestMode,
 ) -> Result<UpdateCheck, String> {
     let policy = update_policy(state, mode).await?;
-    if let Some(base_url) = configured_release_admin_url(state).await? {
+    if let Some(base_url) = configured_release_admin_url(state)? {
         let check = fetch_release_admin_update(state, &base_url, mode).await?;
         if !check.update_available {
             return Err("当前发布或回退授权已失效，请重新检查更新".to_string());
@@ -1746,6 +1734,62 @@ mod tests {
         source_server.abort();
         destination_server.abort();
         result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_build_disables_device_network_even_with_saved_admin_and_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState {
+            store: ConfigStore::new(directory.path().join("config.json")),
+            ..AppState::default()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let manifest_url = "https://updates.example.test/manifest.json";
+        {
+            let mut config = state.config.write().await;
+            config.release_admin_url = format!("https://{}", listener.local_addr().unwrap());
+            config.update_manifest_url = manifest_url.to_string();
+            config.codey_update_policy = crate::config::CodeyUpdatePolicy::Stable;
+        }
+        assert_eq!(configured_release_admin_url(&state).unwrap(), None);
+        assert_eq!(get_device_machine_no(&state).await.unwrap(), Value::Null);
+        let identity_path = device_identity_path(&state.store).await.unwrap();
+        assert!(
+            !identity_path.exists(),
+            "must not create a registration key"
+        );
+        let identity = r#"{"installKey":"keep-private-key","machineNo":"m_keep"}"#;
+        tokio::fs::write(&identity_path, identity).await.unwrap();
+        assert_eq!(
+            get_device_machine_no(&state).await.unwrap(),
+            json!("m_keep")
+        );
+        report_publish_event(&state, "old-publish", "installed", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::fs::read_to_string(&identity_path).await.unwrap(),
+            identity
+        );
+
+        // 已有管理地址不能覆盖公开清单，也不能使客户端携带旧设备身份去检查更新。
+        let check = assess_update_manifest("1.0.0", &valid_manifest("2.0.0")).unwrap();
+        *state.update_candidate_cache.lock().await = Some(CachedUpdateCandidate {
+            manifest_url: format!("stable:{manifest_url}"),
+            candidate: UpdateCandidate {
+                check: check.clone(),
+            },
+            checked_at: Instant::now(),
+        });
+        assert_eq!(
+            check_for_update_candidate(&state).await.unwrap().check,
+            check
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

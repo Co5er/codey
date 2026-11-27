@@ -19,10 +19,11 @@ import {
   DialogHeader,
   DialogTitle,
   Tooltip,
+  Select,
 } from "./components/ui";
-import { invoke } from "./api";
-import { errorText } from "./appUtils";
 import type { Config } from "./App.types";
+import { useAppearance } from "./AppearanceProvider";
+import { CONSOLE_FONTS, DEFAULT_APPEARANCE, MIN_FONT_SIZE, MAX_FONT_SIZE } from "./appearance";
 
 export type SystemSettingsDialogProps = {
   open: boolean;
@@ -54,73 +55,11 @@ function SystemSettingsDialogComponent({
   onCodeyUpdatePolicyChange,
 }: SystemSettingsDialogProps) {
   const [copied, setCopied] = useState(false);
-  const [machineNo, setMachineNo] = useState<string | null>(null);
-  const [machineNoLoading, setMachineNoLoading] = useState(true);
-  const [machineNoError, setMachineNoError] = useState<string | null>(null);
-  const [machineNoAttempt, setMachineNoAttempt] = useState(0);
-  const [machineNoCopyState, setMachineNoCopyState] = useState<
-    "idle" | "copied" | "error"
-  >("idle");
-  const machineNoCopyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const { preferences, setPreferences, saved } = useAppearance();
   const pathCopyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-
   useEffect(() => () => {
-    if (machineNoCopyTimer.current !== null) clearTimeout(machineNoCopyTimer.current);
     if (pathCopyTimer.current !== null) clearTimeout(pathCopyTimer.current);
   }, []);
-
-  useEffect(() => {
-    if (!open) return;
-    let cancelled = false;
-    setMachineNo(null);
-    setMachineNoLoading(true);
-    setMachineNoError(null);
-    setMachineNoCopyState("idle");
-    const timer = setTimeout(() => {
-      cancelled = true;
-      setMachineNoError("读取超时，请检查网络连接后重试。");
-      setMachineNoLoading(false);
-    }, 20000);
-    const finish = () => {
-      if (cancelled) return false;
-      cancelled = true;
-      clearTimeout(timer);
-      setMachineNoLoading(false);
-      return true;
-    };
-    void invoke<string | null>("get_device_machine_no")
-      .then(
-        (value) => {
-          if (finish()) setMachineNo(value);
-        },
-        (error: unknown) => {
-          if (!finish()) return;
-          const reason = error instanceof Error || typeof error === "string"
-            ? errorText(error).trim()
-            : "";
-          setMachineNoError(reason || "暂时无法读取设备号，请稍后重试。");
-        },
-      );
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [open, machineNoAttempt]);
-
-  const handleCopyMachineNo = async () => {
-    if (!machineNo || machineNoLoading) return;
-    try {
-      await navigator.clipboard.writeText(machineNo);
-      setMachineNoCopyState("copied");
-    } catch {
-      setMachineNoCopyState("error");
-    }
-    if (machineNoCopyTimer.current !== null) clearTimeout(machineNoCopyTimer.current);
-    machineNoCopyTimer.current = setTimeout(() => {
-      machineNoCopyTimer.current = null;
-      setMachineNoCopyState("idle");
-    }, 2000);
-  };
 
   const resolvedCodexPath = codexAppPath || "/Applications/ChatGPT.app";
   const formattedCodexVersion = codexAppVersion?.trim()
@@ -155,14 +94,40 @@ function SystemSettingsDialogComponent({
             <div className="min-w-0 flex-1">
               <DialogTitle>系统设置与偏好</DialogTitle>
               <DialogDescription>
-                查看版本、设备号与本地路径，管理 Codex 维护与更新策略。
+                调整界面字体与字号，查看版本和路径，管理维护与更新。
               </DialogDescription>
             </div>
           </div>
         </DialogHeader>
 
         <div className="flex flex-col gap-2.5 py-1 text-sm">
-          {/* 版本、设备号与目录信息 */}
+          <section className="flex flex-col gap-2.5 rounded-xl border border-[var(--codey-border-subtle)] bg-[var(--codey-surface-muted)] p-3" aria-label="界面外观">
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-xs font-semibold">界面外观</span>
+              <Button variant="ghost" size="sm" onClick={() => setPreferences(DEFAULT_APPEARANCE)}>恢复默认</Button>
+            </div>
+            <div className="grid grid-cols-[minmax(0,1fr)_110px] gap-3">
+              <div className="flex min-w-0 flex-col gap-1.5">
+                <label className="text-xs text-[var(--codey-muted)]" htmlFor="codey-console-font">字体</label>
+                <Select id="codey-console-font" aria-label="控制台字体" value={preferences.font}
+                  optionList={[...CONSOLE_FONTS]} onChange={(font) => {
+                    if (typeof font === "string") setPreferences({ ...preferences, font });
+                  }} />
+              </div>
+              <div className="flex min-w-0 flex-col gap-1.5">
+                <label className="text-xs text-[var(--codey-muted)]" htmlFor="codey-console-size">基准字号</label>
+                <Select id="codey-console-size" aria-label="控制台字号" value={preferences.fontSize}
+                  optionList={Array.from({ length: MAX_FONT_SIZE - MIN_FONT_SIZE + 1 }, (_, i) => ({ value: MIN_FONT_SIZE + i, label: String(MIN_FONT_SIZE + i) }))}
+                  onChange={(fontSize) => {
+                    if (typeof fontSize === "number") setPreferences({ ...preferences, fontSize });
+                  }} />
+              </div>
+            </div>
+            <p className="m-0 text-xs leading-relaxed text-[var(--codey-muted)]">Ctrl＋鼠标滚轮调整大小；标题、正文与控件按比例缩放。字体使用本机已安装字体，缺少时使用替代字体。</p>
+            <p className="m-0 text-xs text-[var(--codey-muted)]" role="status">{saved ? "已自动保存，仅影响 Codey 控制台及其弹窗。" : "当前无法保存偏好，本次调整仍然生效。"}</p>
+          </section>
+
+          {/* 版本与目录信息 */}
           <div className="flex flex-col rounded-xl border border-[var(--codey-border-subtle)] bg-[var(--codey-surface-muted)] p-3">
             {/* 上半部分：Codey 与 Codex 版本并排 */}
             <div className="grid grid-cols-2 divide-x divide-[var(--codey-border-subtle)] pb-2.5 border-b border-[var(--codey-border-subtle)]">
@@ -180,54 +145,9 @@ function SystemSettingsDialogComponent({
               </div>
             </div>
 
-            <div className="flex items-center gap-3 border-b border-[var(--codey-border-subtle)] py-2.5">
-              <span className="shrink-0 text-xs font-medium text-[var(--codey-muted)]">当前设备号</span>
-              <div className="min-w-0 flex-1" aria-live="polite">
-                <code
-                  className="break-all select-all text-xs text-[var(--codey-text)]"
-                  title={machineNo || undefined}
-                >
-                  {machineNoLoading ? "读取中…" : machineNoError ? "读取失败" : machineNo || "尚未登记"}
-                </code>
-                {machineNoError && (
-                  <p className="mt-1 break-words text-xs leading-relaxed text-danger">
-                    {machineNoError}
-                  </p>
-                )}
-              </div>
-              {machineNoError ? (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  aria-label="重新读取设备号"
-                  onClick={() => setMachineNoAttempt((attempt) => attempt + 1)}
-                >
-                  重试
-                </Button>
-              ) : (
-                <Tooltip content={
-                  machineNoCopyState === "copied"
-                    ? "已复制到剪贴板"
-                    : machineNoCopyState === "error"
-                      ? "复制失败，请选中设备号手动复制"
-                      : "复制设备号"
-                }>
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    className="size-6 min-w-6 shrink-0 text-[var(--codey-muted)] hover:text-[var(--codey-text)]"
-                    aria-label="复制设备号"
-                    disabled={!machineNo || machineNoLoading}
-                    onClick={handleCopyMachineNo}
-                  >
-                    {machineNoCopyState === "copied" ? (
-                      <IconCheck size={13} className="text-success" aria-hidden="true" />
-                    ) : (
-                      <IconCopy size={13} aria-hidden="true" />
-                    )}
-                  </Button>
-                </Tooltip>
-              )}
+            <div className="flex flex-col gap-1 border-b border-[var(--codey-border-subtle)] py-2.5">
+              <span className="text-xs font-medium">设备联网：已关闭</span>
+              <p className="m-0 text-xs text-[var(--codey-muted)]">不登记设备、不上报状态、不接收定向更新；保留公开版本检查。</p>
             </div>
 
             {/* Codex 目录支持长路径换行与一键复制 */}

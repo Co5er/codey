@@ -2,13 +2,15 @@ import { useCallback, useState, type ReactNode } from "react";
 import { I18nProvider, ToastProvider, toast } from "@heroui/react";
 import { UNSAFE_PortalProvider } from "react-aria";
 import { ToastContainerContext } from "./components/ui";
+import { AppearanceProvider } from "./AppearanceProvider";
 
 // 内嵌到 Codex 页面时，所有弹层（对话框、下拉、提示、Toast）都要挂到 overlay 的
 // ShadowRoot 容器内，才能享受同一份样式并覆盖在设置外壳之上；独立页面则直接挂到 body。
 // Toast 支持通过 ToastContainerContext 动态挂载至当前打开的弹框内部顶部。
-export function UiProvider({ children, container }: {
+export function UiProvider({ children, container, appearanceRoot }: {
   children: ReactNode;
   container?: HTMLElement;
+  appearanceRoot?: HTMLElement;
 }) {
   const [containerStack, setContainerStack] = useState<HTMLElement[]>([]);
   const registerContainer = useCallback((element: HTMLElement | null) => {
@@ -36,9 +38,11 @@ export function UiProvider({ children, container }: {
     </ToastContainerContext.Provider>
   );
   return (
-    <I18nProvider locale="zh-CN">
-      {container ? <UNSAFE_PortalProvider getContainer={getContainer}>{content}</UNSAFE_PortalProvider> : content}
-    </I18nProvider>
+    <AppearanceProvider scope={appearanceRoot}>
+      <I18nProvider locale="zh-CN">
+        {container ? <UNSAFE_PortalProvider getContainer={getContainer}>{content}</UNSAFE_PortalProvider> : content}
+      </I18nProvider>
+    </AppearanceProvider>
   );
 }
 

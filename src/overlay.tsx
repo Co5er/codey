@@ -109,7 +109,7 @@ if (!window.__codeySettingsOverlay) {
   const render = (nextVisible: boolean) => {
     mounted = true;
     reactRoot.render(
-      <UiProvider container={modalContainer}>
+      <UiProvider container={modalContainer} appearanceRoot={host}>
         <App
           embedded
           modalContainer={modalContainer}

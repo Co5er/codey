@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <title>Codey 外观回归</title>
+  <div id="outside-control" style="font:17px serif">宿主文字对照</div>
+  <div id="root"></div>
+  <script type="module">
+    import React from "react";
+    import { createRoot } from "react-dom/client";
+    import { UiProvider } from "../src/UiProvider.tsx";
+    import { App } from "../src/App.tsx";
+    import "../src/dev/mockApi";
+    // 独立模拟数据，不访问当前账号、宿主桥接或真实设备登记接口。
+    const mock = window.__codeyInvokeApi;
+    window.appearanceCalls = [];
+    const invoke = (command, args) => {
+      window.appearanceCalls.push(command);
+      if (command === "get_device_machine_no") throw new Error("外观设置不应登记设备");
+      if (command === "check_for_updates") return { currentVersion: "1.6.1", latestVersion: "1.6.1", updateAvailable: false };
+      return mock(command, args);
+    };
+    if (new URLSearchParams(location.search).has("embedded")) {
+      window.__codexSessionDeleteBridge = (path, args) => invoke(path.replace(/^\/api\//, ""), args);
+      await import("../src/overlay.tsx");
+      window.__codeySettingsOverlay.open();
+    } else {
+      window.__codeyInvokeApi = invoke;
+      document.getElementById("outside-control").remove();
+      await Promise.all([
+        import("../src/tailwind.css"), import("../src/styles.css"),
+        import("../src/styles.operations.css"), import("../src/styles.models.css"),
+        import("../src/styles.features.css"), import("../src/styles.diagnostics.css"),
+        import("../src/styles.responsive.css"),
+      ]);
+      createRoot(document.getElementById("root")).render(React.createElement(React.StrictMode, null,
+        React.createElement(UiProvider, null, React.createElement(App))));
+    }
+  </script>
+</html>

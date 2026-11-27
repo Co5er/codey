@@ -18,9 +18,12 @@ const appSource = await readSource("src/App.tsx");
 const ui = autoStubModule("ui");
 const hero = autoStubModule("heroui");
 const icons = autoStubModule("icon");
+const appearanceChanges = [];
+const appearance = { preferences: { font: "system", fontSize: 14 }, saved: true,
+  setPreferences: value => appearanceChanges.push(value) };
 const { exports: dialog, reset } = await createComponentModule(
   new URL("../src/SystemSettingsDialog.tsx", import.meta.url),
-  { stubs: { "./components/ui": ui, "@heroui/react": hero, "@tabler/icons-react": icons } },
+  { stubs: { "./components/ui": ui, "@heroui/react": hero, "@tabler/icons-react": icons, "./AppearanceProvider": { useAppearance: () => appearance } } },
 );
 
 const clipboardWrites = [];
@@ -72,174 +75,27 @@ const byText = (tree, text) =>
   );
 const policies = (tree) => collectElements(tree, element => elementType(element) === hero.Tabs);
 
-async function deviceDialog(invoke, overrides = {}) {
-  const module = await createComponentModule(
-    new URL("../src/SystemSettingsDialog.tsx", import.meta.url),
-    { stubs: { "./components/ui": ui, "@heroui/react": hero, "@tabler/icons-react": icons, "./api": { invoke } } },
-  );
-  let effect;
-  module.react.useEffect = callback => { effect = callback; };
-  const props = { ...renderDialog().props, ...overrides };
-  const render = () => {
-    module.restart();
-    return module.exports.SystemSettingsDialog(props);
-  };
-  const tree = render();
-  let cleanup;
-  return {
-    tree,
-    props,
-    render,
-    runEffect: () => {
-      cleanup?.();
-      cleanup = effect();
-      return cleanup;
-    },
-  };
-}
-
-test("设备号按接口原值显示和复制，反馈与目录复制独立", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  clipboardWrites.length = 0;
-  const machineNo = "m_release_admin_AbC-123_XyZ";
-  const calls = [];
-  const fixture = await deviceDialog(async command => { calls.push(command); return machineNo; });
-  assert.match(textContent(fixture.tree), /读取中/);
-  assert.equal(elementProps(byLabel(fixture.tree, "复制设备号")[0]).disabled, true);
-  fixture.runEffect();
-  await new Promise(setImmediate);
-  const tree = fixture.render();
-  assert.deepEqual(calls, ["get_device_machine_no"]);
-  assert.ok(textContent(tree).includes(machineNo));
-  const button = byLabel(tree, "复制设备号")[0];
-  assert.equal(elementProps(button).disabled, false);
-  await elementProps(button).onClick();
-  assert.deepEqual(clipboardWrites, [machineNo]);
-  const copiedTree = fixture.render();
-  assert.equal(collectElements(byLabel(copiedTree, "复制设备号")[0], e => elementType(e) === icons.IconCheck).length, 1);
-  assert.equal(collectElements(byLabel(copiedTree, "复制 Codex 路径")[0], e => elementType(e) === icons.IconCheck).length, 0);
-  t.mock.timers.tick(2000);
-  assert.equal(collectElements(byLabel(fixture.render(), "复制设备号")[0], e => elementType(e) === icons.IconCheck).length, 0);
+test("系统设置只显示设备联网关闭状态，不触发登记请求", async () => {
+  const { tree } = renderDialog();
+  assert.match(textContent(tree), /设备联网：已关闭/);
+  assert.match(textContent(tree), /保留公开版本检查/);
+  assert.equal(byLabel(tree, "重新读取设备号").length, 0);
+  assert.equal(byLabel(tree, "复制设备号").length, 0);
+  assert.doesNotMatch(await readSource("src/SystemSettingsDialog.tsx"), /get_device_machine_no/);
 });
 
-test("设备号读取失败可重试，未登记时不可复制占位文字", async () => {
-  let attempts = 0;
-  const fixture = await deviceDialog(async () => {
-    if (++attempts === 1) throw new Error("offline");
-    return null;
-  });
-  fixture.runEffect();
-  await new Promise(setImmediate);
-  const failedTree = fixture.render();
-  assert.match(textContent(failedTree), /读取失败/);
-  assert.equal(byLabel(failedTree, "复制设备号").length, 0);
-  elementProps(byLabel(failedTree, "重新读取设备号")[0]).onClick();
-  fixture.render();
-  fixture.runEffect();
-  await new Promise(setImmediate);
-  const emptyTree = fixture.render();
-  assert.equal(attempts, 2);
-  assert.match(textContent(emptyTree), /尚未登记/);
-  assert.equal(elementProps(byLabel(emptyTree, "复制设备号")[0]).disabled, true);
-  clipboardWrites.length = 0;
-  await elementProps(byLabel(emptyTree, "复制设备号")[0]).onClick();
-  assert.deepEqual(clipboardWrites, []);
-});
-
-test("设备号显示具体错误原因，空错误使用可理解的提示", async () => {
-  for (const [error, expected] of [
-    [new Error("无法读取设备信息，请检查文件访问权限。"), "无法读取设备信息，请检查文件访问权限。"],
-    ["设备登记失败，请检查网络连接后重试。", "设备登记失败，请检查网络连接后重试。"],
-    [new Error("  "), "暂时无法读取设备号，请稍后重试。"],
-    [null, "暂时无法读取设备号，请稍后重试。"],
-  ]) {
-    const fixture = await deviceDialog(async () => { throw error; });
-    fixture.runEffect();
-    await new Promise(setImmediate);
-    const tree = fixture.render();
-    const status = collectElements(tree, element => elementProps(element)["aria-live"] === "polite")[0];
-    assert.ok(textContent(status).includes("读取失败"));
-    assert.ok(textContent(status).includes(expected));
-    assert.equal(byLabel(tree, "重新读取设备号").length, 1);
-    assert.equal(byLabel(tree, "复制设备号").length, 0);
-  }
-});
-
-for (const lateOutcome of ["成功", "失败"]) {
-  test(`设备号超时后可重试，忽略旧请求的迟到${lateOutcome}`, async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    const pending = [];
-    const fixture = await deviceDialog(() => new Promise((resolve, reject) => {
-      pending.push({ resolve, reject });
-    }));
-    fixture.runEffect();
-    t.mock.timers.tick(19999);
-    assert.match(textContent(fixture.render()), /读取中/);
-    t.mock.timers.tick(1);
-    const timedOut = fixture.render();
-    assert.match(textContent(timedOut), /读取失败/);
-    assert.match(textContent(timedOut), /读取超时，请检查网络连接后重试/);
-    elementProps(byLabel(timedOut, "重新读取设备号")[0]).onClick();
-    fixture.render();
-    fixture.runEffect();
-    if (lateOutcome === "成功") pending[0].resolve("m_old_response");
-    else pending[0].reject(new Error("旧请求失败"));
-    await new Promise(setImmediate);
-    const retrying = fixture.render();
-    assert.equal(pending.length, 2);
-    assert.match(textContent(retrying), /读取中/);
-    assert.doesNotMatch(textContent(retrying), /m_old_response|旧请求失败|读取超时|读取失败/);
-    pending[1].resolve("m_retry_success");
-    await new Promise(setImmediate);
-    t.mock.timers.tick(20000);
-    const completed = fixture.render();
-    assert.match(textContent(completed), /m_retry_success/);
-    assert.doesNotMatch(textContent(completed), /读取失败|读取超时/);
-    assert.equal(elementProps(byLabel(completed, "复制设备号")[0]).disabled, false);
-  });
-}
-
-test("设备号超时后，原请求迟到成功也不会替换超时提示", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  let resolve;
-  const fixture = await deviceDialog(() => new Promise(done => { resolve = done; }));
-  fixture.runEffect();
-  t.mock.timers.tick(20000);
-  resolve("m_timed_out_response");
-  await new Promise(setImmediate);
-  const tree = fixture.render();
-  assert.match(textContent(tree), /读取超时/);
-  assert.doesNotMatch(textContent(tree), /m_timed_out_response/);
-});
-
-test("关闭的弹窗不请求设备号，关闭后清理等待并忽略迟到结果", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  const clearTimer = t.mock.method(globalThis, "clearTimeout");
-  const closed = await deviceDialog(() => { throw new Error("不应请求"); }, { open: false });
-  closed.runEffect();
-  let resolve;
-  const fixture = await deviceDialog(() => new Promise(done => { resolve = done; }));
-  fixture.runEffect();
-  fixture.props.open = false;
-  fixture.render();
-  fixture.runEffect();
-  assert.equal(clearTimer.mock.callCount(), 1);
-  t.mock.timers.tick(20000);
-  resolve("m_late_response");
-  await new Promise(setImmediate);
-  assert.doesNotMatch(textContent(fixture.render()), /m_late_response|读取失败|读取超时/);
-});
-
-test("设备号复制失败不显示成功反馈", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  t.mock.method(navigator.clipboard, "writeText", async () => { throw new Error("denied"); });
-  const fixture = await deviceDialog(async () => "m_registered");
-  fixture.runEffect();
-  await new Promise(setImmediate);
-  await elementProps(byLabel(fixture.render(), "复制设备号")[0]).onClick();
-  const tree = fixture.render();
-  assert.equal(collectElements(byLabel(tree, "复制设备号")[0], e => elementType(e) === icons.IconCheck).length, 0);
-  assert.equal(collectElements(tree, e => elementProps(e).content === "复制失败，请选中设备号手动复制").length, 1);
+test("字体字号选择和恢复默认接入偏好，保存失败提示不误导", () => {
+  appearanceChanges.length = 0;
+  const { tree } = renderDialog();
+  elementProps(byLabel(tree, "控制台字体")[0]).onChange("yahei");
+  elementProps(byLabel(tree, "控制台字号")[0]).onChange(18);
+  elementProps(byText(tree, "恢复默认")[0]).onClick();
+  assert.deepEqual(appearanceChanges, [
+    { font: "yahei", fontSize: 14 }, { font: "system", fontSize: 18 }, { font: "system", fontSize: 14 },
+  ]);
+  appearance.saved = false;
+  assert.match(textContent(renderDialog().tree), /当前无法保存偏好/);
+  appearance.saved = true;
 });
 
 test("复制路径、修复配置与更新策略都接到真实回调", async (t) => {

@@ -68,6 +68,47 @@
   --codey-row-hover: rgba(29, 29, 31, 0.035);
 }
 
+/* 字号按原层级等比调整，固定字号、表单和 portal 一并生效。 */
+:root[data-codey-appearance],
+:host([data-codey-appearance]) {
+  zoom: var(--codey-ui-scale, 1);
+  --codey-viewport-width: calc(100vw / var(--codey-ui-scale, 1));
+  --codey-viewport-height: calc(100dvh / var(--codey-ui-scale, 1));
+}
+
+:root[data-codey-font="custom"],
+:root[data-codey-font="custom"] *,
+:host([data-codey-font="custom"]),
+:host([data-codey-font="custom"]) * {
+  font-family: var(--codey-ui-font) !important;
+}
+
+/* CSS zoom 不会缩小 vw/vh 或 React Aria 的物理视口值，弹层须换算为局部坐标。 */
+.modal__backdrop,
+.modal__container:not(.modal__container--scroll-outside),
+.drawer__backdrop:not(.absolute),
+.drawer__content:not(.absolute) {
+  height: calc(var(--visual-viewport-height, 100dvh) / var(--codey-ui-scale, 1));
+}
+
+.modal__container--scroll-outside {
+  min-height: calc(var(--visual-viewport-height, 100dvh) / var(--codey-ui-scale, 1));
+}
+
+.modal__dialog {
+  max-width: calc(var(--codey-viewport-width, 100vw) - 32px);
+}
+
+.drawer__dialog {
+  max-width: min(100%, var(--codey-viewport-width, 100vw));
+}
+
+.settings-modal-shell.modal__dialog {
+  width: min(1220px, calc(var(--codey-viewport-width, 100vw) - 24px));
+  max-width: calc(var(--codey-viewport-width, 100vw) - 24px);
+  height: min(880px, calc(var(--codey-viewport-height, 100dvh) - 24px));
+}
+
 /* 深色模式：参照 Apple 深色界面的近黑层级与系统色，保持清晰对比。 */
 [data-theme="dark"] {
   color-scheme: dark;
