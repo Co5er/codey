@@ -87,4 +87,10 @@ fn embed_windows_icon() {
 </assembly>"#,
     );
     resource.compile().expect("无法嵌入 Codey Windows 图标");
+    if std::env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|target| target == "gnu") {
+        // GNU 链接器会丢弃静态库中没有符号引用的资源对象；直接链接以保留 v6 manifest。
+        let out_dir = std::env::var_os("OUT_DIR").expect("缺少 Windows 资源输出目录");
+        let object = Path::new(&out_dir).join("resource.o");
+        println!("cargo:rustc-link-arg={}", object.display());
+    }
 }

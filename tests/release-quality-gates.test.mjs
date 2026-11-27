@@ -68,7 +68,7 @@ test("tag-triggered desktop releases independently enforce Rust quality gates", 
   assertRustQualityGates(macosCheck);
   assert.match(frontendCheck, /pnpm run check/);
   assert.match(frontendCheck, /pnpm run test:js/);
-  assert.match(frontendCheck, /needs: prepare\n/);
+  assert.match(frontendCheck, /needs: prepare\r?\n/);
   assert.doesNotMatch(frontend, /pnpm run check|pnpm run test:js/);
   // 只有托管打包能命中 ci.yml 结论；标签发布不读取该输出，始终自带检查。
   assert.match(frontendCheck, /if: inputs.artifact_run_id == '' && needs.prepare.outputs.ci_passed != 'true'/);
