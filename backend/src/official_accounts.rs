@@ -30,6 +30,9 @@ use tokio::net::TcpListener;
 
 use crate::config::default_official_route_name;
 
+mod oauth_callback;
+use oauth_callback::{CallbackInput, Flow, Receiver, optional_listener};
+
 pub const ACCOUNTS_DIR_NAME: &str = "official-accounts";
 const DEFAULT_FILE_NAME: &str = "default.json";
 const CODEX_AUTH_FILE_NAME: &str = "auth.json";
@@ -2150,6 +2153,8 @@ pub enum LoginPhase {
 #[derive(Debug)]
 pub struct LoginSession {
     pub auth_url: String,
+    pub callback_warning: Option<String>,
+    callback: CallbackInput,
     created_at: Instant,
     phase: Arc<Mutex<LoginPhase>>,
     task: tokio::task::JoinHandle<()>,
@@ -2167,8 +2172,18 @@ impl LoginSession {
         self.created_at.elapsed() > LOGIN_TIMEOUT
     }
 
+    pub fn submit_callback(&self, callback_url: &str) -> Result<()> {
+        self.callback.submit_url(callback_url)
+    }
+
     pub fn cancel(&self) {
+        self.callback.cancel();
         self.task.abort();
+    }
+
+    pub async fn stop(self) {
+        self.cancel();
+        let _ = self.task.await;
     }
 }
 
@@ -2191,13 +2206,13 @@ impl LoginSessions {
     }
 
     /// Aborts every pending login so a new one can claim the callback port.
-    pub fn cancel_all(&mut self) {
+    pub async fn cancel_all(&mut self) {
         for (_, session) in self.sessions.drain() {
-            session.cancel();
+            session.stop().await;
         }
     }
 
-    pub fn remove_expired(&mut self) {
+    pub async fn remove_expired(&mut self) {
         let expired = self
             .sessions
             .iter()
@@ -2206,7 +2221,7 @@ impl LoginSessions {
             .collect::<Vec<_>>();
         for id in expired {
             if let Some(session) = self.sessions.remove(&id) {
-                session.cancel();
+                session.stop().await;
             }
         }
     }
@@ -2256,18 +2271,21 @@ async fn bind_callback_listener(port: u16) -> Result<TcpListener> {
     })
 }
 
-/// Starts a login: binds the OAuth callback port, returns the URL to open.
+/// Starts a login. Browser and pasted callbacks complete the same PKCE flow.
 pub async fn start_login(client: reqwest::Client) -> Result<LoginSession> {
-    let listener = bind_callback_listener(OAUTH_CALLBACK_PORT).await?;
+    let (listener, callback_warning) =
+        optional_listener(bind_callback_listener(OAUTH_CALLBACK_PORT).await);
     let pkce = pkce_pair();
     let state = uuid::Uuid::new_v4().simple().to_string();
     let auth_url = build_authorize_url(&state, &pkce.challenge);
+    let (callback, receiver) = CallbackInput::new(state, OAUTH_REDIRECT_URI, Flow::Codex);
+    let task_callback = callback.clone();
     let phase = Arc::new(Mutex::new(LoginPhase::Waiting));
     let task_phase = Arc::clone(&phase);
     let task = tokio::spawn(async move {
         let outcome = tokio::time::timeout(
             LOGIN_TIMEOUT,
-            run_callback_server(listener, client, state, pkce.verifier),
+            run_callback_server(listener, client, task_callback, receiver, pkce.verifier),
         )
         .await;
         let next = match outcome {
@@ -2281,6 +2299,8 @@ pub async fn start_login(client: reqwest::Client) -> Result<LoginSession> {
     });
     Ok(LoginSession {
         auth_url,
+        callback_warning,
+        callback,
         created_at: Instant::now(),
         phase,
         task,
@@ -2288,62 +2308,17 @@ pub async fn start_login(client: reqwest::Client) -> Result<LoginSession> {
 }
 
 async fn run_callback_server(
-    listener: TcpListener,
+    listener: Option<TcpListener>,
     client: reqwest::Client,
-    expected_state: String,
+    callback: CallbackInput,
+    receiver: Receiver,
     verifier: String,
 ) -> Result<OfficialAccountRecord> {
-    loop {
-        let (mut socket, _) = listener.accept().await.context("接受登录回调连接失败")?;
-        let request = match read_request_head(&mut socket).await {
-            Ok(request) => request,
-            Err(_) => continue,
-        };
-        let Some(target) = request_target(&request) else {
-            let _ = write_response(&mut socket, 400, "Bad Request").await;
-            continue;
-        };
-        let Some(query) = target.strip_prefix("/auth/callback") else {
-            let _ = write_response(&mut socket, 404, "Not Found").await;
-            continue;
-        };
-        let params = query_params(query.trim_start_matches('?'));
-        if params.get("state").map(String::as_str) != Some(expected_state.as_str()) {
-            let _ = write_response(
-                &mut socket,
-                400,
-                "登录状态校验失败，请回到 Codey 重新开始。",
-            )
-            .await;
-            continue;
-        }
-        if let Some(error) = params.get("error") {
-            let description = params.get("error_description").cloned().unwrap_or_default();
-            let _ = write_response(&mut socket, 200, "登录已取消，可关闭此页面。").await;
-            bail!("OpenAI 登录被拒绝：{error} {description}");
-        }
-        let Some(code) = params.get("code").filter(|code| !code.is_empty()) else {
-            let _ = write_response(&mut socket, 400, "缺少授权码，请回到 Codey 重新开始。").await;
-            continue;
-        };
-        let exchanged = exchange_code(&client, code, &verifier).await;
-        match exchanged {
-            Ok(record) => {
-                let _ = write_response(
-                    &mut socket,
-                    200,
-                    "登录成功，账号已添加到 Codey，可关闭此页面。",
-                )
-                .await;
-                return Ok(record);
-            }
-            Err(error) => {
-                let _ =
-                    write_response(&mut socket, 500, "换取令牌失败，请回到 Codey 查看错误。").await;
-                return Err(error);
-            }
-        }
-    }
+    callback
+        .complete(listener, receiver, |params| async move {
+            exchange_code(&client, &params["code"], &verifier).await
+        })
+        .await
 }
 
 async fn read_request_head(socket: &mut tokio::net::TcpStream) -> Result<String> {
@@ -2357,9 +2332,10 @@ async fn read_request_head(socket: &mut tokio::net::TcpStream) -> Result<String>
             break;
         }
         buffer.extend_from_slice(&chunk[..read]);
-        if buffer.windows(4).any(|window| window == b"\r\n\r\n")
-            || buffer.len() > MAX_CALLBACK_REQUEST_BYTES
-        {
+        if buffer.len() > MAX_CALLBACK_REQUEST_BYTES {
+            bail!("登录回调请求过长");
+        }
+        if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
             break;
         }
     }
@@ -2514,6 +2490,8 @@ pub enum SiwcLoginPhase {
 #[derive(Debug)]
 pub struct SiwcLoginSession {
     pub auth_url: String,
+    pub callback_warning: Option<String>,
+    callback: CallbackInput,
     /// 这次授权要附着的账号，回调完成也只能写回它。
     pub account_id: String,
     created_at: Instant,
@@ -2533,8 +2511,18 @@ impl SiwcLoginSession {
         self.created_at.elapsed() > LOGIN_TIMEOUT
     }
 
+    pub fn submit_callback(&self, callback_url: &str) -> Result<()> {
+        self.callback.submit_url(callback_url)
+    }
+
     pub fn cancel(&self) {
+        self.callback.cancel();
         self.task.abort();
+    }
+
+    pub async fn stop(self) {
+        self.cancel();
+        let _ = self.task.await;
     }
 }
 
@@ -2557,13 +2545,13 @@ impl SiwcLoginSessions {
     }
 
     /// SIWC 与 Codex 登录共用回调端口，新会话开始前必须停掉旧监听。
-    pub fn cancel_all(&mut self) {
+    pub async fn cancel_all(&mut self) {
         for (_, session) in self.sessions.drain() {
-            session.cancel();
+            session.stop().await;
         }
     }
 
-    pub fn remove_expired(&mut self) {
+    pub async fn remove_expired(&mut self) {
         let expired = self
             .sessions
             .iter()
@@ -2572,7 +2560,7 @@ impl SiwcLoginSessions {
             .collect::<Vec<_>>();
         for id in expired {
             if let Some(session) = self.sessions.remove(&id) {
-                session.cancel();
+                session.stop().await;
             }
         }
     }
@@ -2586,7 +2574,8 @@ pub async fn start_siwc_login(
     account: &OfficialAccountRecord,
     host_id: &str,
 ) -> Result<SiwcLoginSession> {
-    let listener = bind_callback_listener(SIWC_CALLBACK_PORT).await?;
+    let (listener, callback_warning) =
+        optional_listener(bind_callback_listener(SIWC_CALLBACK_PORT).await);
     let pkce = pkce_pair();
     let state = uuid::Uuid::new_v4().simple().to_string();
     let nonce = uuid::Uuid::new_v4().simple().to_string();
@@ -2620,6 +2609,14 @@ pub async fn start_siwc_login(
                 .or(account.email.as_deref())
         },
     );
+    let (callback, receiver) = CallbackInput::new(
+        state,
+        SIWC_REDIRECT_URI,
+        Flow::Siwc {
+            client_id: issued_client_id.clone(),
+        },
+    );
+    let task_callback = callback.clone();
     let phase = Arc::new(Mutex::new(SiwcLoginPhase::Waiting));
     let task_phase = Arc::clone(&phase);
     let account_id = account.id.clone();
@@ -2629,7 +2626,8 @@ pub async fn start_siwc_login(
             run_siwc_callback_server(
                 listener,
                 client,
-                state,
+                task_callback,
+                receiver,
                 nonce,
                 pkce.verifier,
                 issued_client_id,
@@ -2647,6 +2645,8 @@ pub async fn start_siwc_login(
     });
     Ok(SiwcLoginSession {
         auth_url,
+        callback_warning,
+        callback,
         account_id,
         created_at: Instant::now(),
         phase,
@@ -2693,69 +2693,26 @@ fn build_siwc_authorize_url(
 }
 
 async fn run_siwc_callback_server(
-    listener: TcpListener,
+    listener: Option<TcpListener>,
     client: reqwest::Client,
-    expected_state: String,
+    callback: CallbackInput,
+    receiver: Receiver,
     expected_nonce: String,
     verifier: String,
     expected_client_id: Option<String>,
 ) -> Result<SiwcCredential> {
-    loop {
-        let (mut socket, _) = listener.accept().await.context("接受授权回调连接失败")?;
-        let request = match read_request_head(&mut socket).await {
-            Ok(request) => request,
-            Err(_) => continue,
-        };
-        let Some(target) = request_target(&request) else {
-            let _ = write_response(&mut socket, 400, "Bad Request").await;
-            continue;
-        };
-        let Some(query) = target.strip_prefix("/auth/callback") else {
-            let _ = write_response(&mut socket, 404, "Not Found").await;
-            continue;
-        };
-        let params = query_params(query.trim_start_matches('?'));
-        if params.get("state").map(String::as_str) != Some(expected_state.as_str()) {
-            let _ = write_response(
-                &mut socket,
-                400,
-                "授权状态校验失败，请回到 Codey 重新开始。",
-            )
-            .await;
-            continue;
-        }
-        if let Some(error) = params.get("error") {
-            let description = params.get("error_description").cloned().unwrap_or_default();
-            let _ = write_response(&mut socket, 200, "授权已取消，可关闭此页面。").await;
-            bail!("ChatGPT 授权被拒绝：{error} {description}");
-        }
-        let Some(code) = params.get("code").filter(|code| !code.is_empty()) else {
-            let _ = write_response(&mut socket, 400, "缺少授权码，请回到 Codey 重新开始。").await;
-            continue;
-        };
-        let result = async {
+    callback
+        .complete(listener, receiver, |params| async move {
             let client_id = siwc_client_id_from_callback(
                 expected_client_id.as_deref(),
                 params.get("client_id").map(String::as_str),
             )?;
-            let payload = exchange_siwc_code(&client, code, &verifier, &client_id).await?;
+            let payload =
+                exchange_siwc_code(&client, &params["code"], &verifier, &client_id).await?;
             siwc_credential_from_token_response(&client, &payload, &client_id, &expected_nonce)
                 .await
-        }
-        .await;
-        match result {
-            Ok(credential) => {
-                let _ = write_response(&mut socket, 200, "授权成功，已回到 Codey，可关闭此页面。")
-                    .await;
-                return Ok(credential);
-            }
-            Err(error) => {
-                let _ =
-                    write_response(&mut socket, 500, "授权校验失败，请回到 Codey 查看错误。").await;
-                return Err(error);
-            }
-        }
-    }
+        })
+        .await
 }
 
 /// 回调返回的签发 client_id 决定凭据写进哪个注册。首次注册必须带回它；

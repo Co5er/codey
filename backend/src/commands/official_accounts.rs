@@ -71,6 +71,15 @@ pub(super) async fn invoke(
             Ok(login_id) => poll_official_account_login(state, login_id).await,
             Err(error) => Err(error),
         },
+        "submit_official_account_login_callback" => match (
+            string_argument(args, "loginId"),
+            string_argument(args, "credential"),
+        ) {
+            (Ok(login_id), Ok(callback_url)) => {
+                submit_official_account_callback(state, login_id, callback_url, false).await
+            }
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        },
         "cancel_official_account_login" => match string_argument(args, "loginId") {
             Ok(login_id) => cancel_official_account_login(state, login_id).await,
             Err(error) => Err(error),
@@ -99,6 +108,15 @@ pub(super) async fn invoke(
         "poll_official_account_siwc" => match string_argument(args, "loginId") {
             Ok(login_id) => poll_official_account_siwc(state, login_id).await,
             Err(error) => Err(error),
+        },
+        "submit_official_account_siwc_callback" => match (
+            string_argument(args, "loginId"),
+            string_argument(args, "credential"),
+        ) {
+            (Ok(login_id), Ok(callback_url)) => {
+                submit_official_account_callback(state, login_id, callback_url, true).await
+            }
+            (Err(error), _) | (_, Err(error)) => Err(error),
         },
         "cancel_official_account_siwc" => match string_argument(args, "loginId") {
             Ok(login_id) => cancel_official_account_siwc(state, login_id).await,
@@ -160,30 +178,27 @@ pub(super) async fn list_official_accounts(state: &Arc<AppState>) -> Result<Valu
 }
 
 pub(super) async fn start_official_account_login(state: &Arc<AppState>) -> Result<Value, String> {
-    {
+    let (login_id, auth_url, callback_warning) = {
+        // Serialize both flows through registration and await aborted listeners.
         let mut logins = state.official_account_logins.lock().await;
-        logins.cancel_all();
-        // SIWC 授权与 Codex 登录共用同一回调端口，开始前把另一边也停掉。
-        state.official_siwc_logins.lock().await.cancel_all();
-    }
-    // Give the aborted listener a moment to release the callback port.
-    tokio::task::yield_now().await;
-    let session = start_login(
-        state
-            .http_client()
-            .await?
-            .current(crate::official_accounts::OAUTH_TOKEN_URL)
-            .await,
-    )
-    .await
-    .map_err(|error| format!("{error:#}"))?;
-    let auth_url = session.auth_url.clone();
-    let login_id = uuid::Uuid::new_v4().to_string();
-    state
-        .official_account_logins
-        .lock()
+        let mut siwc_logins = state.official_siwc_logins.lock().await;
+        logins.cancel_all().await;
+        siwc_logins.cancel_all().await;
+        let session = start_login(
+            state
+                .http_client()
+                .await?
+                .current(crate::official_accounts::OAUTH_TOKEN_URL)
+                .await,
+        )
         .await
-        .insert(login_id.clone(), session);
+        .map_err(|error| format!("{error:#}"))?;
+        let auth_url = session.auth_url.clone();
+        let callback_warning = session.callback_warning.clone();
+        let login_id = uuid::Uuid::new_v4().to_string();
+        logins.insert(login_id.clone(), session);
+        (login_id, auth_url, callback_warning)
+    };
     let browser_opened = {
         let url = auth_url.clone();
         tokio::task::spawn_blocking(move || open_system_browser(&url))
@@ -196,7 +211,36 @@ pub(super) async fn start_official_account_login(state: &Arc<AppState>) -> Resul
         "loginId": login_id,
         "authUrl": auth_url,
         "browserOpened": browser_opened,
+        "callbackWarning": callback_warning,
     }))
+}
+
+/// Submission only delivers a callback to its existing session. Polling still
+/// performs the original token persistence and target-account identity checks.
+async fn submit_official_account_callback(
+    state: &Arc<AppState>,
+    login_id: String,
+    callback_url: String,
+    siwc: bool,
+) -> Result<Value, String> {
+    if siwc {
+        let logins = state.official_siwc_logins.lock().await;
+        let session = logins
+            .get(&login_id)
+            .ok_or("授权已过期或已取消，请重新开始")?;
+        session
+            .submit_callback(&callback_url)
+            .map_err(|error| error.to_string())?;
+    } else {
+        let logins = state.official_account_logins.lock().await;
+        let session = logins
+            .get(&login_id)
+            .ok_or("登录已过期或已取消，请重新开始")?;
+        session
+            .submit_callback(&callback_url)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(json!({ "status": "accepted" }))
 }
 
 pub(super) async fn poll_official_account_login(
@@ -205,7 +249,7 @@ pub(super) async fn poll_official_account_login(
 ) -> Result<Value, String> {
     let phase = {
         let mut logins = state.official_account_logins.lock().await;
-        logins.remove_expired();
+        logins.remove_expired().await;
         let Some(session) = logins.get(&login_id) else {
             return Ok(json!({
                 "status": "expired",
@@ -233,7 +277,7 @@ pub(super) async fn cancel_official_account_login(
     login_id: String,
 ) -> Result<Value, String> {
     if let Some(session) = state.official_account_logins.lock().await.remove(&login_id) {
-        session.cancel();
+        session.stop().await;
     }
     Ok(json!({ "status": "ok" }))
 }
@@ -270,31 +314,28 @@ pub(super) async fn start_official_account_siwc(
     if record.invalid() {
         return Err("该官方账号凭据已失效，请先重新添加账号再启用官方直连".to_string());
     }
-    {
-        // 两条 OAuth 流程共用同一回调端口，开始前互相清场。
+    let (login_id, auth_url, callback_warning) = {
         let mut logins = state.official_account_logins.lock().await;
-        logins.cancel_all();
-        state.official_siwc_logins.lock().await.cancel_all();
-    }
-    tokio::task::yield_now().await;
-    let session = start_siwc_login(
-        state
-            .http_client()
-            .await?
-            .current(crate::official_accounts::OAUTH_TOKEN_URL)
-            .await,
-        &record,
-        &host_id,
-    )
-    .await
-    .map_err(|error| format!("{error:#}"))?;
-    let auth_url = session.auth_url.clone();
-    let login_id = uuid::Uuid::new_v4().to_string();
-    state
-        .official_siwc_logins
-        .lock()
+        let mut siwc_logins = state.official_siwc_logins.lock().await;
+        logins.cancel_all().await;
+        siwc_logins.cancel_all().await;
+        let session = start_siwc_login(
+            state
+                .http_client()
+                .await?
+                .current(crate::official_accounts::OAUTH_TOKEN_URL)
+                .await,
+            &record,
+            &host_id,
+        )
         .await
-        .insert(login_id.clone(), session);
+        .map_err(|error| format!("{error:#}"))?;
+        let auth_url = session.auth_url.clone();
+        let callback_warning = session.callback_warning.clone();
+        let login_id = uuid::Uuid::new_v4().to_string();
+        siwc_logins.insert(login_id.clone(), session);
+        (login_id, auth_url, callback_warning)
+    };
     let browser_opened = {
         let url = auth_url.clone();
         tokio::task::spawn_blocking(move || open_system_browser(&url))
@@ -307,6 +348,7 @@ pub(super) async fn start_official_account_siwc(
         "loginId": login_id,
         "authUrl": auth_url,
         "browserOpened": browser_opened,
+        "callbackWarning": callback_warning,
     }))
 }
 
@@ -316,7 +358,7 @@ pub(super) async fn poll_official_account_siwc(
 ) -> Result<Value, String> {
     let (phase, account_id) = {
         let mut logins = state.official_siwc_logins.lock().await;
-        logins.remove_expired();
+        logins.remove_expired().await;
         let session_state = logins
             .get(&login_id)
             .map(|session| (session.phase(), session.account_id.clone()));
@@ -388,7 +430,7 @@ pub(super) async fn cancel_official_account_siwc(
     login_id: String,
 ) -> Result<Value, String> {
     if let Some(session) = state.official_siwc_logins.lock().await.remove(&login_id) {
-        session.cancel();
+        session.stop().await;
     }
     Ok(json!({ "status": "ok" }))
 }
@@ -1097,11 +1139,11 @@ fn reconcile_updated_subagent_roles_with_model_state(
     if has_supported_official {
         let supported_fallback = model_state
             .available_model(&model_state.default_model)
-            .and_then(&target_for_slug)
+            .and_then(target_for_slug)
             .or_else(|| {
                 model_state
                     .first_available_model()
-                    .and_then(&target_for_slug)
+                    .and_then(target_for_slug)
             });
         if let Some(supported_fallback) = supported_fallback {
             for (role, selection) in &mut next.subagent_roles {

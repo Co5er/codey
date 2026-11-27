@@ -1284,6 +1284,7 @@ pub async fn invoke_api(state: &Arc<AppState>, command: &str, args: Value) -> Va
         | "start_official_account_login"
         | "poll_official_account_login"
         | "cancel_official_account_login"
+        | "submit_official_account_login_callback"
         | "import_current_codex_login"
         | "import_official_account_credential"
         | "export_official_account_credential"
@@ -1292,6 +1293,7 @@ pub async fn invoke_api(state: &Arc<AppState>, command: &str, args: Value) -> Va
         | "start_official_account_siwc"
         | "poll_official_account_siwc"
         | "cancel_official_account_siwc"
+        | "submit_official_account_siwc_callback"
         | "remove_official_account_siwc" => official_accounts::invoke(state, command, &args).await,
         "start_wechat_claw_login" => start_wechat_claw_login(state).await,
         "poll_wechat_claw_login" => match string_argument(&args, "loginId") {

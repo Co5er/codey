@@ -5,6 +5,7 @@ import { invoke } from "./api";
 import { errorText } from "./appUtils";
 import { useOfficialAccounts } from "./useOfficialAccounts";
 import { useOfficialAccountLoginPoll } from "./useOfficialAccountLoginPoll";
+import { OfficialLoginCallback } from "./OfficialLoginCallback";
 import { Badge, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, TextArea, Tooltip } from "./components/ui";
 import { downloadResource } from "./features/codex-extensions/download";
 import { maskEmail } from "./sensitiveText";
@@ -18,7 +19,7 @@ type AccountUsageSnapshot = {
   secondary?: { usedPercent: number; windowMinutes: number; resetsAt?: number } | null;
 };
 
-type LoginStart = { loginId: string; authUrl: string; browserOpened?: boolean };
+type LoginStart = { loginId: string; authUrl: string; browserOpened?: boolean; callbackWarning?: string | null };
 type OfficialAccountCredentialExport = {
   status?: string;
   fileName: string;
@@ -765,7 +766,7 @@ function OfficialAccountsPanelComponent({
                 ? "官方直连已启用，对话走 OpenAI 官方通道；点击停用并撤销授权，恢复默认通道"
                 : siwcStatus === "invalid"
                   ? `${account.siwcInvalidReason || "官方直连授权已失效"}，点击重新授权`
-                  : "通过 Sign in with ChatGPT 二次授权，对话走 OpenAI 官方通道；额度查询等继续使用现有登录";
+                  : "尚未授权官方直连，点击单独授权；添加账号后仍可使用默认通道";
             return (
               <Tooltip
                 key={account.id}
@@ -1001,6 +1002,13 @@ function OfficialAccountsPanelComponent({
               ? <small className="official-accounts-error" role="alert">{loginError}</small>
               : <small className="official-login-waiting">等待浏览器完成登录…（10 分钟内有效）</small>}
           </div>
+          {login ? <OfficialLoginCallback
+            key={login.loginId}
+            loginId={login.loginId}
+            command="submit_official_account_login_callback"
+            disabled={Boolean(loginError)}
+            warning={login.callbackWarning}
+          /> : null}
           <DialogFooter>
             <Button variant="outline" size="sm" onClick={() => void copyAuthUrl()}>
               {copied ? "已复制" : "复制登录链接"}
@@ -1030,6 +1038,13 @@ function OfficialAccountsPanelComponent({
               ? <small className="official-accounts-error" role="alert">{siwcError}</small>
               : <small className="official-login-waiting">等待浏览器完成授权…（10 分钟内有效）</small>}
           </div>
+          {siwcLogin ? <OfficialLoginCallback
+            key={siwcLogin.loginId}
+            loginId={siwcLogin.loginId}
+            command="submit_official_account_siwc_callback"
+            disabled={Boolean(siwcError)}
+            warning={siwcLogin.callbackWarning}
+          /> : null}
           <DialogFooter>
             <Button variant="outline" size="sm" onClick={() => void copySiwcUrl()}>
               {siwcCopied ? "已复制" : "复制授权链接"}
