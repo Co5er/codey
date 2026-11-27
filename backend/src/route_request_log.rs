@@ -23,9 +23,9 @@ pub(crate) use collector::{
 #[cfg(test)]
 pub(crate) use query::query_route_request_log_stats;
 pub(crate) use query::{
-    RouteRequestLogModelAliases, clear_route_request_log_files, last_turn_recorded_stats,
-    query_route_request_log_models, query_route_request_log_stats_with_model_aliases,
-    query_route_request_logs,
+    RouteRequestLogModelAliases, RouteRequestLogQuotaQuery, clear_route_request_log_files,
+    last_turn_recorded_stats, query_route_request_log_models, query_route_request_log_quota_usage,
+    query_route_request_log_stats_with_model_aliases, query_route_request_logs,
 };
 
 const SCHEMA_VERSION: u8 = 14;

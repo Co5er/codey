@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
-import { IconAlertCircle, IconBrandOpenai, IconClipboard, IconClock, IconDownload, IconFolderOpen, IconLogin2 as IconLogin, IconPlus, IconRefresh, IconSparkles, IconTrash } from "@tabler/icons-react";
+import { IconAlertCircle, IconBrandOpenai, IconClipboard, IconClock, IconCoin, IconDownload, IconFileText, IconFolderOpen, IconLogin2 as IconLogin, IconPlus, IconRefresh, IconSparkles, IconTrash } from "@tabler/icons-react";
 
 import { invoke } from "./api";
 import { errorText } from "./appUtils";
@@ -9,15 +9,34 @@ import { OfficialLoginCallback } from "./OfficialLoginCallback";
 import { Badge, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, TextArea, Tooltip } from "./components/ui";
 import { downloadResource } from "./features/codex-extensions/download";
 import { maskEmail } from "./sensitiveText";
+import {
+  emptyWindowUsage,
+  formatWindowCost,
+  formatWindowTokens,
+  quotaWindowRange,
+  recordingIncomplete,
+  summarizeWindowUsage,
+  windowUsageKey,
+  windowUsageTitle,
+} from "./officialAccountWindowUsage";
+import type { QuotaUsageResult, QuotaWindow, WindowUsageSummary } from "./officialAccountWindowUsage";
 import type { Confirmation, OfficialAccount, OfficialAccountsResult } from "./App.types";
 
 type AccountUsageSnapshot = {
   status: string; message?: string; reason?: string; fetchedAt?: number; stale?: boolean;
   // 官方额度接口随额度一起返回的当前套餐，比账号记录里添加账号时的快照新。
   planType?: string;
+  subscriptionActiveUntil?: number;
   primary?: { usedPercent: number; windowMinutes: number; resetsAt?: number } | null;
   secondary?: { usedPercent: number; windowMinutes: number; resetsAt?: number } | null;
+  resetCredits?: { availableCount?: number; nextExpiresAt?: number } | null;
 };
+
+// 额度窗口内的本地用量：按账号和窗口长度分别统计，数据来自请求日志。
+type WindowUsageState =
+  | { status: "loading" }
+  | { status: "ok"; summary: WindowUsageSummary; incomplete: boolean }
+  | { status: "unavailable"; message: string };
 
 type LoginStart = { loginId: string; authUrl: string; browserOpened?: boolean; callbackWarning?: string | null };
 type OfficialAccountCredentialExport = {
@@ -60,7 +79,7 @@ function planTagClass(plan?: string) {
   return "official-account-plan-badge is-default";
 }
 
-function formatSpecificResetTime(resetsAt?: number): { full: string; short: string; exact: string; relative: string } | null {
+function formatSpecificResetTime(resetsAt?: number): { full: string; short: string; exact: string; compact: string; relative: string } | null {
   if (!resetsAt) return null;
   const date = new Date(resetsAt * 1000);
   const now = new Date();
@@ -95,22 +114,47 @@ function formatSpecificResetTime(resetsAt?: number): { full: string; short: stri
     date.getDate() === tomorrow.getDate();
 
   let dateLabel = "";
+  let compactDate = "";
   if (isToday) {
     dateLabel = "今天 ";
+    compactDate = "今天 ";
   } else if (isTomorrow) {
     dateLabel = "明天 ";
+    compactDate = "明天 ";
   } else if (date.getFullYear() === now.getFullYear()) {
     dateLabel = `${date.getMonth() + 1}月${date.getDate()}日 `;
+    compactDate = `${pad(date.getMonth() + 1)}/${pad(date.getDate())} `;
   } else {
     dateLabel = `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()} `;
+    compactDate = dateLabel;
   }
 
   const exact = `${dateLabel}${time}`;
   return {
     exact,
+    compact: `${compactDate}${time}`,
     relative,
     short: `${exact} 重置`,
     full: `${exact} 重置${relative ? `（${relative}）` : ""}`,
+  };
+}
+
+function formatSubscriptionRenewal(activeUntil?: number) {
+  if (typeof activeUntil !== "number" || !Number.isFinite(activeUntil) || activeUntil <= 0) return null;
+  const date = new Date(activeUntil * 1000);
+  if (Number.isNaN(date.getTime())) return null;
+  const now = Date.now();
+  const remaining = date.getTime() - now;
+  const relative = remaining <= 0
+    ? "续费时间已过"
+    : remaining >= 86_400_000 ? `${Math.floor(remaining / 86_400_000)}天后续费`
+      : remaining >= 3_600_000 ? `${Math.floor(remaining / 3_600_000)}小时后续费`
+        : `${Math.max(1, Math.ceil(remaining / 60_000))}分钟后续费`;
+  const year = date.getFullYear() === new Date(now).getFullYear() ? "" : `${date.getFullYear()}年`;
+  const time = `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+  return {
+    text: `${relative}（${year}${date.getMonth() + 1}月${date.getDate()}日 ${time}）`,
+    title: `续费时间：${date.toLocaleString("zh-CN", { hour12: false })}`,
   };
 }
 
@@ -131,11 +175,50 @@ function invalidUsageSnapshot(account: OfficialAccount): AccountUsageSnapshot {
   };
 }
 
+// 官方额度附带的主动重置次数；接口没有返回时不显示。
+function resetCreditsSummary(credits: AccountUsageSnapshot["resetCredits"]) {
+  const count = Number(credits?.availableCount);
+  if (!credits || !Number.isFinite(count) || count < 0) return null;
+  const nextExpiresAt = Number(credits.nextExpiresAt);
+  const title = count === 0
+    ? "当前没有可用的主动重置次数"
+    : Number.isFinite(nextExpiresAt) && nextExpiresAt > 0
+      ? `最早一次将于 ${new Date(nextExpiresAt * 1000).toLocaleString("zh-CN", { hour12: false })} 过期`
+      : "官方未返回过期时间";
+  return { count: Math.floor(count), title };
+}
+
+function WindowUsageMetrics({ usage }: { usage: WindowUsageState | undefined }) {
+  if (!usage) return null;
+  if (usage.status === "loading") {
+    return <span className="official-account-usage-metrics is-muted">统计中…</span>;
+  }
+  if (usage.status === "unavailable") {
+    return <span className="official-account-usage-metrics is-muted" title={usage.message}>用量暂不可用</span>;
+  }
+  return (
+    <span className="official-account-usage-metrics" title={windowUsageTitle(usage.summary, usage.incomplete)}>
+      <span className="official-account-usage-metric">
+        <IconFileText size={11} aria-hidden="true" />
+        <span>{formatWindowTokens(usage.summary, usage.incomplete)}</span>
+      </span>
+      <span className="official-account-usage-metric">
+        <IconCoin size={11} aria-hidden="true" />
+        <span>{formatWindowCost(usage.summary, usage.incomplete)}</span>
+      </span>
+    </span>
+  );
+}
+
 function UsageLine({
   snapshot,
+  accountId,
+  windowUsages,
   onRetry,
 }: {
   snapshot: AccountUsageSnapshot | null;
+  accountId: string;
+  windowUsages: Record<string, WindowUsageState>;
   onRetry?: () => void;
 }) {
   if (!snapshot) return <small className="official-account-usage">正在读取额度…</small>;
@@ -162,57 +245,59 @@ function UsageLine({
     (window): window is NonNullable<typeof window> => Boolean(window),
   );
   if (windows.length === 0) return <small className="official-account-usage is-muted">官方未返回额度窗口</small>;
+  const credits = resetCreditsSummary(snapshot.resetCredits);
   return (
-    <div className="official-account-usage-grid">
-      {windows.map((window, index) => {
-        const remainingPercent = Math.max(0, Math.min(100, 100 - Math.round(window.usedPercent)));
-        const resetInfo = formatSpecificResetTime(window.resetsAt);
-        const toneClass =
-          remainingPercent <= 10
-            ? "is-danger"
-            : remainingPercent <= 30
-              ? "is-warning"
-              : "is-normal";
-        const fullTimeTitle = window.resetsAt
-          ? `重置时间：${new Date(window.resetsAt * 1000).toLocaleString("zh-CN")}（已消耗 ${Math.round(window.usedPercent)}%，剩余 ${remainingPercent}%）`
-          : `已消耗 ${Math.round(window.usedPercent)}%，剩余 ${remainingPercent}%`;
-        const resetLabel = resetInfo
-          ? resetInfo.relative
-            ? resetInfo.relative.endsWith("重置")
-              ? resetInfo.relative
-              : `${resetInfo.relative}重置`
-            : resetInfo.short
-          : null;
-        return (
-          <div
-            key={`${window.windowMinutes}-${index}`}
-            className="official-account-usage-cell"
-            title={fullTimeTitle}
-          >
-            <div className="official-account-usage-cell-head">
-              <span className="official-account-usage-window">{windowLabel(window.windowMinutes)}</span>
-              <span className={`official-account-usage-percent ${toneClass}`}>剩余 {remainingPercent}%</span>
+    <div className="official-account-usage-rows">
+      {credits ? (
+        <div className="official-account-usage-credits" title={credits.title}>
+          主动重置次数：<strong>{credits.count}</strong>
+        </div>
+      ) : null}
+      <div className="official-account-usage-grid">
+        {windows.map((window, index) => {
+          const remainingPercent = Math.max(0, Math.min(100, 100 - Math.round(window.usedPercent)));
+          const resetInfo = formatSpecificResetTime(window.resetsAt);
+          const toneClass =
+            remainingPercent <= 10
+              ? "is-danger"
+              : remainingPercent <= 30
+                ? "is-warning"
+                : "is-normal";
+          const fullTimeTitle = window.resetsAt
+            ? `重置时间：${new Date(window.resetsAt * 1000).toLocaleString("zh-CN")}（已消耗 ${Math.round(window.usedPercent)}%，剩余 ${remainingPercent}%）`
+            : `已消耗 ${Math.round(window.usedPercent)}%，剩余 ${remainingPercent}%`;
+          return (
+            <div
+              key={`${window.windowMinutes}-${index}`}
+              className="official-account-usage-cell"
+              title={fullTimeTitle}
+            >
+              <div className="official-account-usage-cell-head">
+                <span className="official-account-usage-window">{windowLabel(window.windowMinutes)}</span>
+                <span className={`official-account-usage-percent ${toneClass}`}>剩余 {remainingPercent}%</span>
+              </div>
+              <div className="official-account-progress-track" aria-hidden="true">
+                <div
+                  className={`official-account-progress-fill ${toneClass}`}
+                  style={{ width: `${remainingPercent}%` }}
+                />
+              </div>
+              <div className="official-account-usage-cell-foot">
+                <WindowUsageMetrics usage={windowUsages[windowUsageKey(accountId, window.windowMinutes)]} />
+                {resetInfo ? (
+                  <span className="official-account-usage-reset" title={resetInfo.full}>
+                    <IconClock size={11} className="official-account-usage-clock" aria-hidden="true" />
+                    <span>{resetInfo.relative}</span>
+                    <span className="official-account-usage-reset-time">· {resetInfo.compact}</span>
+                  </span>
+                ) : (
+                  <span className="official-account-usage-reset-none">暂无重置信息</span>
+                )}
+              </div>
             </div>
-            <div className="official-account-progress-track" aria-hidden="true">
-              <div
-                className={`official-account-progress-fill ${toneClass}`}
-                style={{ width: `${remainingPercent}%` }}
-              />
-            </div>
-            <div className="official-account-usage-cell-foot">
-              {resetLabel ? (
-                <>
-                  <IconClock size={11} className="official-account-usage-clock" aria-hidden="true" />
-                  <span>{resetLabel}</span>
-                  {resetInfo?.exact && <span className="official-account-usage-reset-time">（{resetInfo.exact}）</span>}
-                </>
-              ) : (
-                <span className="official-account-usage-reset-none">暂无重置信息</span>
-              )}
-            </div>
-          </div>
-        );
-      })}
+          );
+        })}
+      </div>
       {snapshot.stale ? <span className="official-account-usage-stale">上次成功数据</span> : null}
     </div>
   );
@@ -250,6 +335,7 @@ function OfficialAccountsPanelComponent({
   const [confirmAccount, setConfirmAccount] = useState<OfficialAccount | null>(null);
   const [usages, setUsages] = useState<Record<string, AccountUsageSnapshot | null>>({});
   const [usagePending, setUsagePending] = useState<Record<string, number>>({});
+  const [windowUsages, setWindowUsages] = useState<Record<string, WindowUsageState>>({});
   const [login, setLogin] = useState<LoginStart | null>(null);
   const [loginError, setLoginError] = useState("");
   const [copied, setCopied] = useState(false);
@@ -276,6 +362,58 @@ function OfficialAccountsPanelComponent({
   const accountsRef = useRef<OfficialAccount[]>([]);
   accountsRef.current = accounts ?? [];
 
+  // 额度窗口确定后，只读本地请求日志统计该账号窗口内的用量，不访问官方接口。
+  const loadWindowUsage = useCallback(async (
+    accountId: string,
+    snapshot: AccountUsageSnapshot,
+    isCancelled: () => boolean,
+  ) => {
+    const now = Date.now();
+    const windows = [snapshot.primary, snapshot.secondary].filter(
+      (window): window is QuotaWindow => Boolean(window),
+    );
+    const setWindowUsage = (key: string, state: WindowUsageState | null) => {
+      setWindowUsages((current) => {
+        const next = { ...current };
+        if (state) next[key] = state;
+        else delete next[key];
+        return next;
+      });
+    };
+    await Promise.all(windows.map(async (window) => {
+      const key = windowUsageKey(accountId, window.windowMinutes);
+      const range = quotaWindowRange(window, now);
+      if (range === null) {
+        setWindowUsage(key, null);
+        return;
+      }
+      if (range === "empty") {
+        setWindowUsage(key, { status: "ok", summary: emptyWindowUsage(), incomplete: false });
+        return;
+      }
+      // 重新统计期间保留上次结果，避免数字闪烁。
+      setWindowUsages((current) =>
+        current[key]?.status === "ok" ? current : { ...current, [key]: { status: "loading" } });
+      try {
+        const result = await invoke<QuotaUsageResult>("query_route_request_log_quota_usage", {
+          officialAccountId: accountId,
+          ...range,
+        });
+        if (isCancelled()) return;
+        setWindowUsage(key, result.queryable
+          ? {
+              status: "ok",
+              summary: summarizeWindowUsage(result.groups, now),
+              incomplete: recordingIncomplete(result.recordingHealth),
+            }
+          : { status: "unavailable", message: "请求日志未使用 SQLite 记录，无法按窗口统计用量" });
+      } catch (error) {
+        if (isCancelled()) return;
+        setWindowUsage(key, { status: "unavailable", message: errorText(error) });
+      }
+    }));
+  }, []);
+
   const refreshUsage = useCallback(async (accountId: string, force: boolean, isCancelled: () => boolean = () => false) => {
     if (isCancelled()) return;
     setUsagePending((current) => ({ ...current, [accountId]: (current[accountId] ?? 0) + 1 }));
@@ -287,6 +425,7 @@ function OfficialAccountsPanelComponent({
       });
       if (isCancelled()) return;
       setUsages((current) => ({ ...current, [accountId]: snapshot }));
+      if (snapshot.status === "ok") void loadWindowUsage(accountId, snapshot, isCancelled);
       // 后端确认账号失效后重算线路：卡片随即标红、隐藏切换默认入口，失效
       // 账号的线路同时从列表里移除。只在状态发生变化时重算一次，已标记失效的
       // 账号再次返回失效原因不会重复触发。
@@ -305,7 +444,7 @@ function OfficialAccountsPanelComponent({
         setUsagePending((current) => ({ ...current, [accountId]: Math.max(0, (current[accountId] ?? 0) - 1) }));
       }
     }
-  }, [refreshRoutes]);
+  }, [refreshRoutes, loadWindowUsage]);
 
   // 官方额度和套餐只在「线路与模型」菜单打开期间获取：每次打开都按当前账号
   // 列表重取一遍（后端 60 秒缓存之外的请求会真的打到官方），菜单关闭后不再
@@ -760,6 +899,9 @@ function OfficialAccountsPanelComponent({
               usageSnapshot?.reason === "official_account_credential_rejected"
                 ? "官方已拒绝该账号的凭据，需要重新添加"
                 : account.invalidReason || usageSnapshot?.message || "账号凭据已失效";
+            const renewal = !usageInvalid && usageSnapshot?.status === "ok"
+              ? formatSubscriptionRenewal(usageSnapshot.subscriptionActiveUntil)
+              : null;
             const switchable = !account.isDefault && !account.invalid;
             const siwcTip =
               siwcStatus === "active"
@@ -892,6 +1034,12 @@ function OfficialAccountsPanelComponent({
                           </Tooltip>
                         )}
                       </div>
+                      {renewal && (
+                        <small className="official-account-renewal" title={renewal.title}>
+                          <IconClock size={12} aria-hidden="true" />
+                          <span>{renewal.text}</span>
+                        </small>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -926,6 +1074,8 @@ function OfficialAccountsPanelComponent({
                   ) : (
                     <UsageLine
                       snapshot={usageSnapshot}
+                      accountId={account.id}
+                      windowUsages={windowUsages}
                       onRetry={() => void refreshUsage(account.id, true)}
                     />
                   )}

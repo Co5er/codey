@@ -21,6 +21,8 @@ const USAGE_ENDPOINTS: [&str; 2] = [
     "https://chatgpt.com/backend-api/wham/usage",
     "https://chatgpt.com/backend-api/api/codex/usage",
 ];
+const SUBSCRIPTION_ENDPOINT: &str = "https://chatgpt.com/backend-api/subscriptions";
+const SUBSCRIPTION_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 const ACCOUNT_USAGE_CACHE_TTL: Duration = Duration::from_secs(60);
 const ACCOUNT_USAGE_FAILURE_BACKOFF_INITIAL: Duration = Duration::from_secs(60);
 const ACCOUNT_USAGE_FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
@@ -48,6 +50,8 @@ pub(crate) struct OfficialAuth {
     pub(crate) has_refresh_token: bool,
     /// 官方账号记录标记的失效原因（读取嵌套账号记录时提取）。
     pub(crate) invalid_reason: Option<String>,
+    /// 套餐续期时间来自 ID token 的订阅声明，不是访问令牌的 exp。
+    pub(crate) subscription_active_until: Option<u64>,
 }
 
 impl PartialEq for OfficialAuth {
@@ -323,6 +327,8 @@ fn evict_least_recently_used<T>(caches: &mut HashMap<String, T>, last_used: impl
 pub struct AccountUsageSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_active_until: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub primary: Option<AccountUsageWindow>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -728,6 +734,20 @@ pub async fn fetch_official_account_usage(
     let auth = tokio::task::spawn_blocking(move || read_official_auth(&auth_path))
         .await
         .context("读取 Codex 官方登录信息任务异常退出")??;
+    // 订阅接口是补充信息：和额度并行读取，失败时只回退到本账号的订阅声明。
+    let (snapshot, active_until) = tokio::join!(
+        fetch_account_usage_snapshot(client, &auth),
+        fetch_subscription_active_until(client, &auth, SUBSCRIPTION_ENDPOINT),
+    );
+    let mut snapshot = snapshot?;
+    snapshot.subscription_active_until = active_until.or(auth.subscription_active_until);
+    Ok(snapshot)
+}
+
+async fn fetch_account_usage_snapshot(
+    client: &Client,
+    auth: &OfficialAuth,
+) -> Result<AccountUsageSnapshot> {
     let mut last_error = None;
 
     // 从上次成功的端点开始轮询，失败仍会回退到完整列表，结果不变但稳定
@@ -776,7 +796,7 @@ pub async fn fetch_official_account_usage(
             && credits.available_count > 0
             && credits.next_expires_at.is_none()
         {
-            credits.next_expires_at = fetch_reset_credits_expiry(client, &auth, index).await;
+            credits.next_expires_at = fetch_reset_credits_expiry(client, auth, index).await;
         }
         return Ok(snapshot);
     }
@@ -785,6 +805,55 @@ pub async fn fetch_official_account_usage(
         "{}",
         last_error.unwrap_or_else(|| "未找到可用的官方额度接口".to_string())
     )
+}
+
+async fn fetch_subscription_active_until(
+    client: &Client,
+    auth: &OfficialAuth,
+    endpoint: &str,
+) -> Option<u64> {
+    let account_id = auth.account_id.as_deref()?;
+    let response = client
+        .get(endpoint)
+        .query(&[("account_id", account_id)])
+        .timeout(SUBSCRIPTION_REQUEST_TIMEOUT)
+        .header(ACCEPT, "application/json")
+        .header("user-agent", "codex_cli_rs")
+        .header("chatgpt-account-id", account_id)
+        .bearer_auth(&auth.access_token)
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body = crate::http_response::read_bounded_body(
+        response,
+        MAX_ACCOUNT_USAGE_RESPONSE_BYTES,
+        "官方订阅响应",
+    )
+    .await
+    .ok()?;
+    let payload: Value = serde_json::from_slice(&body).ok()?;
+    ["active_until", "activeUntil"]
+        .iter()
+        .find_map(|key| payload.get(*key).and_then(subscription_timestamp))
+}
+
+fn subscription_timestamp(value: &Value) -> Option<u64> {
+    let timestamp = match value {
+        Value::String(text) => chrono::DateTime::parse_from_rfc3339(text.trim())
+            .map(|date| date.timestamp() as f64)
+            .ok()
+            .or_else(|| text.trim().parse::<f64>().ok())?,
+        Value::Number(number) => number.as_f64()?,
+        _ => return None,
+    };
+    if !timestamp.is_finite() || timestamp <= 0.0 || timestamp > u64::MAX as f64 {
+        return None;
+    }
+    let seconds = normalize_timestamp(timestamp.round() as u64);
+    (seconds > 0 && seconds <= 253_402_300_799).then_some(seconds)
 }
 
 /// 重置次数的过期明细只在剩余次数大于零时才补查；请求失败、超时或响应
@@ -884,6 +953,24 @@ pub(crate) fn read_official_auth(path: &Path) -> Result<OfficialAuth> {
         .as_ref()
         .and_then(|claims| claims.get("exp"))
         .and_then(Value::as_u64);
+    let subscription_active_until = tokens
+        .get("id_token")
+        .and_then(Value::as_str)
+        .and_then(jwt_claims)
+        .filter(|claims| {
+            // 切换工作区后，旧 ID token 不能为另一个账号提供套餐日期。
+            match (account_id.as_deref(), account_id_from_claims(claims)) {
+                (Some(selected), Some(token_account)) => selected == token_account,
+                _ => true,
+            }
+        })
+        .and_then(|claims| {
+            subscription_from_claims(&claims).or_else(|| {
+                claims
+                    .get("https://api.openai.com/auth")
+                    .and_then(subscription_from_claims)
+            })
+        });
 
     Ok(OfficialAuth {
         issued_at,
@@ -892,6 +979,7 @@ pub(crate) fn read_official_auth(path: &Path) -> Result<OfficialAuth> {
         invalid_reason,
         access_token,
         account_id,
+        subscription_active_until,
     })
 }
 
@@ -911,6 +999,19 @@ fn chatgpt_auth_document(value: &Value) -> Option<&Value> {
 }
 
 fn account_id_from_jwt(token: &str) -> Option<String> {
+    account_id_from_claims(&jwt_claims(token)?)
+}
+
+fn subscription_from_claims(claims: &Value) -> Option<u64> {
+    [
+        "chatgpt_subscription_active_until",
+        "https://api.openai.com/auth.chatgpt_subscription_active_until",
+    ]
+    .iter()
+    .find_map(|key| claims.get(*key).and_then(subscription_timestamp))
+}
+
+fn jwt_claims(token: &str) -> Option<Value> {
     let mut parts = token.split('.');
     let _header = parts.next()?;
     let payload = parts.next()?;
@@ -925,8 +1026,7 @@ fn account_id_from_jwt(token: &str) -> Option<String> {
     if decoded.len() > MAX_JWT_PAYLOAD_BYTES {
         return None;
     }
-    let claims = serde_json::from_slice::<Value>(&decoded).ok()?;
-    account_id_from_claims(&claims)
+    serde_json::from_slice::<Value>(&decoded).ok()
 }
 
 fn account_id_from_claims(claims: &Value) -> Option<String> {
@@ -986,6 +1086,7 @@ fn parse_account_usage(value: &Value, fetched_at: u64) -> Result<AccountUsageSna
         .or_else(|| parse_reset_credits(snapshot, fetched_at));
     Ok(AccountUsageSnapshot {
         plan_type,
+        subscription_active_until: None,
         primary,
         secondary,
         credits,
@@ -1163,6 +1264,7 @@ mod tests {
     fn sample_snapshot() -> AccountUsageSnapshot {
         AccountUsageSnapshot {
             plan_type: Some("plus".to_string()),
+            subscription_active_until: Some(1_800_000_000),
             primary: None,
             secondary: None,
             credits: Some(AccountCredits {
@@ -1173,6 +1275,144 @@ mod tests {
             reset_credits: None,
             fetched_at: 1_700_000_000,
         }
+    }
+
+    #[test]
+    fn subscription_dates_support_official_formats_but_not_token_expiry() {
+        for value in [
+            serde_json::json!(1_800_000_000),
+            serde_json::json!(1_800_000_000_000_u64),
+            serde_json::json!("1800000000"),
+            serde_json::json!("2027-01-15T16:00:00+08:00"),
+        ] {
+            assert_eq!(subscription_timestamp(&value), Some(1_800_000_000));
+        }
+        for value in [
+            Value::Null,
+            serde_json::json!(true),
+            serde_json::json!(0),
+            serde_json::json!(-1),
+            serde_json::json!("Infinity"),
+            serde_json::json!("NaN"),
+            serde_json::json!("invalid"),
+            serde_json::json!("1e30"),
+        ] {
+            assert_eq!(subscription_timestamp(&value), None);
+        }
+        assert_eq!(
+            subscription_from_claims(&serde_json::json!({ "exp": 1_800_000_000 })),
+            None
+        );
+    }
+
+    #[test]
+    fn subscription_fallback_is_read_from_the_selected_accounts_id_token() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("account.json");
+        for (token_account, expected) in
+            [("account-one", Some(1_800_000_000)), ("account-two", None)]
+        {
+            let id_token = unsigned_jwt(serde_json::json!({
+                "exp": 1_900_000_000,
+                "https://api.openai.com/auth": {
+                    "chatgpt_account_id": token_account,
+                    "chatgpt_subscription_active_until": "2027-01-15T08:00:00Z"
+                }
+            }));
+            fs::write(&path, serde_json::to_vec(&serde_json::json!({
+                "auth": {
+                    "auth_mode": "chatgpt",
+                    "tokens": { "access_token": "test-token", "account_id": "account-one", "id_token": id_token }
+                }
+            })).unwrap()).unwrap();
+            assert_eq!(
+                read_official_auth(&path).unwrap().subscription_active_until,
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn subscription_lookup_uses_account_auth_and_tolerates_optional_failures() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (status, body, expected) in [
+            (
+                "200 OK",
+                r#"{"active_until":"2027-01-15T08:00:00Z"}"#,
+                Some(1_800_000_000),
+            ),
+            (
+                "200 OK",
+                r#"{"activeUntil":1800000000000}"#,
+                Some(1_800_000_000),
+            ),
+            ("200 OK", r#"{"exp":1800000000}"#, None),
+            ("200 OK", "not json", None),
+            ("401 Unauthorized", r#"{"active_until":1800000000}"#, None),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}/subscriptions", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let length = stream.read(&mut buffer).await.unwrap();
+                    assert!(length > 0);
+                    request.extend_from_slice(&buffer[..length]);
+                }
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+                String::from_utf8(request).unwrap()
+            });
+            let auth = OfficialAuth {
+                access_token: "test-token".into(),
+                account_id: Some("account one/selected".into()),
+                issued_at: None,
+                expires_at: None,
+                has_refresh_token: false,
+                invalid_reason: None,
+                subscription_active_until: None,
+            };
+            let result = fetch_subscription_active_until(
+                &Client::builder().no_proxy().build().unwrap(),
+                &auth,
+                &endpoint,
+            )
+            .await;
+            assert_eq!(result, expected);
+            let request = server.await.unwrap();
+            assert!(
+                request.starts_with(
+                    "GET /subscriptions?account_id=account+one%2Fselected HTTP/1.1\r\n"
+                )
+            );
+            assert!(request.contains("authorization: Bearer test-token\r\n"));
+            assert!(request.contains("chatgpt-account-id: account one/selected\r\n"));
+        }
+    }
+
+    #[test]
+    fn subscription_snapshot_round_trips_and_accepts_older_snapshots() {
+        let snapshot = sample_snapshot();
+        let mut json = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(json["subscriptionActiveUntil"], 1_800_000_000);
+        assert_eq!(
+            serde_json::from_value::<AccountUsageSnapshot>(json.clone()).unwrap(),
+            snapshot
+        );
+        json.as_object_mut()
+            .unwrap()
+            .remove("subscriptionActiveUntil");
+        assert_eq!(
+            serde_json::from_value::<AccountUsageSnapshot>(json)
+                .unwrap()
+                .subscription_active_until,
+            None
+        );
     }
 
     #[test]
@@ -1358,6 +1598,7 @@ mod tests {
                 expires_at: None,
                 has_refresh_token: true,
                 invalid_reason: None,
+                subscription_active_until: None,
             }
         );
     }
@@ -1395,6 +1636,7 @@ mod tests {
                 expires_at: None,
                 has_refresh_token: false,
                 invalid_reason: None,
+                subscription_active_until: None,
             },
             "非默认账号的凭据保存在账号记录的 auth 字段里"
         );

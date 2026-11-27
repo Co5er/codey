@@ -363,6 +363,7 @@ test("renders weekly and optional five-hour usage above the sidebar account", as
   let accountUsageResult = {
     status: "ok",
     planType: "pro",
+    subscriptionActiveUntil: Math.floor(new Date(2030, 11, 10, 20, 42).getTime() / 1000),
     fetchedAt: Math.floor(Date.now() / 1000),
     primary: {
       usedPercent: 15,
@@ -517,7 +518,8 @@ test("renders weekly and optional five-hour usage above the sidebar account", as
   assert.match(usage.innerHTML, /5 小时额度[\s\S]*?今天 \d{2}:\d{2} 重置[\s\S]*?codey-usage-detail-percent">85%/);
   assert.match(usage.innerHTML, /周额度[\s\S]*?明天 \d{2}:\d{2} 重置[\s\S]*?codey-usage-detail-percent">60%/);
   assert.doesNotMatch(usage.innerHTML, /已用|detail-value">剩余/);
-  assert.match(usage.innerHTML, /Credits 余额[\s\S]*?42/);
+  assert.match(usage.innerHTML, /周额度[\s\S]*?续期时间[\s\S]*?12\/10 20:42[\s\S]*?Credit 余额[\s\S]*?42/);
+  assert.match(usage.innerHTML, /续期时间[\s\S]*?\d+ 天后/);
   assert.match(usage.innerHTML, /更新于 \d{2}:\d{2}/);
   assert.match(usage.innerHTML, /额度详情[\s\S]*?更新于 \d{2}:\d{2}/);
   assert.match(usage.innerHTML, /剩余重置次数[\s\S]*?3 次[\s\S]*?明天 \d{2}:\d{2} 过期/);
@@ -529,6 +531,42 @@ test("renders weekly and optional five-hour usage above the sidebar account", as
   assert.equal(usage.getAttribute("aria-describedby"), "codey-account-usage-details");
   assert.match(usage.getAttribute("aria-label"), /周额度剩余 60%/);
   assert.match(usage.getAttribute("aria-label"), /5 小时额度剩余 85%/);
+
+  const originalCredits = accountUsageResult.credits;
+  for (const [credits, expected] of [
+    [{ hasCredits: false, unlimited: false, balance: "0" }, "0"],
+    [{ hasCredits: true, unlimited: false, balance: "1000.0000000000" }, "1000"],
+    [{ hasCredits: true, unlimited: false, balance: "12.34567890123456789" }, "12.34567890123456789"],
+    [{ hasCredits: true, unlimited: true }, "不限"],
+    [{ hasCredits: false, unlimited: false }, null],
+    [{ hasCredits: true, unlimited: false }, null],
+    ...["", " ", "NaN", "Infinity", "0x10", "1e3", "<img>", -1, true, {}]
+      .map((balance) => [{ hasCredits: true, unlimited: false, balance }, null]),
+  ]) {
+    accountUsageResult.credits = credits;
+    await window.__codeyRefreshAccountUsage();
+    if (expected === null) {
+      assert.doesNotMatch(usage.innerHTML, /Credit 余额/);
+    } else {
+      assert.ok(usage.innerHTML.includes(`class="codey-usage-detail-value">${expected}</span>`));
+    }
+  }
+  accountUsageResult.credits = originalCredits;
+  const originalSubscription = accountUsageResult.subscriptionActiveUntil;
+  for (const subscriptionActiveUntil of [null, 0, -1, "not-a-date", Number.MAX_VALUE]) {
+    accountUsageResult.subscriptionActiveUntil = subscriptionActiveUntil;
+    await window.__codeyRefreshAccountUsage();
+    assert.doesNotMatch(usage.innerHTML, /续期时间|Invalid Date/);
+  }
+  accountUsageResult.subscriptionActiveUntil = Math.floor(Date.now() / 1000) - 3600;
+  await window.__codeyRefreshAccountUsage();
+  assert.match(usage.innerHTML, /续期时间[\s\S]*?已到期/);
+  accountUsageResult.subscriptionActiveUntil = originalSubscription;
+  [accountUsageResult.primary, accountUsageResult.secondary] = [accountUsageResult.secondary, accountUsageResult.primary];
+  await window.__codeyRefreshAccountUsage();
+  const reversedDetails = usage.innerHTML.split('class="codey-usage-details"')[1];
+  assert.match(reversedDetails, /5 小时额度[\s\S]*?周额度[\s\S]*?续期时间[\s\S]*?Credit 余额/);
+  [accountUsageResult.primary, accountUsageResult.secondary] = [accountUsageResult.secondary, accountUsageResult.primary];
 
   const originalResetCredits = accountUsageResult.resetCredits;
   for (const [hours, expiring] of [[17, true], [19, false]]) {
@@ -565,13 +603,15 @@ test("renders weekly and optional five-hour usage above the sidebar account", as
   assert.equal(usage.dataset.windowCount, "1");
   assert.match(usage.innerHTML, /周额度/);
   assert.doesNotMatch(usage.innerHTML, /data-window="five-hour"/);
-  assert.doesNotMatch(usage.innerHTML, /Credits 余额|剩余重置次数|codey-usage-credit-dot/);
+  assert.match(usage.innerHTML, /Credit 余额[\s\S]*?detail-value">0<\/span>/);
+  assert.doesNotMatch(usage.innerHTML, /剩余重置次数|codey-usage-credit-dot/);
   assert.equal(usage.dataset.creditExpiring, undefined);
   assert.match(usage.innerHTML, /class="codey-usage-reset">11月11日 15:03 重置<\/span>/);
   assert.doesNotMatch(usage.innerHTML, /codey-usage-border-progress/);
   const singleWeeklySummary = usage.innerHTML.split('class="codey-usage-details"')[0];
   assert.match(singleWeeklySummary, /style="--codey-usage-remaining:0\.15"/);
   assert.match(singleWeeklySummary, /class="codey-usage-meter" aria-hidden="true"><span><\/span><\/span>/);
+    assert.doesNotMatch(usage.innerHTML, /stroke-dasharray|opacity="0"/);
 
   accountUsageResult = { status: "error", message: "官方额度接口返回 401", authGeneration: 1 };
   appServerUsageResult.rateLimitsByLimitId.codex.primary.resetsAt =
@@ -583,7 +623,11 @@ test("renders weekly and optional five-hour usage above the sidebar account", as
   assert.doesNotMatch(usage.innerHTML, /data-window="five-hour"/);
   assert.doesNotMatch(usage.getAttribute("aria-label"), /5 小时额度/);
   assert.match(usage.getAttribute("aria-label"), /1 天 5 小时后重置/);
-  assert.match(usage.innerHTML, /Credits 余额[\s\S]*?77/);
+  assert.match(usage.innerHTML, /Credit 余额[\s\S]*?77/);
+  assert.doesNotMatch(usage.innerHTML, /续期时间/);
+  appServerUsageResult.rateLimitsByLimitId.codex.credits = { hasCredits: false, unlimited: false, balance: "0" };
+  await window.__codeyRefreshAccountUsage();
+  assert.match(usage.innerHTML, /Credit 余额[\s\S]*?detail-value">0<\/span>/);
   assert.doesNotMatch(usage.innerHTML, /剩余重置次数|codey-usage-credit-dot/);
   assert.equal(usage.dataset.creditExpiring, undefined);
   assert.match(usage.innerHTML, /class="codey-usage-plan-tag" data-plan="plus">Plus<\/span>/);
@@ -601,6 +645,8 @@ test("renders weekly and optional five-hour usage above the sidebar account", as
     refreshSchedulesBeforeUnavailable,
   );
 
+  const usageCallsBeforeRemount = accountUsageCalls;
+  const appServerCallsBeforeRemount = appServerUsageCalls;
   accountUsageResult = {
     status: "ok",
     planType: "plus",
@@ -613,8 +659,8 @@ test("renders weekly and optional five-hour usage above the sidebar account", as
   await window.__codeyRefreshAccountUsage();
   const remountedUsage = findById("codey-account-usage");
   assert.ok(remountedUsage);
-  assert.equal(accountUsageCalls, 8);
-  assert.equal(appServerUsageCalls, 1);
+  assert.equal(accountUsageCalls, usageCallsBeforeRemount + 1);
+  assert.equal(appServerUsageCalls, appServerCallsBeforeRemount);
   assert.equal(remountedUsage.parentElement, sidebarFooterHost);
   assert.equal(remountedUsage.nextElementSibling, nativeProfileFooter);
   assert.match(remountedUsage.innerHTML, /周额度/);
@@ -681,6 +727,7 @@ test("renders weekly and optional five-hour usage above the sidebar account", as
     assert.ok(summary.includes(`style="--codey-usage-remaining:${remaining / 100}"`));
     assert.ok(summary.includes('class="codey-usage-meter" aria-hidden="true"><span></span></span>'));
     assert.doesNotMatch(summary, /codey-usage-border-progress/);
+    assert.doesNotMatch(summary, /stroke-dasharray|opacity="0"/);
   }
 
   accountUsageResult = {

@@ -508,6 +508,13 @@
     };
   };
 
+  const accountCreditBalance = (value) => {
+    if (typeof value !== "string" && typeof value !== "number") return null;
+    const balance = String(value).trim();
+    if (!/^\d+(?:\.\d+)?$/.test(balance) || !Number.isFinite(Number(balance))) return null;
+    return balance.replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
+  };
+
   const normalizeAppServerAccountUsage = (response) => {
     const unavailable = { status: "unavailable", code: "codex_usage_incompatible", message: "当前 Codex 暂时无法提供额度信息" };
     const payload = response?.result && typeof response.result === "object"
@@ -546,10 +553,7 @@
       : windowsByKind.get("weekly") || null;
     const rawCredits = buckets.find((bucket) => bucket.credits)?.credits || payload.credits || null;
     const credits = rawCredits && typeof rawCredits === "object"
-      && (rawCredits.unlimited === true || (rawCredits.hasCredits === true
-        && (typeof rawCredits.balance === "number"
-          || (typeof rawCredits.balance === "string" && rawCredits.balance.trim() !== ""))
-        && Number.isFinite(Number(rawCredits.balance))))
+      && (rawCredits.unlimited === true || accountCreditBalance(rawCredits.balance) !== null)
       ? rawCredits : null;
     if (!primary && !secondary && !credits) {
       return unavailable;
@@ -781,23 +785,37 @@
 
   const accountUsageCreditsDetail = (credits) => {
     if (!credits) return "";
-    const numeric = Number(credits.balance);
-    const explicitBalance = credits.balance !== undefined && credits.balance !== null
-      && credits.balance !== "" && Number.isFinite(numeric);
-    // 余额为零时不占行：显式 0 直接隐藏；无余额字段时按 hasCredits 兜底。
-    if (!credits.unlimited && explicitBalance && numeric <= 0) return "";
-    if (!credits.unlimited && !explicitBalance && !credits.hasCredits) return "";
-    const balance = credits.unlimited
-      ? "不限"
-      : explicitBalance
-        ? String(credits.balance).replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "")
-        : "可用";
+    const balance = credits.unlimited === true ? "不限" : accountCreditBalance(credits.balance);
+    if (balance === null) return "";
     return `
       <div class="codey-usage-detail-row">
         <div class="codey-usage-detail-main">
-          <span class="codey-usage-detail-label">Credits 余额</span>
+          <span class="codey-usage-detail-label">Credit 余额</span>
           <span class="codey-usage-detail-value">${escapeAccountUsageText(balance)}</span>
         </div>
+      </div>
+    `;
+  };
+
+  const accountUsageSubscriptionDetail = (activeUntil) => {
+    const timestamp = Number(activeUntil);
+    if (!Number.isFinite(timestamp) || timestamp <= 0) return "";
+    const renewal = new Date(timestamp * 1000);
+    if (Number.isNaN(renewal.getTime())) return "";
+    const monthDay = `${String(renewal.getMonth() + 1).padStart(2, "0")}/${String(renewal.getDate()).padStart(2, "0")}`;
+    const time = renewal.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+    const remaining = renewal.getTime() - Date.now();
+    const relative = remaining <= 0 ? "已到期"
+      : remaining < 60 * 60 * 1000 ? `${Math.ceil(remaining / (60 * 1000))} 分钟后`
+        : remaining < 24 * 60 * 60 * 1000 ? `${Math.ceil(remaining / (60 * 60 * 1000))} 小时后`
+          : `${Math.ceil(remaining / (24 * 60 * 60 * 1000))} 天后`;
+    return `
+      <div class="codey-usage-detail-row">
+        <div class="codey-usage-detail-main">
+          <span class="codey-usage-detail-label">续期时间</span>
+          <span class="codey-usage-detail-value">${escapeAccountUsageText(`${monthDay} ${time}`)}</span>
+        </div>
+        <div class="codey-usage-detail-meta"><span>${escapeAccountUsageText(relative)}</span></div>
       </div>
     `;
   };
@@ -841,9 +859,12 @@
   };
 
   const accountUsageDetailsMarkup = (result) => {
+    // 官方接口和 AppServer 的主、次窗口顺序可能不同；周额度固定放在补充信息上方。
+    const windows = [result?.primary, result?.secondary].filter(Boolean).sort((left, right) =>
+      Number(accountUsageWindowKind(left) === "weekly") - Number(accountUsageWindowKind(right) === "weekly"));
     const rows = [
-      accountUsageDetailWindow(result?.primary),
-      accountUsageDetailWindow(result?.secondary),
+      ...windows.map(accountUsageDetailWindow),
+      accountUsageSubscriptionDetail(result?.subscriptionActiveUntil),
       accountUsageCreditsDetail(result?.credits),
       accountUsageResetCreditsDetail(result?.resetCredits),
     ].filter(Boolean);

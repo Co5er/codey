@@ -1395,6 +1395,10 @@ fn append_clear_error(target: &mut Option<String>, error: String) {
     }
 }
 
+#[path = "query_quota.rs"]
+mod quota;
+pub(crate) use quota::{RouteRequestLogQuotaQuery, query_route_request_log_quota_usage};
+
 #[cfg(test)]
 #[path = "query_tests.rs"]
 mod tests;

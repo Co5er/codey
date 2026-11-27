@@ -989,6 +989,36 @@ if (import.meta.env.DEV) {
           usedPercent: 20 + seed, windowMinutes: 10080, resetsAt: fetchedAt + 3 * 86400,
         }, resetCredits: { availableCount: 1 + (seed % 3), nextExpiresAt: fetchedAt + (seed % 2 ? 6 * 3600 : 5 * 86400) } };
       }
+      if (command === "query_route_request_log_quota_usage") {
+        // 预览按账号与窗口范围汇总示例日志，官方请求视为经公开 API 发送。
+        const accountId = String(args.officialAccountId || "");
+        const fromUnixMs = Number(args.fromUnixMs) || 0;
+        const toUnixMs = Number(args.toUnixMs) || Date.now();
+        const rows = previewRouteRequestLogs.filter((item) => item.officialAccountId === accountId
+          && item.timestampUnixMs >= fromUnixMs && item.timestampUnixMs < toUnixMs);
+        const groups = new Map<string, {
+          model: string; serviceTier: string | null; requestedServiceTier: string | null; longContext: boolean;
+          publicApi: boolean; calls: number; inputTokens: number; outputTokens: number; totalTokens: number;
+          cachedInputTokens: number; cacheCreationInputTokens: number; missingUsage: number;
+        }>();
+        for (const item of rows) {
+          const model = item.model ?? item.requestedModel;
+          const group = groups.get(model) ?? {
+            model, serviceTier: "default", requestedServiceTier: null, longContext: false, publicApi: true,
+            calls: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0,
+            cachedInputTokens: 0, cacheCreationInputTokens: 0, missingUsage: 0,
+          };
+          const input = item.inputTokens ?? 0;
+          group.calls += 1;
+          group.inputTokens += input;
+          group.outputTokens += item.outputTokens ?? 0;
+          group.totalTokens += item.totalTokens ?? 0;
+          group.cachedInputTokens += Math.min(input, item.cachedInputTokens ?? 0);
+          group.missingUsage += item.inputTokens == null || item.outputTokens == null ? 1 : 0;
+          groups.set(model, group);
+        }
+        return { queryable: true, reason: null, groups: [...groups.values()], totalCalls: rows.length };
+      }
       if (command === "query_route_request_logs" || command === "query_route_request_log_stats" || command === "query_route_request_log_models") {
         const page = Math.max(1, Number(args.page) || 1);
         const pageSize = Math.min(100, Math.max(1, Number(args.pageSize) || 20));

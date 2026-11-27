@@ -255,6 +255,67 @@ async function accountPanelHarness(context, ids = ["old"]) {
   return { h, calls, loaded, changed, remembered, notices, downloads, invalidateUsage };
 }
 
+test("额度卡片网格只包含实际窗口，重置次数与旧数据提示独占上下行", async context => {
+  const { h } = await accountPanelHarness(context);
+  const usage = h.find(props => props.accountId === "old" && "windowUsages" in props)[0];
+  const renderUsage = elementType(usage);
+  const hourly = { windowMinutes: 300, usedPercent: 0 };
+  const weekly = { windowMinutes: 10080, usedPercent: 9 };
+  for (const [primary, secondary] of [[null, weekly], [hourly, null], [hourly, weekly]]) {
+    const view = renderUsage({
+      ...elementProps(usage),
+      snapshot: { status: "ok", primary, secondary, resetCredits: { availableCount: 3 }, stale: true },
+    });
+    const [credits, grid, stale] = elementProps(view).children;
+    assert.ok(textContent(credits).includes("主动重置次数：3"));
+    assert.equal(textContent(stale), "上次成功数据");
+    assert.equal(elementProps(grid)?.className, "official-account-usage-grid", "提示之间应有独立的额度网格");
+    const cards = elementProps(grid).children;
+    assert.equal(cards.length, [primary, secondary].filter(Boolean).length);
+    assert.ok(cards.every(card => elementProps(card).className === "official-account-usage-cell"));
+  }
+});
+
+test("official account cards show their own renewal date below the account badges", async context => {
+  context.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 10, 12, 20, 0).getTime() });
+  const { h, calls } = await accountPanelHarness(context, ["one", "two"]);
+  for (const [index, date] of [[0, new Date(2026, 10, 18, 21, 38)], [1, new Date(2026, 10, 15, 21, 38)]]) {
+    elementProps(h.find(props => props["aria-label"] === "刷新额度")[index]).onClick();
+    assert.equal(calls.at(-1).args.accountId, index === 0 ? "one" : "two");
+    calls.at(-1).resolve({ status: "ok", subscriptionActiveUntil: date.getTime() / 1000 });
+    await flush(); h.render();
+  }
+  const identities = h.find(props => props.className === "official-account-main").map(textContent);
+  assert.match(identities[0], /one@example.test[\s\S]*6天后续费（11月18日 21:38）/);
+  assert.doesNotMatch(identities[0], /11月15日/);
+  assert.match(identities[1], /two@example.test[\s\S]*3天后续费（11月15日 21:38）/);
+  assert.doesNotMatch(identities[1], /11月18日/);
+  assert.equal(h.find(props => props.className === "official-account-renewal").length, 2);
+});
+
+test("official account renewal handles short intervals and hides missing or invalid dates", async context => {
+  const now = new Date(2026, 10, 12, 20, 0).getTime();
+  context.mock.timers.enable({ apis: ["Date"], now });
+  const { h, calls } = await accountPanelHarness(context);
+  for (const [snapshot, expected] of [
+    [{ status: "ok", subscriptionActiveUntil: now / 1000 + 86400 }, "1天后续费"],
+    [{ status: "ok", subscriptionActiveUntil: now / 1000 + 7200 }, "2小时后续费"],
+    [{ status: "ok", subscriptionActiveUntil: now / 1000 + 90 }, "2分钟后续费"],
+    [{ status: "ok", subscriptionActiveUntil: now / 1000 - 1 }, "续费时间已过"],
+    [{ status: "error", subscriptionActiveUntil: now / 1000 + 86400 }, null],
+    ...[undefined, null, 0, -1, true, "1800000000", Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_VALUE]
+      .map(subscriptionActiveUntil => [{ status: "ok", subscriptionActiveUntil }, null]),
+  ]) {
+    elementProps(h.find(props => props["aria-label"] === "刷新额度")[0]).onClick();
+    calls.at(-1).resolve(snapshot);
+    await flush(); h.render();
+    const rows = h.find(props => props.className === "official-account-renewal");
+    assert.equal(rows.length, expected === null ? 0 : 1);
+    if (expected !== null) assert.ok(textContent(rows[0]).includes(expected));
+    assert.doesNotMatch(h.text, /Invalid Date|NaN/);
+  }
+});
+
 test("deactivating a retained account page stops queued usage requests and reopening refreshes", async context => {
   const { h, calls } = await accountPanelHarness(context, ["one", "two", "three"]);
   h.props.active = true;
