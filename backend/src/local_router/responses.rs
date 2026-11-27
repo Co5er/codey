@@ -2385,6 +2385,11 @@ impl RouterServer {
             {
                 let had_previous_response =
                     responses_previous_response_id(&upstream_body).is_some();
+                if resolved.route.uses_siwc() {
+                    // WS 净化可能在连接失败前已改写正文；回退时不能复用原始字节。
+                    body_mutated = true;
+                    encoded_body = None;
+                }
                 let websocket_attempt = downstream
                     .try_proxy_upstream_websocket(
                         &resolved.route,
@@ -2600,11 +2605,20 @@ impl RouterServer {
         // SIWC 直连只接受公开 Responses 字段：续接状态、采样参数和托管工具
         // 在这里剥掉。净化改写正文就必须整段重编码，透传字节里残留的字段
         // 不能再发出去。
-        if resolved.route.uses_siwc()
-            && sanitize_siwc_responses_request(&mut upstream_body)
-        {
-            body_mutated = true;
-            encoded_body = None;
+        if resolved.route.uses_siwc() {
+            match sanitize_siwc_responses_request(&mut upstream_body) {
+                Ok(true) => {
+                    body_mutated = true;
+                    encoded_body = None;
+                }
+                Ok(false) => {}
+                Err(error) => return downstream.write_error(
+                    400,
+                    "siwc_unsupported_agent_message",
+                    error.to_string(),
+                    Some(&resolved.route),
+                ).await,
+            }
         }
         let upstream_stream_requested = upstream_body
             .get("stream")

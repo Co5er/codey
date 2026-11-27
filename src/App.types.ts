@@ -48,6 +48,8 @@ export type Profile = {
   officialSiwc?: boolean;
   /** 该线路来自哪个已保存的官方账号；多条官方线路靠它区分。 */
   officialAccountId?: string;
+  /** 按官方账号保存的 WS 优先偏好；缺省保留旧版传输方式。 */
+  officialWebsockets?: boolean;
   supportsRemoteCompaction?: boolean;
   remoteCompactionProtocol?: "responses" | "compactEndpoint";
   supportsWebsockets?: boolean;

@@ -1380,6 +1380,80 @@ fn official_native_web_search_models_require_login_this_launch() {
 }
 
 #[test]
+fn official_siwc_websocket_preference_persists_and_respects_runtime_gates() {
+    for siwc in [false, true] {
+        for preference in [None, Some(false), Some(true)] {
+            let mut profile = ProviderProfile::new("Official");
+            profile.auth_mode = AUTH_MODE_OFFICIAL_ACCOUNT.into();
+            profile.official_siwc = siwc;
+            profile.official_websockets = preference;
+            profile.normalize();
+            let expected = preference.unwrap_or(!siwc);
+            assert_eq!(profile.supports_websockets, expected);
+            let encoded = serde_json::to_vec(&profile).unwrap();
+            let decoded: ProviderProfile = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(decoded.official_websockets, preference);
+            let config = CodeyConfig {
+                profiles: vec![decoded],
+                official_account_available_this_launch: true,
+                ..CodeyConfig::default()
+            }
+            .normalize();
+            let route = &config.profiles[0];
+            assert_eq!(
+                config.route_supports_websockets_this_launch_with_proxy(route, false),
+                expected
+            );
+            assert!(!config.route_supports_websockets_this_launch_with_proxy(route, true));
+            let mut disabled = route.clone();
+            disabled.enabled = false;
+            assert!(!config.route_supports_websockets_this_launch_with_proxy(&disabled, false));
+        }
+    }
+}
+
+#[test]
+fn official_siwc_websocket_preference_survives_account_sync_and_reordering() {
+    let profile = |account: &str, preference: Option<bool>| {
+        let mut route = ProviderProfile::new(account);
+        route.auth_mode = AUTH_MODE_OFFICIAL_ACCOUNT.into();
+        route.official_account_id = Some(account.into());
+        route.official_siwc = true;
+        route.official_websockets = preference;
+        route.normalize();
+        route
+    };
+    let mut config = CodeyConfig {
+        profiles: vec![profile("a", Some(true)), profile("b", Some(false))],
+        ..CodeyConfig::default()
+    };
+    config.apply_launch_official_profiles(vec![
+        profile("b", None),
+        profile("a", None),
+        profile("c", None),
+    ]);
+    let preferences = config
+        .profiles
+        .iter()
+        .map(|route| {
+            (
+                route.official_account_id.as_deref().unwrap(),
+                route.official_websockets,
+                route.supports_websockets,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        preferences,
+        vec![
+            ("b", Some(false), false),
+            ("a", Some(true), true),
+            ("c", None, false)
+        ]
+    );
+}
+
+#[test]
 fn effective_proxy_disables_runtime_websocket_route_advertising() {
     let mut official = ProviderProfile::new("OpenAI 官方直登");
     official.id = DERIVED_OFFICIAL_PROFILE_ID.into();

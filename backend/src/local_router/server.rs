@@ -1249,9 +1249,9 @@ impl RouterSnapshot {
                         .as_ref()
                         .map(|options| plugin_transport::Target::new(id.clone(), options.clone()))
                 }),
-                // SIWC 上游没有持久会话端点；无论配置快照如何都不开 WS。
+                // 实际使用 SIWC 凭据时，只有明确开启的线路才尝试 WS。
                 supports_websockets: protocol == UpstreamProtocol::OpenAiResponses
-                    && !uses_siwc
+                    && (!uses_siwc || profile.official_websockets == Some(true))
                     && config.route_supports_websockets_this_launch(profile),
                 supports_remote_compaction: !uses_siwc
                     && config.route_supports_remote_compaction_this_launch(profile),

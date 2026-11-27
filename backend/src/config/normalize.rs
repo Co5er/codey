@@ -289,7 +289,13 @@ impl CodeyConfig {
             .profiles
             .iter()
             .filter(|profile| profile.official_account)
-            .map(|profile| (profile.official_account_id.clone(), profile.enabled))
+            .map(|profile| {
+                (
+                    profile.official_account_id.clone(),
+                    profile.enabled,
+                    profile.official_websockets,
+                )
+            })
             .collect::<Vec<_>>();
         let placeholder_provider_id = self
             .looks_like_empty_default_route()
@@ -324,7 +330,7 @@ impl CodeyConfig {
                 .filter(|short_name| !short_name.is_empty())
                 .collect::<BTreeSet<_>>();
             let mut derived = Vec::with_capacity(official_profiles.len());
-            for mut official_profile in official_profiles {
+            for (index, mut official_profile) in official_profiles.into_iter().enumerate() {
                 let account_id = official_profile.official_account_id.clone();
                 match account_id.as_deref() {
                     // 每个账号拥有独立的 Provider ID，同一段对话里可以并存多条
@@ -339,8 +345,18 @@ impl CodeyConfig {
                 }
                 let previous = previous_official_profiles
                     .iter()
-                    .find(|(previous_account_id, _)| *previous_account_id == account_id);
-                official_profile.enabled = previous.is_none_or(|(_, enabled)| *enabled);
+                    .find(|(previous_account_id, _, _)| *previous_account_id == account_id);
+                official_profile.enabled = previous.is_none_or(|(_, enabled, _)| *enabled);
+                let preference = previous.or_else(|| {
+                    (index == 0)
+                        .then(|| {
+                            previous_official_profiles
+                                .iter()
+                                .find(|(id, _, _)| id.is_none())
+                        })
+                        .flatten()
+                });
+                official_profile.official_websockets = preference.and_then(|(_, _, ws)| *ws);
                 official_profile.normalize();
                 official_profile.short_name = unique_official_route_short_name(
                     &official_profile.display_short_name(),
@@ -803,8 +819,10 @@ impl CodeyConfig {
             return false;
         }
         if profile.official_account {
-            // SIWC 直连只提供公开 API 的 HTTP Responses，没有上游 WS。
-            return self.official_route_usable(profile) && !profile.official_siwc;
+            return self.official_route_usable(profile)
+                && profile
+                    .official_websockets
+                    .unwrap_or(!profile.official_siwc);
         }
         profile.supports_websockets
             && profile.upstream_protocol == UPSTREAM_PROTOCOL_OPENAI_RESPONSES

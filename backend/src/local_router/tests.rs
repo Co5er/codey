@@ -702,6 +702,7 @@ async fn upstream_websocket_connection_disables_nagle() {
     let mut socket = connect_upstream_responses_websocket(
         &format!("ws://{address}/v1/responses"),
         &HeaderMap::new(),
+        false,
         None,
     )
     .await

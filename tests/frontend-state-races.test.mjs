@@ -151,6 +151,19 @@ function routeHarness(context) {
   });
   return { ...harness, reads, get tree() { return harness.tree; }, get text() { return harness.text; } };
 }
+
+test("official WS badge follows the saved preference and SIWC default", () => {
+  for (const [siwc, preference, expected] of [[true, false, 0], [true, true, 1], [true, undefined, 0], [false, undefined, 1]]) {
+    const props = modelProps();
+    Object.assign(props.config.profiles[0], { authMode: "officialAccount", officialAccount: true, officialSiwc: siwc, officialWebsockets: preference });
+    const view = componentHarness("ModelSection", props);
+    try {
+      assert.equal(view.find(item => item.title?.startsWith?.("已开启 WS 优先")).length, expected);
+    } finally {
+      view.dispose();
+    }
+  }
+});
 const payload = (key = "new-key") => JSON.stringify({ _type: "newapi_channel_conn", key, url: "https://new.test" });
 const value = (harness, id) => elementProps(harness.find(props => props.id === id)[0])?.value;
 

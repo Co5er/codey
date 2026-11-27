@@ -286,6 +286,19 @@ pub(crate) struct UpstreamWebSocketAuthIdentity {
 }
 
 impl UpstreamWebSocketAuthIdentity {
+    pub(crate) fn for_route(route: &RouteTarget, headers: &HeaderMap) -> Self {
+        let mut identity = Self::from_headers(headers);
+        if route.uses_siwc() {
+            // SIWC 不发送 chatgpt-account-id。仅在本地以受管账号 ID 区分身份，
+            // 让同账号令牌刷新能恢复当前连接的历史，仍隔离不同账号与共享缓存。
+            identity.account_id = route
+                .official_auth
+                .as_ref()
+                .map(|auth| Sha256::digest(auth.account_id.as_bytes()).into());
+        }
+        identity
+    }
+
     pub(crate) fn from_headers(headers: &HeaderMap) -> Self {
         Self {
             authorization: websocket_header_fingerprint(headers, AUTHORIZATION.as_str()),

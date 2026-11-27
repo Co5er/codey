@@ -512,36 +512,110 @@ fn siwc_tool_blocked(tool: &Value) -> bool {
     SIWC_BLOCKED_TOOL_TYPES.contains(&kind)
 }
 
-fn sanitize_siwc_history_item(item: &mut Value) -> bool {
+fn siwc_agent_message(item: &Value) -> Result<Value> {
+    let object = item.as_object().expect("typed history item is an object");
+    let role = if agent_message_carries_instruction(object) {
+        "user"
+    } else {
+        "assistant"
+    };
+    let text_part = |text: &str| {
+        if role == "assistant" {
+            json!({"type":"output_text","text":text,"annotations":[]})
+        } else {
+            json!({"type":"input_text","text":text})
+        }
+    };
+    let content = object
+        .get("content")
+        .filter(|value| !value.is_null())
+        .or_else(|| object.get("message"));
+    let parts = match content {
+        Some(Value::Array(parts)) => parts.iter().collect::<Vec<_>>(),
+        Some(part) => vec![part],
+        None => Vec::new(),
+    };
+    let mut converted = Vec::with_capacity(parts.len() + 1);
+    // 收发信息作为上下文保存，不能把代理回报提升为 system/developer 指令。
+    let identity = json!({"author":object.get("author"),"recipient":object.get("recipient")});
+    converted.push(text_part(&format!("Agent message context: {identity}")));
+    let mut has_text = false;
+    for part in parts {
+        let text = match part {
+            Value::String(text) => Some(text.as_str()),
+            Value::Object(part)
+                if matches!(part.get("type").and_then(Value::as_str), Some("input_text" | "output_text" | "text")) =>
+            {
+                part.get("text")
+                    .or_else(|| part.get("input_text"))
+                    .or_else(|| part.get("output_text"))
+                    .and_then(Value::as_str)
+            }
+            _ => None,
+        }
+        .ok_or_else(|| anyhow::anyhow!(
+            "SIWC 官方直连无法回放包含加密或非文本内容的代理消息；请使用支持该历史的线路，或提供明文任务上下文。"
+        ))?;
+        has_text |= !text.trim().is_empty();
+        converted.push(text_part(text));
+    }
+    if !has_text {
+        anyhow::bail!(
+            "SIWC 官方直连无法回放缺少正文的代理消息；请恢复完整历史或提供明文任务上下文。"
+        );
+    }
+    // amsg id、路由角色和内部元数据不属于公开 Responses message。
+    Ok(json!({"type":"message","role":role,"content":converted}))
+}
+
+fn sanitize_siwc_history_item(item: &mut Value) -> Result<bool> {
+    if item.get("type").and_then(Value::as_str) == Some("agent_message") {
+        *item = siwc_agent_message(item)?;
+        return Ok(true);
+    }
     // 公开 API 不接受 system 角色条目；等价语义是 developer 或 instructions。
     if item.get("role").and_then(Value::as_str) == Some("system")
         && let Some(object) = item.as_object_mut()
     {
         object.insert("role".to_string(), Value::String("developer".to_string()));
-        return true;
+        return Ok(true);
     }
-    false
+    Ok(false)
 }
 
 /// SIWC 直连线路的请求体净化。必须在最终发往上游的 JSON 树上调用；只要
-/// 返回 true，调用方就必须放弃原始编码体（encoded_body = None），否则
+/// 返回 Ok(true)，调用方就必须放弃原始编码体（encoded_body = None），否则
 /// 删除的字段会随透传字节原样外发。
-pub(crate) fn sanitize_siwc_responses_request(body: &mut Value) -> bool {
+pub(crate) fn sanitize_siwc_responses_request(body: &mut Value) -> Result<bool> {
+    sanitize_siwc_request(body, false)
+}
+
+/// WS 允许同一认证连接的 previous_response_id，不能套用 HTTP 的无状态清洗。
+pub(crate) fn sanitize_siwc_websocket_request(body: &mut Value) -> Result<bool> {
+    sanitize_siwc_request(body, true)
+}
+
+fn sanitize_siwc_request(body: &mut Value, websocket: bool) -> Result<bool> {
     let Some(object) = body.as_object_mut() else {
-        return false;
+        return Ok(false);
     };
     let mut changed = false;
     for field in SIWC_REMOVED_TOP_LEVEL {
+        if websocket && *field == "previous_response_id" {
+            continue;
+        }
         if object.remove(*field).is_some() {
             changed = true;
         }
     }
-    // 直连强制无状态流式：store=false、stream=true。
+    // 两种传输都不持久化；stream 只属于 HTTP 请求。
     if object.get("store").and_then(Value::as_bool) != Some(false) {
         object.insert("store".to_string(), Value::Bool(false));
         changed = true;
     }
-    if object.get("stream").and_then(Value::as_bool) != Some(true) {
+    if websocket {
+        changed |= object.remove("stream").is_some();
+    } else if object.get("stream").and_then(Value::as_bool) != Some(true) {
         object.insert("stream".to_string(), Value::Bool(true));
         changed = true;
     }
@@ -575,10 +649,10 @@ pub(crate) fn sanitize_siwc_responses_request(body: &mut Value) -> bool {
             changed = true;
         }
         for item in items.iter_mut() {
-            changed |= sanitize_siwc_history_item(item);
+            changed |= sanitize_siwc_history_item(item)?;
         }
     }
-    changed
+    Ok(changed)
 }
 
 /// 直连线路的发送头清理：Codex backend-api 专属的身份与粘性会话头不能
@@ -672,6 +746,173 @@ mod siwc_tests {
     use super::*;
 
     #[test]
+    fn siwc_agent_message_text_is_replayed_without_private_item_type() {
+        let text = "Message Type: FINAL_ANSWER\nPayload:\n检查完成，结果保留。";
+        for websocket in [false, true] {
+            let mut body = json!({
+                "model":"test-model", "store":false,
+                "input":[
+                    {"role":"user","content":"original task"},
+                    {"type":"agent_message","id":"amsg-old","author":"/root/reviewer",
+                     "recipient":"/root","content":[{"type":"input_text","text":text}],
+                     "internal_chat_message_metadata_passthrough":{"private":true}}
+                ]
+            });
+            if !websocket {
+                body["stream"] = json!(true);
+            }
+            assert!(sanitize_siwc_request(&mut body, websocket).unwrap());
+            let input = body["input"].as_array().unwrap();
+            assert_eq!(input.len(), 2);
+            assert_eq!(input[0]["content"], "original task");
+            assert_eq!(input[1]["type"], "message");
+            assert_eq!(input[1]["role"], "assistant");
+            assert!(input[1].get("id").is_none());
+            assert!(
+                input[1]
+                    .get("internal_chat_message_metadata_passthrough")
+                    .is_none()
+            );
+            let content = input[1]["content"].as_array().unwrap();
+            assert!(content.iter().all(|part| part["type"] == "output_text"));
+            assert!(content.iter().any(|part| part["text"] == text));
+            assert!(
+                content[0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("/root/reviewer")
+            );
+            assert!(content[0]["text"].as_str().unwrap().contains("/root"));
+            assert!(!sanitize_siwc_request(&mut body, websocket).unwrap());
+        }
+    }
+
+    #[test]
+    fn siwc_websocket_keeps_connection_continuation_but_http_fallback_does_not() {
+        let mut body = json!({
+            "model":"test-model", "type":"response.create", "store":true, "stream":true,
+            "previous_response_id":"resp-same-socket", "conversation":"old", "temperature":1,
+            "input":[{"role":"system","content":"instructions"}, {"role":"user","content":"next"}],
+            "tools":[{"type":"function","name":"local"}, {"type":"tool_search"}]
+        });
+        assert!(sanitize_siwc_websocket_request(&mut body).unwrap());
+        assert_eq!(body["previous_response_id"], "resp-same-socket");
+        assert_eq!(body["store"], false);
+        assert!(body.get("stream").is_none());
+        assert!(body.get("conversation").is_none());
+        assert!(body.get("temperature").is_none());
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        assert!(!sanitize_siwc_websocket_request(&mut body).unwrap());
+        assert!(sanitize_siwc_responses_request(&mut body).unwrap());
+        assert!(body.get("previous_response_id").is_none());
+        assert_eq!(body["stream"], true);
+    }
+
+    #[test]
+    fn siwc_agent_message_preserves_task_direction_and_text_variants() {
+        for (author, recipient, text, role) in [
+            (
+                "/root",
+                "/root/worker",
+                "Message Type: NEW_TASK\nPayload: implement",
+                "user",
+            ),
+            (
+                "/root",
+                "/root/worker",
+                "Message Type: MESSAGE\nPayload: correction",
+                "user",
+            ),
+            (
+                "/root/worker",
+                "/root",
+                "Message Type: MESSAGE\nPayload: progress",
+                "assistant",
+            ),
+            (
+                "/root/worker",
+                "/root",
+                "Message Type: FINAL_ANSWER\nPayload: result",
+                "assistant",
+            ),
+        ] {
+            for content in [
+                json!(text),
+                json!({"type":"output_text","text":text}),
+                json!([{"type":"text","text":text},{"type":"input_text","text":"\nsecond part\n"}]),
+            ] {
+                let mut body = json!({"input":[{"type":"agent_message","author":author,
+                    "recipient":recipient,"role":"system","content":content}]});
+                sanitize_siwc_responses_request(&mut body).unwrap();
+                assert_eq!(body["input"][0]["role"], role);
+                assert_eq!(body["input"][0]["content"][1]["text"], text);
+                if let Some(second) = body["input"][0]["content"].get(2) {
+                    assert_eq!(second["text"], "\nsecond part\n");
+                }
+            }
+        }
+        let mut body =
+            json!({"input":[{"type":"agent_message","message":"legacy visible report"}]});
+        sanitize_siwc_responses_request(&mut body).unwrap();
+        assert_eq!(
+            body["input"][0]["content"][1]["text"],
+            "legacy visible report"
+        );
+        let mut body = json!({"input":[{"type":"agent_message","content":null,"message":"legacy visible report"}]});
+        sanitize_siwc_responses_request(&mut body).unwrap();
+        assert_eq!(
+            body["input"][0]["content"][1]["text"],
+            "legacy visible report"
+        );
+    }
+
+    #[test]
+    fn siwc_agent_message_rejects_unrecoverable_content_without_echoing_it() {
+        for content in [
+            json!([{"type":"input_text","text":"visible"},{"type":"encrypted_content","encrypted_content":"private-payload"}]),
+            json!([{"type":"future_content","text":"private-payload"}]),
+            json!([{"type":"input_text","text":42}]),
+            json!([]),
+            json!(" "),
+            Value::Null,
+        ] {
+            for websocket in [false, true] {
+                let item = json!({"type":"agent_message","content":content});
+                let mut body = json!({"input":[item.clone()]});
+                let error = sanitize_siwc_request(&mut body, websocket)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("代理消息"));
+                assert!(!error.contains("private-payload"));
+                assert_eq!(body["input"][0], item);
+            }
+        }
+    }
+
+    #[test]
+    fn siwc_agent_message_preserves_other_history_and_native_routes() {
+        let agent = json!({"type":"agent_message","author":"/root/worker","recipient":"/root",
+            "content":[{"type":"input_text","text":"report"}]});
+        let unchanged = json!([
+            {"type":"reasoning","id":"rs_test","encrypted_content":"opaque-reasoning","summary":[]},
+            {"type":"compaction","encrypted_content":"opaque-compaction"},
+            {"type":"function_call","call_id":"c1","name":"local","arguments":"{}"},
+            {"type":"function_call_output","call_id":"c1","output":"ok"}
+        ]);
+        let mut native = json!({"input":[agent.clone()]});
+        assert!(!normalize_native_responses_context(&mut native, false));
+        assert!(!sanitize_official_upstream_history(&mut native));
+        assert_eq!(native["input"][0], agent);
+        let mut body = json!({"input":unchanged.clone()});
+        body["input"].as_array_mut().unwrap().push(agent);
+        sanitize_siwc_responses_request(&mut body).unwrap();
+        assert_eq!(
+            &body["input"].as_array().unwrap()[..4],
+            unchanged.as_array().unwrap()
+        );
+    }
+
+    #[test]
     fn siwc_sanitize_strips_unsupported_fields_and_forces_stateless_streaming() {
         let mut body = serde_json::json!({
             "model": "gpt-5.5",
@@ -718,7 +959,7 @@ mod siwc_tests {
             "include": ["reasoning.encrypted_content"],
             "tool_choice": "auto"
         });
-        assert!(sanitize_siwc_responses_request(&mut body));
+        assert!(sanitize_siwc_responses_request(&mut body).unwrap());
         let object = body.as_object().unwrap();
         for field in SIWC_REMOVED_TOP_LEVEL {
             assert!(!object.contains_key(*field), "{field} must be removed");
@@ -757,7 +998,7 @@ mod siwc_tests {
             "model": "gpt-5.5",
             "tools": [{"type": "tool_search"}, {"type": "mcp"}]
         });
-        assert!(sanitize_siwc_responses_request(&mut body));
+        assert!(sanitize_siwc_responses_request(&mut body).unwrap());
         assert!(!body.as_object().unwrap().contains_key("tools"));
     }
 
@@ -769,7 +1010,7 @@ mod siwc_tests {
             "store": false,
             "input": [{"type": "message", "role": "user", "content": []}]
         });
-        assert!(!sanitize_siwc_responses_request(&mut body));
+        assert!(!sanitize_siwc_responses_request(&mut body).unwrap());
     }
 
     #[test]
@@ -779,7 +1020,7 @@ mod siwc_tests {
             "tools": [{"type": "image_generation"}],
             "tool_choice": {"type": "image_generation"}
         });
-        assert!(sanitize_siwc_responses_request(&mut body));
+        assert!(sanitize_siwc_responses_request(&mut body).unwrap());
         let object = body.as_object().unwrap();
         assert!(!object.contains_key("tools"));
         assert_eq!(object["tool_choice"], serde_json::json!("auto"));
@@ -791,7 +1032,7 @@ mod siwc_tests {
             "tools": [{"type": "function", "name": "f"}],
             "tool_choice": {"type": "function", "name": "f"}
         });
-        assert!(!sanitize_siwc_responses_request(&mut body));
+        assert!(!sanitize_siwc_responses_request(&mut body).unwrap());
         assert_eq!(
             body["tool_choice"],
             serde_json::json!({"type": "function", "name": "f"})

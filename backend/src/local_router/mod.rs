@@ -309,6 +309,9 @@ mod safety_tests;
 mod header_tests;
 
 #[cfg(test)]
+mod siwc_websocket_tests;
+
+#[cfg(test)]
 mod lifecycle_tests;
 
 #[cfg(test)]

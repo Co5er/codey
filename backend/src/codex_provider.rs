@@ -438,6 +438,7 @@ fn profile_from_provider(
         max_concurrency: 0,
         official_account_id: None,
         official_siwc: false,
+        official_websockets: None,
         supports_remote_compaction: provider.supports_remote_compaction,
         remote_compaction_protocol: crate::config::RemoteCompactionProtocol::default(),
         supports_websockets: provider.official,

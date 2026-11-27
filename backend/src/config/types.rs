@@ -70,10 +70,12 @@ pub struct ProviderProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub official_account_id: Option<String>,
     /// 该官方账号当前持有可用的 SIWC（官方直连）凭据；由账号同步写入。
-    /// 直连线路只走 OpenAI 公开 API，backend-api 专属能力（WS 传输、远程
-    /// 压缩等）随之关闭，凭据失效时回落到 Codex 通道。
+    /// 直连线路只走 OpenAI 公开 API；远程压缩关闭，WebSocket 由用户显式开启。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub official_siwc: bool,
+    /// 官方线路的 WS 优先偏好。旧配置维持 Codex 开启、SIWC 关闭的行为。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub official_websockets: Option<bool>,
     /// Preserve the exact Codex provider identity required for remote
     /// compaction when it was explicitly enabled by the source configuration.
     #[serde(default)]
@@ -82,8 +84,8 @@ pub struct ProviderProfile {
     #[serde(default)]
     pub remote_compaction_protocol: RemoteCompactionProtocol,
     /// Whether this route supports the Responses WebSocket transport.
-    /// Official ChatGPT-account routes normalize to enabled; third-party
-    /// routes remain disabled unless the user explicitly opts in.
+    /// Official routes follow their saved preference and authentication defaults;
+    /// third-party routes remain disabled unless the user explicitly opts in.
     #[serde(default)]
     pub supports_websockets: bool,
     /// Whether this route natively serves the Responses hosted Web Search
@@ -166,6 +168,7 @@ impl ProviderProfile {
             max_concurrency: 0,
             official_account_id: None,
             official_siwc: false,
+            official_websockets: None,
             supports_remote_compaction: false,
             remote_compaction_protocol: RemoteCompactionProtocol::default(),
             supports_websockets: false,
@@ -254,7 +257,7 @@ impl ProviderProfile {
             self.api_key.clear();
             self.supports_remote_compaction = true;
             self.remote_compaction_protocol = RemoteCompactionProtocol::Responses;
-            self.supports_websockets = true;
+            self.supports_websockets = self.official_websockets.unwrap_or(!self.official_siwc);
             self.supports_native_web_search = true;
             self.supports_auto_review = true;
             self.upstream_protocol = UPSTREAM_PROTOCOL_OFFICIAL.to_string();
@@ -262,6 +265,7 @@ impl ProviderProfile {
         } else {
             self.official_account = false;
             self.official_siwc = false;
+            self.official_websockets = None;
             if self.upstream_protocol == UPSTREAM_PROTOCOL_OFFICIAL {
                 self.upstream_protocol = UPSTREAM_PROTOCOL_OPENAI_RESPONSES.to_string();
             }

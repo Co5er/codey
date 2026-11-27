@@ -654,7 +654,7 @@ impl WebSocketResponsesDownstream {
         discard_opaque_reasoning: bool,
         probe: Option<&RouteRequestLogProbe>,
     ) -> Result<UpstreamWebSocketAttempt> {
-        let auth_identity = UpstreamWebSocketAuthIdentity::from_headers(headers);
+        let auth_identity = UpstreamWebSocketAuthIdentity::for_route(route, headers);
         if !route.supports_websockets {
             self.native_history
                 .prepare_for_route(route, auth_identity, body);
@@ -747,6 +747,18 @@ impl WebSocketResponsesDownstream {
                 collaboration_alias.as_ref(),
             );
         }
+        if route.uses_siwc()
+            && let Err(error) = sanitize_siwc_websocket_request(body)
+        {
+            let failure = ResponsesFailure::new(
+                400,
+                "siwc_unsupported_agent_message",
+                error.to_string(),
+                Some(route),
+            );
+            write_probed_websocket_failure(self, &failure, probe).await?;
+            return Ok(UpstreamWebSocketAttempt::Completed);
+        }
         if route.should_replay_reasoning_text(
             ProtocolBridge::NativeResponses,
             ResponsesRequestKind::Create,
@@ -766,6 +778,7 @@ impl WebSocketResponsesDownstream {
                 .wait_for_upstream(connect_upstream_responses_websocket(
                     upstream_url,
                     headers,
+                    route.uses_siwc(),
                     probe,
                 ))
                 .await?
@@ -1689,9 +1702,14 @@ pub(crate) fn upstream_websocket_request(
 pub(crate) async fn connect_upstream_responses_websocket(
     url: &str,
     headers: &HeaderMap,
+    siwc: bool,
     probe: Option<&RouteRequestLogProbe>,
 ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
-    let request = upstream_websocket_request(url, headers)?;
+    let mut request = upstream_websocket_request(url, headers)?;
+    if siwc {
+        // 通用 WS 构造器会补 Codex Beta 头，公开 SIWC 链路不使用该特性门。
+        strip_siwc_forbidden_headers(request.headers_mut());
+    }
     if let Some(probe) = probe.filter(|probe| probe.records_diagnostics()) {
         probe.set_upstream_request_headers(&super::responses::format_upstream_headers(
             request.headers(),
@@ -1913,7 +1931,7 @@ impl ResponsesDownstream for WebSocketResponsesDownstream {
     ) -> Result<bool> {
         let key = self.native_history.prepare_for_route(
             route,
-            UpstreamWebSocketAuthIdentity::from_headers(headers),
+            UpstreamWebSocketAuthIdentity::for_route(route, headers),
             body,
         );
         // The upstream WebSocket attempt normally stages continuation history.

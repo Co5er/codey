@@ -341,6 +341,25 @@
   min-height: 22px;
 }
 
+.provider-websocket-preference {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  border-left: 1px solid var(--codey-border-subtle);
+  border-right: 1px solid var(--codey-border-subtle);
+  min-height: 22px;
+  white-space: nowrap;
+  color: var(--mac-text-secondary);
+  font-size: 12px;
+}
+
+.provider-websocket-preference .route-status-switch {
+  --switch-control-bg: color-mix(in oklab, var(--mac-text-secondary), transparent 65%);
+  --switch-control-bg-hover: color-mix(in oklab, var(--mac-text-secondary), transparent 55%);
+  --switch-control-bg-pressed: color-mix(in oklab, var(--mac-text-secondary), transparent 45%);
+}
+
 /* 行内图标操作：默认柔和灰，悬停时呈中性底色，危险操作保持柔红提示。 */
 .route-item-manage-actions .button {
   color: var(--mac-text-secondary);

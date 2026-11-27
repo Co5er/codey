@@ -1068,7 +1068,9 @@ function ModelSectionComponent({
                                   {!routeConfigReadOnly && !isOfficial && !group?.models.length && (
                                     <Badge variant="secondary">待配置模型</Badge>
                                   )}
-                                  {(isOfficial || profile.supportsWebsockets) && <Badge variant="outline">WS</Badge>}
+                                  {(isOfficial
+                                    ? profile.officialWebsockets ?? !profile.officialSiwc
+                                    : profile.supportsWebsockets) && <Badge variant="outline" title="已开启 WS 优先；实际传输方式以请求日志为准">WS</Badge>}
                                   <Tooltip content={compaction.tooltip}>
                                     <span className="inline-flex">
                                       <Badge variant={compaction.badgeVariant} title={compaction.tooltip}>
@@ -1109,6 +1111,24 @@ function ModelSectionComponent({
                             <RefreshCw size={12} className={busy === "fetch-route-models" && (routeConfigReadOnly || syncingRouteId === profile.id) ? "animate-spin" : ""} aria-hidden="true" />
                             <span>同步</span>
                           </Button>
+                        )}
+                        {!routeConfigReadOnly && isOfficial && (
+                          <span className="provider-websocket-preference">
+                            <Tooltip content="优先使用 WebSocket 长连接，握手失败或明确不支持时回退 SSE。使用上游代理时保持 SSE；保存后按提示重启 Codex 使传输能力生效。">
+                              <span>WS 优先</span>
+                            </Tooltip>
+                            <Switch
+                              size="xs"
+                              className="route-status-switch"
+                              checked={profile.officialWebsockets ?? !profile.officialSiwc}
+                              disabled={isBusy || dirty}
+                              aria-label={`线路 ${profile.name} WS 优先`}
+                              onCheckedChange={(checked) => void onSaveRoute({
+                                ...profile,
+                                officialWebsockets: checked,
+                              })}
+                            />
+                          </span>
                         )}
                         {!routeConfigReadOnly && (
                           <div className="route-item-manage-actions">
