@@ -49,6 +49,8 @@ mod windows_activation;
 #[cfg(any(windows, test))]
 mod windows_packaged;
 #[cfg(windows)]
+mod windows_tray;
+#[cfg(windows)]
 pub(crate) use windows_packaged::resume_windows_packaged_thread;
 
 use platform::*;
@@ -2648,6 +2650,8 @@ impl CodeyRuntime {
             protect_crashpad_pending: config.protect_crashpad_pending,
             crashpad_pending_stats,
         });
+        #[cfg(windows)]
+        windows_tray::schedule_startup_refresh(process_id, &app_dir);
         Ok((
             Self {
                 codex_app_path: app_dir,
