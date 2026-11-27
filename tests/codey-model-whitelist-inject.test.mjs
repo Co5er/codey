@@ -143,6 +143,51 @@ function observeBinding(runtime, id, modelProvider = "codey_router", model) {
   compactionReply(runtime, "thread/list", { data: [{ id, modelProvider, model }] });
 }
 
+test("official account quota exemption requires an explicit current local router account", async () => {
+  const account = "codey-official-account-b/gpt-6-astra";
+  const native = "openai/gpt-6-astra";
+  const unconfirmed = "codey-official-account-unknown/gpt-6-astra";
+  const direct = "codey-official-account-direct/gpt-6-astra";
+  const metadata = (model, provider_id, route_provider_id) => ({
+    model, provider_id, route_provider_id, source_model: "gpt-6-astra", official_account: true,
+  });
+  const catalog = {
+    status: "ok", models: [account, native, unconfirmed, direct], default_model: account,
+    model_metadata: [
+      metadata(account, "codey_router", "codey-official-account-b"),
+      metadata(native, "codey_router", "openai"),
+      metadata(direct, "openai", "codey-official-account-direct"),
+    ],
+  };
+  const runtime = await loadPatch(catalog, [statsigClient()], { bridgeReady: false });
+  const quotaSource = await readFile(new URL("../public/quota-unlock.js", import.meta.url), "utf8");
+  const window = { __codeyModelWhitelistPatch: runtime.patch };
+  Function("window", "localStorage", quotaSource)(window, memoryStorage());
+  const canSend = model => window.__codeyQuotaUnlock.allowsLocalSend({ hostId: "local", model });
+  try {
+    assert.equal(canSend(account), false, "wait for the real model catalog");
+    runtime.connectBridge();
+    await runtime.patch.refresh();
+    assert.equal(canSend(account), true, "desktop login quota must not block account B");
+    for (const model of [native, unconfirmed, direct, "unknown/model", "gpt-6-astra", null, ""]) {
+      assert.equal(canSend(model), false, String(model));
+    }
+    assert.equal(runtime.patch.isRoutedOfficialAccountModel({ hostId: "remote", model: account }), false);
+    assert.equal(runtime.patch.isRoutedOfficialAccountModel(), false);
+    const before = runtime.patch.snapshot();
+    assert.equal(canSend(account), true);
+    assert.deepEqual(runtime.patch.snapshot(), before, "quota lookup does not change selection");
+    await runtime.patch.setCatalog({ ...catalog, models: [native], default_model: native });
+    assert.equal(canSend(account), false, "removed accounts lose the exemption immediately");
+    await runtime.patch.setCatalog(catalog);
+    assert.equal(canSend(account), true);
+  } finally { runtime.patch.dispose(); }
+  assert.equal(canSend(account), false);
+  const nativeRuntime = await loadPatch({ ...catalog, native_selection_only: true }, [statsigClient()], { nativeSelectionOnly: true });
+  assert.equal(nativeRuntime.patch.isRoutedOfficialAccountModel({ hostId: "local", model: account }), false);
+  nativeRuntime.patch.dispose();
+});
+
 test("an explicit false capability overrides a stale remote provider hint", async () => {
   const catalog = { ...mixedCompactionCatalog, model_metadata: mixedCompactionCatalog.model_metadata.map((entry) => (
     entry.route_provider_id === "remote" ? { ...entry, supports_remote_compaction: false } : entry
@@ -400,7 +445,7 @@ function getPatchRunners() {
     readFile(new URL("../public/codey-bridge.js", import.meta.url), "utf8"),
     readFile(new URL("../public/model-whitelist-inject.js", import.meta.url), "utf8"),
   ]).then((sources) =>
-    sources.map((code) => Function("window", "document", "globalThis", "console", code)),
+    sources.map((code, index) => Function("window", "document", "globalThis", "console", ...(index === 1 ? ["Date"] : []), code)),
   );
   return patchRunnersPromise;
 }
@@ -408,7 +453,7 @@ function getPatchRunners() {
 async function loadPatch(
   catalogResponse,
   clients,
-  { bridgeReady = true, queryClient = null, reactModelState = null, documentBody = null, storage = null, nativeSelectionOnly = false, requestClient = null, cachedRequestClient = null, portableBridge = null, sessionModelBridge = null, beforeInstall = null } = {},
+  { bridgeReady = true, queryClient = null, reactModelState = null, documentBody = null, storage = null, nativeSelectionOnly = false, requestClient = null, cachedRequestClient = null, portableBridge = null, sessionModelBridge = null, usageBridge = null, clock = Date, beforeInstall = null } = {},
 ) {
   const [runBridgeScript, runModelWhitelistScript] = await getPatchRunners();
   let nextTimer = 0;
@@ -449,6 +494,10 @@ async function loadPatch(
       if (selector === "*") wildcardScanCount += 1;
       if (!documentBody) return [];
       selectorScanCounts.set(selector, (selectorScanCounts.get(selector) || 0) + 1);
+      // FakeElementCore keeps dataset separate from its attribute map.
+      if (selector === "[data-codey-route-usage-account]") {
+        return body.querySelectorAll("div").filter((element) => element.dataset.codeyRouteUsageAccount);
+      }
       return body.querySelectorAll(selector);
     },
     addEventListener(name, listener) {
@@ -461,6 +510,7 @@ async function loadPatch(
     },
   };
   const bridge = async (path, params, bridgeOptions) => {
+    if (path === "/api/query_official_account_usage") return usageBridge ? usageBridge(params) : { status: "unavailable" };
     if (path === "/session/model") return sessionModelBridge ? sessionModelBridge(params) : { status: "error" };
     if (path.startsWith("/session/portable-compaction/")) return portableBridge ? portableBridge(path, params, bridgeOptions) : { status: "ok", required: false };
     assert.equal(path, "/codex-model-catalog");
@@ -551,6 +601,7 @@ async function loadPatch(
     document,
     window,
     { warn() {} },
+    clock,
   );
   for (const element of documentBody ? allDocumentRoots().flatMap((root) => [root, ...root.querySelectorAll("*")]) : []) {
     for (const method of ["querySelector", "querySelectorAll"]) {
@@ -570,7 +621,7 @@ async function loadPatch(
     patch,
     async reload() {
       runModelWhitelistScript(
-        window, document, window, { warn() {} },
+        window, document, window, { warn() {} }, clock,
       );
       const nextPatch = window.__codeyModelWhitelistPatch;
       await nextPatch.refresh();
@@ -3092,6 +3143,154 @@ test("wrapped host thread starts preserve their envelope at the transport prefli
   runtime.patch.dispose();
 });
 
+async function accountResetMenu({ usageBridge, accounts = ["one"], open = true, now = new Date(2026, 9, 24, 15, 50).getTime() }) {
+  const clock = class extends Date {
+    constructor(...args) { super(...(args.length ? args : [now])); }
+    static now() { return now; }
+  };
+  const body = new FakeElementCore("body", { connected: true });
+  const menu = new FakeElementCore("div", { attributes: { role: "menu" } });
+  const metadata = accounts.flatMap((accountId, index) => ["gpt-6-astra", "gpt-6.1-sol"].map((model) => ({
+    model: `codey-official-account-${accountId}/${model}`,
+    display_name: `[官${index + 1}] ${model}`,
+    route_name: `Plus ${index + 1}`, route_prefix: `官${index + 1}`,
+    route_provider_id: `codey-official-account-${accountId}`,
+    provider_id: "codey_router", upstream_model: model, official_account: true,
+  })));
+  for (const entry of metadata) {
+    const item = menu.appendChild(new FakeElementCore("div", { attributes: { role: "menuitemradio" } }));
+    item.textContent = entry.model;
+  }
+  if (open) body.appendChild(menu);
+  const runtime = await loadPatch({
+    status: "ok", models: metadata.map((entry) => entry.model),
+    default_model: metadata[0].model, model_metadata: metadata,
+  }, [statsigClient()], { documentBody: body, usageBridge, clock });
+  runtime.patch.enhanceModelMenus();
+  return { runtime, body, menu, now, headings: () => menu.children.filter((item) => item.dataset.codeyRouteHeading) };
+}
+
+function resetHeadingLines(heading) {
+  const [name, summary] = heading.children;
+  return [name.textContent, summary.textContent];
+}
+
+test("account reset headings load once per account and preserve model selection and heading nodes", async () => {
+  const calls = [];
+  let complete;
+  const snapshot = new Promise((resolve) => { complete = resolve; });
+  const { runtime, menu, now, headings } = await accountResetMenu({
+    usageBridge: (params) => { calls.push(params); return snapshot; },
+  });
+  try {
+    runtime.patch.enhanceModelMenus();
+    const heading = headings()[0];
+    assert.deepEqual(resetHeadingLines(heading), ["[官1] Plus 1", "读取额度…"]);
+    assert.deepEqual(calls, [{ accountId: "one", forceRefresh: false }]);
+    runtime.patch.enhanceModelMenus();
+    assert.equal(calls.length, 1);
+    complete({ status: "ok", primary: { windowMinutes: 300, usedPercent: 60, resetsAt: now / 1000 + 59 * 60 } });
+    await new Promise(setImmediate);
+    assert.equal(headings()[0], heading);
+    assert.deepEqual(resetHeadingLines(heading), ["[官1] Plus 1", "5H 40% · 59m 重置"]);
+    assert.equal(heading.getAttribute("title"), "[官1] Plus 1\n5H 40% · 59m 重置");
+    assert.equal(menu.children[1].dataset.codeyRouteModel, "codey-official-account-one/gpt-6-astra");
+    assert.equal(menu.children[1].textContent, "GPT-6 Astra");
+    assert.equal(menu.children[2].dataset.codeyRouteModel, "codey-official-account-one/gpt-6.1-sol");
+    runtime.patch.enhanceModelMenus();
+    assert.equal(calls.length, 1);
+    const summaryNode = heading.children[1];
+    runtime.patch.enhanceModelMenus();
+    assert.equal(heading.children[1], summaryNode);
+    // Upgrade the previous three-node heading, removing the old date and countdown.
+    heading.appendChild(new FakeElementCore("span"));
+    heading.children[1].textContent = "59 分钟后重置";
+    heading.children[2].textContent = "今天 16:49";
+    runtime.patch.enhanceModelMenus();
+    assert.equal(heading.children.length, 2);
+    assert.equal(heading.children[1].className, "codey-model-route-summary");
+    assert.deepEqual(resetHeadingLines(heading), ["[官1] Plus 1", "5H 40% · 59m 重置"]);
+    // Existing menus may still contain the previous patch's single-text heading.
+    [...heading.children].forEach((child) => child.remove());
+    heading.textContent = "[官1] Plus 1 — 59 分钟后重置（今天 16:49）";
+    runtime.patch.enhanceModelMenus();
+    assert.equal(headings()[0], heading);
+    assert.deepEqual(resetHeadingLines(heading), ["[官1] Plus 1", "5H 40% · 59m 重置"]);
+  } finally { runtime.patch.dispose(); }
+});
+
+test("account reset headings isolate accounts and show the exhausted weekly window", async () => {
+  const now = new Date(2026, 9, 24, 15, 50).getTime();
+  const calls = [];
+  const { runtime, headings } = await accountResetMenu({
+    now, accounts: ["one", "two"], usageBridge: (params) => {
+      calls.push(params.accountId);
+      return { status: "ok", primary: { windowMinutes: 300, usedPercent: 10, resetsAt: now / 1000 + 3600 },
+        secondary: { windowMinutes: 10080, usedPercent: params.accountId === "two" ? 100 : 15, resetsAt: now / 1000 + 172800 } };
+    },
+  });
+  try {
+    for (let count = 0; calls.length < 2 && count < 12; count++) await runtime.runNextTimer();
+    await new Promise(setImmediate);
+    assert.deepEqual(calls, ["one", "two"]);
+    assert.deepEqual(resetHeadingLines(headings()[0]), ["[官1] Plus 1", "5H 90% · 周 85% · 1h 0m 重置"]);
+    assert.deepEqual(resetHeadingLines(headings()[1]), ["[官2] Plus 2", "5H 90% · 周 0% · 2d 0h 0m 重置"]);
+    runtime.patch.enhanceModelMenus();
+    assert.equal(calls.length, 2);
+  } finally { runtime.patch.dispose(); }
+});
+
+test("account reset headings show available 5H and weekly remaining quota without inventing windows", async () => {
+  const now = new Date(2026, 11, 31, 23, 30).getTime();
+  const primary = (seconds) => ({ windowMinutes: 300, usedPercent: 50, resetsAt: now / 1000 + seconds });
+  const cases = [
+    [{ status: "ok", primary: { ...primary(16200), usedPercent: 67 }, secondary: { windowMinutes: 10080, usedPercent: 11 } }, "5H 33% · 周 89% · 4h 30m 重置"],
+    [{ status: "ok", primary: primary(3600) }, "5H 50% · 1h 0m 重置"],
+    [{ status: "ok", primary: primary(86340) }, "5H 50% · 23h 59m 重置"],
+    [{ status: "ok", primary: primary(86400) }, "5H 50% · 1d 0h 0m 重置"],
+    [{ status: "ok", primary: primary(90900) }, "5H 50% · 1d 1h 15m 重置"],
+    [{ status: "ok", primary: primary(172800) }, "5H 50% · 2d 0h 0m 重置"],
+    [{ status: "ok", primary: primary(541860) }, "5H 50% · 6d 6h 31m 重置"],
+    [{ status: "ok", primary: primary(-60) }, "5H 50% · 重置待刷新"],
+    [{ status: "ok", stale: true, primary: primary(60) }, "5H 50% · 1m 重置 · 旧值"],
+    [{ status: "ok", primary: { windowMinutes: 300, usedPercent: 10.5 } }, "5H 89% · 暂无重置时间"],
+    [{ status: "ok", primary: { windowMinutes: 10080, usedPercent: 0 } }, "周 100% · 暂无重置时间"],
+    [{ status: "ok", primary: { windowMinutes: 10080, usedPercent: 26 }, secondary: { windowMinutes: 300, usedPercent: 0 } }, "5H 100% · 周 74% · 暂无重置时间"],
+    [{ status: "ok", primary: { windowMinutes: 300, usedPercent: null }, secondary: { windowMinutes: 10080, usedPercent: 12 } }, "周 88% · 暂无重置时间"],
+    [{ status: "ok", primary: { windowMinutes: 300, usedPercent: 120 }, secondary: { windowMinutes: 10080, usedPercent: -2 } }, "5H 0% · 周 100% · 暂无重置时间"],
+    [{ status: "ok", primary: { windowMinutes: 60, usedPercent: 20 } }, "额度暂不可用 · 暂无重置时间"],
+    [{ status: "ok" }, "额度暂不可用 · 暂无重置时间"],
+    [{ status: "unavailable" }, "额度暂不可用"],
+  ];
+  for (const [snapshot, summary] of cases) {
+    const { runtime, headings } = await accountResetMenu({ now, usageBridge: () => snapshot });
+    try {
+      await new Promise(setImmediate);
+      assert.deepEqual(resetHeadingLines(headings()[0]), ["[官1] Plus 1", summary]);
+    } finally { runtime.patch.dispose(); }
+  }
+});
+
+test("account reset queries start only for an open menu and stop queued accounts after closing", async () => {
+  const calls = [];
+  let complete;
+  const pending = new Promise((resolve) => { complete = resolve; });
+  const { runtime, body, menu } = await accountResetMenu({
+    open: false, accounts: ["one", "two"], usageBridge: ({ accountId }) => { calls.push(accountId); return pending; },
+  });
+  try {
+    assert.equal(calls.length, 0);
+    body.appendChild(menu);
+    runtime.patch.enhanceModelMenus();
+    assert.deepEqual(calls, ["one"]);
+    menu.remove();
+    complete({ status: "unavailable" });
+    await new Promise(setImmediate);
+    for (let count = 0; count < 5; count++) await runtime.runNextTimer();
+    assert.deepEqual(calls, ["one"]);
+  } finally { runtime.patch.dispose(); }
+});
+
 test("model picker menu groups models under route headings without changing model ids", async () => {
   const body = new FakeElementCore("body", { connected: true });
   const menu = body.appendChild(new FakeElementCore("div", {
@@ -3139,14 +3338,14 @@ test("model picker menu groups models under route headings without changing mode
 
   assert.equal(menu.children[0].textContent, "[官] 官方线路");
   assert.equal(menu.children[1], officialItem);
-  assert.equal(officialItem.textContent, "gpt-5.6-sol");
+  assert.equal(officialItem.textContent, "GPT-5.6 Sol");
   assert.equal(officialItem.dataset.codeyRouteModel, "gpt-5.6-sol");
-  assert.equal(officialItem.getAttribute("aria-label"), "官方线路 / gpt-5.6-sol");
+  assert.equal(officialItem.getAttribute("aria-label"), "官方线路 / GPT-5.6 Sol");
   assert.equal(menu.children[2].textContent, "[中转] 中转线路");
   assert.equal(menu.children[3], relayItem);
-  assert.equal(relayItem.textContent, "gpt-5.6-sol");
+  assert.equal(relayItem.textContent, "GPT-5.6 Sol");
   assert.equal(relayItem.dataset.codeyRouteModel, "relay/gpt-5.6-sol");
-  assert.equal(relayItem.getAttribute("aria-label"), "中转线路 / gpt-5.6-sol");
+  assert.equal(relayItem.getAttribute("aria-label"), "中转线路 / GPT-5.6 Sol");
 
   const originalHeadings = [menu.children[0], menu.children[2]];
   runtime.patch.enhanceModelMenus();
@@ -3299,7 +3498,7 @@ test("【自动化测试】模型菜单只写入变化属性并在原生重绘�
   routeName = undefined;
   item.textContent = "relay/gpt-5.6-sol";
   runtime.patch.enhanceModelMenus();
-  assert.equal(item.getAttribute("aria-label"), "中转线路 / gpt-5.6-sol");
+  assert.equal(item.getAttribute("aria-label"), "中转线路 / GPT-5.6 Sol");
   assert.equal(item.dataset.codeyRouteModel, "relay/gpt-5.6-sol");
   assert.equal(item.dataset.codeyRouteName, "中转线路");
   runtime.patch.dispose();
@@ -3575,7 +3774,7 @@ test("model picker text changes scan only their menu and deduplicate queued root
   await runtime.runTimer(0);
 
   assert.equal(runtime.selectorScanCount(groupedMenuSelector), scansBefore);
-  assert.equal(firstItem.textContent, "gpt-6-astra");
+  assert.equal(firstItem.textContent, "GPT-6 Astra");
   assert.equal(firstItem.dataset.codeyRouteModel, composerRouteModel);
   assert.equal(secondItem.dataset.codeyRouteModel, undefined);
   assert.equal(runtime.timerCount(), 1);
@@ -3641,7 +3840,7 @@ test("repeated catalog delivery updates tracked pickers without another document
   await runtime.patch.setCatalog(composerCatalog("乙"));
 
   assert.equal(runtime.selectorScanCount(selector), scansBefore);
-  assert.equal(textNode.nodeValue, "[乙] gpt-6-astra");
+  assert.equal(textNode.nodeValue, "GPT-6 Astra");
 
   const late = composerModelTrigger(body, composerOtherRouteModel);
   runtime.dispatchObserverMutations(body, [{
@@ -3650,7 +3849,7 @@ test("repeated catalog delivery updates tracked pickers without another document
     target: body,
     type: "childList",
   }]);
-  assert.equal(late.textNode.nodeValue, "[备] gpt-6-astra");
+  assert.equal(late.textNode.nodeValue, "GPT-6 Astra");
   assert.equal(runtime.selectorScanCount(selector), scansBefore);
   runtime.patch.dispose();
 });
@@ -5417,14 +5616,49 @@ function composerModelTrigger(body, text, { reactPicker = true } = {}) {
   return { trigger, label, textNode, effortNode, icon, picker };
 }
 
+test("routed display labels keep native model casing without changing the selected account", async () => {
+  const body = new FakeElementCore("body", { connected: true });
+  const variants = [
+    ["gpt-6.1-sol", "GPT-6.1 Sol"], ["gpt-6-astra", "GPT-6 Astra"],
+    ["gpt-6-sol", "GPT-6 Sol"], ["gpt-6-luna", "GPT-6 Luna"],
+    ["gpt-5.6-sol", "GPT-5.6 Sol"], ["gpt-5.6-terra", "GPT-5.6 Terra"],
+    ["gpt-5.6-luna", "GPT-5.6 Luna"], ["vendor/My-Custom", "vendor/My-Custom"],
+  ];
+  const metadata = variants.flatMap(([model]) => ["one", "two"].map((account) => ({
+    model: `codey-official-account-${account}/${model}`, source_model: model,
+    display_name: `[${account}] ${model}`, route_name: account,
+    route_provider_id: `codey-official-account-${account}`, provider_id: "codey_router",
+  })));
+  const controls = variants.map(([model]) => {
+    const control = composerModelTrigger(body, `[two] ${model} · 中`);
+    control.picker.model = `codey-official-account-two/${model}`;
+    return control;
+  });
+  const runtime = await loadPatch({ status: "ok", models: metadata.map(item => item.model),
+    model_metadata: metadata, default_model: metadata[0].model }, [statsigClient()], { documentBody: body });
+  for (const [index, [model, label]] of variants.entries()) {
+    const control = controls[index];
+    assert.equal(control.textNode.nodeValue, `${label} · 中`);
+    assert.equal(runtime.patch.presentModel(control.picker.model).modelName, label);
+    assert.equal(control.picker.model, `codey-official-account-two/${model}`);
+    control.picker.model = `codey-official-account-one/${model}`;
+    control.textNode.nodeValue = `[one] ${model} · Max`;
+    runtime.dispatchObserverMutations(control.trigger, [{ type: "characterData", target: control.textNode }]);
+    assert.equal(control.textNode.nodeValue, `${label} · Max`);
+    assert.equal(control.picker.model, `codey-official-account-one/${model}`);
+  }
+  runtime.patch.dispose();
+  for (const [index, [model]] of variants.entries()) assert.equal(controls[index].textNode.nodeValue, `[one] ${model} · Max`);
+});
+
 for (const nativeSelectionOnly of [false, true]) {
-  test(`composer trigger shows the route short name and preserves native nodes (native: ${nativeSelectionOnly})`, async () => {
+  test(`composer trigger shows only the model and preserves native nodes (native: ${nativeSelectionOnly})`, async () => {
     const body = new FakeElementCore("body", { connected: true });
     const { trigger, label, textNode, effortNode, icon, picker } = composerModelTrigger(body, composerRouteModel);
     let clicks = 0;
     trigger.addEventListener("click", () => { clicks += 1; });
     const runtime = await loadPatch({ ...composerCatalog(), native_selection_only: nativeSelectionOnly }, [statsigClient()], { documentBody: body, nativeSelectionOnly });
-    assert.equal(textNode.nodeValue, "[主] gpt-6-astra");
+    assert.equal(textNode.nodeValue, nativeSelectionOnly ? "[主] gpt-6-astra" : "GPT-6 Astra");
     assert.equal(label.childNodes[0], textNode);
     assert.equal(effortNode.nodeValue, "极高");
     assert.equal(trigger.children[2], icon);
@@ -5449,17 +5683,17 @@ test("composer trigger tracks exact route aliases, React updates and renamed rou
     textNode.nodeValue = text;
     runtime.dispatchObserverMutations(trigger, [{ type: "characterData", target: textNode }]);
   };
-  assert.equal(textNode.nodeValue, " [主] gpt-6-astra · 极高");
+  assert.equal(textNode.nodeValue, " GPT-6 Astra · 极高");
   nativeUpdate(`${composerOtherRouteModel} · High`);
-  assert.equal(textNode.nodeValue, "[备] gpt-6-astra · High");
+  assert.equal(textNode.nodeValue, "GPT-6 Astra · High");
   nativeUpdate(`${composerRouteModel} · 中`);
-  nativeUpdate("[主] gpt-6-astra · 极高");
+  nativeUpdate("GPT-6 Astra · 极高");
   await runtime.patch.setCatalog(composerCatalog("新"));
-  assert.equal(textNode.nodeValue, "[新] gpt-6-astra · 极高");
+  assert.equal(textNode.nodeValue, "GPT-6 Astra · 极高");
   const replacement = { nodeType: 3, nodeValue: composerOtherRouteModel, parentElement: label };
   label.childNodes = [replacement];
   runtime.dispatchObserverMutations(trigger, [{ type: "childList", target: label, addedNodes: [replacement], removedNodes: [textNode] }]);
-  assert.equal(replacement.nodeValue, "[备] gpt-6-astra");
+  assert.equal(replacement.nodeValue, "GPT-6 Astra");
   assert.equal(textNode.nodeValue, `${composerRouteModel} · 极高`);
   replacement.nodeValue = "gpt-6-astra";
   runtime.dispatchObserverMutations(trigger, [{ type: "characterData", target: replacement }]);
@@ -5485,22 +5719,22 @@ for (const fallback of ["自定义", "Custom", "自訂"]) {
     picker.model = second;
     const unrelated = composerModelTrigger(body, fallback, { reactPicker: false });
     const runtime = await loadPatch(catalog, [statsigClient()], { documentBody: body });
-    assert.equal(textNode.nodeValue, "[官2] gpt-6-luna · High");
+    assert.equal(textNode.nodeValue, "GPT-6 Luna · High");
     assert.equal(effortNode.nodeValue, "极高");
     assert.equal(unrelated.textNode.nodeValue, fallback);
     picker.model = first;
     await runtime.patch.setCatalog(catalog);
-    assert.equal(textNode.nodeValue, "[官1] gpt-6-luna · High");
+    assert.equal(textNode.nodeValue, "GPT-6 Luna · High");
     textNode.nodeValue = `${fallback} · Low`;
     runtime.dispatchObserverMutations(trigger, [{ type: "characterData", target: textNode }]);
-    assert.equal(textNode.nodeValue, "[官1] gpt-6-luna · Low");
+    assert.equal(textNode.nodeValue, "GPT-6 Luna · Low");
     picker.model = "unknown-model";
     await runtime.patch.setCatalog(catalog);
     assert.equal(textNode.nodeValue, `${fallback} · Low`, "unknown selection must retain its native label");
     picker.model = second;
     textNode.nodeValue = fallback;
     runtime.dispatchObserverMutations(trigger, [{ type: "characterData", target: textNode }]);
-    assert.equal(textNode.nodeValue, "[官2] gpt-6-luna");
+    assert.equal(textNode.nodeValue, "GPT-6 Luna");
     runtime.patch.dispose();
     assert.equal(textNode.nodeValue, fallback);
   });
@@ -5515,7 +5749,7 @@ test("composer trigger handles late catalogs and model changes from native label
   await runtime.patch.refresh();
   textNode.nodeValue = composerRouteModel;
   runtime.dispatchObserverMutations(trigger, [{ type: "characterData", target: textNode }]);
-  assert.equal(textNode.nodeValue, "[主] gpt-6-astra");
+  assert.equal(textNode.nodeValue, "GPT-6 Astra");
   runtime.patch.dispose();
 });
 
@@ -5529,8 +5763,8 @@ test("composer trigger fallback stays inside popup buttons and handles historica
   const turn = body.appendChild(new FakeElementCore("div", { attributes: { "data-turn-key": "turn" } }));
   const conversation = composerModelTrigger(turn, composerRouteModel);
   const runtime = await loadPatch(composerCatalog(), [statsigClient()], { documentBody: body });
-  assert.equal(active.textNode.nodeValue, "[主] gpt-6-astra");
-  assert.equal(historical.textNode.nodeValue, "[主] retired-model · Low");
+  assert.equal(active.textNode.nodeValue, "GPT-6 Astra");
+  assert.equal(historical.textNode.nodeValue, "retired-model · Low");
   for (const control of [unrelated, plain, conversation]) {
     assert.equal(control.textNode.nodeValue, control.picker.model);
     assert.ok(!runtime.mutationObserverInstalls().some(entry => entry.target === control.trigger));
@@ -5544,7 +5778,7 @@ test("composer trigger handles mounting, removal and hot reload without full sca
   const scans = runtime.wildcardScanCount();
   const { trigger, textNode } = composerModelTrigger(body, composerRouteModel);
   runtime.dispatchObserverMutations(body, [{ type: "childList", target: body, addedNodes: [trigger], removedNodes: [] }]);
-  assert.equal(textNode.nodeValue, "[主] gpt-6-astra");
+  assert.equal(textNode.nodeValue, "GPT-6 Astra");
   const observer = runtime.mutationObserverInstalls().find(entry => entry.target === trigger);
   trigger.remove();
   runtime.dispatchObserverMutations(body, [{ type: "childList", target: body, addedNodes: [], removedNodes: [trigger] }]);
@@ -5552,13 +5786,13 @@ test("composer trigger handles mounting, removal and hot reload without full sca
   assert.equal(textNode.nodeValue, composerRouteModel);
   body.appendChild(trigger);
   runtime.dispatchObserverMutations(body, [{ type: "childList", target: body, addedNodes: [trigger], removedNodes: [] }]);
-  assert.equal(textNode.nodeValue, "[主] gpt-6-astra");
+  assert.equal(textNode.nodeValue, "GPT-6 Astra");
   assert.equal(runtime.wildcardScanCount(), scans);
   const previousObservers = [...runtime.mutationObserverInstalls()];
   runtime.patch.version = "previous";
   const nextPatch = await runtime.reload();
   assert.ok(previousObservers.every(entry => entry.observer.disconnected));
-  assert.equal(textNode.nodeValue, "[主] gpt-6-astra");
+  assert.equal(textNode.nodeValue, "GPT-6 Astra");
   nextPatch.dispose();
   assert.equal(textNode.nodeValue, composerRouteModel);
   assert.ok(runtime.mutationObserverInstalls().every(entry => entry.observer.disconnected));
@@ -5579,7 +5813,7 @@ const subagentCatalog = (prefix = "官1") => ({
 });
 
 for (const nativeSelectionOnly of [false, true]) {
-  test(`slider model row shows the route short name (native: ${nativeSelectionOnly})`, async () => {
+  test(`slider model row shows only the model (native: ${nativeSelectionOnly})`, async () => {
     const body = new FakeElementCore("body", { connected: true });
     const runtime = await loadPatch({ ...subagentCatalog(), native_selection_only: nativeSelectionOnly }, [statsigClient()], { documentBody: body, nativeSelectionOnly });
     const { trigger, textNode, effortNode, icon, picker } = composerModelTrigger(body, subagentRouteModel, { reactPicker: false });
@@ -5590,7 +5824,7 @@ for (const nativeSelectionOnly of [false, true]) {
     let clicks = 0;
     trigger.addEventListener("click", () => { clicks += 1; });
     runtime.dispatchObserverMutations(body, [{ type: "childList", target: body, addedNodes: [trigger], removedNodes: [] }]);
-    assert.equal(textNode.nodeValue, "[官1] gpt-6-luna");
+    assert.equal(textNode.nodeValue, nativeSelectionOnly ? "[官1] gpt-6-luna" : "GPT-6 Luna");
     assert.equal(effortNode.nodeValue, "极高");
     assert.equal(trigger.children[2], icon);
     assert.equal(picker.model, subagentRouteModel);
@@ -5598,11 +5832,11 @@ for (const nativeSelectionOnly of [false, true]) {
     assert.equal(clicks, 1);
     textNode.nodeValue = "codey-official-account-deleted/gpt-6-sol";
     runtime.dispatchObserverMutations(trigger, [{ type: "characterData", target: textNode }]);
-    assert.equal(textNode.nodeValue, "gpt-6-sol");
+    assert.equal(textNode.nodeValue, nativeSelectionOnly ? "gpt-6-sol" : "GPT-6 Sol");
     textNode.nodeValue = subagentRouteModel;
     runtime.dispatchObserverMutations(trigger, [{ type: "characterData", target: textNode }]);
     await runtime.patch.setCatalog({ ...subagentCatalog("主"), native_selection_only: nativeSelectionOnly });
-    assert.equal(textNode.nodeValue, "[主] gpt-6-luna");
+    assert.equal(textNode.nodeValue, nativeSelectionOnly ? "[主] gpt-6-luna" : "GPT-6 Luna");
     runtime.patch.dispose();
     assert.equal(textNode.nodeValue, subagentRouteModel);
   });
@@ -6340,6 +6574,16 @@ test("portable guard bypasses compaction when backend says no ticket and blocks 
     }
     runtime.patch.dispose();
   }
+});
+
+test("portable guard preserves the backend preparation failure", async () => {
+  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], {
+    portableBridge: async () => ({ status: "failed", message: "压缩历史的源线路已不可用" }),
+  });
+  await assert.rejects(runtime.patch.guardOutgoingRequest({ hostId: "local" }, "turn/start",
+    { threadId: "test", model: "remote/shared" }, () => assert.fail("must not dispatch"),
+    async () => assert.fail("must not compact")), /压缩历史的源线路已不可用/);
+  runtime.patch.dispose();
 });
 
 test("native selection without local router never requests portable preparation", async () => {

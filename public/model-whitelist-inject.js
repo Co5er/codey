@@ -99,6 +99,11 @@
   let pendingGroupedMenuRoots = new Set();
   let groupedMenuObserver = null;
   const groupedMenuTextObservers = new Map();
+  const routeUsageEntries = new Map();
+  const routeUsageQueue = new Set();
+  let routeUsageInFlight = false;
+  let routeUsageRequestTimer = 0;
+  let routeUsageRefreshTimer = 0;
   const subagentModelLabels = new Map();
   const modelPickerTriggers = new Map();
   const patchedProviderKey = Symbol("codeyPatchedModelProvider");
@@ -489,6 +494,10 @@
     const separator = modelName.indexOf("/");
     return cleanText(separator > 0 ? modelName.slice(separator + 1) : modelName);
   };
+  const modelDisplayLabel = (label) => label.replace(
+    /^gpt-(\d+(?:\.\d+)*)(?:-(astra|sol|luna|terra))?$/i,
+    (_, version, family) => `GPT-${version}${family ? ` ${family[0].toUpperCase()}${family.slice(1).toLowerCase()}` : ""}`,
+  );
 
   const sameModelNames = (left, right) => (
     Array.isArray(left)
@@ -824,7 +833,7 @@
     return {
       routeName,
       routeLabel: routeName ? (routePrefix ? `[${routePrefix}] ${routeName}` : routeName) : routePrefix,
-      modelName: modelLabel,
+      modelName: modelDisplayLabel(modelLabel),
       displayName,
       providerId: cleanText(route?.providerId) || metadataText(metadata, "provider_id"),
       sourceModel: sourceModel || canonicalModelName,
@@ -1350,13 +1359,15 @@
   };
 
   const ensureGroupedMenuStyles = () => {
+    const existingStyle = document.getElementById?.(groupedMenuStyleId);
     if (
-      document.getElementById?.(groupedMenuStyleId)
+      existingStyle?.dataset?.codeyVersion === patchVersion
       || typeof document.createElement !== "function"
     ) return;
-    const style = document.createElement("style");
+    const style = existingStyle || document.createElement("style");
     if (!style) return;
     style.id = groupedMenuStyleId;
+    style.dataset.codeyVersion = patchVersion;
     style.textContent = `
       .codey-model-route-heading {
         display: flex;
@@ -1368,16 +1379,49 @@
         font-size: 11px;
         font-weight: 600;
         line-height: 16px;
+        white-space: normal;
+        overflow-wrap: anywhere;
         pointer-events: none;
         user-select: none;
       }
       .codey-model-route-heading::after {
         content: "";
         flex: 1 1 auto;
+        min-width: 12px;
         border-top: 1px solid rgba(139, 148, 158, 0.24);
       }
+      .codey-model-route-heading[data-codey-route-usage-account] {
+        display: grid;
+        grid-template-columns: minmax(0, max-content) minmax(0, 1fr);
+        column-gap: 4px;
+        row-gap: 3px;
+      }
+      .codey-model-route-heading[data-codey-route-usage-account] > span {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .codey-model-route-name {
+        grid-column: 1;
+        grid-row: 1;
+      }
+      .codey-model-route-summary {
+        grid-column: 1 / -1;
+        grid-row: 2;
+        max-width: 100%;
+        font-weight: 400;
+      }
+      .codey-model-route-summary:empty {
+        display: none;
+      }
+      .codey-model-route-heading[data-codey-route-usage-account]::after {
+        grid-column: 2;
+        grid-row: 1;
+        min-width: 0;
+      }
     `;
-    (document.head || document.documentElement || document.body)?.appendChild?.(style);
+    if (!existingStyle) (document.head || document.documentElement || document.body)?.appendChild?.(style);
   };
 
   const replaceTextOnce = (element, from, to) => {
@@ -1403,11 +1447,136 @@
     return false;
   };
 
-  const createRouteHeading = (routeName) => {
+  const routeUsageSummary = (entry) => {
+    const snapshot = entry?.snapshot;
+    if (!snapshot) return "读取额度…";
+    if (snapshot.status !== "ok") return "额度暂不可用";
+    const windows = [snapshot.primary, snapshot.secondary].filter(Boolean);
+    const remainingQuotas = [[300, "5H"], [10080, "周"]].flatMap(([minutes, label]) => {
+      const window = windows.find((item) => item.windowMinutes === minutes && Number.isFinite(item.usedPercent));
+      if (!window) return [];
+      const percent = Math.max(0, Math.min(100, 100 - Math.round(window.usedPercent)));
+      return [`${label} ${percent}%`];
+    });
+    const quota = remainingQuotas.join(" · ") || "额度暂不可用";
+    const exhausted = windows.filter((window) => window.usedPercent >= 100);
+    const validReset = (window) => Number.isFinite(window?.resetsAt) && window.resetsAt > 0;
+    // An exhausted weekly window can block the account after its 5-hour window resets.
+    const window = exhausted.length
+      ? exhausted.find((item) => !validReset(item))
+        || exhausted.reduce((latest, item) => item.resetsAt > latest.resetsAt ? item : latest)
+      : windows.find((item) => item.windowMinutes === 300) || windows[0];
+    let reset = "暂无重置时间";
+    if (validReset(window) && Number.isFinite(new Date(window.resetsAt * 1000).getTime())) {
+      const remaining = window.resetsAt * 1000 - Date.now();
+      const minutes = Math.max(1, Math.floor(remaining / 60_000));
+      const duration = minutes >= 1440
+        ? `${Math.floor(minutes / 1440)}d ${Math.floor(minutes % 1440 / 60)}h ${minutes % 60}m`
+        : minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`;
+      reset = remaining <= 0 ? "重置待刷新" : `${duration} 重置`;
+    }
+    return [quota, reset, snapshot.stale ? "旧值" : ""].filter(Boolean).join(" · ");
+  };
+
+  const visibleRouteUsageAccounts = () => new Set(
+    Array.from(document.querySelectorAll?.("[data-codey-route-usage-account]") || [])
+      .filter((heading) => heading.isConnected !== false && heading.getClientRects?.().length !== 0)
+      .map((heading) => heading.dataset.codeyRouteUsageAccount),
+  );
+
+  const readNextRouteUsage = async () => {
+    if (disposed || routeUsageInFlight || routeUsageRequestTimer) return;
+    const visible = visibleRouteUsageAccounts();
+    let accountId;
+    for (const queued of routeUsageQueue) {
+      routeUsageQueue.delete(queued);
+      if (visible.has(queued)) {
+        accountId = queued;
+        break;
+      }
+      routeUsageEntries.get(queued).pending = false;
+    }
+    if (!accountId) return;
+    const entry = routeUsageEntries.get(accountId);
+    routeUsageInFlight = true;
+    try {
+      entry.snapshot = await window.__codexSessionDeleteBridge(
+        "/api/query_official_account_usage", { accountId, forceRefresh: false },
+      );
+      if (!entry.snapshot || typeof entry.snapshot !== "object") entry.snapshot = { status: "error" };
+    } catch {
+      entry.snapshot = { status: "error" };
+    } finally {
+      entry.pending = false;
+      entry.refreshAfter = Date.now() + 60_000;
+      routeUsageInFlight = false;
+      if (!disposed) {
+        // Space account reads like the account panel, and share the backend cache.
+        routeUsageRequestTimer = window.setTimeout(() => {
+          routeUsageRequestTimer = 0;
+          void readNextRouteUsage();
+        }, 200);
+        enhanceGroupedModelMenus();
+      }
+    }
+  };
+
+  const refreshVisibleRouteUsage = () => {
+    const accounts = visibleRouteUsageAccounts();
+    if (!accounts.size) {
+      window.clearTimeout(routeUsageRefreshTimer);
+      routeUsageRefreshTimer = 0;
+      return;
+    }
+    if (typeof window.__codexSessionDeleteBridge !== "function") return;
+    for (const accountId of accounts) {
+      let entry = routeUsageEntries.get(accountId);
+      if (!entry) {
+        entry = { snapshot: null, pending: false, refreshAfter: 0 };
+        routeUsageEntries.set(accountId, entry);
+      }
+      if (!entry.pending && Date.now() >= entry.refreshAfter) {
+        entry.pending = true;
+        routeUsageQueue.add(accountId);
+      }
+    }
+    if (!routeUsageRefreshTimer) routeUsageRefreshTimer = window.setTimeout(() => {
+      routeUsageRefreshTimer = 0;
+      enhanceGroupedModelMenus();
+    }, 60_000);
+    void readNextRouteUsage();
+  };
+
+  const updateRouteHeading = (heading, routeName, accountId) => {
+    const summary = accountId ? routeUsageSummary(routeUsageEntries.get(accountId)) : "";
+    const text = summary ? `${routeName}\n${summary}` : routeName;
+    if (summary) {
+      // Upgrade headings left by older renderer patches without replacing the menu.
+      if (heading.children.length !== 2) {
+        Array.from(heading.children).forEach((child) => child.remove());
+        heading.textContent = "";
+        for (const name of ["name", "summary"]) {
+          const span = document.createElement("span");
+          span.className = `codey-model-route-${name}`;
+          heading.appendChild(span);
+        }
+      }
+      const values = [routeName, summary];
+      values.forEach((value, index) => {
+        const element = heading.children[index];
+        if (element.textContent !== value) element.textContent = value;
+      });
+    } else if (heading.textContent !== text) heading.textContent = text;
+    if (heading.getAttribute("title") !== text) heading.setAttribute("title", text);
+    if (accountId && heading.dataset.codeyRouteUsageAccount !== accountId) heading.dataset.codeyRouteUsageAccount = accountId;
+    else if (!accountId && heading.dataset.codeyRouteUsageAccount) delete heading.dataset.codeyRouteUsageAccount;
+  };
+
+  const createRouteHeading = (routeName, accountId) => {
     if (typeof document.createElement !== "function") return null;
     const heading = document.createElement("div");
     heading.className = "codey-model-route-heading";
-    heading.textContent = routeName;
+    updateRouteHeading(heading, routeName, accountId);
     heading.setAttribute("role", "presentation");
     heading.setAttribute("aria-hidden", "true");
     heading.dataset.codeyRouteHeading = routeName;
@@ -1433,23 +1602,29 @@
   const reconcileRouteHeadings = (parent, items) => {
     const routeStarts = [];
     let previousRoute = "";
-    for (const { item, routeName } of items) {
-      if (routeName === previousRoute) continue;
-      routeStarts.push({ item, routeName });
+    let previousAccount = "";
+    for (const { item, routeName, accountId } of items) {
+      if (routeName === previousRoute && accountId === previousAccount) continue;
+      routeStarts.push({ item, routeName, accountId });
       previousRoute = routeName;
+      previousAccount = accountId;
     }
     const headings = directRouteHeadings(parent);
     const children = Array.from(parent?.children || []);
     const alreadyGrouped = headings.length === routeStarts.length
-      && routeStarts.every(({ item, routeName }) => {
+      && routeStarts.every(({ item, routeName, accountId }) => {
         const itemIndex = children.indexOf(item);
         return itemIndex > 0
-          && children[itemIndex - 1]?.dataset?.codeyRouteHeading === routeName;
+          && children[itemIndex - 1]?.dataset?.codeyRouteHeading === routeName
+          && (children[itemIndex - 1]?.dataset?.codeyRouteUsageAccount || "") === accountId;
       });
-    if (alreadyGrouped) return false;
+    if (alreadyGrouped) {
+      routeStarts.forEach(({ routeName, accountId }, index) => updateRouteHeading(headings[index], routeName, accountId));
+      return false;
+    }
     headings.forEach((heading) => heading.remove?.());
-    for (const { item, routeName } of routeStarts) {
-      const heading = createRouteHeading(routeName);
+    for (const { item, routeName, accountId } of routeStarts) {
+      const heading = createRouteHeading(routeName, accountId);
       if (heading) parent.insertBefore?.(heading, item);
     }
     return true;
@@ -1542,7 +1717,10 @@
           matched.menuLabel,
           matched.presentation.modelName,
         );
-        enhancedItems.push({ item, routeName: matched.presentation.routeLabel });
+        const route = routeForModel(matched.modelName);
+        const accountId = route?.officialAccount
+          ? /^codey-official-account-([A-Za-z0-9_-]+)$/.exec(route.routeProviderId)?.[1] || "" : "";
+        enhancedItems.push({ item, routeName: matched.presentation.routeLabel, accountId });
         itemParents.add(item.parentElement || container);
       }
       const itemsByParent = new Map();
@@ -1557,6 +1735,7 @@
         reconcileRouteHeadings(parent, itemsByParent.get(parent) || []);
       }
     }
+    refreshVisibleRouteUsage();
   };
 
   const scheduleGroupedModelMenuEnhancement = (...args) => {
@@ -1741,6 +1920,22 @@
     return { model, prefix: parts[1], nativeLabel: parts[2], suffix: parts[3], nativeText: text };
   };
 
+  const pickerDisplayText = (element, text) => {
+    if (nativeSelectionOnly) return null;
+    const model = modelPickerProps(element)?.model;
+    if (typeof model !== "string" || !catalog.modelNamesByKey.has(modelKey(model))) return null;
+    const presentation = modelPresentation(model);
+    const prefix = /^\s*/.exec(text)[0];
+    const value = text.slice(prefix.length);
+    // Resolve display labels through the selected model, never by a shared
+    // upstream name: several accounts can expose the same model.
+    for (const label of [presentation.displayName, presentation.sourceModel, presentation.modelName]) {
+      if (!label || !value.startsWith(label) || !/^(?:\s|·|$)/.test(value.slice(label.length))) continue;
+      return { model, prefix, nativeLabel: label, suffix: value.slice(label.length), nativeText: text };
+    }
+    return null;
+  };
+
   const updateModelPickerTrigger = (element) => {
     const state = modelPickerTriggers.get(element);
     if (!state || disposed || !catalog.loaded || element.isConnected === false) return;
@@ -1765,7 +1960,7 @@
         const previousLabel = textState && `${textState.prefix}${textState.displayName}`;
         const retainedLabel = previousLabel && text.startsWith(previousLabel)
           && /^(?:\s|·|$)/.test(text.slice(previousLabel.length));
-        const fallbackState = pickerFallbackText(element, text);
+        const fallbackState = pickerFallbackText(element, text) || pickerDisplayText(element, text);
         textState = fallbackState
           ? { ...fallbackState, fallback: true }
           : retainedLabel
@@ -1778,7 +1973,8 @@
         }
         state.nodes.set(node, textState);
       }
-      textState.displayName = modelPresentation(textState.model).displayName;
+      const presentation = modelPresentation(textState.model);
+      textState.displayName = nativeSelectionOnly ? presentation.displayName : presentation.modelName;
       textState.renderedText = `${textState.prefix}${textState.displayName}${textState.suffix}`;
       // Keep React's nodes, icons, event handlers and effort label intact.
       if (text !== textState.renderedText) node.nodeValue = textState.renderedText;
@@ -2448,6 +2644,20 @@
       dismissStaleQuotaNotices();
     }
     officialSendBypassSignature = signature;
+  };
+
+  // Stored official accounts use their own router credentials. The desktop
+  // login's shared quota is not authoritative for these requests; the selected
+  // account's real limits are still enforced by the upstream service.
+  const isRoutedOfficialAccountModel = ({ hostId, model } = {}) => {
+    if (hostId !== "local" || !catalog.loaded || disposed || nativeSelectionOnly
+      || typeof model !== "string" || !model.trim()) return false;
+    const canonicalModel = catalog.modelNamesByKey.get(modelKey(model));
+    if (!canonicalModel) return false;
+    const route = routeForModel(canonicalModel);
+    return route?.officialAccount === true
+      && route.providerId === localRouterProviderId
+      && /^codey-official-account-[A-Za-z0-9_-]+$/.test(route.routeProviderId);
   };
 
   const rememberSupersededModelMenuItems = (previousCatalog, nextCatalog) => {
@@ -4121,6 +4331,7 @@
     isThirdPartyModel,
     officialRouteProviderId,
     officialSendBypassProviderIds: () => [...latestOfficialSendBypass],
+    isRoutedOfficialAccountModel,
     ensureRequestGate,
     guardOutgoingRequest,
     guardDirectBridgeMessage,
@@ -4164,6 +4375,12 @@
       interactionDiscoveryPending = false;
       pendingFullGroupedMenuScan = false;
       pendingGroupedMenuRoots.clear();
+      window.clearTimeout(routeUsageRequestTimer);
+      window.clearTimeout(routeUsageRefreshTimer);
+      routeUsageRequestTimer = 0;
+      routeUsageRefreshTimer = 0;
+      routeUsageQueue.clear();
+      routeUsageEntries.clear();
       window.clearTimeout(providerMismatchNoticeTimer);
       providerMismatchNoticeTimer = 0;
       document.getElementById?.("codey-provider-mismatch-notice")?.remove?.();
