@@ -10,7 +10,6 @@ import {
   IconEdit as Edit,
   IconEye,
   IconEyeOff,
-  IconFileText,
   IconGripVertical,
   IconHelpCircle,
   IconInfoCircle,
@@ -71,7 +70,6 @@ import {
   suggestRouteNamesFromUrl,
   type NewApiConnectionInfo,
 } from "./routeConnectionImport";
-import { invoke } from "./api";
 import { listOfficialAccounts, rememberOfficialAccounts } from "./officialAccountsRequests";
 import { getRouteCompactionStatus } from "./remoteCompactionStatus";
 
@@ -874,14 +872,6 @@ function ModelSectionComponent({
                   >
                     <IconChartDonut size={14} aria-hidden="true" />
                     <span>用量分析</span>
-                  </Button>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => void invoke("open_route_request_logs")}
-                  >
-                    <IconFileText size={14} aria-hidden="true" />
-                    <span>查看请求日志</span>
                   </Button>
                 </div>
               </>

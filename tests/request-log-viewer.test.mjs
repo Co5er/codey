@@ -130,3 +130,9 @@ test("request log viewer is split into its own standalone browser entry", async 
   assert.match(entry, /<RequestLogDialog[\s\S]*standalone/);
   assert.doesNotMatch(overlay, /RequestLogDialog/);
 });
+
+test("conversation statistics open the standalone request log after cache usage", async () => {
+  const stats = await readSource("public/conversation-stats-inject.js");
+  assert.match(stats, /查看请求日志/);
+  assert.ok(stats.includes('callBridge("/api/open_route_request_logs")'));
+});

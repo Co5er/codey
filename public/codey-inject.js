@@ -1348,6 +1348,7 @@
       });
     });
     targets.forEach(({ archiveControl, thread }) => {
+      if (thread.querySelector(`[${sessionExportAttribute}]`)) return;
       if (archiveControl.parentElement instanceof HTMLElement && archiveControl.parentElement !== thread) {
         archiveControl.parentElement.setAttribute("data-codey-session-action-row", "true");
       }
@@ -3271,6 +3272,7 @@
       });
     });
     targets.forEach(({ archiveControl, thread }) => {
+      if (thread.querySelector(`[${sessionDeleteAttribute}]`)) return;
       if (archiveControl.parentElement instanceof HTMLElement && archiveControl.parentElement !== thread) {
         archiveControl.parentElement.setAttribute("data-codey-session-action-row", "true");
       }

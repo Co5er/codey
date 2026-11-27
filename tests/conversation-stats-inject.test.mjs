@@ -11,6 +11,12 @@ const source = readFileSync(
   "utf8",
 );
 
+const waitForStats = async (ready) => {
+  const deadline = Date.now() + 2000;
+  while (!ready() && Date.now() < deadline) await flushTimers(10);
+  assert.ok(ready(), "statistics did not settle after the asynchronous session switch");
+};
+
 class FakeElement extends FakeElementCore {
   constructor(tagName = "div", { visible = true } = {}) {
     super(tagName);
@@ -37,6 +43,8 @@ class FakeElement extends FakeElementCore {
   focus() {
     if (this.ownerDocument) this.ownerDocument.activeElement = this;
   }
+
+  get lastElementChild() { return this.children.at(-1) ?? null; }
 
   getClientRects() {
     return this.visible ? [{ bottom: 10, left: 0, right: 10, top: 0 }] : [];
@@ -78,21 +86,37 @@ const createEnvironment = (options = {}) => {
   };
 
   let latestObserver = null;
+  const mutationObservers = [];
+  const resizeObservers = [];
   class FakeMutationObserver {
     constructor(callback) {
       this.callback = callback;
       this.observed = false;
+      this.targets = new Set();
+      mutationObservers.push(this);
       latestObserver = this;
     }
 
-    observe(_target, options) {
+    observe(target, options) {
       this.observed = true;
       this.options = options;
+      this.targets.add(target);
     }
 
     disconnect() {
       this.observed = false;
+      this.targets.clear();
     }
+  }
+
+  class FakeResizeObserver {
+    constructor(callback) {
+      this.callback = callback;
+      this.targets = new Set();
+      resizeObservers.push(this);
+    }
+    observe(target) { this.targets.add(target); }
+    disconnect() { this.targets.clear(); }
   }
 
   const document = {
@@ -123,6 +147,7 @@ const createEnvironment = (options = {}) => {
   const calls = [];
   const bridge = async (path, payload) => {
     calls.push({ path, payload });
+    if (path === "/api/open_route_request_logs" && options.openLogs) return options.openLogs();
     if (path === "/session/stats") {
       if (options.request) return options.request(payload.sessionId);
       return {
@@ -165,7 +190,7 @@ const createEnvironment = (options = {}) => {
     location,
     URLSearchParams,
     MutationObserver: FakeMutationObserver,
-    ResizeObserver: options.ResizeObserver,
+    ResizeObserver: options.ResizeObserver ?? FakeResizeObserver,
     HTMLElement: FakeElement,
     setTimeout: testSetTimeout,
     clearTimeout,
@@ -197,6 +222,19 @@ const createEnvironment = (options = {}) => {
         { type: "attributes", target: anchor, attributeName: "data-above-composer-conversation-id" },
       ]);
     },
+    emitResize: (target) => {
+      for (const observer of resizeObservers) {
+        if (observer.targets.has(target)) observer.callback([{ target }]);
+      }
+    },
+    emitLayoutMutation: (target, attributeName = "style") => {
+      for (const observer of mutationObservers) {
+        if (observer.targets.has(target) && observer.options?.attributeFilter?.includes(attributeName)) {
+          observer.callback([{ type: "attributes", target, attributeName }]);
+        }
+      }
+    },
+    resizeObservers,
     rerun: () => vm.runInContext(source, context),
     dispose: () => context.window.__codeyConversationStats.dispose(),
     animationFrames,
@@ -248,6 +286,56 @@ const click = (element) => {
   element.dispatchEvent(event);
   return event;
 };
+
+test("request logs follow cache statistics and reuse the log page without duplicate opens", async () => {
+  let finish;
+  const env = createEnvironment({ openLogs: () => new Promise(resolve => { finish = resolve; }) });
+  try {
+    await flushTimers(30);
+    env.rerun();
+    const logs = env.bar().querySelector("button.codey-cs-logs");
+    const groups = logs.parentElement;
+    assert.equal(groups.children.at(-1), logs);
+    assert.equal(groups.children.at(-2), env.bar().__codeyCs.buttons.tokens);
+    assert.equal(logs.getAttribute("aria-label"), "查看请求日志");
+    assert.equal(env.calls.filter(call => call.path === "/api/open_route_request_logs").length, 0);
+    click(summary(env));
+    click(logs);
+    click(logs);
+    assert.equal(logs.disabled, true);
+    assert.equal(env.bar().__codeyCs.active, null);
+    assert.equal(env.calls.filter(call => call.path === "/api/open_route_request_logs").length, 1);
+    finish({ status: "ok" });
+    await flushTimers(0);
+    assert.equal(logs.disabled, false);
+    assert.equal(logs.children.at(-1).textContent, "请求日志");
+    env.dispose();
+    click(logs);
+    assert.equal(env.calls.filter(call => call.path === "/api/open_route_request_logs").length, 1);
+  } finally { env.dispose(); }
+});
+
+test("log opening failures are visible and can be retried without affecting statistics", async () => {
+  let fail = true;
+  const env = createEnvironment({ statsBySession: { "conversation-1": STATS }, openLogs: () => (
+    fail ? { status: "failed", message: "本地路由尚未运行" } : { status: "ok" }
+  ) });
+  try {
+    await flushTimers(30);
+    const logs = env.bar().querySelector("button.codey-cs-logs");
+    click(logs);
+    await flushTimers(0);
+    assert.equal(logs.children.at(-1).textContent, "日志暂不可用");
+    assert.match(logs.title, /本地路由尚未运行.*重试/);
+    assert.equal(logs.disabled, false);
+    fail = false;
+    click(logs);
+    await flushTimers(0);
+    assert.equal(logs.children.at(-1).textContent, "请求日志");
+    assert.equal(metric(env.bar(), "cache-rate"), "93%");
+    assert.equal(env.calls.filter(call => call.path === "/api/open_route_request_logs").length, 2);
+  } finally { env.dispose(); }
+});
 const assertExpanded = (env, expanded) => {
   assert.equal(summary(env).getAttribute("data-codey-expanded"), String(expanded));
   // Codex 的 :has([aria-expanded="true"]) 规则会让该属性每次变化都整页重算样式。
@@ -755,7 +843,7 @@ test("switches stats context when the conversation changes", async () => {
       "conversation-2": { ...STATS, totalTokens: 900, model: "claude-sonnet" },
     },
   });
-  await flushTimers(30);
+  await waitForStats(() => field(env.bar(), "totalTokens") === "131,500 Tokens");
   const bar = env.bar();
   assert.equal(field(bar, "totalTokens"), "131,500 Tokens");
   const totalWrites = [];
@@ -768,7 +856,7 @@ test("switches stats context when the conversation changes", async () => {
 
   env.setConversation("conversation-2");
   env.emitAnchorMutation();
-  await flushTimers(200);
+  await waitForStats(() => field(bar, "totalTokens") === "900 Tokens");
 
   assert.deepEqual(totalWrites, ["总计 900 Tokens"], "fast session switch must not flash a placeholder between sessions");
   assert.equal(field(bar, "totalTokens"), "900 Tokens");
@@ -776,18 +864,23 @@ test("switches stats context when the conversation changes", async () => {
 });
 
 test("clears stale numbers immediately on a session switch before refetch", async () => {
-  const env = createEnvironment({ statsBySession: { "conversation-1": STATS } });
-  await flushTimers(30);
+  let completeRequest;
+  const env = createEnvironment({ request: (sessionId) => sessionId === "conversation-1"
+    ? { status: "ok", stats: STATS }
+    : new Promise(resolve => { completeRequest = resolve; }) });
+  await waitForStats(() => metric(env.bar(), "total") === "总计 132k Tokens");
   assert.equal(env.bar().hidden, false);
 
   env.setConversation("conversation-3");
   env.emitAnchorMutation();
-  await flushTimers(160);
+  await waitForStats(() => completeRequest && metric(env.bar(), "total") === "—");
 
   const bar = env.bar();
   assert.equal(bar.hidden, false);
   assert.equal(metric(bar, "total"), "—", "previous session totals must be cleared");
   assert.equal(metric(bar, "activity"), "本轮 — 步");
+  completeRequest({ status: "ok", stats: null });
+  await waitForStats(() => metric(bar, "status") === "暂无统计");
   assert.equal(metric(bar, "status"), "暂无统计");
   assert.match(summary(env).getAttribute("aria-label"), /查看最近一轮详情/);
   assert.doesNotMatch(summary(env).getAttribute("aria-label"), /132k/);
@@ -963,12 +1056,88 @@ test("coalesces scroll and resize repositioning into one measurement per frame",
     env.document.dispatchEvent({ type: "scroll", target: env.document });
     click(summary(env));
     assertExpanded(env, false);
-    assert.equal(env.animationFrames.size, 0, "收起时取消排队的定位");
+    assert.equal(env.animationFrames.size, 1, "收起详情仍保留状态条布局更新");
+    env.runAnimationFrames();
+    assert.equal(measurements, 1, "收起后不再测量详情入口");
     env.document.dispatchEvent({ type: "scroll", target: env.document });
-    assert.equal(env.animationFrames.size, 0, "收起后滚动不再排队");
+    assert.equal(env.animationFrames.size, 1, "输入区父级滚动仍更新状态条");
   } finally {
     env.dispose();
   }
+});
+
+test("tracks split layout and parent-only movement without requesting stats", async () => {
+  const env = createEnvironment({ statsBySession: { "conversation-1": STATS } });
+  try {
+    await flushTimers(30);
+    let host = { left: 400, width: 736, bottom: 780 };
+    env.scope.getBoundingClientRect = () => host;
+    env.textarea.getBoundingClientRect = () => ({ width: 500, height: 40, top: 660, bottom: 740 });
+    const requests = env.calls.length;
+    env.emitResize(env.scope);
+    env.runAnimationFrames();
+    assert.equal(env.bar().style.left, "400px");
+    host = { left: 20, width: 510, bottom: 780 };
+    for (let index = 0; index < 5; index += 1) env.emitResize(env.scope);
+    assert.equal(env.animationFrames.size, 1);
+    env.document.dispatchEvent({ type: "pointerdown", target: env.document.body });
+    assert.equal(env.animationFrames.size, 1, "closing details must not discard pending layout");
+    env.runAnimationFrames();
+    assert.equal(env.bar().style.left, "20px");
+    assert.equal(env.bar().style.width, "510px");
+    host = { ...host, left: 140 };
+    env.emitResize(env.document.body);
+    env.runAnimationFrames();
+    assert.equal(env.bar().style.left, "140px", "ancestor resize can move a fixed-width input");
+    host = { ...host, left: 240 };
+    env.emitLayoutMutation(env.scope);
+    env.runAnimationFrames();
+    assert.equal(env.bar().style.left, "240px", "style-only position change needs no resize");
+    assert.equal(env.calls.length, requests, "layout must not trigger extra stats requests");
+    env.document.dispatchEvent({ type: "scroll", target: new FakeElement("div") });
+    assert.equal(env.animationFrames.size, 0, "unrelated message scrolling does not measure layout");
+  } finally { env.dispose(); }
+});
+
+test("reserves actual wrapped height and follows card movement outside the old bottom range", async () => {
+  const env = createEnvironment({ statsBySession: { "conversation-1": STATS } });
+  try {
+    await flushTimers(30);
+    env.bar().getBoundingClientRect = () => ({ height: 60 });
+    env.textarea.getBoundingClientRect = () => ({ width: 500, height: 40, top: 600, bottom: 640 });
+    env.emitResize(env.bar());
+    env.runAnimationFrames();
+    assert.equal(env.scope.style.getPropertyValue("--codey-cs-space"), "60px");
+    assert.equal(env.bar().style.top, "640px");
+    env.bar().getBoundingClientRect = () => ({ height: 34 });
+    env.textarea.getBoundingClientRect = () => ({ width: 700, height: 40, top: 700, bottom: 740 });
+    env.emitResize(env.bar());
+    env.runAnimationFrames();
+    assert.equal(env.scope.style.getPropertyValue("--codey-cs-space"), "34px");
+    assert.equal(env.bar().style.top, "740px");
+  } finally { env.dispose(); }
+});
+
+test("rebinds layout observers on composer replacement and cleans up reserved space", async () => {
+  const env = createEnvironment({ statsBySession: { "conversation-1": STATS } });
+  await flushTimers(30);
+  const replacement = new FakeElement("div");
+  const marker = new FakeElement("div");
+  marker.setAttribute("data-above-composer-conversation-id", "conversation-1");
+  replacement.appendChild(marker);
+  replacement.appendChild(new FakeElement("textarea"));
+  env.scope.remove();
+  env.document.body.appendChild(replacement);
+  env.emitMutation([{ type: "childList", target: env.document.body, addedNodes: [replacement] }]);
+  await flushTimers(150);
+  assert.equal(env.scope.style.getPropertyValue("--codey-cs-space"), "");
+  assert.ok(env.resizeObservers.some(observer => observer.targets.has(replacement)));
+  assert.ok(env.resizeObservers.every(observer => !observer.targets.has(env.scope)));
+  env.dispose();
+  assert.equal(replacement.style.getPropertyValue("--codey-cs-space"), "");
+  assert.ok(env.resizeObservers.every(observer => observer.targets.size === 0));
+  env.emitLayoutMutation(replacement);
+  assert.equal(env.animationFrames.size, 0);
 });
 
 test("measures the panel after lifting a stale height limit", async () => {
@@ -1371,7 +1540,7 @@ test("clears live turn speed and waiting state on conversation changes", async (
   assert.equal(metric(env.bar(), "speed"), "≈188 Token/s");
   env.setConversation("conversation-2");
   env.emitAnchorMutation();
-  await flushTimers(160);
+  await waitForStats(() => metric(env.bar(), "speed") === "—");
   assert.equal(metric(env.bar(), "speed"), "—");
   assert.equal(env.bar().dataset.running, "false");
 });
@@ -1423,7 +1592,7 @@ test("shows reference activity rows and computes uncached input without double c
   assert.equal(field(env.bar(), "toolDurationMs"), "9分 33秒");
   assert.equal(field(env.bar(), "averageTtftMs"), "2.8秒");
   assert.equal(field(env.bar(), "uncachedInputTokens"), "8,400 Tokens");
-  assert.equal(env.bar().querySelectorAll(".codey-cs-summary").length, 2);
+  assert.equal(env.bar().querySelectorAll(".codey-cs-summary").length, 3);
 });
 
 test("formats long durations by hours and keeps model wait, tool accumulation and coverage distinct", async () => {
@@ -1488,13 +1657,14 @@ test("renders merged timing of one turn without accumulating again or restoring 
 
     deferNext = true;
     env.refresh();
-    await flushTimers(30);
+    await waitForStats(() => typeof pendingRefresh === "function");
     env.setConversation("conversation-1");
     env.emitAnchorMutation();
-    await flushTimers(160);
+    // Wait for both the context rescan and its deferred placeholder update.
+    await waitForStats(() => field(env.bar(), "modelDurationMs") === "—");
     assert.equal(field(env.bar(), "modelDurationMs"), "—");
     pendingRefresh({ status: "ok", stats: runtime });
-    await flushTimers(30);
+    await waitForStats(() => field(env.bar(), "modelDurationMs") === "2分");
     assertMerged();
     assert.equal(env.calls.at(-1).payload.sessionId, "conversation-1");
   } finally {

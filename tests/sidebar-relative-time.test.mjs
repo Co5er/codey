@@ -667,6 +667,95 @@ test("keeps running priority while a placeholder thread receives its canonical i
   assert.equal(running.item.getAttribute("data-codey-thread-running"), "true");
 });
 
+for (const terminalStatus of ["error", "idle"]) {
+  for (const copies of [2, 3]) {
+    test(`clears ${copies} duplicate thread rows after ${terminalStatus} without reviving priority`, async () => {
+      const entries = Array.from({ length: copies }, () => sidebarThreadEntry({
+        running: true,
+        sessionId: "thread-duplicate",
+      }));
+      const project = sidebarProjectList();
+      project.list.appendChild(entries[0].item);
+      for (const entry of entries) {
+        entry.row.__reactFiber$test = {
+          memoizedProps: { statusState: { type: "streaming", unread: false } },
+          return: null,
+        };
+      }
+      const fixture = loadInjection({
+        manualTimeouts: true,
+        now: Date.UTC(2026, 9, 29, 4),
+        rows: entries.map((entry) => entry.row),
+        bridgeHandler: timestampBridge(async () => ({ "thread-duplicate": 60_000 })),
+      });
+      const priorities = () => entries.map((entry) => (
+        entry.item.getAttribute("data-codey-thread-running")
+      ));
+      const running = Array(copies).fill("true");
+      const stopped = Array(copies).fill(null);
+      assert.deepEqual(priorities(), running);
+
+      for (const entry of entries) {
+        entry.spinner.remove();
+        entry.row.__reactFiber$test.memoizedProps.statusState.type = terminalStatus;
+        fixture.window.__codeyInstallThreadUpdatedTimes(entry.row);
+      }
+      if (terminalStatus === "error") {
+        assert.deepEqual(priorities(), stopped, "confirmed errors clear every copy immediately");
+      }
+      fixture.advanceTime(1_999);
+      fixture.runDueTimeouts();
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(priorities(), terminalStatus === "error" ? stopped : running,
+        "only unconfirmed idle transitions keep the transient status grace period");
+
+      fixture.advanceTime(1);
+      fixture.runDueTimeouts();
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(priorities(), stopped, "all copies stop when the grace period expires");
+
+      for (let round = 0; round < 4; round += 1) {
+        for (const entry of entries) {
+          fixture.window.__codeyInstallThreadUpdatedTimes(entry.row);
+          assert.deepEqual(priorities(), stopped, "incremental scans cannot revive stale state");
+        }
+        fixture.advanceTime(2_001);
+        fixture.runDueTimeouts();
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.deepEqual(priorities(), stopped);
+      }
+
+      for (const entry of entries) {
+        entry.row.__reactFiber$test.memoizedProps.statusState.type = "streaming";
+        fixture.window.__codeyInstallThreadUpdatedTimes(entry.row);
+      }
+      assert.deepEqual(priorities(), running, "real work can regain priority after completion");
+    });
+  }
+}
+
+test("keeps running state isolated for the same session id on different hosts", () => {
+  const local = sidebarThreadEntry({ running: true, sessionId: "thread-shared-id" });
+  const otherHost = sidebarThreadEntry({ sessionId: "thread-shared-id" });
+  otherHost.row.setAttribute("data-app-action-sidebar-thread-host-id", "other-host");
+  const fixture = loadInjection({
+    manualTimeouts: true,
+    rows: [local.row, otherHost.row],
+    bridgeHandler: timestampBridge(async () => ({})),
+  });
+  assert.equal(local.item.getAttribute("data-codey-thread-running"), "true");
+  assert.equal(otherHost.item.getAttribute("data-codey-thread-running"), null);
+
+  local.spinner.remove();
+  fixture.window.__codeyInstallThreadUpdatedTimes(local.row);
+  otherHost.nativeStatusRail.appendChild(otherHost.spinner);
+  fixture.window.__codeyInstallThreadUpdatedTimes(otherHost.row);
+  fixture.advanceTime(2_000);
+  fixture.runDueTimeouts();
+  assert.equal(local.item.getAttribute("data-codey-thread-running"), null);
+  assert.equal(otherHost.item.getAttribute("data-codey-thread-running"), "true");
+});
+
 test("reveals a paginated running thread when its project is expanded", () => {
   const sessionId = "client-new-thread:hidden-running";
   const project = sidebarProjectList({ projectId: "project-running" });
