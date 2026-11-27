@@ -461,7 +461,25 @@ fn is_patchable_asset_url(url: &str) -> bool {
     else {
         return false;
     };
-    numeric_asset_name(name) || css_asset_name(name)
+    patchable_asset_name(name)
+}
+
+pub(crate) fn patchable_asset_name(name: &str) -> bool {
+    numeric_asset_name(name) || legacy_composer_asset_name(name) || css_asset_name(name)
+}
+
+fn legacy_composer_asset_name(name: &str) -> bool {
+    let Some((prefix, hash)) = name
+        .strip_suffix(".js")
+        .and_then(|stem| stem.rsplit_once(['-', '~']))
+    else {
+        return false;
+    };
+    matches!(
+        prefix,
+        "composer-content" | "app-primary" | "codex-composer-adapter"
+    ) && (8..=32).contains(&hash.len())
+        && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 pub(crate) fn numeric_asset_name(name: &str) -> bool {

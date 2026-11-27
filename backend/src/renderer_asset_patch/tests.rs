@@ -697,6 +697,8 @@ async fn assets_without_patch_anchors_skip_page_evaluation() {
 fn compound_rule_matcher_requires_all_literals_and_splits_js_from_css() {
     let matcher = PatchAnchorMatcher::for_script(RENDERER_ASSET_PATCH_SCRIPT).unwrap();
     assert!(!matcher.digest_hex().is_empty());
+    assert!(matcher.matches("homeComposerBanners: recoveryNotices: legacy: unified:"));
+    assert!(matcher.matches("canShowUsageBanners: image_generation_limit_reached"));
 
     // 仅出现规则里的部分前置字面量不应误命中。
     assert!(!matcher.matches("let{agentMode:a}resolvedHostId:b"));
@@ -1115,18 +1117,20 @@ fn page_patch_script_matches_rspack_numeric_assets() {
 }
 
 #[test]
-fn only_content_hashed_numeric_js_and_css_assets_are_cacheable() {
+fn only_content_hashed_supported_assets_are_cacheable() {
     for name in [
         "104974.1e9a7f6707.js",
         "634303.855e57c3e7.js",
         "e77f816560c6.css",
         "app-initial-90eb4239.css",
+        "composer-content-c7bc546f156e.js",
     ] {
         assert!(cacheable_asset_name(name), "{name}");
     }
     for name in [
         "app-initial-90eb42395b7d.js",
         "app-primary~b4ce9e46.mjs",
+        "composer-content-dev.js",
         "general-settings-679bf39c78a4.js",
         "app-initial.js",
         "app-initial-dev.js",

@@ -79,6 +79,8 @@
     "bluetooth_signal_ready",
     "removeConversationBrowserStateIfEmpty(",
     "request-user-input-auto-resolution-changed",
+    "homeComposerBanners:",
+    "usageBannerProps:",
   ];
   const rendererGateFailureExcerpts = (source) => {
     const excerpts = [];
@@ -202,7 +204,10 @@
     { "allOf": ["modelSettingsPersistAsDefault:", "userSavedReasoningEffort:", "draftModelSettings:", "isNewThreadDraft:"] },
     { "allOf": ["isManuallyChanged:!1,modelSettings:null,serviceTier:null"] },
     { "allOf": ["submitDisabledReasons:", "CodexComposerAdapter", "resolvedHostId:", "let{agentMode:"] },
+    { "allOf": ["submitDisabled:", "CodexComposerAdapter", "resolvedHostId:", "let{agentMode:"] },
     { "allOf": ["Failed to send message from view", "codex-message-from-view", "sendMessageFromView"] },
+    { "allOf": ["homeComposerBanners:", "recoveryNotices:", "legacy:", "unified:"] },
+    { "allOf": ["canShowUsageBanners:", "image_generation_limit_reached"] },
     { "allOf": ["AppServerRequestClient is missing a message dispatcher", "mcp_request_enqueued"] },
     { "allOf": ["checkout-webview-presentation-changed", "isPrewarm:"] },
     { "allOf": ["Desktop host did not provide its AppServerManager service"] },
@@ -248,23 +253,99 @@
       source.includes("CodexComposerAdapter")
       && source.includes("let{agentMode:")
       && source.includes("resolvedHostId:")
-      && source.includes("submitDisabledReasons:")
+      && (source.includes("submitDisabled:") || source.includes("submitDisabledReasons:"))
       && !source.includes("/*codey-local-quota-gate*/")
     )) {
       return patched;
     }
-    // Codex 26.1120 起把 usage-limit 与 reserve-limit 合并进共享额度原因原子，
-    // 经 let 变量汇总进 submitDisabledReasons。仅在本机允许第三方线路发送时清空
-    // 该额度原因，保留共享订阅、其他禁用原因与 React Compiler 缓存失效。
-    return replaceUniqueRendererGate(
+    // 只改变 Codex 本机发送按钮的额度条件。保留共享额度状态、官方警告
+    // 和其他禁用条件；每次渲染读取当前模型，避免模型切换后复用旧判断。
+    const localSendGate = (marker, host, mode) =>
+      `/*${marker}*/(()=>{try{return globalThis.__codeyQuotaUnlock?.allowsLocalSend?.({hostId:${host},model:${mode}.settings.model})!==true}catch{return true}})()`;
+    let quotaGate = null;
+    const replaceQuota = (...args) => {
+      quotaGate = args.at(-1);
+      const gate = localSendGate("codey-local-quota-gate", quotaGate.host, quotaGate.mode);
+      return `${args[0]}&&${gate}`;
+    };
+    const legacyGates = source.includes("submitDisabled:") || /&&[`"]usage-limit[`"]/.test(source)
+      ? [
+        {
+          pattern: /let\{agentMode:[^;]{0,1024}?(?<mode>[$A-Z_a-z][$\w]*)\.settings\.model===`gpt-reserve`[^;]{0,1024}?,(?<quota>[$A-Z_a-z][$\w]*)=[$A-Z_a-z][$\w]*\((?<host>[$A-Z_a-z][$\w]*)===`local`&&[$A-Z_a-z][$\w]*\)(?=,[\s\S]{0,10000}?activeCollaborationMode:[$A-Z_a-z][$\w]*,[\s\S]{0,2000}?resolvedHostId:\k<host>,[\s\S]{0,10000}?let (?<disabled>[$A-Z_a-z][$\w]*)=[^;]{0,512}?\|\|\k<quota>,[\s\S]{0,6000}?submitDisabled:\k<disabled>,)/g,
+          replacement: replaceQuota,
+        },
+        // Codex 26.1029 使用模块导出的模型常量和 Hook，主机比较顺序
+        // 反转，禁用表达式以分号结束。仍在额度读取后追加门禁，保留订阅。
+        {
+          pattern: /let\{agentMode:[^;]{0,1024}?(?<mode>[$A-Z_a-z][$\w]*)\.settings\.model===[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*[^;]{0,1024}?,(?<quota>[$A-Z_a-z][$\w]*)=\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)\("local"===(?<host>[$A-Z_a-z][$\w]*)&&[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)(?=,[\s\S]{0,10000}?activeCollaborationMode:[$A-Z_a-z][$\w]*,[\s\S]{0,2000}?resolvedHostId:\k<host>,[\s\S]{0,10000}?let (?<disabled>[$A-Z_a-z][$\w]*)=[^;]{0,512}?\|\|\k<quota>;[\s\S]{0,6000}?submitDisabled:\k<disabled>,)/g,
+          replacement: replaceQuota,
+        },
+        // Codex 26.1111 起把禁用条件拆成带原因标识的数组拼入 submitDisabledReasons。
+        {
+          pattern: /let\{agentMode:[^;]{0,1024}?(?<mode>[$A-Z_a-z][$\w]*)\.settings\.model===[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*[^;]{0,1024}?,(?<quota>[$A-Z_a-z][$\w]*)=\(0,[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)\("local"===(?<host>[$A-Z_a-z][$\w]*)&&[$A-Z_a-z][$\w]*\.[$A-Z_a-z][$\w]*\)(?=,[\s\S]{0,10000}?activeCollaborationMode:[$A-Z_a-z][$\w]*,[\s\S]{0,2000}?resolvedHostId:\k<host>,[\s\S]{0,10000}?let [^;]{0,1024}?,[$A-Z_a-z][$\w]*=\k<quota>&&[`"]usage-limit[`"];[\s\S]{0,6000}?submitDisabledReasons:[$A-Z_a-z][$\w]*,)/g,
+          replacement: replaceQuota,
+        },
+      ] : [];
+    patched = replaceUniqueRendererGate(
       patched,
-      /(?<prefix>\{activeMode:(?<mode>[$A-Z_a-z][$\w]*),modelSettings:[\s\S]{0,8000}?resolvedHostId:(?<host>[$A-Z_a-z][$\w]*),[\s\S]{0,8000}?)(?<reasons>let [$A-Z_a-z][$\w]*=void 0!==[$A-Z_a-z][$\w]*&&[$A-Z_a-z][$\w]*&&[`"]caller-disabled[`"][\s\S]{0,2000}?\[(?:[$A-Z_a-z][$\w]*,)+(?<quota>[$A-Z_a-z][$\w]*)\]\.filter\(Boolean\)[\s\S]{0,4000}?submitDisabledReasons:[$A-Z_a-z][$\w]*,)/g,
-      (...args) => {
-        const { prefix, reasons, host, mode, quota } = args.at(-1);
-        return `${prefix}/*codey-local-quota-gate*/if(${quota}&&(()=>{try{return globalThis.__codeyQuotaUnlock?.allowsLocalSend?.({hostId:${host},model:${mode}?.settings?.model})===true}catch{return false}})())${quota}="";${reasons}`;
-      },
+      [
+        ...legacyGates,
+        // Codex 26.1120 起在原因列表组装后仅清空所选线路的本机额度原因。
+        {
+          pattern: /(?<prefix>\{activeMode:(?<mode>[$A-Z_a-z][$\w]*),modelSettings:[\s\S]{0,8000}?resolvedHostId:(?<host>[$A-Z_a-z][$\w]*),[\s\S]{0,8000}?)(?<reasons>let [$A-Z_a-z][$\w]*=void 0!==[$A-Z_a-z][$\w]*&&[$A-Z_a-z][$\w]*&&[`"]caller-disabled[`"][\s\S]{0,2000}?\[(?:[$A-Z_a-z][$\w]*,)+(?<quota>[$A-Z_a-z][$\w]*)\]\.filter\(Boolean\)[\s\S]{0,4000}?submitDisabledReasons:[$A-Z_a-z][$\w]*,)/g,
+          replacement: (...args) => {
+            const { prefix, reasons, host, mode, quota } = args.at(-1);
+            return `${prefix}/*codey-local-quota-gate*/if(${quota}&&(()=>{try{return globalThis.__codeyQuotaUnlock?.allowsLocalSend?.({hostId:${host},model:${mode}?.settings?.model})===true}catch{return false}})())${quota}="";${reasons}`;
+          },
+        },
+      ],
+      null,
       "local third-party composer quota",
     );
+    // Codex 26.1021 起 Team 等工作空间额度耗尽时另有按主机的硬阻断，
+    // 在禁用表达式或原因列表中紧挨额度条件；旧版没有该条件时保持不变。
+    if (quotaGate != null && patched.includes("/*codey-local-quota-gate*/")) {
+      const { disabled, host, mode, quota } = quotaGate;
+      const name = (value) => value.replace(/\$/g, "\\$");
+      const ident = "[$A-Z_a-z][$\\w]*";
+      const hasUniqueHostHardDefinition = (hard) => {
+        if (hard == null || hard === host) return false;
+        const hardDefinitions = [
+          ...patched.matchAll(
+            new RegExp(
+              `(?:^|[,;{]|(?:const|let|var) )${name(hard)}=(?:${ident}\\(${ident},${name(host)}\\)|\\(0,${ident}\\.${ident}\\)\\(${ident}\\.${ident},${name(host)}\\))`,
+              "g",
+            ),
+          ),
+        ];
+        return hardDefinitions.length === 1;
+      };
+      if (disabled != null) {
+        const disabledMatches = [
+          ...patched.matchAll(new RegExp(`let ${name(disabled)}=[^;]{0,512}?\\|\\|(${ident})\\|\\|${name(quota)}([,;])`, "g")),
+        ];
+        const hard = disabledMatches.length === 1 ? disabledMatches[0][1] : null;
+        const terminator = disabledMatches.length === 1 ? disabledMatches[0][2] : null;
+        if (hasUniqueHostHardDefinition(hard)) {
+          const [{ 0: matched, index }] = disabledMatches;
+          const term = `||${hard}||${quota}${terminator}`;
+          const offset = index + matched.length - term.length;
+          patched = `${patched.slice(0, offset)}||${hard}&&${localSendGate("codey-local-hard-block-gate", host, mode)}||${quota}${terminator}${patched.slice(offset + term.length)}`;
+        }
+      } else {
+        const reasonMatches = [
+          ...patched.matchAll(
+            new RegExp(`(,${ident}=)(${ident})(&&[\\x60"]reserve-limit[\\x60"],${ident}=${name(quota)}&&[\\x60"]usage-limit[\\x60"];)`, "g"),
+          ),
+        ];
+        const hard = reasonMatches.length === 1 ? reasonMatches[0][2] : null;
+        if (hasUniqueHostHardDefinition(hard)) {
+          const [{ 0: matched, 1: prefix, 3: suffix, index }] = reasonMatches;
+          patched = `${patched.slice(0, index)}${prefix}${hard}&&${localSendGate("codey-local-hard-block-gate", host, mode)}${suffix}${patched.slice(index + matched.length)}`;
+        }
+      }
+    }
+    return patched;
   };
 
   const patchThreadScrollMeasurements = (patched, source) => {
@@ -720,6 +801,36 @@
       );
     }
     patched = patchComposerQuotaGates(patched, source);
+    if (source.includes("homeComposerBanners:") && source.includes("recoveryNotices:")
+      && source.includes("legacy:") && source.includes("unified:")
+      && !source.includes("/*codey-local-quota-banner-props*/")) {
+      // 新旧提示条共用此入口。必须在 React memo 缓存之前按当前线路生成
+      // 视图，避免目录就绪或切换账号后复用登录账号的旧提示。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /function [$A-Z_a-z][$\w]*\((?<props>[$A-Z_a-z][$\w]*)\)\{(?=let [\s\S]{0,120}?\{collaborationMode:[$A-Z_a-z][$\w]*,cwd:[$A-Z_a-z][$\w]*,environmentBanners:[$A-Z_a-z][$\w]*,homeComposerBanners:[$A-Z_a-z][$\w]*,isCloudTask:[$A-Z_a-z][$\w]*,recoveryNotices:[$A-Z_a-z][$\w]*,permissionsHostId:[$A-Z_a-z][$\w]*,safetyBufferingBanner:[$A-Z_a-z][$\w]*,\.\.\.[$A-Z_a-z][$\w]*\}=\k<props>;)/g,
+        (...args) => {
+          const { props } = args.at(-1);
+          return `${args[0]}/*codey-local-quota-banner-props*/try{${props}=globalThis.__codeyQuotaUnlock?.filterUsageBannerProps?.(${props})??${props}}catch{}`;
+        },
+        "shared composer quota banner props",
+      );
+    }
+    if (source.includes("canShowUsageBanners:")
+      && source.includes("image_generation_limit_reached")
+      && !source.includes("/*codey-local-quota-banner*/")) {
+      // 与发送门禁使用同一条已确认线路，避免显示桌面登录账号的额度提示。
+      // 在现有 hooks 之后判断，保留图片额度分支和其他低优先级内容；不改额度数据。
+      patched = replaceUniqueRendererGate(
+        patched,
+        /\{canShowUsageBanners:(?<show>[$A-Z_a-z][$\w]*),hostId:(?<rawHost>[$A-Z_a-z][$\w]*),imageGenerationLimit:[^;]{0,512}?,lowerPriorityContent:(?<fallback>[$A-Z_a-z][$\w]*),selectedModel:(?<model>[$A-Z_a-z][$\w]*),[^;]{0,512}?\}=[$A-Z_a-z][$\w]*,(?<host>[$A-Z_a-z][$\w]*)=\k<rawHost>===void 0\?[$A-Z_a-z][$\w]*:\k<rawHost>,[\s\S]{0,2400}?,(?<image>[$A-Z_a-z][$\w]*)=[$A-Z_a-z][$\w]*\?\.rate_limit_upsell\?\.banner_type===`image_generation_limit_reached`,[^;]{0,160}?;if\(!\k<show>\)return \k<fallback>;/g,
+        (...args) => {
+          const { host, model, image, fallback } = args.at(-1);
+          return `${args[0]}if(!${image}&&/*codey-local-quota-banner*/(()=>{try{return globalThis.__codeyQuotaUnlock?.allowsLocalSend?.({hostId:${host},model:${model}})===true}catch{return false}})())return ${fallback};`;
+        },
+        "local independent route quota banner",
+      );
+    }
     if (
       source.includes("codex-message-from-view")
       && source.includes("sendMessageFromView")
@@ -963,12 +1074,15 @@
       return false;
     }
   };
-  const isCodexRendererAssetUrl = (requestUrl) => {
+  const isCodexRendererAssetUrl = (requestUrl, source) => {
     try {
       const url = new URL(requestUrl);
       return (
         url.protocol === "app:" &&
         (
+          /^\/assets\/(?:async\/)?composer-content[-~][a-f0-9]{8,32}\.js$/i.test(url.pathname) ||
+          (/^\/assets\/(?:async\/)?(?:app-primary|codex-composer-adapter)[-~][a-f0-9]{8,32}\.js$/i.test(url.pathname)
+            && source.includes("CodexComposerAdapter") && source.includes("submitDisabled:")) ||
           /^\/assets\/(?:async\/)?\d{1,10}\.[a-f0-9]{8,32}\.js$/i.test(
             url.pathname,
           ) ||
@@ -985,7 +1099,7 @@
       if (typeof requestUrl !== "string" || typeof source !== "string") {
         return null;
       }
-      if (!isCodexRendererAssetUrl(requestUrl)) return null;
+      if (!isCodexRendererAssetUrl(requestUrl, source)) return null;
       let patched;
       try {
         patched = isCodexRendererCssAssetUrl(requestUrl)

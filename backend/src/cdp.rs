@@ -419,9 +419,9 @@ pub fn prepare_injection_scripts(
               const status = helper?.status?.();
               if (!status) return "";
               if (typeof helper.allowsLocalSend !== "function")
-                return { effective: false, detail: "本机第三方模型发送额度判断未就绪" };
+                return { effective: false, detail: "本机独立线路发送额度判断未就绪" };
               return status.enabled === true
-                ? { effective: true, detail: "本机第三方模型发送额度判断已启用" }
+                ? { effective: true, detail: "本机独立线路发送额度判断已启用" }
                 : { effective: false, inactive: true, detail: "额度状态兼容已关闭" };
             })()"#
                 .to_string(),

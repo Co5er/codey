@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::renderer_asset_patch::{PatchAnchorMatcher, css_asset_name, numeric_asset_name};
+use crate::renderer_asset_patch::{PatchAnchorMatcher, patchable_asset_name};
 
 /// ASAR 索引上限。Codex 26.1029 的索引约 3 MB，留足余量又不至于读入异常文件。
 const MAX_ASAR_HEADER_BYTES: u64 = 64 << 20;
@@ -158,10 +158,6 @@ impl AssetSource {
     }
 }
 
-fn scannable_asset_name(name: &str) -> bool {
-    numeric_asset_name(name) || css_asset_name(name)
-}
-
 fn is_css_path(path: &str) -> bool {
     path.len() >= 4 && path[path.len() - 4..].eq_ignore_ascii_case(".css")
 }
@@ -173,7 +169,7 @@ fn scannable_asset_paths<'a>(
     found: &mut Vec<String>,
 ) {
     for (name, is_file) in entries {
-        if is_file && scannable_asset_name(name) {
+        if is_file && patchable_asset_name(name) {
             found.push(format!("{prefix}{name}"));
         }
     }
@@ -295,12 +291,12 @@ fn scan_asar(archive: &Path, unpacked: &Path, matcher: &PatchAnchorMatcher) -> R
         if name == "async" {
             if let Some(children) = node.get("files").and_then(Value::as_object) {
                 for (child, child_node) in children {
-                    if child_node.get("files").is_none() && scannable_asset_name(child) {
+                    if child_node.get("files").is_none() && patchable_asset_name(child) {
                         raw_entries.push((format!("async/{child}"), child_node));
                     }
                 }
             }
-        } else if node.get("files").is_none() && scannable_asset_name(name) {
+        } else if node.get("files").is_none() && patchable_asset_name(name) {
             raw_entries.push((name.clone(), node));
         }
     }

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{css_asset_name, log_service_event, numeric_asset_name};
+use super::{log_service_event, patchable_asset_name};
 
 /// 磁盘缓存上限，约可容纳三个 Codex 版本的补丁结果。
 pub(super) const MAX_CACHE_BYTES: u64 = 96 << 20;
@@ -260,7 +260,7 @@ impl PatchCache {
 
 /// 仅缓存 rspack 带内容哈希的数字 JS chunk 与样式表。
 pub(super) fn cacheable_asset_name(name: &str) -> bool {
-    numeric_asset_name(name) || css_asset_name(name)
+    patchable_asset_name(name)
 }
 
 pub(super) fn load_entry(dir: &Path, name: &str) -> Option<CachedAsset> {

@@ -20,6 +20,9 @@ class FakeElement extends FakeElementCore {
     super(tagName, { connected: true });
     this.textContent = text;
     this.clicks = 0;
+    const rawStyleValue = this.style.getPropertyValue;
+    this.style.getPropertyValue = (name) => rawStyleValue(name).replace(/:important$/, "");
+    this.style.getPropertyPriority = (name) => rawStyleValue(name).endsWith(":important") ? "important" : "";
   }
 
   get textContent() {
@@ -87,9 +90,28 @@ function createRuntime({ beforeInstall } = {}) {
   let mutationCallback = null;
   let subscriptions = 0;
   let unsubscriptions = 0;
+  const scopedObservers = [];
+  class ScopedMutationObserver {
+    constructor(callback) {
+      this.callback = callback;
+      this.targets = new Set();
+      scopedObservers.push(this);
+    }
+    observe(target, options) {
+      assert.deepEqual(Object.keys(options).sort(), ["characterData", "subtree"]);
+      assert.equal(options.characterData, true);
+      assert.equal(options.subtree, true);
+      assert.notEqual(target, html);
+      this.targets.add(target);
+    }
+    disconnect() { this.targets.clear(); }
+  }
   const window = {
     clearTimeout() {},
-    getComputedStyle: () => ({ position: "static" }),
+    getComputedStyle: (element) => ({
+      display: element?.classList?.contains?.("contents") ? "contents" : "block",
+      position: "static",
+    }),
   };
   const document = {
     body,
@@ -136,6 +158,7 @@ function createRuntime({ beforeInstall } = {}) {
     document,
     Element: FakeElement,
     HTMLElement: FakeElement,
+    MutationObserver: ScopedMutationObserver,
     window,
   };
   const context = vm.createContext(sandbox);
@@ -160,6 +183,17 @@ function createRuntime({ beforeInstall } = {}) {
     emit(mutations, { flush = true } = {}) {
       mutationCallback?.(mutations);
       if (flush) flushTimers();
+    },
+    emitText(target) {
+      for (const observer of scopedObservers) {
+        if ([...observer.targets].some(root => root.contains(target))) {
+          observer.callback([{ type: "characterData", target }]);
+        }
+      }
+      flushTimers();
+    },
+    get textObservationCount() {
+      return scopedObservers.reduce((sum, observer) => sum + observer.targets.size, 0);
     },
     get subscriptions() {
       return subscriptions;
@@ -186,6 +220,217 @@ function appendNotice(body, {
 
 const findCloseButton = (notice) =>
   notice.querySelector('[data-codey-quota-notice-close="true"]');
+
+function appendNativeResetBanner(body, { exhausted = false, dismissLabel = "关闭速率限制重置横幅" } = {}) {
+  const card = body.appendChild(createElement("section"));
+  const content = card.appendChild(createElement("div"));
+  content.appendChild(createElement("svg"));
+  const copy = content.appendChild(createElement("div"));
+  const titleRow = copy.appendChild(createElement("div"));
+  const title = titleRow.appendChild(createElement("div", exhausted
+    ? "Codex 和工作使用额度已用完"
+    : "你有一次可用的用量重置机会"));
+  const description = copy.appendChild(createElement("div", exhausted
+    ? "你的速率限制将于 17:31 重置。"
+    : "查看可用的用量重置次数，并选择使用时间"));
+  const actions = card.appendChild(createElement("div"));
+  actions.appendChild(createElement("button", exhausted ? "重置使用量" : "查看重置次数"));
+  let nativeClose = null;
+  if (dismissLabel) {
+    nativeClose = actions.appendChild(createElement("button", "×"));
+    nativeClose.setAttribute("aria-label", dismissLabel);
+    nativeClose.addEventListener("click", () => { nativeClose.clicks += 1; });
+  }
+  if (!exhausted) {
+    // Codex 26.1103: these descriptions are translator notes, not displayed copy.
+    title.__reactProps$test = { children: { props: {
+      id: "codex.rateLimitResetHomeBanner.title",
+      defaultMessage: "You have a usage limit reset available",
+      description: "Title shown in the home banner when a Codex rate limit reset credit is available",
+    } } };
+    description.__reactProps$test = { children: { props: {
+      id: "codex.rateLimitResetHomeBanner.description",
+      defaultMessage: "View your available resets and choose when to use them",
+      description: "Description shown in the home banner when a Codex rate limit reset credit is available",
+    } } };
+  }
+  return { card, title, description, actions, nativeClose };
+}
+
+// Codex 26.1111 recovery layout (uWmg.B inside the JzLx.G portal shell).
+function appendRecoveryUsageBanner(parent, { portal = true, nativeDismissLabel = null } = {}) {
+  let outer = null;
+  let cardParent = parent;
+  if (portal) {
+    outer = parent.appendChild(createElement("div"));
+    outer.classList.add("contents");
+    cardParent = outer.appendChild(createElement("div"));
+    cardParent.classList.add("contents");
+  }
+  const card = cardParent.appendChild(createElement("aside"));
+  card.setAttribute("role", "status");
+  card.setAttribute("aria-live", "polite");
+  outer ||= card;
+  const icon = card.appendChild(createElement("span"));
+  icon.setAttribute("aria-hidden", "true");
+  icon.appendChild(createElement("svg"));
+  const row = card.appendChild(createElement("div"));
+  const copy = row.appendChild(createElement("div"));
+  copy.appendChild(createElement("h3", "Codex 和工作使用额度已用完"));
+  copy.appendChild(createElement("div")).appendChild(createElement(
+    "span",
+    "你的速率限制将于 11月29日 13:15 重置。立即升级，或使用一次速率限制重置机会。",
+  ));
+  const actions = row.appendChild(createElement("div"));
+  const reset = actions.appendChild(createElement("button", "重置使用量"));
+  const upgrade = actions.appendChild(createElement("button", "升级"));
+  for (const control of [reset, upgrade]) {
+    control.addEventListener("click", () => { control.clicks += 1; });
+  }
+  let nativeClose = null;
+  if (nativeDismissLabel) {
+    nativeClose = actions.appendChild(createElement("button"));
+    nativeClose.appendChild(createElement("svg"));
+    nativeClose.setAttribute("aria-label", nativeDismissLabel);
+    nativeClose.addEventListener("click", () => { nativeClose.clicks += 1; });
+  }
+  return { actions, card, copy, icon, nativeClose, outer, reset, row, upgrade };
+}
+
+const closeButtonsIn = (rootElement) => findAll(
+  rootElement,
+  (element) => element.getAttribute("data-codey-quota-notice-close") === "true",
+);
+
+test("closes the whole Codex 26.1111 recovery usage card instead of leaving its icon shell", () => {
+  for (const portal of [true, false]) {
+    const runtime = createRuntime();
+    const dock = runtime.body.appendChild(createElement("div"));
+    const banner = appendRecoveryUsageBanner(dock, { portal });
+    const composer = dock.appendChild(createElement("form"));
+    composer.appendChild(createElement("textarea"));
+    runtime.emit([{ addedNodes: [banner.outer], target: dock, type: "childList" }]);
+
+    const closes = closeButtonsIn(dock);
+    assert.equal(closes.length, 1, `portal=${portal}`);
+    // The close control belongs on the visible card, not on the content row or
+    // on a display: contents portal shell that has no box of its own.
+    assert.equal(closes[0].parentElement, banner.card, `portal=${portal}`);
+    assert.equal(banner.card.style.position, "relative:important");
+    closes[0].click();
+    assert.equal(banner.outer.style.display, "none:important", `portal=${portal}`);
+    assert.equal(banner.outer.getAttribute("aria-hidden"), "true");
+    assert.equal(banner.row.style.display, undefined);
+    assert.equal(banner.icon.style.display, undefined);
+    assert.equal(composer.style.display, undefined);
+    assert.equal(banner.reset.clicks, 0);
+    assert.equal(banner.upgrade.clicks, 0);
+    assert.equal(closeButtonsIn(dock).length, 0);
+
+    runtime.window.__codeyQuotaNoticeDismiss.scan(dock);
+    assert.equal(closeButtonsIn(dock).length, 0);
+    assert.equal(banner.outer.style.display, "none:important");
+  }
+});
+
+test("dismiss on the recovery copy block hides the whole card shell", () => {
+  const runtime = createRuntime();
+  const dock = runtime.body.appendChild(createElement("div"));
+  const banner = appendRecoveryUsageBanner(dock);
+  dock.appendChild(createElement("form")).appendChild(createElement("textarea"));
+  assert.equal(runtime.window.__codeyQuotaNoticeDismiss.dismiss(banner.copy), true);
+  assert.equal(banner.outer.style.display, "none:important");
+  assert.equal(banner.row.style.display, undefined);
+});
+
+test("keeps the native recovery banner dismiss control as the only close", () => {
+  for (const label of ["不再显示用量横幅", "關閉用量橫幅", "Dismiss usage banner"]) {
+    const runtime = createRuntime();
+    const dock = runtime.body.appendChild(createElement("div"));
+    const banner = appendRecoveryUsageBanner(dock, { nativeDismissLabel: label });
+    runtime.emit([{ addedNodes: [banner.outer], target: dock, type: "childList" }]);
+    assert.equal(closeButtonsIn(dock).length, 0, label);
+    assert.equal(banner.outer.style.display, undefined, label);
+    assert.equal(banner.nativeClose.clicks, 0, label);
+  }
+});
+
+test("aria-hidden siblings with text or controls still bound the dismissed card", () => {
+  for (const variant of ["text", "control"]) {
+    const runtime = createRuntime();
+    const shell = runtime.body.appendChild(createElement("div"));
+    const { notice } = appendNotice(shell);
+    const sibling = shell.appendChild(createElement("div", variant === "text" ? "其他面板" : ""));
+    sibling.setAttribute("aria-hidden", "true");
+    if (variant === "control") sibling.appendChild(createElement("button", "打开"));
+    runtime.window.__codeyQuotaNoticeDismiss.scan(shell);
+    const close = findCloseButton(shell);
+    assert.equal(close?.parentElement, notice, variant);
+    close.click();
+    assert.equal(notice.style.display, "none:important", variant);
+    assert.equal(shell.style.display, undefined, variant);
+    assert.equal(sibling.style.display, undefined, variant);
+  }
+});
+
+test("does not turn native reset-availability translator notes into two quota notices", () => {
+  for (const dismissLabel of ["关闭速率限制重置横幅", null]) {
+    const runtime = createRuntime();
+    const main = runtime.body.appendChild(createElement("main"));
+    const { card, title, description, nativeClose } = appendNativeResetBanner(main, { dismissLabel });
+    runtime.window.__codeyQuotaNoticeDismiss.scan(main);
+    runtime.emit([{ addedNodes: [title, description], target: card, type: "childList" }]);
+    assert.equal(findCloseButton(card), null);
+    assert.equal(runtime.window.__codeyQuotaNoticeDismiss.isQuotaNotice(card), false);
+    assert.equal(card.style.display, undefined);
+    assert.equal(title.style.display, undefined);
+    assert.equal(description.style.display, undefined);
+    if (nativeClose) assert.equal(nativeClose.clicks, 0);
+  }
+});
+
+test("leaves native quota dismiss controls alone across translated labels", () => {
+  for (const dismissLabel of ["关闭速率限制重置横幅", "Dismiss rate limit reset banner", "Close"]) {
+    const runtime = createRuntime();
+    const main = runtime.body.appendChild(createElement("main"));
+    const { card, nativeClose } = appendNativeResetBanner(main, { exhausted: true, dismissLabel });
+    runtime.window.__codeyQuotaNoticeDismiss.scan(main);
+    runtime.window.__codeyQuotaNoticeDismiss.scan(card);
+    assert.equal(findCloseButton(card), null);
+    assert.equal(nativeClose.parentElement.isConnected, true);
+    assert.equal(nativeClose.clicks, 0);
+    assert.equal(card.style.display, undefined);
+  }
+});
+
+test("adds only one close control to a deeply wrapped quota card without native dismissal", () => {
+  const runtime = createRuntime();
+  const main = runtime.body.appendChild(createElement("main"));
+  const { card, title, description } = appendNativeResetBanner(main, { exhausted: true, dismissLabel: null });
+  runtime.window.__codeyQuotaNoticeDismiss.scan(main);
+  runtime.emit([{ addedNodes: [title, description], target: card, type: "childList" }]);
+  runtime.window.__codeyQuotaNoticeDismiss.scan(card);
+  const closes = findAll(card, (element) => element.getAttribute("data-codey-quota-notice-close") === "true");
+  assert.equal(closes.length, 1);
+  assert.equal(closes[0].parentElement, card);
+  closes[0].click();
+  assert.equal(card.style.display, "none:important");
+});
+
+test("removes its injected close control when a native dismiss button arrives later", () => {
+  const runtime = createRuntime();
+  const main = runtime.body.appendChild(createElement("main"));
+  const { card, actions } = appendNativeResetBanner(main, { exhausted: true, dismissLabel: null });
+  runtime.window.__codeyQuotaNoticeDismiss.scan(main);
+  assert.ok(findCloseButton(card));
+  const nativeClose = actions.appendChild(createElement("button", "×"));
+  nativeClose.setAttribute("aria-label", "Dismiss rate limit reset banner");
+  nativeClose.addEventListener("click", () => { nativeClose.clicks += 1; });
+  runtime.emit([{ addedNodes: [nativeClose], target: actions, type: "childList" }]);
+  assert.equal(findCloseButton(card), null);
+  assert.equal(card.style.display, undefined);
+  assert.equal(nativeClose.clicks, 0);
+});
 
 test("scans a quota notice that exists before the script is installed", () => {
   let notice = null;
@@ -228,6 +473,198 @@ test("matches the English out-of-usage banner and closes it", () => {
   assert.ok(close);
   close.click();
   assert.equal(notice.style.display, "none:important");
+});
+
+test("closes the Codex 26.1103 generic usage banner without hiding its composer", () => {
+  for (const title of [
+    "You're out of usage until 15:09",
+    "You\u2019re out of usage until 15:09",
+    "You\u2019re out of usage for now",
+  ]) {
+    const runtime = createRuntime();
+    const dock = runtime.body.appendChild(createElement("div"));
+    const banner = dock.appendChild(createElement("section"));
+    const textBlock = banner.appendChild(createElement("div"));
+    textBlock.appendChild(createElement("h2", title));
+    textBlock.appendChild(createElement("p", "Explore your options to get more usage"));
+    const action = banner.appendChild(createElement("button", "Get more usage"));
+    const composer = dock.appendChild(createElement("form"));
+    composer.appendChild(createElement("textarea"));
+    runtime.emit([{ addedNodes: [banner], target: dock, type: "childList" }]);
+
+    const close = findCloseButton(banner);
+    assert.ok(close, title);
+    assert.equal(close.parentElement, banner);
+    assert.equal(findCloseButton(textBlock), null);
+    close.click();
+    assert.equal(banner.style.display, "none:important");
+    assert.equal(composer.style.display, undefined);
+    assert.equal(action.clicks, 0);
+  }
+});
+
+test("recognizes generic usage titles with only the new action or support text", () => {
+  for (const withAction of [false, true]) {
+    const runtime = createRuntime();
+    const banner = runtime.body.appendChild(createElement("section"));
+    banner.appendChild(createElement("h2", "You're out of usage until 15:09"));
+    if (withAction) banner.appendChild(createElement("button", "Get more usage"));
+    else banner.appendChild(createElement("p", "Explore your options to get more usage"));
+    runtime.window.__codeyQuotaNoticeDismiss.scan(banner);
+    assert.ok(findCloseButton(banner));
+  }
+});
+
+test("uses Codex usageRequest message IDs independently of translated display copy", () => {
+  for (const descriptionId of ["ownerDescription", "memberDescription"]) {
+    const runtime = createRuntime();
+    const banner = runtime.body.appendChild(createElement("section"));
+    const textBlock = banner.appendChild(createElement("div"));
+    const title = textBlock.appendChild(createElement("h2", "利用できる使用量がありません"));
+    title.__reactProps$test = { children: { props: { id: "codex.usageRequest.exhausted" } } };
+    const description = textBlock.appendChild(createElement("p", "詳細を確認してください"));
+    description.__reactProps$test = { children: { props: { id: "codex.usageRequest." + descriptionId } } };
+    const action = banner.appendChild(createElement("button", "詳細を見る"));
+    action.__reactProps$test = { children: { props: { id: "codex.usageRequest.manageUsage" } } };
+    runtime.window.__codeyQuotaNoticeDismiss.scan(banner);
+
+    const close = findCloseButton(banner);
+    assert.ok(close);
+    assert.equal(close.parentElement, banner);
+    close.click();
+    assert.equal(banner.style.display, "none:important");
+    assert.equal(action.clicks, 0);
+  }
+});
+
+test("closes localized backend usage banners without requiring translated message IDs", () => {
+  for (const title of [
+    "你的使用额度已用完，将于 11月16日 11:44 重置",
+    "当前用量已用完",
+    "你目前已達使用額度上限，將於 11月16日 重設",
+    "You're out of usage",
+  ]) {
+    const runtime = createRuntime();
+    const host = runtime.body.appendChild(createElement("div"));
+    const banner = host.appendChild(createElement("section"));
+    banner.appendChild(createElement("strong", title));
+    banner.appendChild(createElement("p", "了解获取更多使用额度的可选方案"));
+    const action = banner.appendChild(createElement("button", "获取更多使用额度"));
+    const composer = host.appendChild(createElement("form"));
+    composer.appendChild(createElement("textarea"));
+    runtime.window.__codeyQuotaNoticeDismiss.scan(host);
+    const close = findCloseButton(banner);
+    assert.ok(close, title);
+    close.click();
+    assert.equal(banner.style.display, "none:important");
+    assert.equal(composer.style.display, undefined);
+    assert.equal(action.clicks, 0);
+  }
+});
+
+// Native 26.1103: u2kD.Du / backend-provided rate_limit_upsell banner types.
+const backendQuotaBannerTypes = [
+  "workspace_member_usage_limit_reached", "workspace_owner_usage_limit_reached",
+  "workspace_member_credits_depleted", "workspace_owner_credits_depleted",
+  "plus_rate_limit_reached", "plus_gpt6_rate_limit_reached", "prolite_rate_limit_reached",
+  "pro_rate_limit_reached", "free_trial_rate_limit_reached", "go_trial_rate_limit_reached",
+  "free_or_go_rate_limit_reached", "business_rate_limit_reached", "business_gpt6_rate_limit_reached",
+  "cbp_rate_limit_reached", "legacy_rate_limit_reached", "selected_model_limit_reached",
+  "image_generation_limit_reached", "luna_reserve",
+];
+
+test("all native backend quota variants are dismissible regardless of wording and CTA", () => {
+  for (const bannerType of [...backendQuotaBannerTypes, "future_plan_rate_limit_reached"]) {
+    for (const actionName of ["view_usage", "reset_usage", "request_usage", "open_pricing_dialog", null]) {
+      const runtime = createRuntime();
+      const host = runtime.body.appendChild(createElement("div"));
+      const banner = host.appendChild(createElement("section"));
+      banner.appendChild(createElement("h2", "今後の翻訳による見出し"));
+      banner.appendChild(createElement("p", "今後の翻訳による説明"));
+      const action = actionName ? banner.appendChild(createElement("button", "操作")) : null;
+      banner.__reactFiber$test = {
+        type: "section", memoizedProps: {},
+        return: {
+          type: function CardSurface() {}, memoizedProps: { title: "今後の翻訳による見出し" },
+          return: {
+            type: function BackendUsageBanner() {},
+            memoizedProps: {
+              banner: {
+                banner_type: bannerType, title: "今後の翻訳による見出し",
+                description: "今後の翻訳による説明",
+                ctas: actionName ? [{ action: actionName, label: "操作" }] : [],
+              },
+            },
+          },
+        },
+      };
+      const composer = host.appendChild(createElement("form"));
+      composer.appendChild(createElement("textarea"));
+      runtime.emit([{ type: "childList", target: host, addedNodes: [banner] }]);
+      const close = findCloseButton(banner);
+      assert.ok(close, `${bannerType} / ${actionName}`);
+      assert.equal(close.parentElement, banner);
+      close.click();
+      assert.equal(banner.style.display, "none:important");
+      assert.equal(composer.style.display, undefined);
+      if (action) assert.equal(action.clicks, 0);
+    }
+  }
+});
+
+test("backend metadata does not decorate normal panels, conversation text or sibling components", () => {
+  const runtime = createRuntime();
+  const host = runtime.body.appendChild(createElement("main"));
+  const fixtures = [
+    { banner_type: "billing_settings", title: "Plan", description: "Limits", ctas: [] },
+    { banner_type: "plus_rate_limit_reached", title: "Incomplete data" },
+    { title: "Usage", description: "80% remaining", ctas: [{ action: "view_usage" }] },
+  ];
+  for (const banner of fixtures) {
+    const panel = host.appendChild(createElement("section"));
+    panel.appendChild(createElement("h2", "Usage summary"));
+    panel.__reactProps$test = { banner };
+  }
+  const quoted = host.appendChild(createElement("section"));
+  quoted.setAttribute("data-turn-key", "quoted-native-data");
+  quoted.__reactProps$test = { banner: { banner_type: "plus_rate_limit_reached", title: "Example", description: "Example", ctas: [] } };
+  const sibling = host.appendChild(createElement("section"));
+  sibling.__reactFiber$test = {
+    type: "section", memoizedProps: {}, sibling: {},
+    return: { type: function PageWithQuotaAndComposer() {}, memoizedProps: quoted.__reactProps$test },
+  };
+  runtime.window.__codeyQuotaNoticeDismiss.scan(host);
+  for (const node of host.children) {
+    assert.equal(findCloseButton(node), null);
+    assert.equal(node.style.display, undefined);
+  }
+});
+
+test("generic usage copy and new actions do not hide ordinary panels or message content", () => {
+  const runtime = createRuntime();
+  const main = runtime.body.appendChild(createElement("main"));
+  const panel = main.appendChild(createElement("section"));
+  panel.appendChild(createElement("h2", "Usage summary"));
+  panel.appendChild(createElement("p", "80% remaining"));
+  const action = panel.appendChild(createElement("button", "Get more usage"));
+  action.__reactProps$test = { children: { props: { id: "codex.usageRequest.manageUsage" } } };
+  const turn = main.appendChild(createElement("section"));
+  turn.setAttribute("data-turn-key", "turn-quoted-banner");
+  const quoted = turn.appendChild(createElement("section"));
+  quoted.appendChild(createElement("h2", "You're out of usage until 15:09"));
+  quoted.appendChild(createElement("p", "Explore your options to get more usage"));
+  quoted.appendChild(createElement("button", "Get more usage"));
+  const unconfirmed = main.appendChild(createElement("section"));
+  unconfirmed.appendChild(createElement("h2", "You're out of usage until 15:09"));
+  unconfirmed.appendChild(createElement("p", "Unrelated copy"));
+  runtime.window.__codeyQuotaNoticeDismiss.scan(main);
+
+  for (const element of [panel, quoted, unconfirmed]) {
+    assert.equal(findCloseButton(element), null);
+    assert.equal(runtime.window.__codeyQuotaNoticeDismiss.dismiss(element), false);
+    assert.equal(element.style.display, undefined);
+  }
+  assert.equal(action.clicks, 0);
 });
 
 test("matches the typographic-apostrophe English banner and anchors to the full card", () => {
@@ -1121,4 +1558,69 @@ test("matches 26.1120.50957 upsellBanner React Fiber IDs and skips banners that 
   const lateNativeClose = fiberBanner.appendChild(createElement("button", "Dismiss"));
   runtime.emit([{ addedNodes: [lateNativeClose], target: fiberBanner, type: "childList" }]);
   assert.equal(findCloseButton(fiberBanner), null);
+});
+
+test("restores a dismissed wrapper when native rendering replaces its quota card", () => {
+  const runtime = createRuntime();
+  const shell = runtime.body.appendChild(createElement("div"));
+  shell.style.setProperty("display", "flex");
+  shell.setAttribute("aria-hidden", "false");
+  const { notice } = appendNotice(shell);
+  runtime.window.__codeyQuotaNoticeDismiss.scan(shell);
+  findCloseButton(shell).click();
+  assert.equal(shell.style.display, "none:important");
+  notice.remove();
+  const panel = shell.appendChild(createElement("section", "Local projects"));
+  runtime.emit([{ type: "childList", target: shell, removedNodes: [notice], addedNodes: [panel] }]);
+  assert.equal(shell.style.display, "flex");
+  assert.equal(shell.getAttribute("aria-hidden"), "false");
+  assert.equal(findCloseButton(panel), null);
+});
+
+test("restores a dismissed DOM node reused for a goal or normal content", () => {
+  for (const title of ["目标已暂停", "正常提示"]) {
+    const runtime = createRuntime();
+    const { notice } = appendNotice(runtime.body);
+    runtime.window.__codeyQuotaNoticeDismiss.scan(notice);
+    findCloseButton(notice).click();
+    const removedNodes = [...notice.children];
+    removedNodes.forEach(node => node.remove());
+    const heading = notice.appendChild(createElement("h2", title));
+    runtime.emit([{ type: "childList", target: notice, removedNodes, addedNodes: [heading] }]);
+    assert.equal(notice.style.display, undefined, title);
+    assert.equal(notice.getAttribute("aria-hidden"), null);
+    assert.equal(findCloseButton(notice), null);
+  }
+});
+
+test("dismissed quota text updates stay hidden without hiding a new sibling", () => {
+  const runtime = createRuntime();
+  const shell = runtime.body.appendChild(createElement("div"));
+  const { notice } = appendNotice(shell);
+  runtime.window.__codeyQuotaNoticeDismiss.scan(shell);
+  findCloseButton(shell).click();
+  const title = notice.children[0];
+  title.textContent = "Codex 和工作使用额度已用完，将于 20:00 重置";
+  runtime.emitText(title);
+  assert.equal(shell.style.display, "none:important");
+  const goal = shell.appendChild(createElement("section", "目标已暂停"));
+  runtime.emit([{ type: "childList", target: shell, addedNodes: [goal] }]);
+  assert.equal(shell.style.display, undefined);
+  assert.equal(notice.style.display, "none:important");
+  assert.equal(goal.style.display, undefined);
+});
+
+test("observes text only inside dismissed cards and releases it after DOM reuse", () => {
+  const runtime = createRuntime();
+  const { notice } = appendNotice(runtime.body);
+  runtime.window.__codeyQuotaNoticeDismiss.scan(notice);
+  assert.equal(runtime.textObservationCount, 0);
+  findCloseButton(notice).click();
+  assert.equal(runtime.textObservationCount, 1);
+  notice.children[0].textContent = "正常用量说明";
+  notice.children[1].textContent = "查看当前套餐";
+  runtime.emitText(notice.children[0]);
+  assert.equal(notice.style.display, undefined);
+  assert.equal(runtime.textObservationCount, 0);
+  assert.equal(findCloseButton(notice), null);
 });

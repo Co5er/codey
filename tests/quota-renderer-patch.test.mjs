@@ -6,6 +6,9 @@ import vm from "node:vm";
 const patchSource = await readFile(new URL("../backend/src/renderer_asset_patch.js", import.meta.url), "utf8");
 const url = "app://-/assets/async/76344.88a5c21495.js";
 const marker = "/*codey-local-quota-gate*/";
+const shellSource = await readFile(new URL("./fixtures/codex-26.1021-banner-shell.js.txt", import.meta.url), "utf8");
+const shellMarker = "/*codey-local-quota-banner-props*/";
+const shellUrl = "app://-/assets/composer-content-c7bc546f156e.js";
 
 // Codex 26.1120+ CodexComposerAdapter: usage-limit 与 reserve-limit 合并进共享
 // 额度原子 nQ，经 React Compiler 缓存汇总为 submitDisabledReasons。
@@ -24,6 +27,33 @@ return view.submitDisabledReasons;
 };
 }
 // CodexComposerAdapter
+`;
+
+const legacyComposerFixture = `function render(model,host,quotaBlocked,otherDisabled){
+const zt={settings:{model}},bt=host,XP=quotaBlocked,X=value=>value;
+const dn={},Ib=()=>({}),G=null,Ht=false,Tv=()=>null;
+let{agentMode:fn,permissionProfileId:pn,shouldSendPermissionOverrides:mn}=Ib(dn),hn=X(null),gn=G!=null&&(Ht||(zt.settings.model===\`gpt-reserve\`?hn!==G.model:zt.settings.model!==G.model)),_n=Tv(),vn=X(bt===\`local\`&&XP),yn=null;
+const submission={activeCollaborationMode:zt,agentMode:fn,resolvedHostId:bt,useAsbDirect:false};
+let Zn=otherDisabled||gn||vn,Qn;
+const view={submitDisabled:Zn,onSubmitLocal:null};
+return view.submitDisabled;
+}
+// codexComposerAdapter.CodexComposerAdapter.interruptThreadError
+`;
+
+// Codex 26.1029 numeric chunk: the model identity moved behind A.qz,
+// the local quota hook uses a double-quoted host check, and submitDisabled ends
+// with a semicolon. The remaining disabled conditions stay in their real place.
+const legacyNumericFixture = `function render(model,host,quotaBlocked,otherDisabled,hardBlocked=false){
+const n1={settings:{model}},nB=host,R={U:quotaBlocked},i={Ul:value=>value,_U:()=>hardBlocked},ei={r9:()=>0},A={qz:"reserve-model"},tq={model};
+const nO=(0,i._U)(A.F9,nB),tm=otherDisabled;
+let{agentMode:os}={},ou=n1.settings.model!==tq.model&&(n1.settings.model===A.qz?n1.settings.model!==tq.model:n1.settings.model!==tq.model),om=(0,ei.r9)(),op=(0,i.Ul)("local"===nB&&R.U),nN=false,nA=false,nP=false,nK=false,ot=true,n3=false,or=null;
+const submission={activeCollaborationMode:n1,agentMode:os,resolvedHostId:nB,useAsbDirect:false};
+let oT=void 0!==tm&&tm||ou||nN||nA&&nP||nK||ot&&n3||or?.isLoading===!0||nO||op;
+const view={submitDisabled:oT,onSubmitLocal:null};
+return view.submitDisabled;
+}
+// codexComposerAdapter.CodexComposerAdapter.interruptThreadError
 `;
 
 function harness(helper) {
@@ -67,6 +97,25 @@ test("only confirmed local third-party quota clears usage-limit and reserve-limi
   assert.equal(render("gpt-official", "local", "usage-limit", false), "usage-limit");
   helper.allowsLocalSend = () => false;
   assert.equal(render("third-party", "local", "usage-limit", false), "usage-limit");
+});
+
+test("switching to a routed official account clears only the desktop login quota gate", async () => {
+  const h = harness();
+  h.context.window = h.context;
+  h.context.__codeyModelWhitelistPatch = {
+    isThirdPartyModel: () => false,
+    isRoutedOfficialAccountModel: ({ model }) => model === "account-b/model",
+  };
+  vm.runInContext(await readFile(new URL("../public/quota-unlock.js", import.meta.url), "utf8"), h.context);
+  vm.runInContext(h.patch(composerFixture), h.context);
+  const render = h.context.createRender();
+  assert.equal(render("native-account-a", "local", "usage-limit", false), "usage-limit");
+  assert.equal(render("account-b/model", "local", "usage-limit", false), "");
+  assert.equal(render("account-b/model", "local", "usage-limit", true), "caller-disabled");
+  assert.equal(render("account-b/model", "remote", "usage-limit", true), "caller-disabled,usage-limit");
+  assert.equal(render("native-account-a", "local", "usage-limit", false), "usage-limit");
+  h.context.__codeyQuotaUnlock.disable();
+  assert.equal(render("account-b/model", "local", "usage-limit", false), "usage-limit");
 });
 
 test("missing, throwing, and non-boolean helpers preserve the official quota reasons", () => {
@@ -144,5 +193,297 @@ test("numeric renderer URLs require a bounded hashed chunk name", () => {
   ]) {
     const h = harness({ allowsLocalSend: () => true });
     assert.equal(h.patch(composerFixture, rejectedUrl), composerFixture);
+  }
+});
+
+const bannerFixture = "function X4e(e){let t=(0,DH.c)(26),{canShowUsageBanners:n,hostId:r,imageGenerationLimit:i,onDismissImageGenerationLimit:a,rateLimit:o,rateLimitWarningThreshold:s,lowerPriorityContent:c,selectedModel:l,sendBlocked:u,showLunaReserveNotice:d,workCreditConversationId:f}=e,p=r===void 0?wc:r,m=s===void 0?null:s,h=d===void 0||d,{accountId:g,userId:_}=sO(),v=$(YDe,g),y=(0,Q4e.useRef)(null),b;t[0]!==g||t[1]!==i||t[2]!==v||t[3]!==_?(b=i!=null&&v!=null?JSON.stringify([g,_,v.threadId,v.turnId,v.completedAtMs]):void 0,t[0]=g,t[1]=i,t[2]=v,t[3]=_,t[4]=b):b=t[4];let x=b,S;t[5]!==g||t[6]!==l||t[7]!==_?(S={accountId:g,userId:_,selectedModel:l},t[5]=g,t[6]=l,t[7]=_,t[8]=S):S=t[8];let C=n&&i!=null,w;t[9]===C?w=t[10]:(w={enabled:C},t[9]=C,t[10]=w);let{data:T}=$(Hce,S,w),E=i!=null&&!u?T??o:o,D=E?.rate_limit_upsell?.banner_type===`image_generation_limit_reached`,O=$(Gg,p);if(!n)return c;let k;t[11]!==c||t[12]!==o||t[13]!==m?(k=o!=null&&m!=null?(0,OH.jsx)(`div`,{className:`empty:hidden [[data-composer-placement=home]>&]:pb-2`,children:(0,OH.jsx)(HWe,{rateLimit:o,warningThreshold:m})}):c,t[11]=c,t[12]=o,t[13]=m,t[14]=k):k=t[14];let A=k,j=E?.rate_limit_upsell;if(E!=null&&j!=null&&(!D||i!=null&&!u)&&(j.banner_type!==`luna_reserve`||h&&O)){let e;return t[15]!==E||t[16]!==j||t[17]!==A||t[18]!==p||t[19]!==x||t[20]!==D||t[21]!==a||t[22]!==l||t[23]!==u||t[24]!==f?(e=(0,OH.jsx)(`div`,{className:`empty:hidden [[data-composer-placement=home]>&]:pb-2`,children:D?(0,OH.jsx)(vy,{banner:j,fallbackContent:A,lastImpressionKeyRef:y,onDismiss:a??void 0,presentationKey:x,rateLimitStatus:E,workCreditConversationId:f},x):(0,OH.jsx)(Z4e,{banner:j,fallbackContent:A,hostId:p,sendBlocked:j.banner_type!==`luna_reserve`&&u,rateLimitStatus:E,selectedModel:l,workCreditConversationId:f})}),t[15]=E,t[16]=j,t[17]=A,t[18]=p,t[19]=x,t[20]=D,t[21]=a,t[22]=l,t[23]=u,t[24]=f,t[25]=e):e=t[25],e}return A}";
+
+
+// Shipped shared usage-banner component: keep its hooks, compiler memo cache,
+// image-generation branch and lower-priority fallback for route-switch tests.
+const bannerMarker = "/*codey-local-quota-banner*/";
+const independentRouteHelper = {
+  allowsLocalSend: ({ hostId, model }) => hostId === "local" && ["third-party", "account-b/model"].includes(model),
+};
+function bannerHarness(helper, fixtureSource = bannerFixture) {
+  const h = harness(helper);
+  const cache = Array(26).fill(Symbol.for("react.memo_cache_sentinel"));
+  const hookCalls = [];
+  const fallback = { type: "unrelated-notice" };
+  Object.assign(h.context, {
+    DH: { c: () => cache }, wc: "local", YDe: "image-failure", Hce: "image-usage", Gg: "reserve",
+    sO: () => { hookCalls.push("account"); return { accountId: "desktop-a", userId: "test-user" }; },
+    Q4e: { useRef: () => { hookCalls.push("ref"); return { current: null }; } },
+    $: (atom) => { hookCalls.push(atom); return atom === "image-usage" ? { data: h.context.imageUsage } : atom === "reserve"; },
+    OH: { jsx: (component, props) => ({ component, props }) }, HWe: "rate-warning", vy: "image-quota", Z4e: "account-quota",
+  });
+  vm.runInContext(h.patch(fixtureSource), h.context);
+  const usage = Object.freeze({ rate_limit: Object.freeze({ allowed: false }),
+    rate_limit_upsell: Object.freeze({ banner_type: "rate_limit_reached" }) });
+  return { ...h, hookCalls, fallback, usage,
+    render(overrides = {}) {
+      return h.context.X4e({ canShowUsageBanners: true, hostId: "local", rateLimit: usage,
+        selectedModel: "native-a", sendBlocked: true, lowerPriorityContent: fallback, ...overrides });
+    },
+  };
+}
+
+test("independent route hides the desktop account banner and restores it on return", () => {
+  const h = bannerHarness(independentRouteHelper);
+  const before = JSON.stringify(h.usage);
+  const native = h.render();
+  assert.equal(native.props.children.component, "account-quota");
+  const hooksPerRender = h.hookCalls.length;
+  for (const model of ["account-b/model", "third-party"]) {
+    const hookStart = h.hookCalls.length;
+    assert.equal(h.render({ selectedModel: model }), h.fallback);
+    assert.equal(h.hookCalls.length - hookStart, hooksPerRender);
+    assert.equal(h.render(), native, "native memoized banner is restored");
+  }
+  assert.equal(JSON.stringify(h.usage), before, "original usage payload is untouched");
+  assert.equal(h.render({ selectedModel: "account-b/model", hostId: "remote" }).props.children.component, "account-quota");
+  assert.equal(h.render({ selectedModel: "unconfirmed/model" }).props.children.component, "account-quota");
+  assert.equal(h.render({ selectedModel: "account-b/model", hostId: undefined }), h.fallback, "native default host is local");
+});
+
+test("independent routes keep image-generation limits and unrelated notices", () => {
+  const h = bannerHarness(independentRouteHelper);
+  const onDismiss = () => {};
+  h.context.imageUsage = { rate_limit_upsell: { banner_type: "image_generation_limit_reached" } };
+  const image = h.render({ selectedModel: "account-b/model", imageGenerationLimit: {}, sendBlocked: false, onDismissImageGenerationLimit: onDismiss });
+  assert.equal(image.props.children.component, "image-quota");
+  assert.equal(image.props.children.props.onDismiss, onDismiss);
+  assert.equal(image.props.children.props.rateLimitStatus, h.context.imageUsage);
+  assert.equal(image.props.children.props.fallbackContent, h.fallback);
+  assert.equal(h.render({ selectedModel: "account-b/model", canShowUsageBanners: false }), h.fallback);
+  assert.equal(h.render({ selectedModel: "account-b/model", rateLimitWarningThreshold: 15 }), h.fallback);
+  assert.equal(h.render({ selectedModel: "native-a", rateLimitWarningThreshold: 15 }).props.children.props.fallbackContent.props.children.component, "rate-warning");
+});
+
+test("missing or failing quota helpers preserve the native banner", () => {
+  for (const helper of [undefined, {}, { allowsLocalSend() { throw Error("unavailable"); } },
+    ...[false, null, undefined, 1, "true"].map(value => ({ allowsLocalSend: () => value }))]) {
+    const h = bannerHarness(helper);
+    assert.equal(h.render({ selectedModel: "account-b/model" }).props.children.component, "account-quota");
+  }
+});
+
+test("real quota helper controls banners without modifying account data", async () => {
+  const h = bannerHarness();
+  h.context.window = h.context;
+  h.context.__codeyModelWhitelistPatch = {
+    isThirdPartyModel: () => false,
+    isRoutedOfficialAccountModel: ({ model }) => model === "account-b/model",
+  };
+  vm.runInContext(await readFile(new URL("../public/quota-unlock.js", import.meta.url), "utf8"), h.context);
+  assert.equal(h.render({ selectedModel: "account-b/model" }), h.fallback);
+  h.context.__codeyQuotaUnlock.disable();
+  assert.equal(h.render({ selectedModel: "account-b/model" }).props.children.component, "account-quota");
+  h.context.__codeyQuotaUnlock.enable();
+  assert.equal(h.render({ selectedModel: "account-b/model" }), h.fallback);
+  assert.equal(h.render().props.children.component, "account-quota");
+});
+
+test("banner patch tolerates renamed bindings and is applied exactly once", () => {
+  const renamed = bannerFixture.replace(/\bp\b/g, "resolvedHost").replace(/\bl\b/g, "selectedModelValue").replace(/\bD\b/g, "isImageQuota");
+  const h = bannerHarness(independentRouteHelper, renamed);
+  const patched = h.patch(renamed);
+  assert.equal(patched.split(bannerMarker).length - 1, 1);
+  assert.equal(h.patch(patched), patched);
+  assert.equal(h.patch(renamed), patched);
+  assert.equal(h.render({ selectedModel: "account-b/model" }), h.fallback);
+  assert.equal(h.render().props.children.component, "account-quota");
+  assert.deepEqual(h.failures, []);
+});
+
+test("ambiguous and drifted banner anchors preserve source and other patches", () => {
+  for (const [source, count] of [[bannerFixture + bannerFixture, 2], [bannerFixture.replace("if(!n)return c;", "if(!n)return changedFallback;"), 0]]) {
+    const h = harness(independentRouteHelper);
+    assert.equal(h.patch(source), source);
+    assert.equal(h.failures.length, 1);
+    assert.equal(h.failures[0].operation, "renderer_patch:local independent route quota banner");
+    assert.equal(h.failures[0].context.matchCount, count);
+  }
+  const h = harness(independentRouteHelper);
+  const combined = h.patch(composerFixture + bannerFixture.replace("p=r===void 0?wc:r", "p=unknownHost"));
+  assert.equal(combined.split(marker).length - 1, 1, "send gate still patches independently");
+  assert.equal(combined.includes(bannerMarker), false);
+});
+
+async function shellHarness(helper) {
+  const h = harness(helper);
+  h.context.window = h.context;
+  if (helper === undefined) {
+    h.context.__codeyModelWhitelistPatch = {
+      isThirdPartyModel: ({ model }) => model === "third-party",
+      isRoutedOfficialAccountModel: ({ model }) => model === "account-b/model",
+    };
+    vm.runInContext(await readFile(new URL("../public/quota-unlock.js", import.meta.url), "utf8"), h.context);
+  }
+  const cache = Array(21).fill(Symbol.for("react.memo_cache_sentinel"));
+  const jsx = (component, props) => ({ component, props });
+  Object.assign(h.context, { dF: { c: () => cache }, fF: { jsx, jsxs: jsx, Fragment: "fragment" },
+    aF: "permission-notice", ZP: "wsl-notice", cE: "access-notice", KP: "legacy", mF: "unified",
+    FP: "cloud-notice", jP: "legacy-boundary", pF: "unified-boundary", yS: "branch-picker" });
+  vm.runInContext(h.patch(shellSource, shellUrl), h.context);
+  const usage = Object.freeze({ rate_limit: Object.freeze({ allowed: false }),
+    rate_limit_upsell: Object.freeze({ banner_type: "plus_rate_limit_reached" }) });
+  const base = Object.freeze({ hostId: "local", conversationId: "test-thread", recoveryNotices: () => "recovery-notice",
+    safetyBufferingBanner: "safety-notice", homeComposerBanners: "home-notice",
+    usageBannerProps: Object.freeze({ selectedModel: "account-b/model", rateLimit: usage,
+      rateLimitWarningThreshold: 15, sendBlocked: true, canShowUsageBanners: true }) });
+  function walk(node, branch) {
+    if (node == null || typeof node !== "object") return [];
+    if (Array.isArray(node)) return node.flatMap(value => walk(value, branch));
+    if (node.component === "branch-picker") return walk(node.props[branch], branch);
+    if (node.component.endsWith("-boundary")) return walk(node.props.children(null, false), branch);
+    if (node.component === branch) return [node.props];
+    return walk(node.props?.children, branch);
+  }
+  return { ...h, base, usage, render: (branch, props = base) => walk(h.context.uF(props), branch)[0] };
+}
+
+test("real shared banner shell isolates desktop quota in both legacy and unified branches", async () => {
+  const h = await shellHarness();
+  const before = JSON.stringify(h.base);
+  for (const branch of ["legacy", "unified"]) {
+    const props = h.render(branch);
+    assert.equal(props.usageBannerProps.rateLimit, null);
+    assert.equal(props.usageBannerProps.sendBlocked, false);
+    assert.equal(props.usageBannerProps.canShowUsageBanners, true);
+    assert.equal(props.safetyBufferingBanner, "safety-notice");
+    if (branch === "unified") assert.equal(props.homeComposerBanners, "home-notice");
+    const native = { ...h.base, usageBannerProps: { ...h.base.usageBannerProps, selectedModel: "native-a" } };
+    assert.equal(h.render(branch, native).usageBannerProps.rateLimit, h.usage);
+    assert.equal(h.render(branch).usageBannerProps.rateLimit, null);
+  }
+  assert.equal(JSON.stringify(h.base), before);
+});
+
+test("shared shell rechecks helper readiness and toggles even with identical cached props", async () => {
+  const h = await shellHarness();
+  const routes = h.context.__codeyModelWhitelistPatch;
+  h.context.__codeyModelWhitelistPatch = undefined;
+  assert.equal(h.render("unified").usageBannerProps.rateLimit, h.usage);
+  h.context.__codeyModelWhitelistPatch = routes;
+  assert.equal(h.render("unified").usageBannerProps.rateLimit, null);
+  h.context.__codeyQuotaUnlock.disable();
+  assert.equal(h.render("unified").usageBannerProps.rateLimit, h.usage);
+  h.context.__codeyQuotaUnlock.enable();
+  assert.equal(h.render("unified").usageBannerProps.rateLimit, null);
+});
+
+test("shared shell retains image data and remote, cloud and unconfirmed route limits", async () => {
+  const h = await shellHarness();
+  const image = Object.freeze({ rate_limit_upsell: Object.freeze({ banner_type: "image_generation_limit_reached" }) });
+  const dismiss = () => {};
+  for (const branch of ["legacy", "unified"]) {
+    for (const overrides of [{ hostId: "remote" }, { isCloudTask: true },
+      { usageBannerProps: { ...h.base.usageBannerProps, selectedModel: "unknown" } },
+      { usageBannerProps: { ...h.base.usageBannerProps, rateLimit: image } }]) {
+      const input = { ...h.base, ...overrides };
+      assert.equal(h.render(branch, input).usageBannerProps, input.usageBannerProps);
+    }
+    const pendingImage = { ...h.base, usageBannerProps: { ...h.base.usageBannerProps,
+      imageGenerationLimit: { turnId: "image-turn" }, onDismissImageGenerationLimit: dismiss } };
+    const filtered = h.render(branch, pendingImage).usageBannerProps;
+    assert.equal(filtered.imageGenerationLimit, pendingImage.usageBannerProps.imageGenerationLimit);
+    assert.equal(filtered.onDismissImageGenerationLimit, dismiss);
+    assert.equal(filtered.sendBlocked, false, "desktop text quota must not suppress the image branch");
+  }
+});
+
+test("missing or throwing shared-shell helpers leave the native render intact", async () => {
+  for (const helper of [{}, { filterUsageBannerProps() { throw Error("offline"); } }]) {
+    const h = await shellHarness(helper);
+    assert.equal(h.render("unified").usageBannerProps, h.base.usageBannerProps);
+  }
+});
+
+test("shared shell asset gating, renamed bindings and drift diagnostics remain independent", () => {
+  const h = harness();
+  const renamed = shellSource.replace(/\be\b/g, "props");
+  const patched = h.patch(renamed, shellUrl);
+  assert.equal(patched.split(shellMarker).length - 1, 1);
+  assert.equal(h.patch(patched, shellUrl), patched);
+  assert.equal(h.patch(renamed, shellUrl), patched);
+  assert.equal(h.patch(shellSource, "https://example.com/assets/composer-content-test.js"), shellSource);
+  assert.equal(h.patch(shellSource, "app://-/assets/unrelated-composer-test.js"), shellSource);
+  for (const [source, count] of [[shellSource + shellSource, 2], [shellSource.replace("permissionsHostId:p", "differentHost:p"), 0]]) {
+    const drift = harness();
+    assert.equal(drift.patch(source, shellUrl), source);
+    assert.equal(drift.failures.length, 1);
+    assert.equal(drift.failures[0].operation, "renderer_patch:shared composer quota banner props");
+    assert.equal(drift.failures[0].context.matchCount, count);
+  }
+});
+
+test("legacy named and numeric composers can send with the selected routed account", async () => {
+  const h = harness();
+  h.context.window = h.context;
+  h.context.__codeyModelWhitelistPatch = {
+    isThirdPartyModel: () => false,
+    isRoutedOfficialAccountModel: ({ hostId, model }) => hostId === "local" && model === "account-b/model",
+  };
+  vm.runInContext(await readFile(new URL("../public/quota-unlock.js", import.meta.url), "utf8"), h.context);
+  for (const [input, asset, hardGate] of [
+    [legacyComposerFixture, "app://-/assets/codex-composer-adapter-8f303ad0f240.js", false],
+    [legacyComposerFixture, "app://-/assets/app-primary-8f303ad0f240.js", false],
+    [legacyNumericFixture, "app://-/assets/async/634303.855e57c3e7.js", true],
+  ]) {
+    const patched = h.patch(input, asset);
+    assert.equal(patched.split(marker).length - 1, 1);
+    assert.equal(h.patch(patched, asset), patched);
+    vm.runInContext(patched, h.context);
+    const render = h.context.render;
+    assert.equal(render("account-b/model", "local", true, false), false);
+    assert.equal(render("native", "local", true, false), true);
+    assert.equal(render("account-b/model", "local", true, true), true);
+    if (hardGate) {
+      assert.equal(render("native", "local", false, false, true), true);
+      assert.equal(render("account-b/model", "local", false, false, true), false);
+    }
+  }
+  assert.deepEqual(h.failures, []);
+});
+
+test("Codex 26.1111 submitDisabledReasons composer chunk gates usage-limit and reserve-limit", () => {
+  const submitReasonsFixture = `function render(model,host,quotaBlocked,otherDisabled,hardBlocked=false){
+const n0={settings:{model}},nq=host,A={U:quotaBlocked},i={Ul:value=>value,_U:()=>hardBlocked},et={r9:()=>0},x={qz:"reserve-model",F9:"reserve-atom"},tq={model};
+const nK=(0,i._U)(x.F9,nq),tm=otherDisabled;
+let{agentMode:os}={},ou=n0.settings.model!==tq.model&&(n0.settings.model===x.qz?n0.settings.model!==tq.model:n0.settings.model!==tq.model),op=(0,et.r9)(),oh=(0,i.Ul)("local"===nq&&A.U),nW=false;
+const submission={activeCollaborationMode:n0,agentMode:os,resolvedHostId:nq,useAsbDirect:false};
+let oS=void 0!==tm&&tm&&"caller-disabled",oN=nW&&"provider-blocked",oL=nK&&"reserve-limit",oO=oh&&"usage-limit";
+const eY=[oS,oN,oL,oO].filter(Boolean);
+let oK=eY.join(",");
+const view={submitDisabled:nW,submitDisabledReasons:oK,onSubmitLocal:null};
+return view.submitDisabledReasons;
+}
+// codexComposerAdapter.CodexComposerAdapter.interruptThreadError
+`;
+  const h = harness({ allowsLocalSend: ({ hostId, model }) => hostId === "local" && model === "third-party" });
+  const chunkUrl = "app://-/assets/async/283497.67bf9fca70.js";
+  const patched = h.patch(submitReasonsFixture, chunkUrl);
+  const hardMarker = "/*codey-local-hard-block-gate*/";
+  assert.equal(patched.split(marker).length - 1, 1);
+  assert.equal(patched.split(hardMarker).length - 1, 1);
+  assert.equal(h.patch(patched, chunkUrl), patched);
+  vm.runInContext(patched, h.context);
+  const render = h.context.render;
+  assert.equal(render("third-party", "local", true, false, false), "");
+  assert.equal(render("third-party", "local", false, false, true), "");
+  assert.equal(render("third-party", "local", true, false, true), "");
+  assert.equal(render("third-party", "local", true, true, true), "caller-disabled");
+  assert.equal(render("gpt-official", "local", true, false, false), "usage-limit");
+  assert.equal(render("gpt-official", "local", false, false, true), "reserve-limit");
+  assert.equal(render("gpt-official", "local", true, false, true), "reserve-limit,usage-limit");
+  assert.equal(render("third-party", "remote", false, false, true), "reserve-limit");
+  assert.equal(render("third-party", "remote", true, false, false), "");
+  assert.deepEqual(h.failures, []);
+
+  for (const unavailable of [undefined, { allowsLocalSend() { throw Error("unavailable"); } }]) {
+    const fallback = harness(unavailable);
+    vm.runInContext(fallback.patch(submitReasonsFixture, chunkUrl), fallback.context);
+    assert.equal(fallback.context.render("third-party", "local", true, false, true), "reserve-limit,usage-limit");
   }
 });

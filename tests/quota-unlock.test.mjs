@@ -66,16 +66,19 @@ test("ordinary business data and JSON.parse revivers remain unchanged", () => {
   assert.equal(vm.runInContext('JSON.parse(\'{"count":2}\', (key, value) => key === "count" ? value + 1 : value).count', context), 3);
 });
 
-test("only confirmed third-party models on the local host allow sending", () => {
+test("only confirmed independent routes on the local host allow sending", () => {
   const { window, api } = createRuntime();
   const calls = [];
   window.__codeyModelWhitelistPatch = {
     isThirdPartyModel(context) { calls.push(context); return context.model === "third-party"; },
+    isRoutedOfficialAccountModel: context => context.model === "account-b/model",
   };
   const context = { hostId: "local", model: "third-party" };
   assert.equal(api.allowsLocalSend(context), true);
   assert.equal(calls[0], context);
   assert.equal(api.allowsLocalSend({ hostId: "local", model: "official" }), false);
+  assert.equal(api.allowsLocalSend({ hostId: "local", model: "account-b/model" }), true);
+  assert.equal(api.allowsLocalSend({ hostId: "remote", model: "account-b/model" }), false);
   const before = calls.length;
   for (const invalid of [undefined, null, {}, { model: "third-party" },
     { hostId: "remote", model: "third-party" }, { hostId: "local" },
@@ -150,7 +153,9 @@ test("missing, failing and unconfirmed helpers preserve restrictions", () => {
   assert.equal(api.allowsLocalSend(context), false);
   for (const helper of [{}, { isThirdPartyModel: true },
     { isThirdPartyModel() { throw new Error("unavailable"); } },
-    ...[false, undefined, null, 1, "true"].map(value => ({ isThirdPartyModel: () => value }))]) {
+    ...[false, undefined, null, 1, "true"].map(value => ({ isThirdPartyModel: () => value })),
+    { isRoutedOfficialAccountModel() { throw new Error("unavailable"); } },
+    ...[false, undefined, null, 1, "true"].map(value => ({ isRoutedOfficialAccountModel: () => value }))]) {
     window.__codeyModelWhitelistPatch = helper;
     assert.equal(api.allowsLocalSend(context), false);
   }
@@ -160,7 +165,7 @@ test("enable and disable take immediate effect and persist the local option", ()
   const { window, api, localStorage } = createRuntime("off");
   window.__codeyModelWhitelistPatch = { isThirdPartyModel: () => true };
   const context = { hostId: "local", model: "third-party" };
-  assert.equal(api.status().version, "2.1.0");
+  assert.equal(api.status().version, "2.3.0");
   assert.ok(Number.isFinite(Date.parse(api.status().installedAt)));
   assert.equal(api.status().enabled, false);
   assert.equal(api.allowsLocalSend(context), false);
@@ -181,4 +186,15 @@ test("storage failures do not prevent immediate enable or disable", () => {
   assert.equal(api.status().enabled, false);
   api.enable();
   assert.equal(api.status().enabled, true);
+});
+
+test("reinjection upgrades the old helper without changing usage data or the disabled preference", () => {
+  const { context, window } = createRuntime("off");
+  window.__codeyQuotaUnlock = { version: "2.1.0", allowsLocalSend: () => false };
+  vm.runInContext(source, context);
+  assert.equal(window.__codeyQuotaUnlock.version, "2.3.0");
+  assert.equal(window.__codeyQuotaUnlock.status().enabled, false);
+  const current = window.__codeyQuotaUnlock;
+  vm.runInContext(source, context);
+  assert.equal(window.__codeyQuotaUnlock, current);
 });

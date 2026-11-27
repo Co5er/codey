@@ -26,9 +26,6 @@
   const scanningRootLimit = 24;
   const batchElementLimit = 160;
   const scanDelayMs = 40;
-  const nativeDismissLabels = [
-    /^(?:dismiss(?:\s+usage\s+banner)?|关闭|關閉|不再显示用量横幅|關閉用量橫幅)$/i,
-  ];
   const controlLabels = [
     /^add\s+credits$/i,
     /^request\s+(?:increase|more\s+usage)$/i,
@@ -40,6 +37,8 @@
     /^(?:提升使用限额|提高使用額度上限)$/,
     /^(?:通知管理员|通知管理員)$/,
     /^(?:使用可用重置|重置使用量)$/,
+    /^get\s+more\s+usage$/i,
+    /^(?:获取|取得|申请|申請)(?:更多|增加)(?:使用[额額]度|用量)$/,
   ];
   const actionControlLabels = [
     ...controlLabels,
@@ -54,6 +53,8 @@
     /(?:codex(?:\s*(?:和|与|及|and|&)\s*(?:work|工作(?:区)?))?\s*)?(?:你已达(?:到)?使用(?:额度)?上限|已达到使用额度上限|你已達(?:到)?使用上限|使用额度已用完)/i,
     /你的用量即将达到上限|你即將達到使用上限/,
     /用量已达到或超过限额的\s*\d+%|使用量已達上限的\s*\d+%\s*以上|(?:已使用|已用掉)至少\s*\d+%\s*的(?:用量限额|使用額度)/,
+    /(?:使用[额額]度|用量|配[额額])[\s\S]{0,20}已(?:[经經])?(?:用完|耗尽|耗盡|用尽|用盡)/,
+    /已(?:达|達)(?:到)?(?:使用)?[额額]度上限/,
   ];
   const noticeSupportPatterns = [
     /review\s+your\s+workspace(?:'s)?\s+usage\s+settings/i,
@@ -73,6 +74,8 @@
     /(?:请在\s*\S+\s*后重试|或在\s*\S+\s*再试|请稍后再试|请稍后重试|再試一次|請稍後再試)/,
     /请向管理员发送请求|已通知(?:过)?管理员|请求已发送给管理员|已通知工作(?:空间所有者|區擁有者)|已申请提高(?:限额|使用上限)/,
     /(?:速率限制|使用额度|用量)[\s\S]{0,40}重置/,
+    /(?:了解|查看)[\s\S]{0,12}(?:获取|取得|增加)[\s\S]{0,18}(?:[额額]度|用量)[\s\S]{0,18}(?:方案|方法|选项|選項)/,
+    /(?:explore\s+your\s+options\s+to\s+get\s+more\s+usage|request\s+more\s+usage\s+to\s+keep\s+going)/i,
   ];
   const remainingQuotaTextPattern = /(?:剩余\s*\d+\s*%|\b\d+\s*%\s*(?:left|remaining)\b)/i;
   const goalBannerPrefixPattern = /^(?:[^\p{L}\p{N}]*\s*)?(?:(?:已(?:暂停|达成|完成|停止|取消)|进行中|运行中)的目标|目标(?:已(?:暂停|达成|完成|停止|取消|停滞)|使用受限|受限)|目標(?:已(?:暫停|達成|完成|停止|取消)|停滯|使用次數受限|受限)|進行中的目標|(?:paused|active|running|completed|stopped|cancel+ed|stalled)\s+goal|goal\s+(?:paused|active|running|completed|stopped|cancel+ed|stalled|usage\s+limited|budget\s+limited))(?:\s|$)/iu;
@@ -89,15 +92,27 @@
   ]);
   const reactGoalIdPattern = /(?:^|[._:/-])(?:thread[_-]?goals?|goal[_-]?(?:banner|bar|card|pill|row|status|header|strip|tray)|paused[_-]?goal|active[_-]?goal)(?:$|[._:/-])/i;
   const reactNativeDismissIdPattern = /(?:^|[._:/-])(?:(?:rate[_-]?limit|usage[_-]?limit|upsell|quota)[a-z0-9_.-]*[._:/-]dismiss|dismiss[_-]?usage[_-]?banner)$/i;
-  const reactTitleIdPattern = /(?:^|[._:/-])(?:localConversation\.usageLimit(?:\.[a-z0-9_.-]+)?|(?:rate[_-]?limit[_-]?)?upsell[_-]?banner(?:\.enterprise\.warning\.title)?|out[_-]?of[_-]?(?:[a-z0-9]+[_-]?)?usage|(?:usage|rate|quota)[_-]?limits?[_-]?(?:reached|exhausted|exceeded|banner|notice|alert|callout|hit)|(?:codex|work|team|workspace)[_-]?(?:and[_-]?work[_-]?)?(?:usage|rate|quota)[_-]?(?:limits?[_-]?)?(?:reached|exhausted|exceeded|out)|rate[_-]?limit[_-]?(?:banner|notice|callout|card)|usage[_-]?limit[_-]?(?:banner|notice|callout|card)|quota[_-]?(?:banner|notice|callout|card))(?:$|[._:/-])/i;
-  const reactSupportIdPattern = /(?:^|[._:/-])(?:localConversation\.usageLimit\.[a-z0-9_.-]+|upsellBanner\.(?:enterprise\.warning\.(?:headline|ownerHeadline|limitContext)|notifyOwner\.(?:sent|cooldownActive|failed)|requestIncrease\.(?:sent|cooldownActive|failed))|creditRequest\.(?:success|alreadyRequested|error|requestedTooltip)|(?:rate|usage)[_-]?limit[_-]?(?:reset|resets|renews|status|description|body)|out[_-]?of[_-]?usage[_-]?(?:description|body|subtitle)|request[_-]?more[_-]?usage|(?:contact|ask|request|notify)[_-]?(?:admin|owner))(?:$|[._:/-])/i;
-  const reactControlIdPattern = /(?:^|[._:/-])(?:add[_-]?credits|request[_-]?(?:increase|more[_-]?usage)|ownerCta|increase[_-]?usage[_-]?limit|notify[_-]?admin|use[_-]?available[_-]?reset|reset[_-]?(?:usage|rate[_-]?limit|limit)|ask[_-]?admin(?:[_-]?for[_-]?(?:more[_-]?)?usage)?)(?:$|[._:/-])/i;
+  const reactTitleIdPattern = /(?:^|[._:/-])(?:localConversation\.usageLimit(?:\.[a-z0-9_.-]+)?|(?:rate[_-]?limit[_-]?)?upsell[_-]?banner(?:\.enterprise\.warning\.title)?|out[_-]?of[_-]?(?:[a-z0-9]+[_-]?)?usage|(?:usage|rate|quota)[_-]?limits?[_-]?(?:reached|exhausted|exceeded|banner|notice|alert|callout|hit)|(?:codex|work|team|workspace)[_-]?(?:and[_-]?work[_-]?)?(?:usage|rate|quota)[_-]?(?:limits?[_-]?)?(?:reached|exhausted|exceeded|out)|rate[_-]?limit[_-]?(?:banner|notice|callout|card)|usage[_-]?limit[_-]?(?:banner|notice|callout|card)|quota[_-]?(?:banner|notice|callout|card)|usage[_-]?request[._:/-]exhausted)(?:$|[._:/-])/i;
+  const reactSupportIdPattern = /(?:^|[._:/-])(?:localConversation\.usageLimit\.[a-z0-9_.-]+|upsellBanner\.(?:enterprise\.warning\.(?:headline|ownerHeadline|limitContext)|notifyOwner\.(?:sent|cooldownActive|failed)|requestIncrease\.(?:sent|cooldownActive|failed))|creditRequest\.(?:success|alreadyRequested|error|requestedTooltip)|(?:rate|usage)[_-]?limit[_-]?(?:reset|resets|renews|status|description|body)|out[_-]?of[_-]?usage[_-]?(?:description|body|subtitle)|request[_-]?more[_-]?usage|(?:contact|ask|request|notify)[_-]?(?:admin|owner)|usage[_-]?request[._:/-](?:owner|member)[_-]?description)(?:$|[._:/-])/i;
+  const reactControlIdPattern = /(?:^|[._:/-])(?:add[_-]?credits|request[_-]?(?:increase|more[_-]?usage)|ownerCta|increase[_-]?usage[_-]?limit|notify[_-]?admin|use[_-]?available[_-]?reset|reset[_-]?(?:usage|rate[_-]?limit|limit)|ask[_-]?admin(?:[_-]?for[_-]?(?:more[_-]?)?usage)?|usage[_-]?request[._:/-]manage[_-]?usage)(?:$|[._:/-])/i;
   const reactActionControlIdPattern = /(?:^|[._:/-])(?:upgrade(?:[_-]?(?:plan|cta|button|now|to[_-]?(?:pro|plus|go)))?|rejoin[_-]?pro|continue[_-]?with[_-]?plus|view[_-]?plans)(?:$|[._:/-])/i;
+  // 原生 rate_limit_upsell 的 18 个横幅分支共用此数据结构；文案由服务端
+  // 下发，可能没有 FormattedMessage ID。只识别额度类型，不靠套餐名称或语言。
+  const backendQuotaBannerTypePattern = /(?:^|_)(?:usage_limit_reached|rate_limit_reached|credits_depleted)$|^(?:selected_model_limit_reached|image_generation_limit_reached|luna_reserve)$/;
+  const isBackendQuotaBanner = (value) => (
+    typeof value?.banner_type === "string"
+    && backendQuotaBannerTypePattern.test(value.banner_type)
+    && typeof value.title === "string"
+    && typeof value.description === "string"
+    && Array.isArray(value.ctas)
+  );
   const pendingRoots = new Set();
   const pendingRootStates = new WeakMap();
   const dismissedNotices = new Set();
+  const dismissedSurfaces = new Map();
   const reactSignalCache = new WeakMap();
   let unsubscribeMutations = null;
+  let dismissedTextObserver = null;
   let scanTimer = 0;
   let disposed = false;
   let scanCount = 0;
@@ -165,17 +180,21 @@
       if (!internal || typeof internal !== "object") continue;
       if (internal.memoizedProps || internal.pendingProps || internal.type) {
         pushPayload(internal.memoizedProps ?? internal.pendingProps, !allowChildren);
-        const owner = internal.sibling == null ? internal.return : null;
-        if (
-          owner
-          && typeof owner.type === "function"
-          && (owner.child == null || owner.child === internal)
-        ) {
-          pushPayload(owner.memoizedProps ?? owner.pendingProps, true);
-          const typeName = owner.type?.displayName || owner.type?.name;
-          if (typeof typeName === "string" && typeName) {
-            pushPayload(typeName, true, true);
+        // 原生卡片会把业务横幅包在展示组件中；沿单子节点的组件链读取最多
+        // 四层，遇到 DOM 或分支立即停止，避免从页面父组件借用其他横幅数据。
+        let child = internal;
+        for (let depth = 0; child && child.sibling == null && depth < 4; depth += 1) {
+          const owner = child.return;
+          if (!owner || (owner.child != null && owner.child !== child)) break;
+          if (typeof owner.type === "string" || owner.stateNode instanceof Element) break;
+          if (typeof owner.type === "function") {
+            pushPayload(owner.memoizedProps ?? owner.pendingProps, true);
+            const typeName = owner.type?.displayName || owner.type?.name;
+            if (typeof typeName === "string" && typeName) {
+              pushPayload(typeName, true, true);
+            }
           }
+          child = owner;
         }
         if (allowChildren) {
           let child = internal.child;
@@ -292,7 +311,7 @@
           || keyHint === "aria-label"
         ) {
           if (goalBannerPrefixPattern.test(text)) signals.goal = true;
-          if (matchesAny(text, nativeDismissLabels)) {
+          if (nativeDismissLabelPattern.test(text)) {
             signals.nativeDismiss = true;
             return;
           }
@@ -310,6 +329,10 @@
       }
       if (!current || typeof current !== "object" || depth > 5 || seen.has(current)) return;
       seen.add(current);
+      if (isBackendQuotaBanner(current)) {
+        signals.title = true;
+        signals.support = true;
+      }
       if (hasQuotaExhaustedFlagProp(current)) signals.title = true;
       if (hasQuotaResetCallbackProp(current)) {
         signals.control = true;
@@ -340,6 +363,13 @@
       for (const [key, child] of entries) {
         if (reactTraversalIgnoredKeys.has(key)) continue;
         if (ignoreChildren && key === "children") continue;
+        // Intl message descriptions are translator notes, not visible banner copy.
+        // Keep inspecting actual backend/card descriptions that are not messages.
+        if (
+          key === "description"
+          && typeof current.id === "string"
+          && typeof current.defaultMessage === "string"
+        ) continue;
         visit(child, depth + 1, key, ignoreChildren, seen);
       }
     };
@@ -410,11 +440,34 @@
     control?.textContent,
   ].map(normalizedValue).filter(Boolean);
 
-  const isNoticeControl = (control, precomputedReact = null) => (
+  const nativeDismissLabelPattern = /^(?:close|dismiss)(?:\s+(?:(?:the|this)\s+)?(?:usage|rate|quota|limit|reset|banner|notice|notification|alert|message)\b.*)?$|^(?:关闭|關閉)(?:$|.*(?:横幅|橫幅|提示|提醒|通知|用量|额度|額度))$|^不再[显顯]示.*(?:横幅|橫幅|提示|提醒|通知|用量|额度|額度)$/i;
+  const nativeDismissControlSelector = "button, [role=button]";
+  const isNativeDismissControl = (control, precomputedReact = null) => {
+    if (
+      !(control instanceof Element)
+      || !control.matches?.(nativeDismissControlSelector)
+      || control.getAttribute?.(closeAttribute) === "true"
+      || control.disabled
+      || control.closest?.(`[${dismissedAttribute}="true"]`)
+    ) {
+      return false;
+    }
+    return (
+      (precomputedReact || inspectElementReactSignals(control)).nativeDismiss
+      || controlAttributeCandidates(control).some((attr) => reactNativeDismissIdPattern.test(attr))
+      || controlLabelCandidates(control).some((label) => nativeDismissLabelPattern.test(label))
+    );
+  };
+  const hasNativeDismissControl = (element) => (
+    typeof element?.querySelectorAll === "function"
+    && [...element.querySelectorAll(nativeDismissControlSelector)].some((control) => isNativeDismissControl(control))
+  );
+
+  const isNoticeControl = (control, precomputedReact = null, includeDismissed = false) => (
     control instanceof Element
     && control.matches?.(controlSelector)
     && control.getAttribute?.(closeAttribute) !== "true"
-    && !control.closest?.(`[${dismissedAttribute}="true"]`)
+    && (includeDismissed || !control.closest?.(`[${dismissedAttribute}="true"]`))
     && (
       (precomputedReact || inspectElementReactSignals(control)).control
       || controlAttributeCandidates(control).some((attr) => reactControlIdPattern.test(attr))
@@ -465,32 +518,9 @@
     ));
   };
 
-  const isNativeDismissControl = (control, precomputedReact = null) => {
-    if (
-      !(control instanceof Element)
-      || !control.matches?.("button, [role=button]")
-      || control.getAttribute?.(closeAttribute) === "true"
-      || control.disabled
-      || control.closest?.(`[${dismissedAttribute}="true"]`)
-    ) {
-      return false;
-    }
-    const react = precomputedReact || inspectElementReactSignals(control);
-    return (
-      react.nativeDismiss
-      || controlAttributeCandidates(control).some((attr) => reactNativeDismissIdPattern.test(attr))
-      || controlLabelCandidates(control).some((label) => matchesAny(label, nativeDismissLabels))
-    );
-  };
-
-  const hasNativeDismissControl = (element) => (
+  const hasNoticeControl = (element, includeDismissed = false) => (
     typeof element?.querySelectorAll === "function"
-    && [...element.querySelectorAll("button, [role=button]")].some((control) => isNativeDismissControl(control))
-  );
-
-  const hasNoticeControl = (element) => (
-    typeof element?.querySelectorAll === "function"
-    && [...element.querySelectorAll(controlSelector)].some(isNoticeControl)
+    && [...element.querySelectorAll(controlSelector)].some((control) => isNoticeControl(control, null, includeDismissed))
   );
 
   const hasNoticeActionControl = (element) => (
@@ -561,10 +591,9 @@
     return false;
   };
 
-  const createNoticeDetector = () => {
+  const createNoticeDetector = ({ includeDismissed = false } = {}) => {
     const noticeControlCache = new WeakMap();
     const actionControlCache = new WeakMap();
-    const nativeDismissCache = new WeakMap();
     const reactSubtreeCache = new WeakMap();
     const textCache = new WeakMap();
     const readText = (element) => {
@@ -578,7 +607,7 @@
     const readHasControl = (element) => {
       let hasControl = noticeControlCache.get(element);
       if (hasControl === undefined) {
-        hasControl = hasNoticeControl(element);
+        hasControl = hasNoticeControl(element, includeDismissed);
         noticeControlCache.set(element, hasControl);
       }
       return hasControl;
@@ -591,36 +620,28 @@
       }
       return hasAction;
     };
-    const readHasNativeDismiss = (element) => {
-      let hasDismiss = nativeDismissCache.get(element);
-      if (hasDismiss === undefined) {
-        hasDismiss = hasNativeDismissControl(element);
-        nativeDismissCache.set(element, hasDismiss);
-      }
-      return hasDismiss;
-    };
     return (element) => {
       if (!(element instanceof Element)) return false;
       if (element === document.body || element === document.documentElement) return false;
       if (element.matches?.(controlSelector) || element.matches?.(nonNoticeSurfaceSelector)) {
         return false;
       }
-      if (element.getAttribute?.(dismissedAttribute) === "true" || dismissedNotices.has(element)) {
+      if (!includeDismissed && (element.getAttribute?.(dismissedAttribute) === "true" || dismissedNotices.has(element))) {
         return false;
       }
       if (
         element.closest?.(sidebarStopSelector)
+        || (element.closest?.(conversationTurnSelector) && !element.closest?.(positionedSurfaceSelector))
         || element.querySelector?.(composerStopSelector)
         || element.querySelector?.(conversationTurnSelector)
-        || element.querySelector?.(`[${dismissedAttribute}="true"]`)
+        || (!includeDismissed && element.querySelector?.(`[${dismissedAttribute}="true"]`))
       ) {
         return false;
       }
       const reactSignals = subtreeReactSignals(element, reactSubtreeCache);
       if (reactSignals.goal) return false;
-      if (readHasNativeDismiss(element)) return false;
-      if (element.getAttribute?.(noticeAttribute) === "true") return true;
-      if (element.querySelector?.(`[${noticeAttribute}="true"]`)) return false;
+      if (!includeDismissed && element.getAttribute?.(noticeAttribute) === "true") return true;
+      if (!includeDismissed && element.querySelector?.(`[${noticeAttribute}="true"]`)) return false;
       const text = readText(element);
       if (goalBannerPrefixPattern.test(text)) return false;
       const hasTitle = reactSignals.title || matchesAny(text, titlePatterns);
@@ -670,14 +691,6 @@
           element.querySelector?.(`[${closeAttribute}="true"]`)?.remove?.();
           return false;
         }
-        if (isNativeDismissControl(element, ownReact)) {
-          const decorated = element.closest?.(`[${noticeAttribute}="true"]`);
-          if (decorated) {
-            decorated.removeAttribute?.(noticeAttribute);
-            noticeSurface(decorated)?.querySelector?.(`[${closeAttribute}="true"]`)?.remove?.();
-          }
-          return;
-        }
         if (
           ownReact.title
           || element.getAttribute?.(noticeAttribute) === "true"
@@ -685,7 +698,7 @@
         ) {
           titleAnchors.push(element);
         }
-        if (isNoticeControl(element, ownReact)) noticeControls.push(element);
+        if (isNoticeControl(element, ownReact) || isNativeDismissControl(element, ownReact)) noticeControls.push(element);
         else if (isNoticeActionControl(element, ownReact)) actionControls.push(element);
       },
       { continuation, remaining },
@@ -744,7 +757,7 @@
     && isNotice(candidate)
   );
   const completeNotice = (resolved, isNotice) => {
-    if (!resolved || hasNoticeControl(resolved) || hasNoticeActionControl(resolved)) {
+    if (!resolved || hasNoticeControl(resolved) || hasNoticeActionControl(resolved) || hasNativeDismissControl(resolved)) {
       return resolved;
     }
     let candidate = resolved.parentElement;
@@ -752,7 +765,7 @@
       if (candidate === document.body || candidate === document.documentElement) break;
       if (
         canExpandNoticeTo(candidate, isNotice)
-        && (hasNoticeControl(candidate) || hasNoticeActionControl(candidate))
+        && (hasNoticeControl(candidate) || hasNoticeActionControl(candidate) || hasNativeDismissControl(candidate))
       ) {
         return candidate;
       }
@@ -760,6 +773,18 @@
     }
     return resolved;
   };
+  // 卡片左侧图标可能单独包在 aria-hidden 容器里，与正文行并列。无文字、无控件的
+  // 装饰节点属于同一外壳，否则关闭只隐藏正文行，留下只剩图标的空卡片。
+  const decorativeGraphicTags = new Set(["SVG", "IMG", "CANVAS", "PICTURE"]);
+  const isDecorativeShellSibling = (element) => (
+    (
+      element.getAttribute?.("aria-hidden") === "true"
+      || decorativeGraphicTags.has(String(element.tagName || "").toUpperCase())
+    )
+    && !element.matches?.(controlSelector)
+    && !element.querySelector?.(`${controlSelector}, ${composerStopSelector}`)
+    && !normalizedText(element)
+  );
   const ignorableShellSibling = (element) => (
     element instanceof Element
     && (
@@ -771,6 +796,7 @@
         && element.children.length === 0
         && !directText(element)
       )
+      || isDecorativeShellSibling(element)
     )
   );
   // 已定位的浮层本身就是可见表面，停在它身上，不并入外面的纯包裹。
@@ -798,6 +824,24 @@
       surface = parent;
     }
     return surface || resolved;
+  };
+  // React portal 外壳常为 display: contents，本身没有盒子，绝对定位的按钮会跑到
+  // 外层容器上。按钮放进从外向内第一个生成盒子的元素，隐藏范围仍是整个外壳。
+  const isBoxlessShell = (element) => {
+    try {
+      return window.getComputedStyle?.(element)?.display === "contents";
+    } catch {
+      return false;
+    }
+  };
+  const closeButtonHost = (notice, surface) => {
+    let host = surface;
+    while (host && host !== notice && isBoxlessShell(host)) {
+      const next = [...(host.children || [])].find((child) => child.contains?.(notice));
+      if (!next) break;
+      host = next;
+    }
+    return host || surface;
   };
 
   const addStyle = () => {
@@ -857,9 +901,29 @@
     parent.appendChild(style);
   };
 
+  const syncDismissedTextObserver = () => {
+    dismissedTextObserver?.disconnect();
+    if (!dismissedSurfaces.size || typeof MutationObserver !== "function") return;
+    // The shared dispatcher deliberately omits global characterData observation.
+    // Watch only hidden cards, so streamed conversation text does not add work.
+    dismissedTextObserver ||= new MutationObserver(handleMutations);
+    for (const surface of dismissedSurfaces.keys()) {
+      dismissedTextObserver.observe(surface, { characterData: true, subtree: true });
+    }
+  };
+
   const hideNotice = (notice) => {
     if (!notice) return false;
     const surface = noticeSurface(notice);
+    if (!dismissedSurfaces.has(surface)) {
+      dismissedSurfaces.set(surface, {
+        notice,
+        display: surface.style?.getPropertyValue?.("display") || "",
+        priority: surface.style?.getPropertyPriority?.("display") || "",
+        ariaHidden: surface.getAttribute?.("aria-hidden"),
+      });
+      syncDismissedTextObserver();
+    }
     dismissedNotices.add(notice);
     dismissedNotices.add(surface);
     surface.querySelector?.(`[${closeAttribute}="true"]`)?.remove?.();
@@ -871,6 +935,41 @@
     return true;
   };
 
+  // React can reuse a hidden banner's shell for a goal, a new notice or a composer.
+  // Undo only our own visibility changes; keep a still-valid dismissed quota hidden.
+  const refreshDismissedSurfaces = (target = null) => {
+    const isNotice = createNoticeDetector({ includeDismissed: true });
+    let changed = false;
+    for (const [surface, previous] of [...dismissedSurfaces]) {
+      if (surface.isConnected === false) {
+        dismissedSurfaces.delete(surface);
+        changed = true;
+        continue;
+      }
+      if (target && !surface.contains?.(target)) continue;
+      const { notice } = previous;
+      const stillQuota = surface.contains?.(notice) && isNotice(notice);
+      if (stillQuota && noticeSurface(notice) === surface) continue;
+      dismissedSurfaces.delete(surface);
+      changed = true;
+      for (const node of [notice, surface]) {
+        dismissedNotices.delete(node);
+        node.removeAttribute?.(noticeAttribute);
+        node.removeAttribute?.(dismissedAttribute);
+      }
+      if (surface.style?.getPropertyValue?.("display") === "none") {
+        if (previous.display) surface.style.setProperty("display", previous.display, previous.priority);
+        else surface.style.removeProperty("display");
+      }
+      if (surface.getAttribute?.("aria-hidden") === "true") {
+        if (previous.ariaHidden == null) surface.removeAttribute?.("aria-hidden");
+        else surface.setAttribute?.("aria-hidden", previous.ariaHidden);
+      }
+      if (stillQuota) hideNotice(notice);
+    }
+    if (changed) syncDismissedTextObserver();
+  };
+
   const dismiss = (notice) => {
     const resolved = resolveNotice(notice);
     return resolved ? hideNotice(resolved) : false;
@@ -878,13 +977,13 @@
 
   const ensureCloseButton = (notice) => {
     const surface = noticeSurface(notice);
-    if (dismissedNotices.has(notice) || dismissedNotices.has(surface)) {
-      hideNotice(notice);
+    if (hasNativeDismissControl(surface)) {
+      for (const button of surface.querySelectorAll(`[${closeAttribute}="true"]`)) button.remove();
+      notice.removeAttribute?.(noticeAttribute);
       return null;
     }
-    if (hasNativeDismissControl(notice) || (surface !== notice && hasNativeDismissControl(surface))) {
-      notice.removeAttribute?.(noticeAttribute);
-      surface.querySelector?.(`[${closeAttribute}="true"]`)?.remove?.();
+    if (dismissedNotices.has(notice) || dismissedNotices.has(surface)) {
+      hideNotice(notice);
       return null;
     }
     const existing = surface.querySelector?.(`[${closeAttribute}="true"]`);
@@ -901,11 +1000,12 @@
       hideNotice(notice);
     });
     notice.setAttribute?.(noticeAttribute, "true");
-    const computedPosition = window.getComputedStyle?.(surface)?.position;
+    const host = closeButtonHost(notice, surface);
+    const computedPosition = window.getComputedStyle?.(host)?.position;
     if (!computedPosition || computedPosition === "static") {
-      surface.style?.setProperty?.("position", "relative", "important");
+      host.style?.setProperty?.("position", "relative", "important");
     }
-    surface.insertBefore?.(button, surface.firstChild || null);
+    host.insertBefore?.(button, host.firstChild || null);
     return button;
   };
 
@@ -1080,6 +1180,7 @@
       const target = mutation.target instanceof Element
         ? mutation.target
         : mutation.target?.parentElement;
+      if (dismissedSurfaces.size) refreshDismissedSurfaces(target);
       if (shouldSkipMountedTurnMutation(mutation, target, detector)) continue;
       if (mutation.type === "attributes" && target) {
         addPendingRoot(target);
@@ -1094,7 +1195,7 @@
           addedText = true;
         }
       }
-      if (addedText && target) {
+      if ((addedText || mutation.type === "characterData") && target) {
         addPendingRoot(target);
         changed = true;
       }
@@ -1126,6 +1227,9 @@
     scanTimer = 0;
     pendingRoots.clear();
     dismissedNotices.clear();
+    dismissedSurfaces.clear();
+    dismissedTextObserver?.disconnect();
+    dismissedTextObserver = null;
     unsubscribeMutations?.();
     unsubscribeMutations = null;
   };
