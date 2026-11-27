@@ -41,6 +41,7 @@ use crate::session_index_cleanup::{self, SessionIndexCleanupReport};
 use crate::subagent_policy;
 use crate::trace_log_guard;
 
+mod local_projects;
 mod platform;
 mod process;
 mod recovery;
@@ -1913,6 +1914,23 @@ async fn prepare_startup_storage(
         // before any permanent maintenance is applied.
         prepare_codex_for_launch(&app_dir).await?;
         stop_codex_done = Some(started.elapsed());
+
+        // Native account switching hides the previous account's local-project cache.
+        // Repair it only after Codex stops, before it selects the new account owner.
+        let projects_home = home.to_path_buf();
+        let projects =
+            tokio::task::spawn_blocking(move || local_projects::restore(&projects_home)).await;
+        if let Err(error) = projects
+            .context("本地项目恢复任务异常退出")
+            .and_then(|result| result)
+        {
+            error_log::record_failure(
+                "patch_failed",
+                "restore_local_projects",
+                format!("{error:#}"),
+                serde_json::json!({}),
+            );
+        }
 
         // Session repair, catalog prep, and pet slim patch touch disjoint files.
         // Run them together once the old Codex writer has stopped.

@@ -162,6 +162,7 @@ impl InProcessStdioRelays {
                         Some(&home),
                         local_router,
                         misc_model.as_deref(),
+                        Some(&crate::config::ConfigStore::default()),
                     );
                     if let Err(error) = result
                         && error.kind() != std::io::ErrorKind::BrokenPipe
@@ -414,6 +415,7 @@ pub(super) fn forward_app_server_input(
     codex_home: Option<&Path>,
     local_router_enabled: bool,
     misc_model: Option<&str>,
+    config_store: Option<&crate::config::ConfigStore>,
 ) -> std::io::Result<()> {
     let mut line = Vec::new();
     let mut live_threads = HashSet::<String>::new();
@@ -464,7 +466,11 @@ pub(super) fn forward_app_server_input(
                         let mut changed = rewrite_title_generation_request(
                             &mut message,
                             runtime_overrides,
-                            resolved_misc_model.as_deref(),
+                            if local_router_enabled {
+                                None
+                            } else {
+                                resolved_misc_model.as_deref()
+                            },
                         );
                         if local_router_enabled {
                             if message.get("params").is_none_or(serde_json::Value::is_null) {
@@ -494,6 +500,15 @@ pub(super) fn forward_app_server_input(
                                         &mut live_threads,
                                     );
                                 } else {
+                                    if let Err(error) = route_title_request(
+                                        method_name,
+                                        params,
+                                        runtime_overrides,
+                                        config_store,
+                                        resolved_misc_model.as_deref(),
+                                    ) {
+                                        eprintln!("Codey 解析后台标题线路失败：{error:#}");
+                                    }
                                     params.insert(
                                         "modelProvider".into(),
                                         crate::local_router::ROUTER_PROVIDER_ID.into(),
@@ -525,8 +540,85 @@ pub(super) fn route_local_app_server_input(
     output: impl std::io::Write,
     runtime_overrides: &[String],
     codex_home: Option<&Path>,
+    config_store: Option<&crate::config::ConfigStore>,
 ) -> std::io::Result<()> {
-    forward_app_server_input(input, output, runtime_overrides, codex_home, true, None)
+    forward_app_server_input(
+        input,
+        output,
+        runtime_overrides,
+        codex_home,
+        true,
+        None,
+        config_store,
+    )
+}
+
+/// 原生标题生成会把目录回退选中的首个模型作为显式选择发送。
+/// 只修正这一种临时请求；有父会话时交给原生 fork 继承，绝不猜最近活跃会话。
+#[cfg(any(windows, target_os = "macos", test))]
+pub(super) fn route_title_request(
+    method: &str,
+    params: &mut serde_json::Map<String, serde_json::Value>,
+    overrides: &[String],
+    config_store: Option<&crate::config::ConfigStore>,
+    startup_misc_model: Option<&str>,
+) -> Result<()> {
+    if !super::local_router_runtime_enabled(overrides)
+        || params.get("ephemeral").and_then(serde_json::Value::as_bool) != Some(true)
+        || params
+            .get("threadSource")
+            .and_then(serde_json::Value::as_str)
+            != Some("thread_title")
+    {
+        return Ok(());
+    }
+    if method == "thread/fork"
+        && params
+            .get("threadId")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty())
+    {
+        params.remove("model");
+    } else if method == "thread/start" {
+        // 每次读取当前配置，避免用户换号后仍使用启动时的账号。
+        let config = config_store
+            .map(crate::config::ConfigStore::load)
+            .transpose()?;
+        let configured = config.as_ref().and_then(|config| {
+            config.misc_model_catalog_id().or_else(|| {
+                (!config.default_model.trim().is_empty()).then(|| config.default_model.clone())
+            })
+        });
+        // 有实时配置时，不恢复用户已清除或更改的启动时杂事模型。
+        let startup_misc = config.is_none().then_some(startup_misc_model).flatten();
+        let requested = configured
+            .or_else(|| {
+                startup_misc
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+                    .map(str::to_owned)
+            })
+            .or_else(|| super::runtime_override_string(overrides, "model"));
+        let Some(requested) = requested else {
+            return Ok(());
+        };
+        let saved = serde_json::json!({"model":requested,"modelProvider":"codey_router"});
+        let Some(model) = resolve_resume_model(&saved, overrides)? else {
+            return Ok(());
+        };
+        params.insert("model".into(), model.into());
+        // 所选线路消失时让原生报告错误，不再回退到其他账号。
+        params.insert("allowProviderModelFallback".into(), false.into());
+    } else {
+        return Ok(());
+    }
+    if let Some(config) = params
+        .get_mut("config")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        config.remove("model");
+    }
+    Ok(())
 }
 
 /// Desktop 用来源和临时会话标记识别标题任务，也可能从已有会话分支。
@@ -891,6 +983,7 @@ mod tests {
             &mut output,
             &overrides,
             Some(home.path()),
+            None,
         )
         .unwrap();
         let text = String::from_utf8(output).unwrap();

@@ -344,6 +344,7 @@ pub fn run_cli_wrapper_if_requested() -> Result<bool> {
             Some(crate::codex_config::codex_home()),
             local_router_runtime_enabled(&overrides),
             misc_model.as_deref(),
+            Some(&crate::config::ConfigStore::default()),
         );
         if let Err(error) = result
             && error.kind() != std::io::ErrorKind::BrokenPipe
@@ -1346,6 +1347,7 @@ mod tests {
                 &mut output,
                 &overrides,
                 Some(home.path()),
+                None,
             )
             .unwrap();
             let result: serde_json::Value = serde_json::from_slice(&output).unwrap();
@@ -1358,6 +1360,253 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn title_request_uses_the_selected_default_instead_of_the_first_account() {
+        let home = tempfile::tempdir().unwrap();
+        let catalog = home.path().join("catalog.json");
+        std::fs::write(
+            &catalog,
+            r#"{"models":[{"slug":"account-a/gpt-6-astra"},{"slug":"account-b/gpt-6-astra"}]}"#,
+        )
+        .unwrap();
+        let overrides = vec![
+            "model_provider=\"codey_router\"".into(),
+            "model=\"account-b/gpt-6-astra\"".into(),
+            format!(
+                "model_catalog_json={}",
+                toml_edit::Value::from(catalog.to_str().unwrap())
+            ),
+        ];
+        let request = serde_json::json!({"id":3,"method":"thread/start","params":{
+            "ephemeral":true,"threadSource":"thread_title","model":"account-a/gpt-6-astra",
+            "allowProviderModelFallback":true,"config":{"model_reasoning_effort":"low"}
+        }});
+        let mut output = Vec::new();
+        route_local_app_server_input(
+            request.to_string().as_bytes(),
+            &mut output,
+            &overrides,
+            Some(home.path()),
+            None,
+        )
+        .unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(result["params"]["model"], "account-b/gpt-6-astra");
+        assert_eq!(result["params"]["config"]["model_reasoning_effort"], "low");
+        assert_eq!(result["params"]["allowProviderModelFallback"], false);
+    }
+
+    #[test]
+    fn title_request_reads_changed_defaults_and_respects_a_configured_misc_model() {
+        use crate::config::{CodeyConfig, ConfigStore, ProviderProfile};
+        let home = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(home.path().join("config.json"));
+        let catalog = home.path().join("catalog.json");
+        std::fs::write(
+            &catalog,
+            r#"{"models":[{"slug":"account-a/gpt-6-astra"},{"slug":"account-b/gpt-6-astra"}]}"#,
+        )
+        .unwrap();
+        let overrides = vec![
+            "model_provider=\"codey_router\"".into(),
+            "model=\"account-a/gpt-6-astra\"".into(),
+            format!(
+                "model_catalog_json={}",
+                toml_edit::Value::from(catalog.to_str().unwrap())
+            ),
+        ];
+        let profiles = ["account-a", "account-b"].map(|id| {
+            let mut route = ProviderProfile::new(id);
+            route.id = id.into();
+            route
+        });
+        for (default, misc, expected) in [
+            ("account-b/gpt-6-astra", "", "account-b/gpt-6-astra"),
+            ("account-a/gpt-6-astra", "", "account-a/gpt-6-astra"),
+            (
+                "account-a/gpt-6-astra",
+                "account-b/gpt-6-astra",
+                "account-b/gpt-6-astra",
+            ),
+        ] {
+            store
+                .save(&CodeyConfig {
+                    local_router_enabled: true,
+                    active_profile_id: "account-a".into(),
+                    profiles: profiles.to_vec(),
+                    selected_models_by_provider: std::collections::BTreeMap::from([
+                        ("account-a".into(), vec!["gpt-6-astra".into()]),
+                        ("account-b".into(), vec!["gpt-6-astra".into()]),
+                    ]),
+                    default_model: default.into(),
+                    misc_model: misc.into(),
+                    ..CodeyConfig::default()
+                })
+                .unwrap();
+            let request = serde_json::json!({"id":3,"method":"thread/start","params":{
+                "ephemeral":true,"threadSource":"thread_title","model":"account-a/gpt-6-astra",
+                "config":{"model":"account-a/gpt-6-astra","model_reasoning_effort":"low","web_search":"disabled"},
+                "approvalPolicy":"never","permissions":":read-only","allowProviderModelFallback":true
+            }});
+            let mut output = Vec::new();
+            forward_app_server_input(
+                request.to_string().as_bytes(),
+                &mut output,
+                &overrides,
+                Some(home.path()),
+                true,
+                Some("account-a/gpt-6-astra"),
+                Some(&store),
+            )
+            .unwrap();
+            let result: serde_json::Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(result["params"]["model"], expected);
+            assert!(result["params"]["config"].get("model").is_none());
+            assert_eq!(result["params"]["config"]["model_reasoning_effort"], "low");
+            assert_eq!(result["params"]["config"]["web_search"], "disabled");
+            assert_eq!(result["params"]["approvalPolicy"], "never");
+            assert_eq!(result["params"]["permissions"], ":read-only");
+            assert_eq!(result["params"]["allowProviderModelFallback"], false);
+        }
+    }
+
+    #[test]
+    fn title_forks_inherit_their_own_source_without_using_the_last_active_thread() {
+        let overrides = vec![
+            "model_provider=\"codey_router\"".into(),
+            "model=\"other/model\"".into(),
+        ];
+        let requests = ["source-b", "source-a"]
+            .map(|id| {
+                serde_json::json!({
+                    "method":"thread/fork","params":{"threadId":id,"ephemeral":true,
+                        "threadSource":"thread_title","model":"first-account/model",
+                        "config":{"model":"first-account/model","model_reasoning_effort":"low"}}
+                })
+                .to_string()
+            })
+            .join("\n");
+        let mut output = Vec::new();
+        route_local_app_server_input(requests.as_bytes(), &mut output, &overrides, None, None)
+            .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        for (line, id) in output.lines().zip(["source-b", "source-a"]) {
+            let result: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(result["params"]["threadId"], id);
+            assert!(result["params"].get("model").is_none());
+            assert!(result["params"]["config"].get("model").is_none());
+            assert_eq!(result["params"]["config"]["model_reasoning_effort"], "low");
+        }
+    }
+
+    #[test]
+    fn title_routing_preserves_explicit_main_subagent_and_other_background_requests() {
+        let overrides = vec![
+            "model_provider=\"codey_router\"".into(),
+            "model=\"default/model\"".into(),
+        ];
+        for (method, ephemeral, source) in [
+            ("thread/start", false, "thread_title"),
+            ("thread/start", true, "user"),
+            ("thread/start", true, "subagent"),
+            ("thread/start", true, "thread_summary"),
+            ("thread/resume", true, "thread_title"),
+        ] {
+            let request = serde_json::json!({"method":method,"params":{
+                "ephemeral":ephemeral,"threadSource":source,"model":"chosen/model",
+                "modelProvider":"codey_router","config":{"model_reasoning_effort":"max"}
+            }});
+            let mut output = Vec::new();
+            route_local_app_server_input(
+                request.to_string().as_bytes(),
+                &mut output,
+                &overrides,
+                None,
+                None,
+            )
+            .unwrap();
+            let result: serde_json::Value = serde_json::from_slice(&output).unwrap();
+            if method == "thread/resume" {
+                // Without a saved provider, v1.6.6 lets native resume recover it.
+                assert_eq!(
+                    result,
+                    serde_json::json!({"method":method,"params":{
+                        "ephemeral":ephemeral,"threadSource":source,"config":{}
+                    }})
+                );
+            } else {
+                assert_eq!(result, request);
+            }
+        }
+        let mut params = serde_json::json!({"ephemeral":true,"threadSource":"thread_title","model":"chosen/model"});
+        let original = params.clone();
+        route_title_request(
+            "thread/start",
+            params.as_object_mut().unwrap(),
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(params, original);
+    }
+
+    #[test]
+    fn title_routing_does_not_guess_an_account_for_an_ambiguous_raw_default() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("catalog.json");
+        std::fs::write(
+            &path,
+            r#"{"models":[{"slug":"a/shared"},{"slug":"b/shared"}]}"#,
+        )
+        .unwrap();
+        let overrides = vec![
+            "model_provider=\"codey_router\"".into(),
+            "model=\"shared\"".into(),
+            format!(
+                "model_catalog_json={}",
+                toml_edit::Value::from(path.to_str().unwrap())
+            ),
+        ];
+        let mut params = serde_json::json!({"ephemeral":true,"threadSource":"thread_title","model":"caller/model"});
+        let original = params.clone();
+        route_title_request(
+            "thread/start",
+            params.as_object_mut().unwrap(),
+            &overrides,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(params, original);
+    }
+
+    #[test]
+    fn title_config_failure_does_not_break_the_shared_protocol_stream() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.json");
+        std::fs::write(&path, b"invalid-json").unwrap();
+        let store = crate::config::ConfigStore::new(path);
+        let overrides = vec!["model_provider=\"codey_router\"".into()];
+        let input = b"{\"method\":\"thread/start\",\"params\":{\"ephemeral\":true,\"threadSource\":\"thread_title\",\"model\":\"caller/model\"}}\n{\"id\":8,\"result\":{}}\r\ninvalid\n";
+        let mut output = Vec::new();
+        forward_app_server_input(
+            std::io::BufReader::with_capacity(1, input.as_slice()),
+            &mut output,
+            &overrides,
+            None,
+            true,
+            Some("stale/title-model"),
+            Some(&store),
+        )
+        .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.ends_with("{\"id\":8,\"result\":{}}\r\ninvalid\n"));
+        let first: serde_json::Value =
+            serde_json::from_str(output.lines().next().unwrap()).unwrap();
+        assert_eq!(first["params"]["model"], "caller/model");
     }
 
     #[test]
@@ -1426,6 +1675,7 @@ mod tests {
                 &mut output,
                 &overrides,
                 Some(home.path()),
+                None,
             )
             .unwrap();
             let newline = output.iter().position(|byte| *byte == b'\n').unwrap();
@@ -1449,6 +1699,7 @@ mod tests {
                 &mut output,
                 &overrides,
                 Some(home.path()),
+                None,
             )
             .unwrap();
             let lines = String::from_utf8(output).unwrap();
@@ -1459,7 +1710,7 @@ mod tests {
         // 损坏的元数据不能中断共享协议流。
         std::fs::write(home.path().join("first.jsonl"), "invalid").unwrap();
         let mut output = Vec::new();
-        route_local_app_server_input(b"{\"method\":\"thread/resume\",\"params\":{\"threadId\":\"first\",\"model\":null}}\n{}\n".as_slice(), &mut output, &overrides, Some(home.path())).unwrap();
+        route_local_app_server_input(b"{\"method\":\"thread/resume\",\"params\":{\"threadId\":\"first\",\"model\":null}}\n{}\n".as_slice(), &mut output, &overrides, Some(home.path()), None).unwrap();
         assert!(String::from_utf8(output).unwrap().ends_with("\n{}\n"));
     }
 
@@ -1583,6 +1834,7 @@ mod tests {
                 &mut output,
                 &overrides,
                 Some(home.path()),
+                None,
             )
             .unwrap();
             let result: serde_json::Value = serde_json::from_slice(&output).unwrap();
@@ -1829,6 +2081,7 @@ mod tests {
                 &mut output,
                 &[],
                 None,
+                None,
             )
             .unwrap();
             let first_line = output.iter().position(|byte| *byte == b'\n').unwrap();
@@ -1849,10 +2102,24 @@ mod tests {
 
     #[test]
     fn title_generation_uses_misc_model_and_keeps_disabled_fastctx_valid() {
+        let home = tempfile::tempdir().unwrap();
+        let catalog = home.path().join("catalog.json");
+        std::fs::write(
+            &catalog,
+            r#"{"models":[{"slug":"configured/title-model"}]}"#,
+        )
+        .unwrap();
         for local_router_enabled in [false, true] {
             for method in ["thread/start", "thread/fork"] {
-                let overrides =
+                let mut overrides =
                     vec!["mcp_servers.codey_fastctx.command=\"/Codey path/codey\"".to_string()];
+                if local_router_enabled {
+                    overrides.push("model_provider=\"codey_router\"".into());
+                    overrides.push(format!(
+                        "model_catalog_json={}",
+                        toml_edit::Value::from(catalog.to_str().unwrap())
+                    ));
+                }
                 let mut expected = serde_json::json!({
                     "id":"title:1", "method":method,
                     "params":{"threadId":"source", "ephemeral":true,
@@ -1871,6 +2138,7 @@ mod tests {
                     None,
                     local_router_enabled,
                     Some("configured/title-model"),
+                    None,
                 )
                 .unwrap();
                 let newline = output.iter().position(|byte| *byte == b'\n').unwrap();
@@ -1880,6 +2148,12 @@ mod tests {
                     "/Codey path/codey".into();
                 if local_router_enabled {
                     expected["params"]["modelProvider"] = "codey_router".into();
+                    if method == "thread/fork" {
+                        // 路由标题有来源时继承来源，不能被启动时的杂事账号覆盖。
+                        expected["params"].as_object_mut().unwrap().remove("model");
+                    } else {
+                        expected["params"]["allowProviderModelFallback"] = false.into();
+                    }
                 }
                 assert_eq!(actual, expected);
                 assert_eq!(
@@ -1907,6 +2181,7 @@ mod tests {
                     None,
                     false,
                     misc_model,
+                    None,
                 )
                 .unwrap();
                 let actual: serde_json::Value = serde_json::from_slice(&output).unwrap();
@@ -1926,6 +2201,7 @@ mod tests {
                     None,
                     false,
                     misc_model,
+                    None,
                 )
                 .unwrap();
                 assert_eq!(unchanged, bytes.as_bytes());
@@ -1987,6 +2263,7 @@ mod tests {
             None,
             false,
             Some("configured/title-model"),
+            None,
         )
         .unwrap();
         assert_eq!(output, input.as_bytes());
@@ -2066,7 +2343,7 @@ mod tests {
             ] {
                 let input = serde_json::json!({"method":method, "params":{"model":model,"modelProvider":"openai"}}).to_string();
                 let mut output = Vec::new();
-                route_local_app_server_input(input.as_bytes(), &mut output, &overrides, None)
+                route_local_app_server_input(input.as_bytes(), &mut output, &overrides, None, None)
                     .unwrap();
                 let result: serde_json::Value = serde_json::from_slice(&output).unwrap();
                 assert_eq!(result["params"]["modelProvider"], provider);
@@ -2118,6 +2395,7 @@ mod tests {
                             input.as_bytes(),
                             &mut output,
                             &overrides,
+                            None,
                             None,
                         )
                         .unwrap();
