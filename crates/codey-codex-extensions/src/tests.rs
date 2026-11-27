@@ -1,6 +1,291 @@
 use super::*;
 use std::{fs, io::Write};
 
+#[cfg(any(unix, windows))]
+fn link_skill_directory(source: &Path, directory: &Path) {
+    fs::create_dir_all(directory.parent().unwrap()).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(source, directory).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(source, directory).unwrap();
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn linked_skill_directories_are_visible_and_read_only() {
+    let f = Fixture::new("");
+    let directory = f.home.join("skills/demo");
+    link_skill_directory(&f.source, &directory);
+    let inventory = f.list();
+    let manifest = directory.join("SKILL.md");
+    let entry = inventory["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == skills::id(&manifest))
+        .expect("linked skill must be discovered");
+    assert_eq!(entry["sourcePath"], json!(directory));
+    assert_eq!(entry["manifestPath"], json!(manifest));
+    assert_eq!(entry["ownership"], "external");
+    assert_eq!(entry["configurationStatus"], "valid");
+    assert_eq!(entry["readOnly"], true);
+    for capability in ["canEdit", "canToggle", "canRemove"] {
+        assert_eq!(entry[capability], false);
+    }
+    assert!(inventory["warnings"].as_array().unwrap().is_empty());
+    let original = fs::read(f.source.join("SKILL.md")).unwrap();
+    let read = f
+        .service
+        .dispatch(json!({"action":"read_skill","id":entry["id"]}))
+        .unwrap();
+    assert_eq!(read["readOnly"], true);
+    assert_eq!(
+        read["content"],
+        String::from_utf8(original.clone()).unwrap()
+    );
+    let checked = f
+        .service
+        .dispatch(json!({"action":"validate_skill","id":entry["id"]}))
+        .unwrap();
+    assert_eq!(checked["ok"], true);
+    let exported = f
+        .service
+        .dispatch(json!({"action":"export_skill","id":entry["id"]}))
+        .unwrap();
+    let archive = base64::engine::general_purpose::STANDARD
+        .decode(exported["dataBase64"].as_str().unwrap())
+        .unwrap();
+    let zip_path = f.source.parent().unwrap().join("export.zip");
+    fs::write(&zip_path, archive).unwrap();
+    assert_eq!(
+        skills::load_source(&zip_path).unwrap()[Path::new("SKILL.md")].bytes,
+        original
+    );
+    assert!(!f.data.exists());
+    let config = fs::read(f.home.join("config.toml")).unwrap();
+    for action in [
+        "save_skill",
+        "set_skill_enabled",
+        "set_skills_enabled",
+        "uninstall_skill",
+    ] {
+        assert!(
+            f.mutate(json!({
+                "action":action, "id":entry["id"], "ids":[entry["id"]],
+                "enabled":false, "content":String::from_utf8(original.clone()).unwrap()
+            }))
+            .is_err(),
+            "{action} must reject linked skills"
+        );
+    }
+    assert_eq!(fs::read(f.source.join("SKILL.md")).unwrap(), original);
+    assert_eq!(fs::read(f.home.join("config.toml")).unwrap(), config);
+    assert!(fsutil::safe_path(&directory).is_err());
+    assert!(skills::load_source(&directory).is_err());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn linked_skill_roots_aliases_and_project_paths_keep_logical_identity() {
+    let f = Fixture::new("");
+    link_skill_directory(&f.source, &f.home.join("skills"));
+    let agents = f.home.parent().unwrap().join(".agents/skills/alias");
+    link_skill_directory(&f.source, &agents);
+    let mut doc = mcp::parse(Some(b"")).unwrap();
+    skill_config::set_enabled(&mut doc, agents.join("SKILL.md").to_str().unwrap(), false).unwrap();
+    fs::write(f.home.join("config.toml"), doc.to_string()).unwrap();
+    let inventory = f.list();
+    assert_eq!(inventory["skills"].as_array().unwrap().len(), 2);
+    for directory in [&f.home.join("skills"), &agents] {
+        let entry = inventory["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == skills::id(&directory.join("SKILL.md")))
+            .unwrap();
+        assert_eq!(entry["readOnly"], true);
+        assert_eq!(entry["enabled"], directory != &agents);
+    }
+    let project = f.source.parent().unwrap().join("project");
+    let collection = f.source.parent().unwrap().join("collection");
+    fs::create_dir_all(collection.join("demo")).unwrap();
+    fs::copy(f.source.join("SKILL.md"), collection.join("demo/SKILL.md")).unwrap();
+    for relative in [".agents/skills/group", ".codex/skills/group"] {
+        link_skill_directory(&collection, &project.join(relative));
+    }
+    let inventory = f
+        .service
+        .dispatch(json!({"action":"list","scope":{"kind":"project","projectPath":project}}))
+        .unwrap();
+    for relative in [".agents/skills/group/demo", ".codex/skills/group/demo"] {
+        let directory = project.join(relative);
+        let entry = inventory["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == skills::id(&directory.join("SKILL.md")))
+            .unwrap();
+        assert_eq!(entry["scope"], "project");
+        assert_eq!(entry["sourcePath"], json!(directory));
+        assert_eq!(entry["readOnly"], true);
+        assert_eq!(entry["canRemove"], false);
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn linked_skill_cycles_and_broken_links_do_not_hide_neighbors() {
+    let f = Fixture::new("");
+    let root = f.home.join("skills");
+    link_skill_directory(&f.source, &root.join("good"));
+    link_skill_directory(&root, &root.join("cycle"));
+    link_skill_directory(&f.source.join("missing"), &root.join("broken"));
+    let inventory = f.list();
+    assert_eq!(inventory["skills"].as_array().unwrap().len(), 1);
+    let warnings = inventory["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 2);
+    assert!(
+        warnings
+            .iter()
+            .any(|v| v.as_str().unwrap().contains("循环"))
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|v| v.as_str().unwrap().contains("broken"))
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn linked_skill_replacing_managed_directory_cannot_delete_target() {
+    let f = Fixture::new("");
+    let installed = f
+        .mutate(json!({"action":"install_skill","sourcePath":f.source}))
+        .unwrap();
+    let before = &installed["inventory"]["skills"][0];
+    let directory = PathBuf::from(before["sourcePath"].as_str().unwrap());
+    fs::remove_file(directory.join("SKILL.md")).unwrap();
+    fs::remove_dir(&directory).unwrap();
+    link_skill_directory(&f.source, &directory);
+    let inventory = f.list();
+    let entry = &inventory["skills"][0];
+    assert_eq!(entry["id"], before["id"]);
+    assert_eq!(entry["ownership"], "external");
+    assert_eq!(entry["readOnly"], true);
+    assert_ne!(inventory["revision"], installed["inventory"]["revision"]);
+    assert!(
+        f.mutate(json!({"action":"uninstall_skill","id":entry["id"]}))
+            .is_err()
+    );
+    assert!(f.source.join("SKILL.md").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn linked_skill_windows_junctions_are_read_only() {
+    let f = Fixture::new("");
+    let directory = f.home.join("skills/junction");
+    fs::create_dir_all(directory.parent().unwrap()).unwrap();
+    let output = std::process::Command::new("cmd")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(directory.to_string_lossy().trim_start_matches(r"\\?\"))
+        .arg(f.source.to_string_lossy().trim_start_matches(r"\\?\"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let inventory = f.list();
+    assert_eq!(inventory["skills"].as_array().unwrap().len(), 1);
+    let entry = &inventory["skills"][0];
+    assert_eq!(entry["sourcePath"], json!(directory));
+    assert_eq!(entry["readOnly"], true);
+    assert_eq!(entry["canRemove"], false);
+    assert!(inventory["warnings"].as_array().unwrap().is_empty());
+    assert!(fsutil::safe_path(&directory).is_err());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn linked_skill_resources_keep_strict_file_link_checks() {
+    let f = Fixture::new("");
+    let directory = f.home.join("skills/demo");
+    link_skill_directory(&f.source, &directory);
+    let file = f.source.join("linked.txt");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(f.source.join("SKILL.md"), &file).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(f.source.join("SKILL.md"), &file).unwrap();
+    let inventory = f.list();
+    let entry = &inventory["skills"][0];
+    assert_eq!(inventory["skills"].as_array().unwrap().len(), 1);
+    assert_eq!(entry["readOnly"], true);
+    let checked = f
+        .service
+        .dispatch(json!({"action":"validate_skill","id":entry["id"]}))
+        .unwrap();
+    assert_eq!(checked["ok"], false);
+    assert!(
+        f.service
+            .dispatch(json!({"action":"export_skill","id":entry["id"]}))
+            .is_err()
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn linked_skill_names_prevent_conflicting_imports() {
+    let f = Fixture::new("");
+    let directory = f.home.parent().unwrap().join(".agents/skills/alias");
+    link_skill_directory(&f.source, &directory);
+    let error = f
+        .mutate(json!({"action":"install_skill","sourcePath":f.source}))
+        .unwrap_err();
+    assert!(error.to_string().contains("已存在名为 demo"), "{error}");
+    assert!(!f.home.join("skills/demo").exists());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn linked_skill_retargeting_changes_revision_even_with_identical_manifest() {
+    let f = Fixture::new("");
+    let directory = f.home.join("skills/demo");
+    link_skill_directory(&f.source, &directory);
+    let initial = f.list();
+    let other = f.source.parent().unwrap().join("other");
+    fs::create_dir(&other).unwrap();
+    fs::copy(f.source.join("SKILL.md"), other.join("SKILL.md")).unwrap();
+    #[cfg(unix)]
+    fs::remove_file(&directory).unwrap();
+    #[cfg(windows)]
+    fs::remove_dir(&directory).unwrap();
+    link_skill_directory(&other, &directory);
+    let latest = f.list();
+    assert_eq!(initial["skills"][0]["id"], latest["skills"][0]["id"]);
+    assert_ne!(initial["revision"], latest["revision"]);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn linked_skill_manifest_files_remain_rejected() {
+    let f = Fixture::new("");
+    let directory = f.home.join("skills/demo");
+    fs::create_dir_all(&directory).unwrap();
+    let manifest = directory.join("SKILL.md");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(f.source.join("SKILL.md"), &manifest).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(f.source.join("SKILL.md"), &manifest).unwrap();
+    let inventory = f.list();
+    assert!(inventory["skills"].as_array().unwrap().is_empty());
+    assert_eq!(inventory["skillWarnings"].as_array().unwrap().len(), 1);
+    assert!(
+        inventory["skillWarnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("SKILL.md")
+    );
+}
+
 fn cached_skill(f: &Fixture, relative: &str) -> PathBuf {
     let directory = f.home.join("plugins/cache").join(relative);
     fs::create_dir_all(&directory).unwrap();
@@ -134,23 +419,22 @@ fn skill_cache_rejects_paths_cache_roots_and_nested_skill_parents() {
     assert!(parent.join("child/SKILL.md").exists());
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn skill_cache_rejects_linked_directories_and_resources() {
-    use std::os::unix::fs::symlink;
     let f = Fixture::new("");
     let directory = cached_skill(&f, "vendor/plugin/1/skills/demo");
     let initial = cache_list(&f);
-    symlink(&f.source, directory.join("linked-assets")).unwrap();
+    link_skill_directory(&f.source, &directory.join("linked-assets"));
     let cache = cache_list(&f);
     assert_eq!(cache["skills"][0]["canRemove"], false);
     assert!(f.service.dispatch(json!({"action":"remove_skill_cache","id":initial["skills"][0]["id"],"revision":initial["revision"],"confirmed":true})).is_err());
-    symlink(&f.source, directory.parent().unwrap().join("linked-skill")).unwrap();
+    link_skill_directory(&f.source, &directory.parent().unwrap().join("linked-skill"));
     assert_eq!(cache_list(&f)["skills"].as_array().unwrap().len(), 1);
     assert!(f.source.join("SKILL.md").exists());
     let root_link = Fixture::new("");
     fs::create_dir_all(root_link.home.join("plugins")).unwrap();
-    symlink(&f.source, root_link.home.join("plugins/cache")).unwrap();
+    link_skill_directory(&f.source, &root_link.home.join("plugins/cache"));
     let blocked = cache_list(&root_link);
     assert!(blocked["skills"].as_array().unwrap().is_empty());
     assert!(blocked["warnings"].as_array().unwrap().len() > 1);
@@ -1066,8 +1350,8 @@ fn rejects_symbolic_links_without_hiding_other_skills() {
             .unwrap()
             .contains("当前会话和 Codey 启动参数可能覆盖这里的配置")
     );
-    symlink(&f.source, root.join("z-link")).unwrap();
-    symlink(&f.source, root.join("a-link")).unwrap();
+    symlink(f.source.join("SKILL.md"), root.join("z-link")).unwrap();
+    symlink(f.source.join("SKILL.md"), root.join("a-link")).unwrap();
     let listed = f.list();
     assert_eq!(listed["skills"].as_array().unwrap().len(), 1);
     assert!(listed["mcpWarnings"].as_array().unwrap().is_empty());

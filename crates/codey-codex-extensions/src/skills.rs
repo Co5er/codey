@@ -102,12 +102,14 @@ pub fn entries(
     warnings: &mut Vec<String>,
     cache: &mut fsutil::ReadCache,
 ) -> Vec<Value> {
-    let files = discover(root, warnings);
-    files.into_iter().map(|manifest| {
+    let files = discover_with_links(root, matches!(scope, "user" | "project"), warnings);
+    files.into_iter().map(|discovered| {
+        let manifest = discovered.manifest;
+        let linked = discovered.resolved_root.is_some();
         let path = manifest.parent().unwrap();
         let is_system = scope == "system" || manifest.components().any(|c| c.as_os_str() == ".system");
-        let ownership = if scope == "plugin" { "plugin" } else if is_system { "builtin" } else if registry.contains_key(path) { "managed" } else { "external" };
-        let readonly = ownership == "plugin" || ownership == "builtin";
+        let ownership = if scope == "plugin" { "plugin" } else if is_system { "builtin" } else if !linked && registry.contains_key(path) { "managed" } else { "external" };
+        let readonly = linked || ownership == "plugin" || ownership == "builtin";
         let parsed = cache.read(&manifest).and_then(|bytes| metadata_with_version(bytes.context("Skill 文件已消失")?));
         let (name, description, version, error) = match parsed {
             Ok((n, d, v)) => (n, d, v, None),
@@ -121,7 +123,8 @@ pub fn entries(
         let effective_scope = if is_system { "system" } else { scope };
         let (dependencies, dependency_warnings) = dependencies(path, cache);
         let mut entry = json!({"id":id(&manifest),"name":name,"description":description,"enabled":!disabled.contains(&manifest),"enabledKnown":ownership != "plugin","sourcePath":path,"manifestPath":manifest,"scope":effective_scope,"ownership":ownership,"origin":registry.get(path).map(|m|m.source.as_str()).unwrap_or(""),"readOnly":readonly,"updatedAt":fsutil::updated_at(&manifest),"configurationStatus":if error.is_none(){"valid"}else{"invalid"},"version":version,"dependencies":dependencies,"dependencyWarnings":dependency_warnings,"canEdit":!readonly && ownership == "managed" && fsutil::writable(&manifest),"canToggle":!readonly,"canRemove":!readonly && path != root && fsutil::writable(path),"canCheck":true});
-        if readonly { entry["reason"] = json!(if scope == "plugin" { "插件缓存资源，仅展示，不代表当前会话已加载" } else { "Codex 系统资源不可修改" }); }
+        if let Some(resolved) = discovered.resolved_root { entry["resolvedPath"] = json!(resolved); }
+        if readonly { entry["reason"] = json!(if scope == "plugin" { "插件缓存资源，仅展示，不代表当前会话已加载" } else if is_system { "Codex 系统资源不可修改" } else { "链接目录 Skill 仅供查看，请通过原管理工具修改" }); }
         if let Some(error) = error { entry["error"] = json!(error); }
         entry
     }).collect()
@@ -134,7 +137,8 @@ pub fn named_manifests(root: &Path) -> Result<Vec<(String, PathBuf)>> {
     let mut cache = fsutil::ReadCache::default();
     let manifests = discover(root, &mut warnings)
         .into_iter()
-        .filter_map(|manifest| {
+        .filter_map(|discovered| {
+            let manifest = discovered.manifest;
             let bytes = cache.read(&manifest).ok().flatten()?;
             let (name, _) = metadata(bytes).ok()?;
             Some((name, manifest))
@@ -202,6 +206,15 @@ fn dependencies(path: &Path, cache: &mut fsutil::ReadCache) -> (Vec<Value>, Vec<
     }
 }
 
+/// 只用于读取资源；修改和删除始终使用逻辑路径及原有的严格路径校验。
+pub fn resource_root(entry: &Value) -> &Path {
+    Path::new(
+        entry["resolvedPath"]
+            .as_str()
+            .unwrap_or_else(|| entry["sourcePath"].as_str().unwrap()),
+    )
+}
+
 pub fn export(root: &Path) -> Result<Vec<u8>> {
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for path in fsutil::walk(root)? {
@@ -244,22 +257,73 @@ fn push_discover_path_warning(warnings: &mut Vec<String>, path: &Path, err: anyh
     push_unique_warning(warnings, message);
 }
 
-fn discover(root: &Path, warnings: &mut Vec<String>) -> Vec<PathBuf> {
-    if !root.exists() {
+struct DiscoveredSkill {
+    manifest: PathBuf,
+    resolved_root: Option<PathBuf>,
+}
+
+fn directory_link(path: &Path) -> Result<bool> {
+    let meta = fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        Ok(meta.file_attributes() & 0x400 != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(meta.file_type().is_symlink())
+    }
+}
+
+fn discover(root: &Path, warnings: &mut Vec<String>) -> Vec<DiscoveredSkill> {
+    discover_with_links(root, true, warnings)
+}
+
+fn discover_with_links(
+    root: &Path,
+    follow_links: bool,
+    warnings: &mut Vec<String>,
+) -> Vec<DiscoveredSkill> {
+    if fs::symlink_metadata(root).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
         return vec![];
     }
-    if let Err(e) = fsutil::safe_path(root) {
-        push_discover_path_warning(warnings, root, e);
-        return vec![];
-    }
-    let mut pending = vec![(root.to_path_buf(), 0)];
+    let mut pending = vec![(root.to_path_buf(), 0, false, Vec::new())];
     let mut found = Vec::new();
     let mut count = 0usize;
-    while let Some((dir, depth)) = pending.pop() {
+    while let Some((dir, depth, through_link, mut ancestors)) = pending.pop() {
         if depth > 20 {
             push_unique_warning(warnings, "部分 Skill 目录超过层级限制".to_owned());
             continue;
         }
+        let resolved = (|| -> Result<_> {
+            ensure!(dir.is_absolute(), "必须使用绝对路径");
+            ensure!(
+                !dir.components()
+                    .any(|c| matches!(c, Component::ParentDir | Component::CurDir)),
+                "路径不能包含相对跳转"
+            );
+            let linked = directory_link(&dir)?;
+            if !follow_links || !linked {
+                fsutil::safe_path(&dir)?;
+            }
+            let resolved = dir.canonicalize()?;
+            fsutil::safe_path(&resolved)?;
+            ensure!(resolved.is_dir(), "目标不是目录");
+            Ok((resolved, through_link || linked))
+        })();
+        let (resolved, through_link) = match resolved {
+            Ok(value) => value,
+            Err(e) => {
+                push_discover_path_warning(warnings, &dir, e);
+                continue;
+            }
+        };
+        // 按当前祖先链检测循环，保留指向同一目标的不同逻辑路径。
+        if ancestors.contains(&resolved) {
+            warnings.push(format!("跳过循环链接目录: {}", dir.display()));
+            continue;
+        }
+        ancestors.push(resolved.clone());
         let listing = match fs::read_dir(&dir) {
             Ok(v) => v,
             Err(e) => {
@@ -275,7 +339,7 @@ fn discover(root: &Path, warnings: &mut Vec<String>) -> Vec<PathBuf> {
                     warnings,
                     "Skill 发现达到条目限制，部分目录未展示".to_owned(),
                 );
-                found.sort();
+                found.sort_by(|a: &DiscoveredSkill, b| a.manifest.cmp(&b.manifest));
                 return found;
             }
             match entry {
@@ -285,22 +349,23 @@ fn discover(root: &Path, warnings: &mut Vec<String>) -> Vec<PathBuf> {
         }
         child_paths.sort();
         for path in child_paths {
+            if path.is_dir() {
+                pending.push((path, depth + 1, through_link, ancestors.clone()));
+                continue;
+            }
             if let Err(e) = fsutil::safe_path(&path) {
                 push_discover_path_warning(warnings, &path, e);
                 continue;
             }
-            if path.is_dir() {
-                if depth + 1 > 20 {
-                    push_unique_warning(warnings, "部分 Skill 目录超过层级限制".to_owned());
-                } else {
-                    pending.push((path, depth + 1));
-                }
-            } else if path.file_name().is_some_and(|s| s == "SKILL.md") {
-                found.push(path);
+            if path.file_name().is_some_and(|s| s == "SKILL.md") {
+                found.push(DiscoveredSkill {
+                    manifest: path,
+                    resolved_root: through_link.then(|| resolved.clone()),
+                });
             }
         }
     }
-    found.sort();
+    found.sort_by(|a, b| a.manifest.cmp(&b.manifest));
     found
 }
 

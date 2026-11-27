@@ -177,6 +177,12 @@ impl ExtensionService {
         }
         for entry in &mut entries {
             let manifest = PathBuf::from(entry["manifestPath"].as_str().unwrap());
+            if let Some(resolved) = entry["resolvedPath"].as_str() {
+                fingerprints.push((
+                    entry["sourcePath"].as_str().unwrap().to_owned(),
+                    Some(resolved.to_owned()),
+                ));
+            }
             fingerprints.push((
                 manifest.to_string_lossy().into_owned(),
                 cache.read(&manifest)?.map(fsutil::digest),
@@ -342,7 +348,7 @@ impl ExtensionService {
         if action == "export_skill" {
             let inventory = self.inventory(&scope)?;
             let entry = self.entry(&inventory, Self::required(&request, "id")?)?;
-            let bytes = skills::export(Path::new(entry["sourcePath"].as_str().unwrap()))?;
+            let bytes = skills::export(skills::resource_root(&entry))?;
             ensure!(
                 self.inventory(&scope)?["revision"] == inventory["revision"],
                 "导出期间内容已变化，请刷新后重试"
@@ -370,7 +376,7 @@ impl ExtensionService {
                 );
             }
             let meta = skills::metadata(&bytes);
-            let tree = fsutil::walk(path.parent().unwrap());
+            let tree = fsutil::walk(skills::resource_root(&entry));
             let ok = meta.is_ok() && tree.is_ok();
             return Ok(
                 json!({"ok":ok,"summary":if ok {"Skill 结构检查通过，未执行内容；依赖与任务效果仍需实际验证"}else{"Skill 检查失败"},"checks":[{"name":"元数据","ok":meta.is_ok(),"message":meta.err().map(|e|e.to_string()).unwrap_or_else(||"元数据有效".to_owned())},{"name":"资源路径","ok":tree.is_ok(),"message":tree.err().map(|e|e.to_string()).unwrap_or_else(||"目录和文件符合安全限制".to_owned())}]}),
@@ -527,7 +533,7 @@ impl ExtensionService {
                 let mut doc = mcp::parse(fsutil::read(&config)?.as_deref())?;
                 for id in ids {
                     let entry = self.entry(&inventory, &id)?;
-                    ensure!(entry["readOnly"] == false, "系统或插件 Skill 不允许修改");
+                    ensure!(entry["readOnly"] == false, "只读 Skill 不允许修改");
                     ensure!(
                         entry["enabledKnown"] == true,
                         "Skill 启用状态未知，无法修改"
