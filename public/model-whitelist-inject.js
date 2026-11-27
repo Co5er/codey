@@ -3882,14 +3882,14 @@
       await checked(send("thread/compact/start", { threadId: target.threadId }));
       while (true) {
         const state = await checked(bridge("/session/portable-compaction/status", { threadId: target.threadId, token: ticket.token }));
-        if (state?.status !== "ok" || ["failed", "expired"].includes(state.state)) throw new Error("交接摘要未完成，已保留原线路，请稍后重试。");
+        if (state?.status !== "ok" || ["failed", "expired"].includes(state.state)) throw new Error(typeof state?.message === "string" && state.message.trim() ? state.message : "交接摘要未完成，已保留原线路，请稍后重试。");
         if (state.state === "completed" && (compactionSettled ? await checked(compactionSettled()) : completed)) {
           const confirming = Promise.resolve(bridge("/session/portable-compaction/confirm", { threadId: target.threadId, token: ticket.token })).then((result) => {
             if (result?.status === "ok") cleanupConfirmed();
             return result;
           });
           const confirmed = await checked(confirming);
-          if (confirmed?.status !== "ok") throw new Error("交接摘要保存尚未确认，请稍后重试。");
+          if (confirmed?.status !== "ok") throw new Error(typeof confirmed?.message === "string" && confirmed.message.trim() ? confirmed.message : "交接摘要保存尚未确认，请稍后重试。");
           break;
         }
         await checked(new Promise((resolve) => { pollTimer = window.setTimeout(resolve, 300); }));

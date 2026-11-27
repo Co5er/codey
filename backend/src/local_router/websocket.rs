@@ -1891,6 +1891,20 @@ impl ResponsesDownstream for WebSocketResponsesDownstream {
         self.adapted_history.prepare(body)
     }
 
+    fn restore_native_account_switch_context(
+        &mut self,
+        source: &RouteBinding,
+        body: &mut Value,
+    ) -> Result<bool> {
+        let restored = self
+            .native_history
+            .restore_for_account_switch(source, body)?;
+        if restored {
+            self.upstream.take();
+        }
+        Ok(restored)
+    }
+
     fn prepare_native_http_fallback(
         &mut self,
         route: &RouteTarget,

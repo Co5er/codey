@@ -1067,7 +1067,27 @@ pub(crate) struct RouteBinding {
     pub(crate) portable: bool,
 }
 
+impl RouteBinding {
+    pub(crate) fn can_replay_official_history(
+        &self,
+        snapshot: &RouterSnapshot,
+        target: &RouteTarget,
+        target_model: &str,
+    ) -> bool {
+        model_id::equal(&self.upstream_model, target_model)
+            && target.is_official_responses_endpoint()
+            && snapshot
+                .routes
+                .get(&self.provider_id)
+                .is_some_and(|source| {
+                    self.context_config == Some(source.context_config)
+                        && source.is_official_responses_endpoint()
+                })
+    }
+}
+
 impl RouteBindings {
+    #[cfg(test)]
     pub(crate) fn route_for_keys(&self, keys: &[String]) -> Option<String> {
         // A concrete thread binding wins over its session-tree fallback. This
         // lets subagents self-route without changing the parent thread while
@@ -1822,6 +1842,21 @@ impl RouteTarget {
                 ProtocolBridge::NativeResponses | ProtocolBridge::ResponsesToChatCompletions
             )
             && self.replays_reasoning_text
+    }
+
+    /// 官方 Codex 和 SIWC 都使用原生 Responses；完整密文能否被所选账号
+    /// 接受仍由上游验证。插件和自定义网关不共享此边界。
+    pub(crate) fn is_official_responses_endpoint(&self) -> bool {
+        self.official_account
+            && self.plugin_transport.is_none()
+            && self.protocol == UpstreamProtocol::OpenAiResponses
+            && self.upstream_url.as_deref().is_ok_and(|url| {
+                url == if self.uses_siwc() {
+                    "https://api.openai.com/v1/responses"
+                } else {
+                    "https://chatgpt.com/backend-api/codex/responses"
+                }
+            })
     }
 
     /// 该线路是否处于 SIWC 直连平面：上游是 OpenAI 公开 API，凭据来自账号的

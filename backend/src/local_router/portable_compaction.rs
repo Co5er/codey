@@ -182,6 +182,16 @@ impl LocalRouter {
             if !bindings.routes.contains_key(&key)
                 && let Some(source) = restore_source.as_deref()
             {
+                if !source.contains('/') {
+                    anyhow::ensure!(
+                        target_route.route.is_official_responses_endpoint()
+                            && model_id::equal(source, &target_route.upstream_model),
+                        "官方压缩历史只能向官方 Responses 通道的相同模型尝试续接；跨供应商前请在原线路生成可移植摘要"
+                    );
+                    // 没有原账号标识，不伪造源绑定或可移植状态。完整请求交给
+                    // 所选官方账号验证；失败仍保留原历史并返回上游错误。
+                    return Ok(json!({"status":"ok","required":false}));
+                }
                 anyhow::ensure!(
                     snapshot.aliases.contains_key(&model_id::key(source)),
                     "压缩历史的源线路或模型已不可用，请恢复原线路后重试"
@@ -210,6 +220,11 @@ impl LocalRouter {
             if binding.portable
                 || (binding.provider_id == target_route.provider_id
                     && binding.context_config == Some(target_route.route.context_config))
+                || binding.can_replay_official_history(
+                    &snapshot,
+                    &target_route.route,
+                    &target_route.upstream_model,
+                )
             {
                 return Ok(json!({"status":"ok","required":false}));
             }
@@ -817,6 +832,99 @@ mod tests {
         )
         .unwrap();
         home
+    }
+
+    #[tokio::test]
+    async fn official_account_switch_preflight_preserves_native_history_without_source_quota() {
+        for siwc in [false, true] {
+            let (router, _upstream, source, target, _) = fixture().await;
+            {
+                let mut snapshot = router.snapshot.write().unwrap();
+                let snapshot = Arc::make_mut(&mut snapshot);
+                for id in [&source, &target] {
+                    let route = Arc::make_mut(snapshot.routes.get_mut(id).unwrap());
+                    route.official_account = true;
+                    route.upstream_url =
+                        Ok("https://chatgpt.com/backend-api/codex/responses".into());
+                    if siwc {
+                        route.upstream_url = Ok("https://api.openai.com/v1/responses".into());
+                        route.official_auth = Some(OfficialRouteAuth {
+                            account_id: id.clone(),
+                            email: None,
+                            path: PathBuf::new(),
+                            record_path: PathBuf::new(),
+                            siwc_path: Some(PathBuf::from("fixture-siwc")),
+                            accepts_incoming_authorization: false,
+                        });
+                    }
+                    route.models.insert("target-model".into());
+                }
+            }
+            let home = cold_native_history("target-model", "route-b/target-model");
+            let path = home.path().join("session.jsonl");
+            let contents = std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("codey_router", "openai");
+            std::fs::write(&path, &contents).unwrap();
+            let payload =
+                json!({"threadId":"parent","targetProviderId":target,"targetModel":"target-model"});
+            assert_eq!(
+                router
+                    .portable_compaction_from_home("prepare", &payload, home.path())
+                    .unwrap()["required"],
+                false
+            );
+            assert!(router.bindings.lock().unwrap().routes.is_empty());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+            bind_source(&router, &source, "target-model");
+            let before = router.bindings.lock().unwrap().routes["thread-id:parent"].clone();
+            assert_eq!(
+                router.portable_compaction("prepare", &payload).unwrap()["required"],
+                false
+            );
+            assert_binding_unchanged(&router, &before);
+            assert!(router.bindings.lock().unwrap().portable_tickets.is_empty());
+            {
+                let snapshot = router.snapshot.read().unwrap();
+                let route = snapshot.routes[&target].as_ref().clone();
+                assert!(!before.can_replay_official_history(&snapshot, &route, "other-model"));
+                let mut changed = route.clone();
+                changed.upstream_url =
+                    Ok("https://example.test/backend-api/codex/responses".into());
+                assert!(!before.can_replay_official_history(&snapshot, &changed, "target-model"));
+                changed = route.clone();
+                changed.official_account = false;
+                assert!(!before.can_replay_official_history(&snapshot, &changed, "target-model"));
+                changed = route;
+                changed.upstream_url = Ok("https://api.openai.com/v1/responses?custom=1".into());
+                assert!(!before.can_replay_official_history(&snapshot, &changed, "target-model"));
+            }
+            router.stop().await.unwrap();
+        }
+    }
+
+    #[test]
+    fn official_account_switch_keeps_ciphertext_but_rejects_incomplete_history() {
+        let body = json!({"input":[
+            {"type":"compaction","id":"cmp-original","encrypted_content":"original-ciphertext"},
+            {"type":"reasoning","id":"rs-original","encrypted_content":"reasoning-ciphertext"},
+            {"type":"function_call","call_id":"call-1","name":"read","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call-1","output":"saved result"},
+            {"role":"user","content":"resume"}
+        ]});
+        assert!(validate_cross_route_context(&body).is_err());
+        assert!(validate_official_account_switch_context(&body).is_ok());
+        let mut normalized = body.clone();
+        normalize_native_responses_context(&mut normalized, false);
+        assert_eq!(normalized, body);
+        for invalid in [
+            json!({"previous_response_id":"resp-a","input":body["input"]}),
+            json!({"input":[{"type":"item_reference","id":"cmp-original"}]}),
+            json!({"input":[{"type":"compaction","encrypted_content":""}]}),
+            json!({"input":[{"type":"function_call_output","call_id":"missing","output":"result"}]}),
+        ] {
+            assert!(validate_official_account_switch_context(&invalid).is_err());
+        }
     }
 
     #[tokio::test]

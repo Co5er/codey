@@ -151,6 +151,7 @@ impl NativeHistoryCache {
 #[derive(Default)]
 pub(crate) struct NativeResponsesHistory {
     owner: Option<[u8; 32]>,
+    route_identity: Option<(String, [u8; 32], String)>,
     refresh_scope: Option<[u8; 32]>,
     continuation_rejected: bool,
     pending_previous_response: Option<[u8; 32]>,
@@ -223,6 +224,14 @@ impl NativeResponsesHistory {
         self.prepare(owner, body);
         if self.owner == Some(owner) {
             self.refresh_scope = refresh_scope;
+            self.route_identity = Some((
+                route.provider_id.clone(),
+                route.context_config,
+                body.get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            ));
         }
         owner
     }
@@ -380,6 +389,37 @@ impl NativeResponsesHistory {
         self.restore_for_http(owner, body, false)
     }
 
+    pub(crate) fn restore_for_account_switch(
+        &mut self,
+        source: &RouteBinding,
+        body: &mut Value,
+    ) -> Result<bool> {
+        if responses_previous_response_id(body).is_none() {
+            return Ok(false);
+        }
+        // 只用此 socket 在旧身份下亲自观察到的完整快照展开，不让新账号读取
+        // 旧账号的 response_id，也不放宽共享缓存的 owner/thread 隔离。
+        anyhow::ensure!(
+            self.route_identity
+                .as_ref()
+                .is_some_and(|(provider, config, model)| {
+                    provider == &source.provider_id
+                        && Some(*config) == source.context_config
+                        && model_id::equal(model, &source.upstream_model)
+                        && body
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .is_some_and(|target| model_id::equal(model, target))
+                }),
+            "原账号线路或模型与此连接的历史不匹配，请重新发送完整上下文"
+        );
+        let owner = self
+            .owner
+            .context("缺少原账号的完整续接历史，请重新发送完整上下文")?;
+        self.prepare(owner, body);
+        self.restore_for_http(owner, body, true)
+    }
+
     pub(crate) fn restore_for_http(
         &mut self,
         owner: [u8; 32],
@@ -421,7 +461,10 @@ impl NativeResponsesHistory {
             .pending_input
             .as_ref()
             .context("缺少完整续接历史，请重新发送完整上下文")?;
-        validate_native_tool_history_for_restore(input, allow_native_compaction)?;
+        validate_native_tool_history_for_restore(
+            input.iter().map(Arc::as_ref),
+            allow_native_compaction,
+        )?;
         Ok(input)
     }
 
@@ -637,14 +680,14 @@ fn replayable_native_agent_message(item: &Value) -> bool {
     }
 }
 
-fn validate_native_tool_history_for_restore(
-    input: &[Arc<Value>],
+pub(crate) fn validate_native_tool_history_for_restore<'a>(
+    input: impl Iterator<Item = &'a Value> + Clone,
     allow_native_compaction: bool,
 ) -> Result<()> {
     if !allow_native_compaction {
-        return validate_native_tool_history_iter(input.iter().map(Arc::as_ref), true);
+        return validate_native_tool_history_iter(input, true);
     }
-    for item in input {
+    for item in input.clone() {
         match item.get("type").and_then(Value::as_str) {
             Some("item_reference") => {
                 anyhow::bail!("历史包含无法在协议切换时展开的引用，请重新发送完整上下文");
@@ -663,7 +706,7 @@ fn validate_native_tool_history_for_restore(
             _ => {}
         }
     }
-    validate_native_tool_history_iter(input.iter().map(Arc::as_ref), false)
+    validate_native_tool_history_iter(input, false)
 }
 
 fn tool_name_label(item: &Value) -> String {
@@ -785,6 +828,70 @@ mod tests {
         connect_router_websocket, connect_router_websocket_with_headers, router_config,
     };
     use super::*;
+
+    #[test]
+    fn official_account_switch_expands_observed_history_without_dropping_compaction() {
+        let (config, provider, model) =
+            router_config("https://chatgpt.com/backend-api/codex".into());
+        let snapshot = RouterSnapshot::from_config(&config);
+        let route = &snapshot.routes[&provider];
+        let source = RouteBinding {
+            provider_id: provider,
+            generation: 1,
+            upstream_model: model.clone(),
+            context_config: Some(route.context_config),
+            portable: false,
+        };
+        let opaque = json!({"type":"compaction","id":"cmp-original","encrypted_content":"original-ciphertext"});
+        let mut history = NativeResponsesHistory::default();
+        history.prepare_for_route(
+            route,
+            UpstreamWebSocketAuthIdentity::from_headers(&HeaderMap::new()),
+            &mut json!({"model":model,"input":[opaque.clone()]}),
+        );
+        history.observe(&json!({"type":"response.completed","response":{
+            "id":"resp-a","status":"completed","output":[
+                {"type":"function_call","call_id":"tool-1","name":"read","arguments":"{}"}
+            ]
+        }}));
+        let mut body = json!({"model":model,"previous_response_id":"resp-a","input":[
+            {"type":"function_call_output","call_id":"tool-1","output":"saved result"},
+            {"role":"user","content":"resume"}
+        ]});
+        let mut wrong_source = source.clone();
+        wrong_source.provider_id = "other-account".into();
+        let mut unchanged = body.clone();
+        assert!(
+            history
+                .restore_for_account_switch(&wrong_source, &mut unchanged)
+                .is_err()
+        );
+        assert_eq!(unchanged, body);
+        assert!(
+            history
+                .restore_for_account_switch(&source, &mut body)
+                .unwrap()
+        );
+        assert!(body.get("previous_response_id").is_none());
+        assert_eq!(body["input"][0], opaque);
+        assert_eq!(body["input"].as_array().unwrap().len(), 4);
+        assert!(validate_official_account_switch_context(&body).is_ok());
+        let unknown = json!({"model":model,"previous_response_id":"resp-unknown","input":[]});
+        let mut unchanged = unknown.clone();
+        assert!(
+            history
+                .restore_for_account_switch(&source, &mut unchanged)
+                .is_err()
+        );
+        assert_eq!(unchanged, unknown);
+        let mut other_socket = NativeResponsesHistory::default();
+        assert!(
+            other_socket
+                .restore_for_account_switch(&source, &mut unchanged)
+                .is_err()
+        );
+        assert_eq!(unchanged, unknown);
+    }
 
     fn call(custom: bool, id: &str) -> Value {
         if custom {
@@ -2844,6 +2951,7 @@ mod tests {
                     &mut json!({"model":model,"input":"task"}),
                 );
                 history.observe(&completed("resp-original-identity", vec![]));
+                let original_route_identity = history.route_identity.clone();
                 let mut changed_route = route.clone();
                 let mut changed_auth = original_auth;
                 let mut next = json!({
@@ -2857,6 +2965,7 @@ mod tests {
                 }
                 for _ in 0..2 {
                     let owner = history.prepare_for_route(&changed_route, changed_auth, &mut next);
+                    assert_eq!(history.route_identity, original_route_identity);
                     let error = history.restore(owner, &mut next).unwrap_err();
                     assert!(!error.is::<MissingResponseHistory>());
                     assert!(error.to_string().contains("上游身份已变化"), "{error}");

@@ -1690,7 +1690,7 @@ impl RouterServer {
             ..Default::default()
         };
         let binding_keys = request_binding_keys(&request);
-        let (portable_attempt, previous_route, primary_binding_context) = {
+        let (portable_attempt, previous_binding) = {
             let mut bindings = self
                 .bindings
                 .lock()
@@ -1702,13 +1702,11 @@ impl RouterServer {
                 compacting,
                 &snapshot,
             );
-            let bound_route = bindings.route_for_keys(&binding_keys);
-            let primary_context = binding_keys
-                .first()
-                .and_then(|key| bindings.routes.get(key))
-                .filter(|binding| !binding.upstream_model.is_empty())
-                .map(|binding| binding.context_config);
-            (attempt, bound_route, primary_context)
+            let previous_binding = binding_keys
+                .iter()
+                .find_map(|key| bindings.routes.get(key))
+                .cloned();
+            (attempt, previous_binding)
         };
         let mut portable_attempt = match portable_attempt {
             Ok(attempt) => attempt,
@@ -1823,7 +1821,9 @@ impl RouterServer {
                 RouteRequest {
                     requested_model: &model,
                     route_hint: route_hint.as_deref(),
-                    bound_route: previous_route.as_deref(),
+                    bound_route: previous_binding
+                        .as_ref()
+                        .map(|binding| binding.provider_id.as_str()),
                 },
                 decision_probe.as_ref().map(|_| &mut route_decision),
             )
@@ -1857,11 +1857,19 @@ impl RouterServer {
         } else {
             None
         };
-        let route_changed = previous_route
-            .as_deref()
-            .is_some_and(|provider_id| provider_id != resolved.provider_id)
-            || primary_binding_context
-                .is_some_and(|context| context != Some(resolved.route.context_config));
+        let route_changed = previous_binding.as_ref().is_some_and(|binding| {
+            binding.provider_id != resolved.provider_id
+                || (!binding.upstream_model.is_empty()
+                    && binding.context_config != Some(resolved.route.context_config))
+        });
+        let official_account_switch = route_changed
+            && previous_binding.as_ref().is_some_and(|binding| {
+                binding.can_replay_official_history(
+                    &snapshot,
+                    &resolved.route,
+                    &resolved.upstream_model,
+                )
+            });
         if model != resolved.upstream_model {
             body.as_object_mut()
                 .expect("validated Responses body must remain an object")
@@ -2093,9 +2101,36 @@ impl RouterServer {
                 }
             }
         }
+        if official_account_switch {
+            match downstream.restore_native_account_switch_context(
+                previous_binding.as_ref().expect("validated source binding"),
+                &mut body,
+            ) {
+                Ok(true) => {
+                    body_mutated = true;
+                    encoded_body = None;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    return downstream
+                        .write_error(
+                            400,
+                            "context_not_portable",
+                            error.to_string(),
+                            Some(&resolved.route),
+                        )
+                        .await;
+                }
+            }
+        }
+        let validate_switched_context = if official_account_switch {
+            validate_official_account_switch_context
+        } else {
+            validate_cross_route_context
+        };
         if bridge == ProtocolBridge::NativeResponses
             && route_changed
-            && let Err(error) = validate_cross_route_context(&body)
+            && let Err(error) = validate_switched_context(&body)
         {
             return downstream
                 .write_error(
@@ -2109,7 +2144,8 @@ impl RouterServer {
         // Only a full, restored request can establish portability. An unresolved
         // previous_response_id carries history that is absent from this input.
         let history_portable = portable_compaction::resolved_history_portability(&body);
-        let discard_opaque_reasoning = route_changed || restoring_adapted_history;
+        let discard_opaque_reasoning =
+            (route_changed && !official_account_switch) || restoring_adapted_history;
         if bridge == ProtocolBridge::NativeResponses {
             if prepare_native_responses_body(
                 &mut body,
@@ -2473,7 +2509,7 @@ impl RouterServer {
                             .await;
                     }
                 }
-                if route_changed && let Err(error) = validate_cross_route_context(&upstream_body) {
+                if route_changed && let Err(error) = validate_switched_context(&upstream_body) {
                     return downstream
                         .write_error(
                             400,

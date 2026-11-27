@@ -68,6 +68,14 @@ pub(crate) trait ResponsesDownstream: Send {
         Ok(false)
     }
 
+    fn restore_native_account_switch_context(
+        &mut self,
+        _source: &RouteBinding,
+        _body: &mut Value,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     fn remember_adapted_response(&mut self, _response_id: &str, _output: &[Value]) -> Result<()> {
         Ok(())
     }
@@ -336,6 +344,15 @@ where
 
     fn prepare_adapted_response_context(&mut self, body: &mut Value) -> Result<bool> {
         self.inner.prepare_adapted_response_context(body)
+    }
+
+    fn restore_native_account_switch_context(
+        &mut self,
+        source: &RouteBinding,
+        body: &mut Value,
+    ) -> Result<bool> {
+        self.inner
+            .restore_native_account_switch_context(source, body)
     }
 
     fn remember_adapted_response(&mut self, response_id: &str, output: &[Value]) -> Result<()> {

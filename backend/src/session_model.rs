@@ -661,7 +661,9 @@ impl RolloutIdentity {
     }
 }
 
-// 压缩后的 turn_context 可能已记录失败的目标模型，源身份只取压缩记录自身。
+// 压缩后的 turn_context 可能已记录失败的目标模型，源模型只取压缩记录自身。
+// 官方直连的原始模型名保留为无前缀值；调用方只能向官方同模型尝试完整重放，
+// 不能据此推断原账号或把历史标记为可移植。
 pub(crate) fn native_compaction_source(home: &Path, thread_id: &str) -> Result<Option<String>> {
     validate_thread_id(thread_id)?;
     let home = home.canonicalize().context("找不到 Codex 数据目录")?;
@@ -700,6 +702,7 @@ pub(crate) fn native_compaction_source(home: &Path, thread_id: &str) -> Result<O
     let mut identity = RolloutIdentity::default();
     let mut source = None;
     let mut native_history = false;
+    let mut provider = None;
     let mut reader = BufReader::with_capacity(
         ROLLOUT_READ_BUFFER_BYTES,
         File::open(checked_path(&home, &rollout)?)?,
@@ -716,6 +719,23 @@ pub(crate) fn native_compaction_source(home: &Path, thread_id: &str) -> Result<O
         };
         identity.observe(&record, thread_id)?;
         let payload = &record["payload"];
+        if matches!(
+            record["type"].as_str(),
+            Some("session_meta" | "turn_context")
+        ) {
+            if let Some(value) = payload["model_provider"]
+                .as_str()
+                .or_else(|| payload["model_provider_id"].as_str())
+            {
+                provider = Some(value.to_owned());
+            } else if payload["model"]
+                .as_str()
+                .is_some_and(|model| model.contains('/'))
+            {
+                // 旧 session_meta 的 openai 不能覆盖后来进入路由的事实。
+                provider = None;
+            }
+        }
         if let Some("compacted") = record["type"].as_str() {
             source = None;
             let has_native = payload["replacement_history"]
@@ -735,7 +755,9 @@ pub(crate) fn native_compaction_source(home: &Path, thread_id: &str) -> Result<O
                     .filter(|model| {
                         model.split_once('/').is_some_and(|(provider, model)| {
                             !provider.is_empty() && !model.is_empty()
-                        })
+                        }) || (!model.is_empty()
+                            && !model.contains('/')
+                            && provider.as_deref() == Some("openai"))
                     })
                     .map(str::to_owned);
             }
@@ -1467,6 +1489,50 @@ mod tests {
             }
         });
         assert_eq!(read(home.path(), "saved").unwrap()["model"], "model-3");
+    }
+
+    #[test]
+    fn native_compaction_source_accepts_official_unqualified_model() {
+        let home = tempfile::tempdir().unwrap();
+        let db = Connection::open(home.path().join("state_5.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE threads (id TEXT, rollout_path TEXT); INSERT INTO threads VALUES ('saved', 'session.jsonl');").unwrap();
+        let records = [
+            json!({"type":"session_meta","payload":{"id":"saved","model_provider":"openai"}}),
+            json!({"type":"compacted","payload":{
+                "replacement_history":[{"type":"compaction","encrypted_content":"opaque"}],
+                "resume_metadata":{"previous_turn_settings":{"model":"gpt-6-astra"}}
+            }}),
+            json!({"type":"turn_context","payload":{"model":"account-b/gpt-6-astra"}}),
+        ];
+        std::fs::write(
+            home.path().join("session.jsonl"),
+            records
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            native_compaction_source(home.path(), "saved")
+                .unwrap()
+                .as_deref(),
+            Some("gpt-6-astra")
+        );
+        for provider in ["custom", "codey_router"] {
+            let mut changed = records.clone();
+            changed[0]["payload"]["model_provider"] = json!(provider);
+            std::fs::write(
+                home.path().join("session.jsonl"),
+                changed
+                    .iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+            .unwrap();
+            assert!(native_compaction_source(home.path(), "saved").is_err());
+        }
     }
 
     #[test]
