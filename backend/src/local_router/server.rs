@@ -113,6 +113,13 @@ const ROUTER_RESTART_INITIAL_DELAY: Duration = Duration::from_millis(100);
 const ROUTER_RESTART_INITIAL_DELAY: Duration = Duration::from_millis(10);
 const ROUTER_RESTART_MAX_DELAY: Duration = Duration::from_secs(5);
 const ROUTER_RESTART_STABLE_PERIOD: Duration = Duration::from_secs(60);
+// 空闲清理仅用于释放过期检查点，请求路径本身会按需清理；生产环境放宽至 30 s 以减少空转，测试保持 1 s。
+const PRODUCTION_HISTORY_SWEEP_INTERVAL: Duration =
+    PORTABLE_HISTORY_SWEEP_INTERVAL.saturating_mul(30);
+#[cfg(not(test))]
+const ROUTER_HISTORY_SWEEP_INTERVAL: Duration = PRODUCTION_HISTORY_SWEEP_INTERVAL;
+#[cfg(test)]
+const ROUTER_HISTORY_SWEEP_INTERVAL: Duration = PORTABLE_HISTORY_SWEEP_INTERVAL;
 
 /// 从 `ROUTER_PORT_START` 开始顺序探测可用端口，候选被占用就换下一个。
 /// `bind` 成功即独占该端口，所以并发启动的多个实例不会拿到同一个端口。
@@ -603,7 +610,10 @@ async fn run_router_listener(
 ) {
     let mut connections = JoinSet::new();
     let mut consecutive_accept_failures = 0_u32;
-    let mut history_sweep = tokio::time::interval(PORTABLE_HISTORY_SWEEP_INTERVAL);
+    let mut history_sweep = tokio::time::interval_at(
+        tokio::time::Instant::now() + ROUTER_HISTORY_SWEEP_INTERVAL,
+        ROUTER_HISTORY_SWEEP_INTERVAL,
+    );
     history_sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
@@ -1942,6 +1952,12 @@ mod decision_tests {
     use crate::route_request_log::{
         RouteCheckRejection as Rejection, RouteDecision, RouteDecisionReason as Reason,
     };
+
+    #[test]
+    fn portable_history_sweep_intervals() {
+        assert_eq!(PRODUCTION_HISTORY_SWEEP_INTERVAL, Duration::from_secs(30));
+        assert_eq!(ROUTER_HISTORY_SWEEP_INTERVAL, Duration::from_secs(1));
+    }
 
     #[test]
     fn decision_records_only_the_priority_branches_actually_considered() {

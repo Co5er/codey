@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -150,7 +150,13 @@ impl DiagnosticLogDispatcher {
         let (sender, receiver) = mpsc::sync_channel(LOG_QUEUE_CAPACITY);
         std::thread::Builder::new()
             .name("codey-diagnostic-log".to_string())
-            .spawn(move || diagnostic_log_worker(receiver))
+            .spawn(move || {
+                diagnostic_log_worker(
+                    receiver,
+                    #[cfg(test)]
+                    None,
+                )
+            })
             .expect("diagnostic log worker should start");
         Self {
             sender,
@@ -205,51 +211,72 @@ fn diagnostic_log_dispatcher() -> &'static DiagnosticLogDispatcher {
     LOG_DISPATCHER.get_or_init(DiagnosticLogDispatcher::start)
 }
 
-fn diagnostic_log_worker(receiver: Receiver<LogCommand>) {
+fn diagnostic_log_worker(
+    receiver: Receiver<LogCommand>,
+    #[cfg(test)] waits: Option<mpsc::Sender<Option<Instant>>>,
+) {
     let mut writer = DiagnosticWriter::default();
     let mut pending_records = 0usize;
+    let mut flush_deadline: Option<Instant> = None;
     loop {
-        match receiver.recv_timeout(LOG_FLUSH_INTERVAL) {
+        #[cfg(test)]
+        if let Some(waits) = &waits {
+            let _ = waits.send(flush_deadline);
+        }
+        let command = if let Some(deadline) = flush_deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                Err(mpsc::RecvTimeoutError::Timeout)
+            } else {
+                receiver.recv_timeout(remaining)
+            }
+        } else {
+            receiver
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        };
+        let reply = match command {
             Ok(LogCommand::Append {
                 path,
                 line,
                 dropped_before,
             }) => {
+                let mut record_written = || {
+                    if pending_records == 0 {
+                        flush_deadline = Some(Instant::now() + LOG_FLUSH_INTERVAL);
+                    }
+                    pending_records = pending_records.saturating_add(1);
+                };
                 if dropped_before > 0 {
                     let dropped_line = dropped_record_line(dropped_before);
                     if writer.append_buffered(&path, &dropped_line).is_ok() {
-                        pending_records = pending_records.saturating_add(1);
+                        record_written();
                     }
                 }
                 if let Err(error) = writer.append_buffered(&path, &line) {
                     eprintln!("写入 Codey 诊断日志失败：{error}");
                 } else {
-                    pending_records = pending_records.saturating_add(1);
+                    record_written();
                 }
-                if pending_records >= LOG_FLUSH_BATCH_SIZE {
-                    if let Err(error) = writer.flush() {
-                        eprintln!("刷新 Codey 诊断日志失败：{error}");
-                    }
-                    pending_records = 0;
+                if pending_records < LOG_FLUSH_BATCH_SIZE {
+                    continue;
                 }
+                None
             }
-            Ok(LogCommand::Flush(reply)) => {
-                let result = writer.flush();
-                pending_records = 0;
-                let _ = reply.send(result);
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if pending_records > 0 {
-                    if let Err(error) = writer.flush() {
-                        eprintln!("刷新 Codey 诊断日志失败：{error}");
-                    }
-                    pending_records = 0;
-                }
-            }
+            Ok(LogCommand::Flush(reply)) => Some(reply),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 let _ = writer.flush();
                 break;
             }
+        };
+        let result = writer.flush();
+        pending_records = 0;
+        flush_deadline = None;
+        if let Some(reply) = reply {
+            let _ = reply.send(result);
+        } else if let Err(error) = result {
+            eprintln!("刷新 Codey 诊断日志失败：{error}");
         }
     }
 }
@@ -392,6 +419,119 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn observed_worker() -> (
+        mpsc::Sender<LogCommand>,
+        Receiver<Option<Instant>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let (sender, receiver) = mpsc::channel();
+        let (waits, observed) = mpsc::channel();
+        let worker = std::thread::spawn(move || diagnostic_log_worker(receiver, Some(waits)));
+        (sender, observed, worker)
+    }
+
+    fn append_line(sender: &mpsc::Sender<LogCommand>, path: &Path, line: &str) {
+        sender
+            .send(LogCommand::Append {
+                path: path.to_owned(),
+                line: line.to_owned(),
+                dropped_before: 0,
+            })
+            .unwrap();
+    }
+
+    fn next_wait(waits: &Receiver<Option<Instant>>) -> Option<Instant> {
+        waits.recv_timeout(Duration::from_secs(2)).unwrap()
+    }
+
+    #[test]
+    fn idle_worker_stays_asleep_and_a_small_batch_flushes_on_its_deadline() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("idle.log");
+        let (sender, waits, worker) = observed_worker();
+        assert_eq!(next_wait(&waits), None);
+        assert_eq!(
+            waits.recv_timeout(Duration::from_millis(350)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+
+        let sent = Instant::now();
+        append_line(&sender, &path, "buffered");
+        let deadline = next_wait(&waits).unwrap();
+        assert!(deadline >= sent + LOG_FLUSH_INTERVAL);
+        assert!(deadline <= Instant::now() + LOG_FLUSH_INTERVAL);
+        // Allow for OS scheduling under heavy CI load while keeping the lower-bound deadline check.
+        let tolerance = Duration::from_secs(2);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert_eq!(waits.recv_timeout(remaining + tolerance), Ok(None));
+        assert!(Instant::now() >= deadline);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "buffered\n");
+        assert_eq!(
+            waits.recv_timeout(Duration::from_millis(350)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        drop(sender);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn trickling_records_do_not_postpone_the_first_flush() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("trickle.log");
+        let (sender, waits, worker) = observed_worker();
+        assert_eq!(next_wait(&waits), None);
+        append_line(&sender, &path, "first");
+        let deadline = next_wait(&waits).unwrap();
+
+        let mut sent = 1;
+        loop {
+            match waits.recv_timeout(LOG_FLUSH_INTERVAL / 5) {
+                Ok(None) => break,
+                Ok(Some(next)) => assert_eq!(next, deadline),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    sent += 1;
+                    assert!(sent < LOG_FLUSH_BATCH_SIZE);
+                    append_line(&sender, &path, "more");
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => panic!("worker exited before flush"),
+            }
+        }
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .starts_with("first\n")
+        );
+        drop(sender);
+        worker.join().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap().lines().count(),
+            sent
+        );
+    }
+
+    #[test]
+    fn explicit_flush_and_disconnect_persist_pending_records() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("stop.log");
+        let (sender, waits, worker) = observed_worker();
+        assert_eq!(next_wait(&waits), None);
+        append_line(&sender, &path, "explicit");
+        let (reply, flushed) = mpsc::channel();
+        sender.send(LogCommand::Flush(reply)).unwrap();
+        flushed
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "explicit\n");
+        append_line(&sender, &path, "disconnect");
+        drop(sender);
+        worker.join().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "explicit\ndisconnect\n"
+        );
+    }
 
     #[test]
     fn diagnostic_writer_rotates_to_two_bounded_backups() {

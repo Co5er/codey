@@ -104,33 +104,26 @@ fn move_tool_auxiliary_messages_after_tool_results(
     messages: &mut Vec<Value>,
     deferred_user_indices: &HashSet<usize>,
 ) {
-    let drained = std::mem::take(messages);
-    let mut ordered = Vec::with_capacity(drained.len());
-    let mut pending = Vec::new();
-    let mut open_call_ids: HashSet<String> = HashSet::new();
+    if messages.len() < 2 {
+        return;
+    }
+    let mut deferred_indices = Vec::new();
+    let mut open_call_ids: HashSet<&str> = HashSet::new();
     let mut in_tool_turn = false;
-    for (index, message) in drained.iter().enumerate() {
+    let mut lookahead = 0;
+    for (index, message) in messages.iter().enumerate() {
         let role = message.get("role").and_then(Value::as_str);
         if role == Some("assistant") {
-            if !pending.is_empty() {
-                ordered.append(&mut pending);
-            }
             open_call_ids.clear();
-            if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
-                for call in tool_calls {
-                    if let Some(id) = call
-                        .get("id")
+            let tool_calls = message.get("tool_calls").and_then(Value::as_array);
+            in_tool_turn = tool_calls.is_some();
+            if let Some(tool_calls) = tool_calls {
+                open_call_ids.extend(tool_calls.iter().filter_map(|call| {
+                    call.get("id")
                         .and_then(Value::as_str)
                         .filter(|id| !id.is_empty())
-                    {
-                        open_call_ids.insert(id.to_string());
-                    }
-                }
-                in_tool_turn = true;
-            } else {
-                in_tool_turn = false;
+                }));
             }
-            ordered.push(message.clone());
             continue;
         }
         if role == Some("tool") {
@@ -138,38 +131,65 @@ fn move_tool_auxiliary_messages_after_tool_results(
             if let Some(call_id) = message.get("tool_call_id").and_then(Value::as_str) {
                 open_call_ids.remove(call_id);
             }
-            ordered.push(message.clone());
             continue;
         }
-        let has_remaining_matching_tool = !open_call_ids.is_empty()
-            && drained[index + 1..]
-                .iter()
-                .take_while(|next| next.get("role").and_then(Value::as_str) != Some("assistant"))
-                .any(|next| {
-                    next.get("role").and_then(Value::as_str) == Some("tool")
-                        && next
-                            .get("tool_call_id")
-                            .and_then(Value::as_str)
-                            .is_some_and(|id| open_call_ids.contains(id))
-                });
         if in_tool_turn
             && (deferred_user_indices.contains(&index)
-                || (matches!(role, Some("user" | "system")) && has_remaining_matching_tool))
+                || (matches!(role, Some("user" | "system"))
+                    && !open_call_ids.is_empty()
+                    && matching_tool_follows(messages, index + 1, &open_call_ids, &mut lookahead)))
         {
-            pending.push(message.clone());
+            deferred_indices.push(index);
             continue;
-        }
-        if !pending.is_empty() {
-            ordered.append(&mut pending);
         }
         in_tool_turn = false;
         open_call_ids.clear();
-        ordered.push(message.clone());
     }
-    if !pending.is_empty() {
-        ordered.append(&mut pending);
+    if deferred_indices.is_empty() {
+        return;
     }
+
+    let mut deferred = deferred_indices.into_iter().peekable();
+    let mut ordered = Vec::with_capacity(messages.len());
+    let mut pending = Vec::new();
+    for (index, message) in std::mem::take(messages).into_iter().enumerate() {
+        if deferred.next_if_eq(&index).is_some() {
+            pending.push(message);
+        } else {
+            if !pending.is_empty() && message.get("role").and_then(Value::as_str) != Some("tool") {
+                ordered.append(&mut pending);
+            }
+            ordered.push(message);
+        }
+    }
+    ordered.append(&mut pending);
     *messages = ordered;
+}
+
+fn matching_tool_follows(
+    messages: &[Value],
+    start: usize,
+    open_call_ids: &HashSet<&str>,
+    lookahead: &mut usize,
+) -> bool {
+    // 同一回合内未完成的 ID 只会减少。停在匹配结果或下一条 assistant，
+    // 后续提示就能继续使用这个位置，无需重新扫描已经排除的消息。
+    *lookahead = (*lookahead).max(start);
+    while let Some(next) = messages.get(*lookahead) {
+        match next.get("role").and_then(Value::as_str) {
+            Some("assistant") => return false,
+            Some("tool")
+                if next
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| open_call_ids.contains(id)) =>
+            {
+                return true;
+            }
+            _ => *lookahead += 1,
+        }
+    }
+    false
 }
 
 fn responses_item_opened_call_ids<'a>(item: &'a Value, out: &mut Vec<&'a str>) {
@@ -519,19 +539,15 @@ pub(crate) fn append_responses_agent_message_object(
     messages: &mut Vec<Value>,
     tool_bridge: &mut ResponsesToolBridge,
 ) -> Result<()> {
-    let mut message = object.clone();
     let role = if agent_message_carries_instruction(object) {
         "user"
     } else {
         "assistant"
     };
-    message.insert("role".to_string(), Value::String(role.to_string()));
-    if !message.contains_key("content")
-        && let Some(text) = message.get("message").and_then(Value::as_str)
-    {
-        message.insert("content".to_string(), Value::String(text.to_string()));
-    }
-    append_responses_message_object(&message, messages, tool_bridge)
+    let content = object
+        .get("content")
+        .or_else(|| object.get("message").filter(|value| value.is_string()));
+    append_chat_message_with_content(object, role, content, messages, tool_bridge)
 }
 
 /// 协作消息在对话历史中的方向由收发双方决定。上级发给下级的 NEW_TASK 与
@@ -716,6 +732,16 @@ pub(crate) fn append_responses_message_object(
     if role == "tool" {
         return append_responses_tool_call_output_item(object, messages, "tool message", false);
     }
+    append_chat_message_with_content(object, role, object.get("content"), messages, tool_bridge)
+}
+
+fn append_chat_message_with_content(
+    object: &serde_json::Map<String, Value>,
+    role: &str,
+    content: Option<&Value>,
+    messages: &mut Vec<Value>,
+    tool_bridge: &mut ResponsesToolBridge,
+) -> Result<()> {
     let mut message = serde_json::Map::new();
     message.insert("role".to_string(), Value::String(role.to_string()));
     if role == "assistant" {
@@ -734,8 +760,7 @@ pub(crate) fn append_responses_message_object(
             message.insert("reasoning_content".to_string(), json!(reasoning));
         }
     }
-    let chat_content = object
-        .get("content")
+    let chat_content = content
         .filter(|content| role != "assistant" || !content.is_null())
         .map(|content| responses_content_to_chat_content(content, role))
         .transpose()?
@@ -1122,16 +1147,11 @@ pub(crate) fn append_responses_tool_call_output_item(
         append_unpaired_client_tool_output_message(object, content, images, messages);
         return Ok(());
     };
-    messages.push(json!({
-        "role": "tool",
-        "tool_call_id": call_id,
-        "content": content,
-    }));
+    let mut message = json!({"role": "tool", "tool_call_id": call_id});
+    message["content"] = Value::String(content);
+    messages.push(message);
     if !images.is_empty() {
-        messages.push(json!({
-            "role": "user",
-            "content": images,
-        }));
+        messages.push(chat_user_message(Value::Array(images)));
     }
     Ok(())
 }
@@ -1184,6 +1204,12 @@ fn client_tool_output_label(object: &serde_json::Map<String, Value>) -> Option<S
     }
 }
 
+fn chat_user_message(content: Value) -> Value {
+    let mut message = json!({"role": "user"});
+    message["content"] = content;
+    message
+}
+
 fn append_unpaired_client_tool_output_message(
     object: &serde_json::Map<String, Value>,
     content: String,
@@ -1198,18 +1224,14 @@ fn append_unpaired_client_tool_output_message(
     if !images.is_empty() {
         let mut parts = Vec::with_capacity(images.len() + usize::from(!text.is_empty()));
         if !text.is_empty() {
-            parts.push(json!({"type": "text", "text": text}));
+            let mut part = json!({"type": "text"});
+            part["text"] = Value::String(text);
+            parts.push(part);
         }
         parts.extend(images);
-        messages.push(json!({
-            "role": "user",
-            "content": parts,
-        }));
+        messages.push(chat_user_message(Value::Array(parts)));
     } else if !text.is_empty() {
-        messages.push(json!({
-            "role": "user",
-            "content": text,
-        }));
+        messages.push(chat_user_message(Value::String(text)));
     }
 }
 
@@ -1250,8 +1272,7 @@ pub(crate) fn responses_tool_output_content(
             Some("input_text" | "output_text" | "text" | "refusal") => {
                 text.push(
                     first_visible_content_part_text(part)
-                        .ok_or_else(|| anyhow::anyhow!("工具文本输出缺少 text"))?
-                        .to_string(),
+                        .ok_or_else(|| anyhow::anyhow!("工具文本输出缺少 text"))?,
                 );
             }
             Some("input_image" | "image_url") => images.push(json!({
@@ -3350,6 +3371,108 @@ fn move_ref_into_all_of(map: &mut serde_json::Map<String, Value>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auxiliary_messages_flush_at_turn_boundaries_and_end_of_history() {
+        let mut messages = vec![
+            json!({"role":"user","content":"before tools"}),
+            json!({"role":"assistant","tool_calls":[{"id":"a"},{"id":"b"}]}),
+            json!({"role":"user","content":"notice"}),
+            json!({"role":"tool","tool_call_id":"unrelated"}),
+            json!({"role":"system","content":"second notice"}),
+            json!({"role":"tool","tool_call_id":"a"}),
+            json!({"role":"user","content":"tool image"}),
+            json!({"role":"developer","content":"explicitly marked"}),
+            json!({"role":"tool","tool_call_id":"b"}),
+            json!({"role":"assistant","tool_calls":[]}),
+            json!({"role":"user","content":"empty call list still opens a turn"}),
+            json!({"role":"tool","tool_call_id":"orphan"}),
+            json!({"role":"user","content":"ends this turn"}),
+            json!({"role":"assistant","content":"plain assistant"}),
+            json!({"role":"user","content":"marked outside a tool turn"}),
+            json!({"role":"tool"}),
+            json!({"role":"user","content":"orphan tool image"}),
+            json!({"role":"tool","tool_call_id":null}),
+            json!({"role":"user","content":"pending at end"}),
+        ];
+        let expected: Vec<_> = [
+            0, 1, 3, 5, 8, 2, 4, 6, 7, 9, 11, 10, 12, 13, 14, 15, 17, 16, 18,
+        ]
+        .into_iter()
+        .map(|i| messages[i].clone())
+        .collect();
+        let deferred = HashSet::from([0, 6, 7, 10, 14, 16, 18]);
+        move_tool_auxiliary_messages_after_tool_results(&mut messages, &deferred);
+        assert_eq!(messages, expected);
+    }
+
+    #[test]
+    fn unmatched_results_and_later_assistants_leave_history_in_place() {
+        let mut messages = vec![
+            json!({"role":"assistant","tool_calls":[{"id":"a"},{"id":"a"},{"id":"b"},{"id":""}]}),
+            json!({"role":"tool","tool_call_id":"a"}),
+            json!({"role":"user","content":"only a duplicate and unrelated results follow"}),
+            json!({"role":"tool","tool_call_id":"a"}),
+            json!({"role":"tool","tool_call_id":""}),
+            json!({"role":"assistant","tool_calls":null}),
+            json!({"role":"tool","tool_call_id":"b"}),
+        ];
+        let expected = messages.clone();
+        let buffer = messages.as_ptr();
+        move_tool_auxiliary_messages_after_tool_results(&mut messages, &HashSet::new());
+        assert_eq!(messages, expected);
+        assert_eq!(messages.as_ptr(), buffer);
+    }
+
+    #[test]
+    fn tool_reordering_preserves_large_payload_buffers_on_both_paths() {
+        for reorder in [false, true] {
+            let mut messages = vec![
+                json!({"role":"assistant","tool_calls":[{"id":"a"}]}),
+                json!({"role":"tool","tool_call_id":"a"}),
+                json!({"role":"user","content":"notice"}),
+            ];
+            // Same four-byte token estimate as the gateway benchmark.
+            messages[1]["content"] = Value::String(" log".repeat(200_000));
+            let payload = messages[1]["content"].as_str().unwrap().as_ptr();
+            let original_buffer = messages.as_ptr();
+            if reorder {
+                messages.swap(1, 2);
+            }
+            move_tool_auxiliary_messages_after_tool_results(&mut messages, &HashSet::new());
+            assert_eq!(messages[1]["tool_call_id"], "a");
+            assert_eq!(messages[2]["content"], "notice");
+            let output = messages[1]["content"].as_str().unwrap();
+            assert_eq!(output.len(), 800_000);
+            assert_eq!(output.as_ptr(), payload);
+            if !reorder {
+                assert_eq!(messages.as_ptr(), original_buffer);
+            }
+        }
+    }
+
+    #[test]
+    fn agent_message_content_and_fallback_keep_their_precedence() {
+        let mut messages = Vec::new();
+        let mut bridge = ResponsesToolBridge::default();
+        for item in [
+            json!({"type":"agent_message","role":"tool","message":"primary","text":"fallback"}),
+            json!({"type":"agent_message","content":"explicit","message":"other"}),
+            json!({"type":"agent_message","content":null,"text":"fallback","message":"other"}),
+            json!({"type":"agent_message","message":42,"output_text":"fallback"}),
+        ] {
+            append_chat_message_item(&item, &mut messages, &mut bridge).unwrap();
+        }
+        assert_eq!(
+            messages,
+            [
+                json!({"role":"assistant","content":"primary"}),
+                json!({"role":"assistant","content":"explicit"}),
+                json!({"role":"assistant","content":"fallback"}),
+                json!({"role":"assistant","content":"fallback"}),
+            ]
+        );
+    }
 
     #[test]
     fn repeated_namespace_with_different_instructions_keeps_tool_dedup() {
