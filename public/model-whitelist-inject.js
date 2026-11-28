@@ -1,6 +1,6 @@
 // Keep Codex's native model allowlist aligned with the current Codey channel.
 (() => {
-  const patchVersion = "87";
+  const patchVersion = "88";
   const nativeSelectionOnly = window.__codeyNativeModelSelectionOnly === true;
   const officialProviderId = "openai";
   const localRouterProviderId = "codey_router";
@@ -59,7 +59,7 @@
   const persistedThreadRoutesKey = "codey.thread-route-bindings.v1";
   const persistedRequestedRoutesKey = "codey.thread-requested-routes.v1";
   const persistedDefaultModelHistoryKey = "codey.default-model-history.v1";
-  let catalog = {
+  const emptyCatalog = () => ({
     loaded: false,
     models: [],
     defaultModel: "",
@@ -73,7 +73,8 @@
     routeByAnyProviderSource: new Map(),
     legacyAliases: new Map(),
     nativeProviderId: "",
-  };
+  });
+  let catalog = emptyCatalog();
   let refreshTimer = 0;
   let refreshUntil = 0;
   let refreshRetryDelay = 120;
@@ -98,7 +99,7 @@
   let interactionDeliveryTimer = 0;
   let interactionDiscoveryPending = false;
   let pendingFullGroupedMenuScan = false;
-  let pendingGroupedMenuRoots = new Set();
+  const pendingGroupedMenuRoots = new Set();
   let groupedMenuObserver = null;
   const groupedMenuTextObservers = new Map();
   const routeUsageEntries = new Map();
@@ -135,7 +136,9 @@
   const failedSelectionRevisions = new Map();
   const rememberThreadModelSelection = (threadId, model) => {
     if (!threadId || previewingPortableRoute) return;
-    if (!selectionPreviousRoutes.has(threadId)) selectionPreviousRoutes.set(threadId, threadRoutes.get(threadId));
+    if (!selectionPreviousRoutes.has(threadId)) {
+      rememberBoundedMap(selectionPreviousRoutes, threadId, threadRoutes.get(threadId), maxTrackedThreadProviders);
+    }
     if (!threadModelSelections.has(threadId) || threadModelSelections.get(threadId) !== model) {
       rememberBoundedMap(selectionRevisions, threadId, (selectionRevisions.get(threadId) || 0) + 1, maxTrackedThreadProviders);
       failedSelectionRevisions.delete(threadId);
@@ -1751,7 +1754,7 @@
     } else {
       for (const root of roots || []) {
         const element = groupedMenuElement(root);
-        if (!element) continue;
+        if (!element || element.isConnected === false) continue;
         pendingGroupedMenuRoots.add(element);
         for (const menu of menusWithin(element)) pendingGroupedMenuRoots.add(menu);
       }
@@ -1779,7 +1782,7 @@
     const seen = new Set();
     for (const root of roots || []) {
       const element = groupedMenuElement(root);
-      if (!element || seen.has(element)) continue;
+      if (!element || element.isConnected === false || seen.has(element)) continue;
       seen.add(element);
       unique.push(element);
     }
@@ -1835,7 +1838,7 @@
   };
 
   const observeSubagentModelLabel = (element) => {
-    if (disposed || !element || !isSubagentModelLabel(element)) return false;
+    if (disposed || !element || element.isConnected === false || !isSubagentModelLabel(element)) return false;
     if (!subagentModelLabels.has(element)) {
       const MutationObserver = window.MutationObserver || globalThis.MutationObserver;
       const observer = typeof MutationObserver === "function"
@@ -1993,7 +1996,7 @@
   };
 
   const observeModelPickerTrigger = (element, allowTurn = false) => {
-    if (disposed || !element?.matches?.(modelPickerTriggerSelector)
+    if (disposed || element?.isConnected === false || !element?.matches?.(modelPickerTriggerSelector)
       || (!allowTurn && element.closest?.("[data-turn-key]"))) return false;
     let props;
     if (!modelPickerTriggers.has(element)) {
@@ -2071,7 +2074,7 @@
   };
 
   const observeGroupedMenuText = (container) => {
-    if (!container || disposed || groupedMenuTextObservers.has(container)) return;
+    if (!container || disposed || container.isConnected === false || groupedMenuTextObservers.has(container)) return;
     const MutationObserver = window.MutationObserver || globalThis.MutationObserver;
     if (typeof MutationObserver !== "function") return;
     const observer = new MutationObserver(() => scheduleGroupedModelMenuEnhancement([container]));
@@ -2123,16 +2126,15 @@
         relevant = true;
         discoveredMenus.push(...menus);
       }
-      for (const node of mutation.removedNodes || []) {
-        for (const menu of menusWithin(node)) {
-          stopGroupedMenuTextObserver(menu);
-        }
-      }
     }
     if (discoveredMenus.length) syncGroupedMenuTextObservers(discoveredMenus);
-    for (const container of [...groupedMenuTextObservers.keys()]) {
+    for (const container of groupedMenuTextObservers.keys()) {
       if (container.isConnected === false) stopGroupedMenuTextObserver(container);
     }
+    for (const root of pendingGroupedMenuRoots) {
+      if (root.isConnected === false) pendingGroupedMenuRoots.delete(root);
+    }
+    if (mutations.some((mutation) => mutation.removedNodes?.length)) pruneModelQueryClientAnchors();
     if (relevant) {
       scheduleGroupedModelMenuEnhancement(
         discoveredMenus.length > 0 ? discoveredMenus : null,
@@ -2185,6 +2187,15 @@
       ) || []),
     ].filter(Boolean));
 
+  const queryClientAnchorNode = (ref) => typeof WeakRef === "function" ? ref.deref() : ref;
+  const pruneModelQueryClientAnchors = () => {
+    for (const [client, ref] of knownModelQueryClientAnchors) {
+      const node = queryClientAnchorNode(ref);
+      if (!node || (node.isConnected === false && node !== document.body && node !== document.documentElement)) {
+        knownModelQueryClientAnchors.delete(client);
+      }
+    }
+  };
   const scanReactObjectGraphImpl = (allowWildcard) => {
     const queryClients = new Set(knownModelQueryClientAnchors.keys());
     const visited = new WeakSet();
@@ -2267,7 +2278,8 @@
     const rememberClient = (client, node) => {
       const isNew = !queryClients.has(client);
       queryClients.add(client);
-      rememberBoundedMap(knownModelQueryClientAnchors, client, node, maxKnownModelQueryClients);
+      const anchor = typeof WeakRef === "function" ? new WeakRef(node) : node;
+      rememberBoundedMap(knownModelQueryClientAnchors, client, anchor, maxKnownModelQueryClients);
       return isNew;
     };
     const primary = reactModelStateNodes();
@@ -2283,8 +2295,9 @@
       // A readable cache can outlive its provider. Verify the actual fiber on
       // the saved element before using it to suppress document-wide discovery.
       let liveAnchor = false;
-      for (const [client, node] of knownModelQueryClientAnchors) {
-        if (primary.has(node) || node.isConnected === false) continue;
+      for (const [client, ref] of knownModelQueryClientAnchors) {
+        const node = queryClientAnchorNode(ref);
+        if (!node || primary.has(node) || node.isConnected === false) continue;
         if (visitNode(node, (candidate) => candidate === client, new WeakSet())) {
           liveAnchor = true;
           break;
@@ -2306,6 +2319,7 @@
   };
 
   const scanReactObjectGraphWhenDue = (forceScan = false, discover = false, knownClientsOnly = false) => {
+    pruneModelQueryClientAnchors();
     const now = Date.now();
     if (knownClientsOnly || (!forceScan && !discover && now < nextMountedReactDiscoveryAt)) {
       return { queryClients: [...knownModelQueryClientAnchors.keys()], reactContainers: 0 };
@@ -3369,7 +3383,7 @@
     return next;
   };
   const rewrittenIncomingResult = (method, value, hostId) => {
-    if (hostId != null && hostId !== "local") return value;
+    if (disposed || (hostId != null && hostId !== "local")) return value;
     if (method === "model/list") return patchedModelPayload(value).value;
     const restored = restoredThreadRuntimePayload(method, value);
     if (restored !== value) {
@@ -3423,8 +3437,9 @@
       const newer = pending.selection.revision >= (confirmedSelectionRevisions.get(threadId) || 0);
       if (message.error && current) {
         rememberBoundedMap(failedSelectionRevisions, threadId, pending.selection.revision, maxTrackedThreadProviders);
-        if (confirmedThreadModelSelections.has(threadId)) threadModelSelections.set(threadId, confirmedThreadModelSelections.get(threadId));
-        else threadModelSelections.delete(threadId);
+        if (confirmedThreadModelSelections.has(threadId)) {
+          rememberBoundedMap(threadModelSelections, threadId, confirmedThreadModelSelections.get(threadId), maxTrackedThreadProviders);
+        } else threadModelSelections.delete(threadId);
         const previous = selectionPreviousRoutes.get(threadId);
         if (previous) rememberBoundedThreadRoute(threadId, previous);
         else if (threadRoutes.delete(threadId)) persistThreadRoutes();
@@ -3434,13 +3449,15 @@
         rememberBoundedMap(confirmedSelectionRevisions, threadId, pending.selection.revision, maxTrackedThreadProviders);
         rememberBoundedMap(confirmedThreadModelSelections, threadId, pending.selection.model, maxTrackedThreadProviders);
         if (failedSelectionRevisions.get(threadId) === selectionRevisions.get(threadId)) {
-          threadModelSelections.set(threadId, pending.selection.model);
+          rememberBoundedMap(threadModelSelections, threadId, pending.selection.model, maxTrackedThreadProviders);
           if (pending.route) rememberBoundedThreadRoute(threadId, pending.route);
           failedSelectionRevisions.delete(threadId);
         }
       }
       if (current) selectionPreviousRoutes.delete(threadId);
-      else if (!message.error && newer) selectionPreviousRoutes.set(threadId, pending.route || undefined);
+      else if (!message.error && newer) {
+        rememberBoundedMap(selectionPreviousRoutes, threadId, pending.route || undefined, maxTrackedThreadProviders);
+      }
     }
     if (message.error) return;
     if (pending?.method === "turn/start" && pending.route?.selectorModel && restoredThreadModels.has(pending.threadId)) {
@@ -3578,7 +3595,7 @@
   };
 
   const rewrittenOutgoingMessage = (detail) => {
-    if (!isLocalMessage(detail)) return detail;
+    if (disposed || !isLocalMessage(detail)) return detail;
     if (portablePendingMessages.has(detail)) return detail;
     const request = detail?.request;
     rememberOutgoingModelListRequest(detail);
@@ -3697,6 +3714,7 @@
   };
 
   const handleModelResponse = (event) => {
+    if (disposed) return;
     const data = event?.data;
     if (data?.type !== "mcp-response" || !isLocalMessage(data)) return;
     const message = data.message || data.response;
@@ -4303,7 +4321,7 @@
           console.warn("[Codey] cannot read thread provider before hosted send", error);
         }
         if (!binding) throw portableFailure("无法确认当前对话的提供方，请重新打开对话后再试。");
-        rememberBoundedThreadPersistedProvider(threadId, binding);
+        if (!disposed) rememberBoundedThreadPersistedProvider(threadId, binding);
       }
       if (!usesCodeyRouter(binding)) {
         throw portableFailure("此任务不能原地切到 Codey 线路。请从原对话创建分支后切换线路。");
@@ -4352,7 +4370,7 @@
     rewriteOutgoingMessage: rewrittenOutgoingMessage,
     rewriteIncomingResult: rewrittenIncomingResult,
     trackOutgoingMessage: (detail) => {
-      if (portablePendingMessages.has(detail)) return detail;
+      if (disposed || portablePendingMessages.has(detail)) return detail;
       // AppServerRequestClient runs rewriteOutgoingMessage before createRequest
       // assigns an id. Track the concrete request too, otherwise a later native
       // model/list reply can bypass the response patch and replace Codey's hot
@@ -4372,10 +4390,13 @@
       defaultModel: catalog.defaultModel,
     }),
     dispose() {
+      if (disposed) return;
       disposed = true;
       clearForkFallbackTimer();
       forkFallbackPolls = 0;
       for (const cancel of portableCancels) cancel();
+      portableCancels.clear();
+      catalogLoadRequest = null;
       window.clearTimeout(refreshTimer);
       refreshTimer = 0;
       window.clearTimeout(groupedMenuTimer);
@@ -4425,7 +4446,24 @@
       unconfirmedThreadProviders.clear();
       threadRoutes.clear();
       threadRequestedRoutes.clear();
+      threadModelSelections.clear();
+      restoredThreadModels.clear();
+      threadEffortRevisions.clear();
+      confirmedThreadModelSelections.clear();
+      selectionPreviousRoutes.clear();
+      selectionRevisions.clear();
+      confirmedSelectionRevisions.clear();
+      failedSelectionRevisions.clear();
+      supersededModelMenuLabels.clear();
+      supersededDefaultRoutes.length = 0;
+      selectedThreadModels.clear();
+      lastDeliveredDefaultRoute = null;
+      latestOfficialSendBypass.length = 0;
       pendingRouteIntent = null;
+      // Keep the public snapshot readable after disposal without retaining the route indexes.
+      const { loaded, models, defaultModel } = catalog;
+      catalog = { ...emptyCatalog(), loaded, models, defaultModel };
+      if (window.__codeyModelWhitelistPatch === api) delete window.__codeyModelWhitelistPatch;
     },
   };
   window.__codeyModelWhitelistPatch = api;

@@ -29,7 +29,7 @@ class FakeElement extends FakeElementCore {
   getClientRects() { return [this.getBoundingClientRect()]; }
 }
 
-function fixture({ idle = true, bridge, controller, pathname = "/" } = {}) {
+function fixture({ idle = true, bridge, controller, pathname = "/", script = source } = {}) {
   let sequence = 0;
   let queries = 0;
   const timeouts = new Map();
@@ -101,7 +101,7 @@ function fixture({ idle = true, bridge, controller, pathname = "/" } = {}) {
   return {
     document, window, timeouts, intervals, idleCallbacks, observers, calls,
     queries: () => queries,
-    load: () => vm.runInContext(source, context),
+    load: () => vm.runInContext(script, context),
     runTimeout(delay) {
       const entry = [...timeouts].find(([, timer]) => timer.delay === delay);
       assert.ok(entry, `missing timeout with delay ${delay}`);
@@ -135,6 +135,83 @@ function thread(document, sessionId, running = false) {
 }
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+test("project rows release hover and focus listeners on removal and across five reloads", () => {
+  const runtime = fixture();
+  const project = runtime.document.body.appendChild(new FakeElement("div", {
+    "data-app-action-sidebar-project-row": "", "data-app-action-sidebar-project-id": "/workspace",
+  }));
+  project.appendChild(new FakeElement("button", { class: "project-action" }));
+  let button;
+  for (let generation = 0; generation <= 5; generation += 1) {
+    runtime.load();
+    const [id, scan] = [...runtime.idleCallbacks.entries()][0];
+    runtime.idleCallbacks.delete(id);
+    scan();
+    runtime.observers.at(-1).callback([{ type: "attributes", attributeName: "data-app-action-sidebar-project-id", target: project }]);
+    runtime.runTimeout(60);
+    button ??= project.querySelector("[data-codey-project-import]");
+    assert.equal(project.querySelector("[data-codey-project-import]"), button);
+    for (const type of ["mouseenter", "focusin"]) {
+      assert.equal(project.listeners.get(type).length, 1);
+      button.style.right = "";
+      project.dispatchEvent({ type });
+      assert.equal(button.style.right, "28px");
+    }
+    if (generation === 5) {
+      project.remove();
+      runtime.observers.at(-1).callback([{ type: "childList", target: runtime.document.body, removedNodes: [project] }]);
+      assert.equal(project.listeners.get("mouseenter").length + project.listeners.get("focusin").length, 0);
+    }
+    runtime.window.__codeySessionToolsInstall.dispose();
+    assert.equal(project.listeners.get("mouseenter").length + project.listeners.get("focusin").length, 0);
+  }
+});
+
+test("input overflow bounds pending batches, records and nodes and drains the retained suffix", () => {
+  const runtime = fixture();
+  runtime.load();
+  const target = runtime.document.body;
+  target.closest = () => null;
+  target.matches = () => false;
+  const attr = { type: "attributes", attributeName: "hidden", target };
+  const prefix = Array(512).fill(attr);
+  const emit = (tail) => runtime.observers[0].callback([...prefix, ...tail]);
+  const stats = () => runtime.window.__codeyObserverStats["codey-inject.sessionToolMutations"];
+  const span = new FakeElement();
+  const added = (count) => ({ type: "childList", target, addedNodes: Array(count).fill(span) });
+  for (let i = 0; i < 70; i += 1) emit([attr]);
+  assert.equal(stats().pending, 64);
+  emit(Array(3_000).fill(attr));
+  assert.equal(stats().pending, 2_048);
+  runtime.runTimeout(0);
+  assert.equal(stats().pending, 1_536);
+  emit([added(9_000)]);
+  assert.equal(stats().pendingNodes, 9_000);
+  emit([added(8_000), added(2)]);
+  assert.equal(stats().pending, 2);
+  assert.equal(stats().pendingNodes, 8_002);
+  while ([...runtime.timeouts.values()].some(({ delay }) => delay === 0)) runtime.runTimeout(0);
+  assert.equal(stats().pending + stats().pendingNodes, 0);
+  runtime.window.__codeySessionToolsInstall.dispose();
+});
+
+test("removal releases tracked timestamp rows and both pending scan indexes before the next scan", () => {
+  const runtime = fixture({ script: source.replace("window.__codeySessionToolsInstall = {", `$&
+    indexes: [threadUpdatedAtRows, pendingScanRoots, pendingScanRootsByIdentity],`) });
+  runtime.load();
+  const indexes = runtime.window.__codeySessionToolsInstall.indexes;
+  for (let i = 0; i < 30; i += 1) {
+    const { row } = thread(runtime.document, `thread-${i}`);
+    runtime.window.__codeyInstallThreadUpdatedTimes(row);
+    runtime.observers[0].callback([{ type: "attributes", attributeName: "data-app-action-sidebar-thread-id", target: row }]);
+    assert.deepEqual(Array.from(indexes, (index) => index.size), [1, 1, 1]);
+    row.remove();
+    runtime.observers[0].callback([{ type: "childList", target: runtime.document.body, removedNodes: [row] }]);
+    assert.deepEqual(Array.from(indexes, (index) => index.size), [0, 0, 0]);
+  }
+  runtime.window.__codeySessionToolsInstall.dispose();
+});
 
 for (const idle of [true, false]) {
   test(`dispose cancels the initial ${idle ? "idle callback" : "timeout"} and stale callbacks stay inert`, () => {
@@ -345,4 +422,29 @@ test("disposal preserves native wait settlement and prevents a subsequent reconc
   assert.equal(await result, false);
   assert.equal(reconcileCalls, 1);
   assert.equal(runtime.timeouts.size, 0);
+});
+
+test("oversized latest mutation in an overflow batch is retained instead of dropping the whole suffix", () => {
+  const runtime = fixture();
+  runtime.load();
+  const filler = Array.from({ length: 512 }, () => ({
+    type: "attributes",
+    target: new FakeElement("div"),
+    attributeName: "data-testid",
+  }));
+  const tailSmall = [
+    { type: "childList", target: runtime.document.body, addedNodes: [new FakeElement("span")], removedNodes: [] },
+    { type: "childList", target: runtime.document.body, addedNodes: [new FakeElement("span")], removedNodes: [] },
+  ];
+  const hugeAddedNodes = { length: 20_000 };
+  const records = [
+    ...filler,
+    ...tailSmall,
+    { type: "childList", target: runtime.document.body, addedNodes: hugeAddedNodes, removedNodes: [] },
+  ];
+  runtime.observers[0].callback(records);
+  const stats = runtime.window.__codeyObserverStats["codey-inject.sessionToolMutations"];
+  assert.ok(stats.pending > 0, "the latest oversized mutation must remain queued");
+  assert.ok(stats.pendingNodes >= 20_000);
+  runtime.window.__codeySessionToolsInstall.dispose();
 });

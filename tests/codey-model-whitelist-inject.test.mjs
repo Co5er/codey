@@ -450,12 +450,103 @@ function getPatchRunners() {
   return patchRunnersPromise;
 }
 
+async function inspectModelLifecycle({ weakRefs = true, threadLimit } = {}) {
+  let code = await readFile(new URL("../public/model-whitelist-inject.js", import.meta.url), "utf8");
+  if (threadLimit) code = code.replace(/const maxTrackedThreadProviders = \d+;/, `const maxTrackedThreadProviders = ${threadLimit};`);
+  code = code.replace("const api = {", `$&
+    caches: { threadPersistedProviders, threadRuntimeProviders, unconfirmedThreadProviders, threadRoutes,
+      threadModelSelections, restoredThreadModels, threadEffortRevisions, confirmedThreadModelSelections,
+      selectionPreviousRoutes, selectionRevisions, confirmedSelectionRevisions, failedSelectionRevisions,
+      selectedThreadModels, threadRequestedRoutes, pendingThreadRequests, supersededModelMenuLabels },
+    dom: { pendingGroupedMenuRoots, groupedMenuTextObservers, subagentModelLabels, modelPickerTriggers, knownModelQueryClientAnchors },
+    portableCancels, supersededDefaultRoutes,`);
+  const run = Function("window", "document", "globalThis", "console", "Date", "WeakRef", code);
+  return (...args) => run(...args, weakRefs ? WeakRef : undefined);
+}
+
+test("previous selection routes stay bounded through pending picks and late acknowledgements", async () => {
+  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], {
+    modelRunner: await inspectModelLifecycle({ threadLimit: 4 }),
+  });
+  const choose = (id) => runtime.patch.rewriteOutgoingMessage(compactionRequest(
+    "thread/settings/update", { threadId: id, model: "remote/shared" }, id,
+  ));
+  for (let i = 0; i < 10; i += 1) {
+    const id = `choice-${i}`;
+    compactionReply(runtime, `provider-${i}`, { thread: { id, modelProvider: "codey_router" } });
+    choose(id);
+  }
+  const history = runtime.patch.caches.selectionPreviousRoutes;
+  assert.deepEqual([...history.keys()], ["choice-6", "choice-7", "choice-8", "choice-9"]);
+  compactionReply(runtime, "choice-0", {});
+  assert.deepEqual([...history.keys()], ["choice-7", "choice-8", "choice-9", "choice-0"]);
+  runtime.patch.dispose();
+});
+
+test("five model patch replacements release thread caches, cancellers and DOM observers", async () => {
+  const body = new FakeElementCore("body", { connected: true });
+  subagentHeader(body, "remote/shared");
+  composerModelTrigger(body, "remote/shared");
+  const client = activeModelQueryClient(["old"]);
+  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], {
+    documentBody: body, queryClient: client, modelRunner: await inspectModelLifecycle(),
+  });
+  let patch = runtime.patch;
+  for (let generation = 0; generation < 5; generation += 1) {
+    const menu = body.appendChild(new FakeElementCore("div", { attributes: { role: "menu" } }));
+    runtime.dispatchObserverMutations(body, [{ type: "childList", target: body, addedNodes: [menu] }]);
+    const { dom, caches } = patch;
+    assert.equal(dom.knownModelQueryClientAnchors.get(client).deref(), body);
+    assert.ok(dom.pendingGroupedMenuRoots.has(menu) && dom.groupedMenuTextObservers.has(menu));
+    assert.equal(dom.subagentModelLabels.size, 1);
+    assert.equal(dom.modelPickerTriggers.size, 1);
+    const observers = [...runtime.mutationObserverInstalls()];
+    menu.remove();
+    runtime.dispatchObserverMutations(body, [{ type: "childList", target: body, removedNodes: [menu] }]);
+    assert.equal(dom.pendingGroupedMenuRoots.has(menu) || dom.groupedMenuTextObservers.has(menu), false);
+    // Seed even the error and rollback caches that a successful render leaves empty.
+    for (const cache of Object.values(caches)) {
+      if (cache instanceof Map) cache.set("pending", "route");
+      else cache.add("pending");
+    }
+    patch.supersededDefaultRoutes.push({ sourceModel: "old" });
+    let cancellations = 0;
+    patch.portableCancels.add(() => { cancellations += 1; });
+    patch.version = "previous";
+    const previous = patch;
+    patch = await runtime.reload();
+    assert.notEqual(previous, patch);
+    assert.equal(cancellations, 1);
+    assert.equal(previous.portableCancels.size + previous.supersededDefaultRoutes.length, 0);
+    for (const [name, cache] of Object.entries({ ...dom, ...caches })) assert.equal(cache.size, 0, name);
+    assert.ok(observers.every(({ observer }) => observer.disconnected));
+  }
+  patch.dispose();
+});
+
+test("without WeakRef a detached QueryClient anchor is released on removal", async () => {
+  const body = new FakeElementCore("body", { connected: true });
+  const anchor = body.appendChild(new FakeElementCore("div", { attributes: { role: "dialog" } }));
+  const client = activeModelQueryClient(["old"]);
+  anchor.__reactFiber$test = { memoizedProps: { queryClient: client } };
+  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], {
+    documentBody: body, modelRunner: await inspectModelLifecycle({ weakRefs: false }),
+  });
+  const anchors = runtime.patch.dom.knownModelQueryClientAnchors;
+  assert.equal(anchors.get(client), anchor);
+  anchor.remove();
+  runtime.dispatchObserverMutations(body, [{ type: "childList", target: body, removedNodes: [anchor] }]);
+  assert.equal(anchors.size, 0);
+  runtime.patch.dispose();
+});
+
 async function loadPatch(
   catalogResponse,
   clients,
-  { bridgeReady = true, queryClient = null, reactModelState = null, documentBody = null, storage = null, nativeSelectionOnly = false, requestClient = null, cachedRequestClient = null, portableBridge = null, sessionModelBridge = null, usageBridge = null, clock = Date, beforeInstall = null } = {},
+  { bridgeReady = true, queryClient = null, reactModelState = null, documentBody = null, storage = null, nativeSelectionOnly = false, requestClient = null, cachedRequestClient = null, portableBridge = null, sessionModelBridge = null, usageBridge = null, clock = Date, beforeInstall = null, modelRunner = null } = {},
 ) {
-  const [runBridgeScript, runModelWhitelistScript] = await getPatchRunners();
+  const [runBridgeScript, defaultModelRunner] = await getPatchRunners();
+  const runModelWhitelistScript = modelRunner || defaultModelRunner;
   let nextTimer = 0;
   const timers = new Map();
   const timerDelays = new Map();
@@ -1152,7 +1243,7 @@ test("a backend-pushed catalog updates immediately without a nested bridge reque
   const { patch } = runtime;
   const eventsBeforePush = client.events.length;
 
-  assert.equal(patch.version, "87");
+  assert.equal(patch.version, "88");
   assert.equal(await patch.setCatalog({
     status: "ok",
     models: ["gpt-5.6-sol", "provider-hot-pushed"],
@@ -7747,4 +7838,38 @@ test("Statsig offline fork fallback skips real data or logged-in accounts and po
   pending.patch.dispose();
   assert.equal(pending.timerCount(), 0);
   assert.equal(disposedWhileLoading.writes.length, 0);
+});
+
+test("hosted turn guard still blocks cross-provider sends if disposed during thread/read", async () => {
+  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()]);
+  runtime.setWindowValue("__codeyAppServerManagerHosted", true);
+  let resolveThreadRead;
+  const calls = [];
+  const rpc = {
+    sendRequest(method, params) {
+      calls.push([method, params]);
+      if (method === "thread/read") {
+        return new Promise((resolve) => {
+          resolveThreadRead = resolve;
+        });
+      }
+      return Promise.resolve({});
+    },
+    sendFollowUpMessage(...args) {
+      calls.push(["sendFollowUpMessage", args]);
+      return Promise.resolve("sent");
+    },
+  };
+  const pending = runtime.patch.hostedTurnCall(
+    rpc,
+    "sendFollowUpMessage",
+    "native-openai-thread",
+    { prompt: "hi", model: "remote/shared" },
+  );
+  await Promise.resolve();
+  assert.equal(typeof resolveThreadRead, "function");
+  runtime.patch.dispose();
+  resolveThreadRead({ thread: { id: "native-openai-thread", modelProvider: "openai" } });
+  await assert.rejects(pending, /此任务不能原地切到 Codey 线路/);
+  assert.equal(calls.some(([method]) => method === "sendFollowUpMessage"), false);
 });

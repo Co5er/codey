@@ -217,7 +217,7 @@
       #${accountUsageId} .codey-usage-detail-meta span + span { margin-inline-start: auto; }
       #${accountUsageId} .codey-usage-detail-meta .is-expiring { color: var(--codey-usage-accent); font-weight: 600; }
       #${accountUsageId} .codey-usage-credit-dot { flex: 0 0 auto; width: 6px; height: 6px; margin-inline-start: -2px; border-radius: 999px; background: currentColor; color: light-dark(#d70015, #ff453a); animation: codey-usage-breathe 1.6s ease-in-out infinite; }
-      @keyframes codey-usage-breathe { 0%, 100% { opacity: .3; transform: scale(.72); box-shadow: 0 0 0 0 rgba(255, 59, 48, .5); } 50% { opacity: 1; transform: scale(1); box-shadow: 0 0 0 5px rgba(255, 59, 48, .06); } }
+      @keyframes codey-usage-breathe { 0%, 100% { opacity: .3; transform: scale(.72); } 50% { opacity: 1; transform: scale(1); } }
       @container (max-width: 260px) {
         #${accountUsageId}[data-window-count="2"] .codey-usage-list { column-gap: 10px; }
         #${accountUsageId}[data-window-count="2"] .codey-usage-segment { column-gap: 4px; }
@@ -799,9 +799,9 @@
 
   const accountUsageSubscriptionDetail = (activeUntil) => {
     const timestamp = Number(activeUntil);
-    if (!Number.isFinite(timestamp) || timestamp <= 0) return "";
+    if (!Number.isFinite(timestamp) || timestamp <= 0) return null;
     const renewal = new Date(timestamp * 1000);
-    if (Number.isNaN(renewal.getTime())) return "";
+    if (Number.isNaN(renewal.getTime())) return null;
     const monthDay = `${String(renewal.getMonth() + 1).padStart(2, "0")}/${String(renewal.getDate()).padStart(2, "0")}`;
     const time = renewal.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
     const remaining = renewal.getTime() - Date.now();
@@ -809,15 +809,16 @@
       : remaining < 60 * 60 * 1000 ? `${Math.ceil(remaining / (60 * 1000))} 分钟后`
         : remaining < 24 * 60 * 60 * 1000 ? `${Math.ceil(remaining / (60 * 60 * 1000))} 小时后`
           : `${Math.ceil(remaining / (24 * 60 * 60 * 1000))} 天后`;
-    return `
+    const html = `
       <div class="codey-usage-detail-row">
         <div class="codey-usage-detail-main">
           <span class="codey-usage-detail-label">续期时间</span>
           <span class="codey-usage-detail-value">${escapeAccountUsageText(`${monthDay} ${time}`)}</span>
         </div>
-        <div class="codey-usage-detail-meta"><span>${escapeAccountUsageText(relative)}</span></div>
+        <div class="codey-usage-detail-meta"><span class="codey-usage-subscription-relative">${escapeAccountUsageText(relative)}</span></div>
       </div>
     `;
+    return { html, relative };
   };
 
   // 充值卡在最近一次过期 18 小时内进入预警：详情行转红色并加呼吸灯，
@@ -862,15 +863,15 @@
     // 官方接口和 AppServer 的主、次窗口顺序可能不同；周额度固定放在补充信息上方。
     const windows = [result?.primary, result?.secondary].filter(Boolean).sort((left, right) =>
       Number(accountUsageWindowKind(left) === "weekly") - Number(accountUsageWindowKind(right) === "weekly"));
+    const subscription = accountUsageSubscriptionDetail(result?.subscriptionActiveUntil);
     const rows = [
       ...windows.map(accountUsageDetailWindow),
-      accountUsageSubscriptionDetail(result?.subscriptionActiveUntil),
+      subscription?.html,
       accountUsageCreditsDetail(result?.credits),
       accountUsageResetCreditsDetail(result?.resetCredits),
     ].filter(Boolean);
     const fetched = accountUsageFetchedLabel(result?.fetchedAt);
-    if (!rows.length && !fetched) return "";
-    return `
+    const html = rows.length || fetched ? `
       <div id="codey-account-usage-details" class="codey-usage-details" role="tooltip">
         <div class="codey-usage-details-heading">
           <span class="codey-usage-details-title">额度详情</span>
@@ -878,11 +879,11 @@
         </div>
         <div class="codey-usage-details-list">${rows.join("")}</div>
       </div>
-    `;
+    ` : "";
+    return { html, fetched, relative: subscription?.relative || "" };
   };
 
-  const removeAccountUsage = () => {
-    const usage = document.getElementById(accountUsageId);
+  const removeAccountUsage = (usage = document.getElementById(accountUsageId)) => {
     if (usage) {
       usage.__codeyLastUsageHtml = "";
       usage.__codeyUsageAnchor = null;
@@ -899,7 +900,7 @@
     if (mountedAccountUsageIsUsable(usage)) return usage;
     const mount = findAccountUsageMount();
     if (!mount) {
-      usage?.remove?.();
+      if (usage) removeAccountUsage(usage);
       return null;
     }
     if (!(usage instanceof HTMLElement)) {
@@ -919,6 +920,14 @@
     }
     usage.__codeyUsageAnchor = mount.before;
     return usage;
+  };
+
+  const syncAccountUsageText = (usage, selector, text) => {
+    if (!text) return true;
+    const node = usage.querySelector?.(selector);
+    if (!node) return false;
+    if (node.textContent !== text) node.textContent = text;
+    return true;
   };
 
   const renderAccountUsage = (result) => {
@@ -941,7 +950,7 @@
       }
       usage.dataset.codeyState = "error";
       delete usage.dataset.creditExpiring;
-      usage.setAttribute("aria-label", "官方账号额度暂不可用");
+      if (usage.getAttribute("aria-label") !== "官方账号额度暂不可用") usage.setAttribute("aria-label", "官方账号额度暂不可用");
       usage.title = String(result.message || "官方账号额度暂不可用");
       usage.__codeyLastUsageHtml = "";
       usage.textContent = "额度暂不可用";
@@ -965,19 +974,27 @@
     if (creditExpiring) usage.dataset.creditExpiring = "true";
     else delete usage.dataset.creditExpiring;
     delete usage.dataset.plan;
-    usage.setAttribute("aria-label", aria);
+    if (usage.getAttribute("aria-label") !== aria) usage.setAttribute("aria-label", aria);
     usage.setAttribute("aria-describedby", "codey-account-usage-details");
     usage.removeAttribute?.("title");
+    const details = accountUsageDetailsMarkup(result);
     const nextHtml = `
       <div class="codey-usage-list">
         ${segments.map((segment) => segment.html).join("")}
       </div>
-      ${accountUsageDetailsMarkup(result)}
+      ${details.html}
     `;
-    // 额度未变化时跳过重建，避免每 60 秒的轮询都触发 DOM 重排和 aria-live
-    // 重复播报。
-    if (usage.__codeyLastUsageHtml !== nextHtml) {
-      usage.__codeyLastUsageHtml = nextHtml;
+    const structuralHtml = nextHtml.replace(/(<span class="codey-usage-(?:details-updated|subscription-relative)">)[^<]*/g, "$1");
+    if (usage.__codeyLastUsageHtml !== structuralHtml) {
+      usage.__codeyLastUsageHtml = structuralHtml;
+      usage.innerHTML = nextHtml;
+      return;
+    }
+    const updated = syncAccountUsageText(usage, ".codey-usage-details-updated", details.fetched);
+    const relative = syncAccountUsageText(usage, ".codey-usage-subscription-relative", details.relative);
+    // String-only DOM adapters store innerHTML without materializing its children.
+    if ((!updated || !relative) && !usage.firstElementChild
+      && typeof usage.ownerDocument?.createTextNode !== "function" && usage.innerHTML !== nextHtml) {
       usage.innerHTML = nextHtml;
     }
   };
@@ -1486,7 +1503,7 @@
   };
   const syncOpenWithinContainers = () => {
     const nextContainers = new Set();
-    for (const element of [...openStateElements]) {
+    for (const element of openStateElements) {
       if (
         !isElementConnected(element)
         || element.getAttribute?.("data-state") !== "open"
@@ -1513,7 +1530,7 @@
         cursor = cursor.parentElement;
       }
     }
-    for (const container of [...syncedOpenContainers]) {
+    for (const container of syncedOpenContainers) {
       if (!nextContainers.has(container)) {
         container.removeAttribute?.(openWithinAttribute);
         syncedOpenContainers.delete(container);
@@ -1534,7 +1551,7 @@
         dirty = true;
       }
     }
-    for (const element of [...openStateElements]) {
+    for (const element of openStateElements) {
       if (
         !isElementConnected(element)
         || element.getAttribute?.("data-state") !== "open"
@@ -1571,9 +1588,7 @@
         }
       }
     }
-    if (dirty) {
-      syncOpenWithinContainers();
-    }
+    return dirty;
   };
   const unescapeCssClassToken = (rawToken) =>
     String(rawToken || "")
@@ -1826,7 +1841,7 @@
             && (openStateElements.has(target) || target.hasAttribute?.("data-state"))
           )
         ) {
-          if (target?.getAttribute?.("data-state") === "open") {
+          if (target?.getAttribute?.("data-state") === "open" && isElementConnected(target)) {
             if (!openStateElements.has(target)) {
               openStateElements.add(target);
               needsSync = true;
@@ -1838,14 +1853,28 @@
         continue;
       }
       if (mutation.type !== "childList") continue;
+      const hasRemoval = (mutation.removedNodes?.length ?? 0) > 0;
       const conversationTurn = target?.closest?.("[data-turn-key]");
       if (conversationTurn && conversationTurn.isConnected !== false) {
+        if (hasRemoval && !needsSync && (openStateElements.size || syncedOpenContainers.size)) {
+          for (const element of openStateElements) {
+            if (!isElementConnected(element)) {
+              needsSync = true;
+              break;
+            }
+          }
+          if (!needsSync) {
+            for (const container of syncedOpenContainers) {
+              if (!isElementConnected(container)) {
+                needsSync = true;
+                break;
+              }
+            }
+          }
+        }
         continue;
       }
-      if (
-        openStateElements.size > 0
-        && (mutation.removedNodes?.length ?? 0) > 0
-      ) {
+      if (hasRemoval && (openStateElements.size || syncedOpenContainers.size)) {
         needsSync = true;
       }
       if (
@@ -1855,7 +1884,7 @@
         continue;
       }
       if ((mutation.addedNodes?.length ?? 0) > 0) {
-        collectAddedOpenStateElements(mutation.addedNodes);
+        if (collectAddedOpenStateElements(mutation.addedNodes)) needsSync = true;
       }
     }
     if (needsSync) syncOpenWithinContainers();

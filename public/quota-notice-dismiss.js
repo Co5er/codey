@@ -107,7 +107,7 @@
     && Array.isArray(value.ctas)
   );
   const pendingRoots = new Set();
-  const pendingRootStates = new WeakMap();
+  let pendingRootStates = new WeakMap();
   const dismissedNotices = new Set();
   const dismissedSurfaces = new Map();
   const reactSignalCache = new WeakMap();
@@ -903,7 +903,10 @@
 
   const syncDismissedTextObserver = () => {
     dismissedTextObserver?.disconnect();
-    if (!dismissedSurfaces.size || typeof MutationObserver !== "function") return;
+    if (!dismissedSurfaces.size || typeof MutationObserver !== "function") {
+      dismissedTextObserver = null;
+      return;
+    }
     // The shared dispatcher deliberately omits global characterData observation.
     // Watch only hidden cards, so streamed conversation text does not add work.
     dismissedTextObserver ||= new MutationObserver(handleMutations);
@@ -912,8 +915,8 @@
     }
   };
 
-  const hideNotice = (notice) => {
-    if (!notice) return false;
+  const hideNotice = (notice, syncObserver = true) => {
+    if (!notice || disposed || notice.isConnected === false) return false;
     const surface = noticeSurface(notice);
     if (!dismissedSurfaces.has(surface)) {
       dismissedSurfaces.set(surface, {
@@ -922,7 +925,7 @@
         priority: surface.style?.getPropertyPriority?.("display") || "",
         ariaHidden: surface.getAttribute?.("aria-hidden"),
       });
-      syncDismissedTextObserver();
+      if (syncObserver) syncDismissedTextObserver();
     }
     dismissedNotices.add(notice);
     dismissedNotices.add(surface);
@@ -937,18 +940,22 @@
 
   // React can reuse a hidden banner's shell for a goal, a new notice or a composer.
   // Undo only our own visibility changes; keep a still-valid dismissed quota hidden.
-  const refreshDismissedSurfaces = (target = null) => {
-    const isNotice = createNoticeDetector({ includeDismissed: true });
+  const refreshDismissedSurfaces = (changedAncestors = null) => {
+    let detector = null;
     let changed = false;
-    for (const [surface, previous] of [...dismissedSurfaces]) {
+    const rehide = [];
+    for (const [surface, previous] of dismissedSurfaces) {
+      const { notice } = previous;
       if (surface.isConnected === false) {
         dismissedSurfaces.delete(surface);
+        dismissedNotices.delete(surface);
+        dismissedNotices.delete(notice);
         changed = true;
         continue;
       }
-      if (target && !surface.contains?.(target)) continue;
-      const { notice } = previous;
-      const stillQuota = surface.contains?.(notice) && isNotice(notice);
+      if (!changedAncestors?.has(surface) && notice.isConnected !== false) continue;
+      const stillQuota = notice.isConnected !== false && surface.contains?.(notice)
+        && (detector ||= createNoticeDetector({ includeDismissed: true }))(notice);
       if (stillQuota && noticeSurface(notice) === surface) continue;
       dismissedSurfaces.delete(surface);
       changed = true;
@@ -965,7 +972,11 @@
         if (previous.ariaHidden == null) surface.removeAttribute?.("aria-hidden");
         else surface.setAttribute?.("aria-hidden", previous.ariaHidden);
       }
-      if (stillQuota) hideNotice(notice);
+      if (stillQuota) rehide.push(notice);
+    }
+    for (const notice of rehide) hideNotice(notice, false);
+    for (const notice of dismissedNotices) {
+      if (notice.isConnected === false) dismissedNotices.delete(notice);
     }
     if (changed) syncDismissedTextObserver();
   };
@@ -1049,6 +1060,9 @@
 
   const scan = (root = document, { bounded = false } = {}) => {
     if (disposed || !root) return 0;
+    pruneDetachedPendingRoots();
+    refreshDismissedSurfaces();
+    if (root.isConnected === false) return 0;
     return scanRoot(root, {
       remaining: bounded ? { value: batchElementLimit } : null,
     }).found;
@@ -1098,10 +1112,8 @@
         return;
       }
     }
-    let mergedContinuation = pendingRootStates.get(root) || pendingRootStates.get(
-      [...pendingRoots].find((pending) => pending.contains?.(root)),
-    ) || { segments: [] };
-    for (const pending of [...pendingRoots]) {
+    let mergedContinuation = pendingRootStates.get(root) || { segments: [] };
+    for (const pending of pendingRoots) {
       if (root.contains?.(pending)) {
         mergedContinuation = mergeContinuations(
           pendingRootStates.get(pending) || createContinuation(pending),
@@ -1128,6 +1140,10 @@
     if (disposed || scanTimer || !pendingRoots.size) return;
     scanTimer = window.setTimeout(() => {
       scanTimer = 0;
+      if (disposed) return;
+      pruneDetachedPendingRoots();
+      refreshDismissedSurfaces();
+      if (!pendingRoots.size) return;
       const roots = [...pendingRoots];
       pendingRoots.clear();
       const detector = createNoticeDetector();
@@ -1159,29 +1175,53 @@
     }, scanDelayMs);
   };
 
-  const pruneRemovedNotices = (removedNodes) => {
-    if (!dismissedNotices.size || !removedNodes?.length) return;
-    for (const notice of [...dismissedNotices]) {
-      if (
-        notice.isConnected === false
-        || [...removedNodes].some((node) => node === notice || node?.contains?.(notice))
-      ) {
-        dismissedNotices.delete(notice);
+  const pruneDetachedPendingRoots = () => {
+    for (const root of pendingRoots) {
+      if (root.isConnected === false) {
+        pendingRoots.delete(root);
+        pendingRootStates.delete(root);
+        continue;
+      }
+      // A live root can still have a saved traversal stack inside a removed child.
+      for (const stack of pendingRootStates.get(root)?.segments || []) {
+        const detached = stack.findIndex(({ element }) => element.isConnected === false);
+        if (detached >= 0) stack.length = detached;
       }
     }
   };
 
   const handleMutations = (mutations) => {
     if (disposed) return;
+    const changedAncestors = dismissedSurfaces.size ? new Set() : null;
+    if (pendingRoots.size || changedAncestors || dismissedNotices.size) {
+      let sawRemoval = false;
+      for (const mutation of mutations) {
+        if (mutation.removedNodes?.length) sawRemoval = true;
+        if (!changedAncestors) continue;
+        // Validate each affected surface once against the final DOM, before
+        // classifying portals or queuing newly visible content for scanning.
+        for (let node = mutation.target; node && !changedAncestors.has(node); node = node.parentElement) {
+          changedAncestors.add(node);
+        }
+      }
+      if (sawRemoval) {
+        pruneDetachedPendingRoots();
+        if (!changedAncestors && dismissedNotices.size) {
+          for (const notice of dismissedNotices) {
+            if (notice.isConnected === false) dismissedNotices.delete(notice);
+          }
+        }
+      }
+      if (changedAncestors) refreshDismissedSurfaces(changedAncestors);
+    }
     let changed = false;
-    const detector = createNoticeDetector();
+    let detector = null;
+    const isNotice = (element) => (detector ||= createNoticeDetector())(element);
     for (const mutation of mutations) {
-      pruneRemovedNotices(mutation.removedNodes);
       const target = mutation.target instanceof Element
         ? mutation.target
         : mutation.target?.parentElement;
-      if (dismissedSurfaces.size) refreshDismissedSurfaces(target);
-      if (shouldSkipMountedTurnMutation(mutation, target, detector)) continue;
+      if (shouldSkipMountedTurnMutation(mutation, target, isNotice)) continue;
       if (mutation.type === "attributes" && target) {
         addPendingRoot(target);
         changed = true;
@@ -1226,6 +1266,7 @@
     if (scanTimer) window.clearTimeout?.(scanTimer);
     scanTimer = 0;
     pendingRoots.clear();
+    pendingRootStates = new WeakMap();
     dismissedNotices.clear();
     dismissedSurfaces.clear();
     dismissedTextObserver?.disconnect();
@@ -1241,6 +1282,7 @@
     scan,
     snapshot: () => Object.freeze({
       dismissedNotices: dismissedNotices.size,
+      dismissedSurfaces: dismissedSurfaces.size,
       batchElementLimit,
       childExpansions,
       observerInstalled: Boolean(unsubscribeMutations),

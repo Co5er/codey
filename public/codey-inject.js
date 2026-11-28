@@ -78,10 +78,27 @@
   const threadUpdatedAtRequestedAt = new Map();
   const pendingThreadUpdatedAtRefs = new Map();
   const threadUpdatedAtRows = new Set();
+  const projectImportRows = new Set();
   const hardDeletedMessageKeys = new Set();
   const messageSelectButtons = new WeakMap();
   const messageLogicalAnchorByRow = new WeakMap();
   const messageLogicalRowsByAnchor = new WeakMap();
+  // Weak keys alone cannot release a removed sibling while its anchor is still mounted.
+  const fallbackMessageRefs = new Map();
+  const messageElementRef = (element) => {
+    if (typeof WeakRef === "function") return new WeakRef(element);
+    if (!fallbackMessageRefs.has(element)) {
+      fallbackMessageRefs.set(element, { element, deref() { return this.element; } });
+    }
+    return fallbackMessageRefs.get(element);
+  };
+  const pruneFallbackMessageRefs = () => {
+    for (const [element, ref] of fallbackMessageRefs) {
+      if (!disposed && element.isConnected !== false) continue;
+      ref.element = null;
+      fallbackMessageRefs.delete(element);
+    }
+  };
   const messageLogicalGroupIdsByKey = new Map();
   const selectedLogicalMessageIdsByKey = new Map();
   const conversationTurnSelector = [
@@ -1033,12 +1050,13 @@
     };
   };
 
-  const logicalAnchorForMessageRow = (row) => messageLogicalAnchorByRow.get(row) || row;
+  const logicalAnchorForMessageRow = (row) => messageLogicalAnchorByRow.get(row)?.deref() || row;
 
   const logicalRowsForMessageRow = (row) => {
     const anchor = logicalAnchorForMessageRow(row);
-    const groupedRows = messageLogicalRowsByAnchor.get(anchor);
-    return Array.isArray(groupedRows) && groupedRows.length ? groupedRows : [anchor];
+    const refs = messageLogicalRowsByAnchor.get(anchor);
+    const rows = refs?.map((ref) => ref.deref()).filter((item) => item && item.isConnected !== false);
+    return rows?.length ? rows : [anchor];
   };
 
   const logicalMessageIdsForRow = (row) => {
@@ -2127,7 +2145,7 @@
         threadUpdatedAtRows.delete(row);
         return;
       }
-      callback(row);
+      callback?.(row);
     });
   };
 
@@ -2193,7 +2211,7 @@
   };
 
   const refreshThreadUpdatedAtRow = (row, now, forceRefresh = false) => {
-    if (!(row instanceof HTMLElement)) return;
+    if (disposed || !(row instanceof HTMLElement) || row.isConnected === false) return;
     const {
       cacheKey,
       completedWork,
@@ -2217,7 +2235,7 @@
       && now - (threadUpdatedAtRequestedAt.get(cacheKey) || 0)
         < threadTimestampRefreshIntervalMs
     ) return;
-    pendingThreadUpdatedAtRefs.set(cacheKey, {
+    rememberBoundedMapValue(pendingThreadUpdatedAtRefs, cacheKey, {
       cacheKey,
       hostId,
       sessionId,
@@ -2229,7 +2247,7 @@
     const now = Date.now();
     // Virtualized sidebar rows can be replaced without another metadata
     // response. Release detached rows whenever an incremental/full scan runs.
-    forEachTrackedThreadRow(() => {});
+    forEachTrackedThreadRow();
     queryWithin(root, "[data-app-action-sidebar-thread-row]").forEach((row) => {
       refreshThreadUpdatedAtRow(row, now, forceRefresh);
     });
@@ -2900,12 +2918,32 @@
     }, 60_000);
   };
 
+  const refreshProjectImportPosition = (event) => {
+    const project = event.currentTarget;
+    const button = project.querySelector(`[${projectImportAttribute}]`);
+    if (button) positionProjectImportButton(project, button);
+  };
+  const bindProjectImportRow = (project) => {
+    if (projectImportRows.has(project)) return;
+    projectImportRows.add(project);
+    project.addEventListener("mouseenter", refreshProjectImportPosition);
+    project.addEventListener("focusin", refreshProjectImportPosition);
+  };
+  const unbindProjectImportRow = (project) => {
+    project.removeEventListener("mouseenter", refreshProjectImportPosition);
+    project.removeEventListener("focusin", refreshProjectImportPosition);
+    projectImportRows.delete(project);
+  };
   const installProjectImportButtons = (root = document) => {
     const targets = [];
     queryWithin(root,
       "[data-app-action-sidebar-project-row][data-app-action-sidebar-project-id]",
     ).forEach((project) => {
-      if (!(project instanceof HTMLElement) || project.querySelector(`[${projectImportAttribute}]`)) return;
+      if (!(project instanceof HTMLElement) || project.isConnected === false) return;
+      if (project.querySelector(`[${projectImportAttribute}]`)) {
+        bindProjectImportRow(project);
+        return;
+      }
       const projectPath = projectPathFromRow(project);
       if (!projectPath) return;
       const { actionControl, right } = measureProjectImportPlacement(project);
@@ -2921,9 +2959,7 @@
       button.innerHTML = projectImportIcon;
       wrapNativeButtonIcon(button, actionControl);
       attachSidebarActionTooltip(button, "导入会话数据到此项目");
-      const refreshPosition = () => positionProjectImportButton(project, button);
-      project.addEventListener("mouseenter", refreshPosition);
-      project.addEventListener("focusin", refreshPosition);
+      bindProjectImportRow(project);
       if (right > 0) button.style.right = `${right}px`;
       ["pointerdown", "mousedown", "mouseup", "touchstart"].forEach((eventName) => {
         button.addEventListener(eventName, stopSidebarActionEvent, true);
@@ -3189,6 +3225,7 @@
       if (typeof menuItem?.onSelect === "function" && !menuItem.disabled) {
         const dialogBefore = findOpenDeleteDialog();
         await menuItem.onSelect();
+        if (disposed) return false;
         const dialogAfter = findOpenDeleteDialog();
         if (dialogAfter && dialogAfter !== dialogBefore) {
           extractDeleteDialogSessionIds(dialogAfter).forEach((id) => targetIds.add(id));
@@ -3315,7 +3352,7 @@
   const updateSelectionButton = (row) => {
     const anchor = logicalAnchorForMessageRow(row);
     const selected = anchor.classList.contains(selectedClass);
-    const button = messageSelectButtons.get(anchor)
+    const button = messageSelectButtons.get(anchor)?.deref()
       || anchor.querySelector("[data-codey-message-select]");
     if (!button) return;
     button.setAttribute("aria-pressed", selected ? "true" : "false");
@@ -3353,6 +3390,7 @@
   };
 
   const selectRow = (row, event) => {
+    if (disposed) return;
     const anchor = logicalAnchorForMessageRow(row);
     const rows = logicalSelectionRows();
     if (event?.shiftKey && lastSelectedRow && rows.includes(lastSelectedRow)) {
@@ -3370,7 +3408,7 @@
   };
 
   const deleteSelected = async () => {
-    if (messageDeleteInFlight) return;
+    if (disposed || messageDeleteInFlight) return;
     const rows = selectedRows();
     const sessionId = String(getSessionId() || "").replace(/^local:/, "").trim();
     const selectedGroupsByAnchor = new Map();
@@ -3481,22 +3519,23 @@
     }
   };
 
+  const clearMessageSelection = () => {
+    if (disposed) return;
+    clearLogicalMessageSelections(getSessionId());
+    selectedRows().forEach((row) => setLogicalRowSelected(row, false));
+    lastSelectedRow = null;
+    syncSelectionGroups();
+    updateToolbar();
+  };
+
   const mountToolbar = () => {
     if (document.getElementById(toolbarId)) return;
     const toolbar = document.createElement("div");
     toolbar.id = toolbarId;
     toolbar.hidden = true;
     toolbar.innerHTML = '<span data-codey-count>已选 0 轮</span><button type="button" data-codey-delete data-danger>删除</button><button type="button" data-codey-clear>取消</button>';
-    toolbar.querySelector("[data-codey-delete]")?.addEventListener("click", () => void deleteSelected());
-    toolbar.querySelector("[data-codey-clear]")?.addEventListener("click", () => {
-      clearLogicalMessageSelections(getSessionId());
-      selectedRows().forEach((row) => {
-        setLogicalRowSelected(row, false);
-      });
-      lastSelectedRow = null;
-      syncSelectionGroups();
-      updateToolbar();
-    });
+    toolbar.querySelector("[data-codey-delete]")?.addEventListener("click", () => void window.__codeyDeleteSelectedMessages?.());
+    toolbar.querySelector("[data-codey-clear]")?.addEventListener("click", () => window.__codeySessionToolsInstall?.clearMessageSelection());
     document.body.appendChild(toolbar);
   };
 
@@ -3684,7 +3723,7 @@
   };
 
   const messageSelectButtonForRow = (row) => {
-    const cachedButton = messageSelectButtons.get(row);
+    const cachedButton = messageSelectButtons.get(row)?.deref();
     if (
       cachedButton
       && cachedButton.isConnected !== false
@@ -3696,7 +3735,7 @@
   const installMessageSelectButton = (row) => {
     const existingButton = messageSelectButtonForRow(row);
     if (existingButton) {
-      messageSelectButtons.set(row, existingButton);
+      messageSelectButtons.set(row, messageElementRef(existingButton));
       return { button: existingButton, installed: false };
     }
     const button = document.createElement("button");
@@ -3709,13 +3748,13 @@
     button.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
-      selectRow(row, event);
+      window.__codeySessionToolsInstall?.selectRow(row, event);
     });
     // 行的定位交给零特异性的 :where 规则：默认 static 的行得到 relative，
     // Codex 自己定位过的行不受影响；避免在安装循环里读取布局。
     row.dataset.codeyMessageRow = "true";
     row.appendChild(button);
-    messageSelectButtons.set(row, button);
+    messageSelectButtons.set(row, messageElementRef(button));
     return { button, installed: true };
   };
 
@@ -3770,6 +3809,7 @@
   );
 
   const installMessageSelection = (root = document) => {
+    if (disposed) return;
     mountToolbar();
     if (lastSelectedRow?.isConnected === false) lastSelectedRow = null;
     let rows = directMessageSelectionRoot(root)
@@ -3786,7 +3826,7 @@
     let sessionId = "";
     if (directCanonicalRow) {
       const record = messageSelectionRecord(root);
-      const cachedButton = messageSelectButtons.get(root);
+      const cachedButton = messageSelectButtons.get(root)?.deref();
       const cachedButtonMounted = (
         cachedButton
         && cachedButton.isConnected !== false
@@ -3794,8 +3834,8 @@
       );
       const previousLogicalAnchor = logicalAnchorForMessageRow(root);
       const logicalTopologyChanged = (
-        previousLogicalAnchor !== root
-        && previousLogicalAnchor.isConnected === false
+        root.dataset.codeyLogicalTurn === "continuation"
+        && (previousLogicalAnchor === root || previousLogicalAnchor.isConnected === false)
       );
       sessionId = hardDeletedMessageKeys.size ? getSessionId() : "";
       if (record && isHardDeletedMessage(sessionId, record.messageId)) {
@@ -3876,12 +3916,13 @@
       if (groupSelected) {
         rememberLogicalMessageSelection(sessionId, groupedMessageIds, true);
       }
-      messageLogicalRowsByAnchor.set(anchor, groupedRows);
+      const rowRefs = groupedRows.map(messageElementRef);
+      messageLogicalRowsByAnchor.set(anchor, rowRefs);
       group.records.forEach((record, index) => {
         const { button, row } = record;
         const logicalTurn = index === 0 ? "anchor" : "continuation";
         if (row.dataset.codeyLogicalTurn !== logicalTurn) installed = true;
-        messageLogicalAnchorByRow.set(row, anchor);
+        messageLogicalAnchorByRow.set(row, rowRefs[0]);
         row.dataset.codeyLogicalTurn = logicalTurn;
         row.dataset.codeySelectionSignature = record.signature;
         if (groupSelected) row.classList.add(selectedClass);
@@ -4134,8 +4175,27 @@
       pendingScanRootsByIdentity.delete(identity);
     }
   };
+  const pruneDetachedSessionElements = () => {
+    pruneFallbackMessageRefs();
+    forEachTrackedThreadRow();
+    for (const root of pendingScanRoots) {
+      if (root.isConnected === false) removePendingScanRoot(root);
+    }
+    for (const project of projectImportRows) {
+      if (project.isConnected === false) unbindProjectImportRow(project);
+    }
+    if (lastSelectedRow?.isConnected === false) lastSelectedRow = null;
+    if (sidebarActionTooltipAnchor?.isConnected === false) hideSidebarActionTooltip();
+    if (imeComposingTarget?.isConnected === false) imeComposingTarget = null;
+    if (imeCompositionEndedTarget?.isConnected === false) {
+      imeCompositionEndedTarget = null;
+      imeCompositionEndedAt = -Infinity;
+    }
+    if (pendingSessionDeleteDialog?.dialog.isConnected === false) pendingSessionDeleteDialog = null;
+    if (confirmedSessionDeletes?.dialog.isConnected === false) confirmedSessionDeletes = null;
+  };
   const addPendingScanRoot = (root) => {
-    if (!(root instanceof HTMLElement)) return false;
+    if (!(root instanceof HTMLElement) || root.isConnected === false) return false;
     // Header mounts must stay fresh even while the root budget is saturated,
     // otherwise the settings button can go stale for a whole mutation storm.
     if (root.matches?.("header, nav")) {
@@ -4181,7 +4241,8 @@
     scanDeadline = 0;
     // addPendingScanRoot() maintains a nested-free queue, so the flush must
     // not repeat the same containment checks over every pending root.
-    const roots = [...pendingScanRoots].filter((root) => root.isConnected !== false);
+    pruneDetachedSessionElements();
+    const roots = [...pendingScanRoots];
     const shouldScanMessageSelection = pendingMessageSelectionScan;
     pendingScanRoots.clear();
     pendingScanRootsByIdentity.clear();
@@ -4241,6 +4302,7 @@
       initialScanHandle = 0;
       if (disposed) return;
       try {
+        pruneDetachedSessionElements();
         scan();
       } catch (error) {
         window.__codeySessionToolsError = error instanceof Error
@@ -4287,8 +4349,8 @@
           mutations: Number(current.mutations) || 0,
           nodes: Number(current.nodes) || 0,
           processedNodes: Number(current.processedNodes) || 0,
-          pending: deferredMutationTaskCount + pendingScanCount(),
-          pendingNodes: deferredMutationNodeCount,
+          pending: deferredMutationTaskCount + deferredMutationInputRecordCount + pendingScanCount(),
+          pendingNodes: deferredMutationNodeCount + deferredMutationInputNodeCount,
           skipped: Number(current.skipped) || 0,
           timing: {
             ...(current.timing || {}),
@@ -4561,21 +4623,34 @@
     recordSessionMutationStats({ skipped: stats.skipped + 1 });
   };
   const queueDeferredMutationInputs = (mutations, start) => {
-    let records = 0;
+    // Own only the newest suffix that fits. Keeping the original array would
+    // also retain the processed prefix and its (possibly detached) subtrees.
+    let first = mutations.length;
     let nodes = 0;
-    for (let index = start; index < mutations.length; index += 1) {
-      records += 1;
-      nodes += mutationNodeCount(mutations[index]);
+    while (first > start && mutations.length - first < maxDeferredMutationTasks) {
+      const count = mutationNodeCount(mutations[first - 1]);
+      if (first < mutations.length && nodes + count > maxDeferredMutationNodes) break;
+      nodes += count;
+      first -= 1;
     }
-    if (!records) return 0;
+    const records = mutations.length - first;
+    if (!records) return;
     deferredMutationInputQueue.push({
-      mutations,
-      offset: start,
-      sequence: mutationSequenceFor(mutations[start]),
+      mutations: mutations.slice(first),
+      nodes,
+      sequence: mutationSequenceFor(mutations[first]),
     });
     deferredMutationInputRecordCount += records;
     deferredMutationInputNodeCount += nodes;
-    return nodes;
+    while (deferredMutationInputQueue.length > maxDeferredMutationBatches
+      || (deferredMutationInputQueue.length > 1
+        && (deferredMutationInputRecordCount > maxDeferredMutationTasks
+          || deferredMutationInputNodeCount > maxDeferredMutationNodes))) {
+      const oldest = deferredMutationInputQueue.shift();
+      deferredMutationInputRecordCount -= oldest.mutations.length;
+      deferredMutationInputNodeCount -= oldest.nodes;
+    }
+    updateSessionMutationPending();
   };
   const nextDeferredMutationTask = () => {
     let selected = null;
@@ -4591,26 +4666,16 @@
   const takeDeferredMutationInput = () => {
     const entry = deferredMutationInputQueue[0];
     if (!entry) return null;
-    const end = Math.min(
-      entry.mutations.length,
-      entry.offset + maxIncrementalMutationRecordsPerBatch,
-    );
-    const mutations = arraySlice(entry.mutations, entry.offset, end);
+    const mutations = entry.mutations.splice(0, maxIncrementalMutationRecordsPerBatch);
     let nodes = 0;
     for (const mutation of mutations) nodes += mutationNodeCount(mutation);
-    deferredMutationInputRecordCount = Math.max(
-      0,
-      deferredMutationInputRecordCount - mutations.length,
-    );
-    deferredMutationInputNodeCount = Math.max(
-      0,
-      deferredMutationInputNodeCount - nodes,
-    );
-    entry.offset = end;
-    if (entry.offset >= entry.mutations.length) {
+    entry.nodes -= nodes;
+    deferredMutationInputRecordCount -= mutations.length;
+    deferredMutationInputNodeCount -= nodes;
+    if (!entry.mutations.length) {
       deferredMutationInputQueue.shift();
     } else {
-      entry.sequence = mutationSequenceFor(entry.mutations[entry.offset]);
+      entry.sequence = mutationSequenceFor(entry.mutations[0]);
     }
     return mutations;
   };
@@ -4687,6 +4752,7 @@
     mutations,
     { deferred = false, countTotals = !deferred } = {},
   ) => {
+    if (disposed) return;
     if (!mutations?.length) {
       if (
         !deferred
@@ -4703,14 +4769,20 @@
     const turnTargetCache = new WeakMap();
     const relevantMutations = [];
     let totalNodes = 0;
+    let sawRemoval = false;
     for (let index = 0; index < inputCount; index += 1) {
       const mutation = mutations[index];
+      const removed = mutation.removedNodes;
+      if (!deferred && removed?.length && (removed.length > 1 || removed[0]?.nodeType !== 3)) {
+        sawRemoval = true;
+      }
       if (countTotals) totalNodes += mutationNodeCount(mutation);
       // Fast-skip streaming childList churn inside a mounted turn before
       // boundary probing, array slicing, or deferred queue bookkeeping.
       if (isTurnInternalChildListMutation(mutation, turnTargetCache)) continue;
       relevantMutations.push(mutation);
     }
+    if (sawRemoval) pruneDetachedSessionElements();
     if (countTotals) {
       const initialStats = nextSessionMutationStats();
       recordSessionMutationStats({
@@ -5012,6 +5084,7 @@
   ].join(", ");
   let usingMutationDispatcher = false;
   let sidebarClassObserver = null;
+  // MutationObserver's target list is weak too, including when a sidebar is replaced.
   let observedSidebarRoots = new WeakSet();
   const resolveSidebarClassTarget = (node) => {
     if (!(node instanceof HTMLElement)) return null;
@@ -5030,7 +5103,7 @@
     if (!matches.length) return;
     for (const node of matches) {
       const target = resolveSidebarClassTarget(node);
-      if (!target || observedSidebarRoots.has(target)) continue;
+      if (!target || target.isConnected === false || observedSidebarRoots.has(target)) continue;
       observedSidebarRoots.add(target);
       sidebarClassObserver ||= new MutationObserver(handleSessionToolMutations);
       sidebarClassObserver.observe(target, sidebarClassMutationOptions);
@@ -5043,6 +5116,7 @@
     if (disposed) return;
     disposed = true;
     try { sessionToolObserver?.disconnect?.(); } catch {}
+    sessionToolObserver = null;
     try { sidebarClassObserver?.disconnect?.(); } catch {}
     sidebarClassObserver = null;
     observedSidebarRoots = new WeakSet();
@@ -5050,7 +5124,11 @@
     for (const [target, type, handler, options] of installedListeners) {
       try { target.removeEventListener?.(type, handler, options); } catch {}
     }
+    installedListeners.length = 0;
     for (const id of installedIntervals) window.clearInterval?.(id);
+    installedIntervals.length = 0;
+    for (const project of projectImportRows) unbindProjectImportRow(project);
+    pruneFallbackMessageRefs();
     for (const id of [
       scanTimer,
       watcherWakeTimer,
@@ -5086,6 +5164,8 @@
     updateSessionMutationPending();
     pendingThreadUpdatedAtRefs.clear();
     threadUpdatedAtRows.clear();
+    capabilityProbes.clear();
+    lastSelectedRow = null;
     imeComposingTarget = null;
     imeCompositionEndedTarget = null;
     imeCompositionEndedAt = -Infinity;
@@ -5103,9 +5183,11 @@
   };
   window.__codeyCleanupDeletedSessionWebviews = cleanupDeletedSessionWebviews;
   window.__codeySessionToolsInstall = {
+    clearMessageSelection,
     cleanupDeletedSessionWebviews,
     dispose: disposeInstall,
     openOfficialSessionDelete,
+    selectRow,
     tooltip: {
       show: scheduleSidebarActionTooltip,
       hide(button) {

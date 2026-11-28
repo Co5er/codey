@@ -10,7 +10,7 @@ const bridgeSource = readFileSync(new URL("../public/codey-bridge.js", import.me
 
 class FakeElement extends FakeElementCore {}
 
-const createRuntime = ({ styleSheets = [] } = {}) => {
+const createRuntime = ({ styleSheets = [], clock = Date, script = source } = {}) => {
   const timers = new Map();
   let nextTimer = 0;
   const subscribers = [];
@@ -63,6 +63,7 @@ const createRuntime = ({ styleSheets = [] } = {}) => {
   window.window = window;
   const context = vm.createContext({
     console,
+    Date: clock,
     document,
     HTMLElement: FakeElement,
     location: { pathname: "/", search: "" },
@@ -93,7 +94,7 @@ const createRuntime = ({ styleSheets = [] } = {}) => {
       };
     },
   };
-  vm.runInContext(source, context);
+  vm.runInContext(script, context);
   timers.clear();
   const bootstrap = subscribers.find(({ options }) => options.attributes === true);
   assert.ok(bootstrap, "renderer bootstrap should subscribe to shared mutations");
@@ -117,6 +118,93 @@ const childListMutation = (target, addedNodes = [], removedNodes = []) => ({
   type: "childList",
   addedNodes,
   removedNodes,
+});
+
+test("the credit dot animates only opacity and transform and respects reduced motion", () => {
+  const { document } = createRuntime();
+  const css = document.getElementById("codey-core-injected-style").textContent;
+  const frames = css.match(/@keyframes codey-usage-breathe\s*\{((?:[^{}]*\{[^{}]*\})+)\s*\}/)?.[1];
+  assert.ok(frames);
+  assert.deepEqual(new Set([...frames.matchAll(/([\w-]+)\s*:/g)].map((match) => match[1])), new Set(["opacity", "transform"]));
+  assert.match(css, /prefers-reduced-motion: reduce[\s\S]*?animation: none/);
+  assert.match(css, /data-reduced-motion="true"[\s\S]*?animation: none/);
+});
+
+test("minute polls update the two time labels in place without rewriting the quota card or its aria-label", async () => {
+  let now = new Date(2030, 4, 4, 12, 10).getTime();
+  const { document, documentElement, timers, window } = createRuntime({ clock: class extends Date {
+    static now() { return now; }
+  } });
+  const sidebar = documentElement.appendChild(new FakeElement("aside"));
+  sidebar.appendChild(new FakeElement("nav", { attributes: { "data-app-action-sidebar-scroll": "" } }));
+  sidebar.appendChild(new FakeElement("footer")).appendChild(new FakeElement("button"));
+  const data = { status: "ok", primary: { windowMinutes: 300, usedPercent: 20 }, subscriptionActiveUntil: now / 1000 + 180 };
+  window.__codexSessionDeleteBridge = async () => ({ ...data, fetchedAt: now / 1000 });
+  await window.__codeyRefreshAccountUsage();
+  const usage = document.getElementById("codey-account-usage");
+  let html = usage.innerHTML;
+  let htmlWrites = 0;
+  let ariaWrites = 0;
+  const labels = new Map();
+  for (const [, name, text] of html.matchAll(/<span class="(codey-usage-(?:details-updated|subscription-relative))">([^<]*)<\/span>/g)) {
+    const node = usage.appendChild(new FakeElement("span"));
+    node.textContent = text;
+    labels.set(`.${name}`, node);
+  }
+  assert.equal(labels.size, 2);
+  usage.querySelector = (selector) => labels.get(selector) || null;
+  Object.defineProperty(usage, "innerHTML", {
+    get: () => html,
+    set(value) { htmlWrites += 1; html = value; },
+  });
+  const setAttribute = usage.setAttribute.bind(usage);
+  usage.setAttribute = (name, value) => {
+    if (name === "aria-label") ariaWrites += 1;
+    setAttribute(name, value);
+  };
+  for (let minute = 1; minute <= 3; minute += 1) {
+    now += 60_000;
+    const [id, timer] = [...timers].find(([, entry]) => entry.delay === 60_000);
+    timers.delete(id);
+    timer.callback();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(labels.get(".codey-usage-details-updated").textContent, `更新于 12:${10 + minute}`);
+    assert.equal(labels.get(".codey-usage-subscription-relative").textContent, minute === 3 ? "已到期" : `${3 - minute} 分钟后`);
+  }
+  assert.equal(htmlWrites, 0);
+  assert.equal(ariaWrites, 0);
+  data.primary.usedPercent = 30;
+  await window.__codeyRefreshAccountUsage();
+  assert.equal(htmlWrites, 1);
+  assert.equal(ariaWrites, 1);
+  for (const node of labels.values()) node.remove();
+  labels.clear();
+  now += 60_000;
+  await window.__codeyRefreshAccountUsage();
+  assert.equal(htmlWrites, 2, "string-only adapters receive the changed minute");
+  assert.match(html, /更新于 12:14/);
+  await window.__codeyRefreshAccountUsage();
+  assert.equal(htmlWrites, 2, "an unchanged string-only render also skips the write");
+  data.status = "disabled";
+  await window.__codeyRefreshAccountUsage();
+  assert.equal(usage.__codeyUsageAnchor, null);
+  assert.equal(usage.__codeyLastUsageHtml, "");
+});
+
+test("open state releases removed controls and containers across 30 turn switches", () => {
+  const runtime = createRuntime({ script: source.replace("collectOpenStateElements(document);", `$&
+    window.openIndexes = [openStateElements, syncedOpenContainers];`) });
+  const turn = runtime.documentElement.appendChild(new FakeElement("div", { attributes: { "data-turn-key": "turn" } }));
+  for (let i = 0; i < 30; i += 1) {
+    const row = turn.appendChild(new FakeElement("div", { attributes: { class: "group" } }));
+    const trigger = row.appendChild(new FakeElement("button", { attributes: { "data-state": "open" } }));
+    runtime.bootstrap.handler([attributeMutation(trigger, "data-state")]);
+    assert.equal(row.hasAttribute("data-codey-open-within"), true);
+    row.remove();
+    runtime.bootstrap.handler([childListMutation(turn, [], [row])]);
+    assert.equal(row.hasAttribute("data-codey-open-within"), false);
+    assert.deepEqual(Array.from(runtime.window.openIndexes, (index) => index.size), [0, 0]);
+  }
 });
 
 test("streaming childList changes inside a mounted turn skip selector scans", () => {
@@ -425,5 +513,58 @@ test("harvests pre-patched open-within classes from :root metadata without walki
   assert.equal(card.getAttribute("data-codey-open-within"), "");
   assert.equal(anyHost.getAttribute("data-codey-open-within"), "");
   assert.equal(btnHost.getAttribute("data-codey-open-within"), "");
+});
+
+test("streaming turn removals skip open-within resync while open elements stay connected, but prune detached ones", async () => {
+  const runtime = createRuntime();
+  await runtime.window.__codeyLoadSessionTools();
+  const openStateSubscriber = runtime.subscribers.find(
+    (entry) => entry !== runtime.bootstrap && !entry.disconnected && entry.options.attributeFilter?.includes("data-state"),
+  );
+  assert.ok(openStateSubscriber);
+
+  const sidebarCard = runtime.documentElement.appendChild(new FakeElement("div", {
+    attributes: { class: "group" },
+  }));
+  const sidebarMenu = sidebarCard.appendChild(new FakeElement("button", {
+    attributes: { "data-state": "open" },
+  }));
+  openStateSubscriber.handler([attributeMutation(sidebarMenu, "data-state")]);
+  assert.equal(sidebarCard.getAttribute("data-codey-open-within"), "");
+
+  let classReads = 0;
+  const originalGetAttribute = sidebarCard.getAttribute.bind(sidebarCard);
+  sidebarCard.getAttribute = (name) => {
+    if (name === "class") classReads += 1;
+    return originalGetAttribute(name);
+  };
+  const turn = runtime.documentElement.appendChild(new FakeElement("article", {
+    attributes: { "data-turn-key": "turn-stream" },
+  }));
+  const streamedChild = new FakeElement("span");
+  streamedChild.isConnected = false;
+  openStateSubscriber.handler([{
+    type: "childList",
+    target: turn,
+    addedNodes: [],
+    removedNodes: [streamedChild],
+  }]);
+  assert.equal(classReads, 0, "streaming turn removals must not rescan connected open ancestors");
+
+  const turnCard = turn.appendChild(new FakeElement("div", { attributes: { class: "group" } }));
+  const turnOpen = turnCard.appendChild(new FakeElement("button", { attributes: { "data-state": "open" } }));
+  openStateSubscriber.handler([attributeMutation(turnOpen, "data-state")]);
+  assert.equal(turnCard.getAttribute("data-codey-open-within"), "");
+
+  turnOpen.remove();
+  turnOpen.isConnected = false;
+  openStateSubscriber.handler([{
+    type: "childList",
+    target: turnCard,
+    addedNodes: [],
+    removedNodes: [turnOpen],
+  }]);
+  assert.equal(turnCard.hasAttribute("data-codey-open-within"), false);
+  assert.equal(sidebarCard.getAttribute("data-codey-open-within"), "");
 });
 

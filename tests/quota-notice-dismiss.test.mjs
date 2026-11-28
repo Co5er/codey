@@ -84,7 +84,7 @@ function createWideTree(width = 600) {
   return { top };
 }
 
-function createRuntime({ beforeInstall } = {}) {
+function createRuntime({ beforeInstall, weakMap = WeakMap } = {}) {
   const html = createElement("html");
   const body = html.appendChild(createElement("body"));
   let mutationCallback = null;
@@ -159,6 +159,7 @@ function createRuntime({ beforeInstall } = {}) {
     Element: FakeElement,
     HTMLElement: FakeElement,
     MutationObserver: ScopedMutationObserver,
+    WeakMap: weakMap,
     window,
   };
   const context = vm.createContext(sandbox);
@@ -1311,6 +1312,71 @@ test("a new notice can be handled after the dismissed DOM instance is removed", 
   assert.ok(findCloseButton(second.notice));
   assert.equal(first.notice.style.display, "none:important");
   assert.equal(second.notice.style.display, undefined);
+});
+
+test("a mutation batch ignores unrelated dismissed cards and shares one detector across touched cards", () => {
+  let maps = 0;
+  const runtime = createRuntime({ weakMap: class extends WeakMap {
+    constructor() { super(); maps += 1; }
+  } });
+  const shells = [0, 1].map(() => runtime.body.appendChild(createElement("div")));
+  const notices = shells.map((shell) => appendNotice(shell).notice);
+  runtime.flushTimers();
+  for (const shell of shells) findCloseButton(shell).click();
+  const checks = [0, 0];
+  for (const [i, shell] of shells.entries()) {
+    const contains = shell.contains.bind(shell);
+    shell.contains = (node) => {
+      if (node === notices[i]) checks[i] += 1;
+      return contains(node);
+    };
+  }
+  const attr = (target) => ({ type: "attributes", attributeName: "title", target });
+  const outside = runtime.body.appendChild(createElement("section"));
+  const unrelated = Array.from({ length: 50 }, () => attr(outside.appendChild(createElement("span"))));
+  maps = 0;
+  runtime.emit(unrelated, { flush: false });
+  assert.equal(maps, 0);
+  assert.deepEqual(checks, [0, 0]);
+  const inside = Array.from({ length: 50 }, (_, i) => attr(notices[i % 2].children[0]));
+  runtime.emit(inside, { flush: false });
+  assert.equal(maps, 4, "one dismissed-notice detector owns four WeakMaps");
+  assert.deepEqual(checks, [1, 1]);
+});
+
+test("detaching a dismissed wrapper releases both entries and disconnects its text observer", () => {
+  const runtime = createRuntime();
+  const api = runtime.window.__codeyQuotaNoticeDismiss;
+  const shell = runtime.body.appendChild(createElement("div"));
+  appendNotice(shell);
+  runtime.flushTimers();
+  findCloseButton(shell).click();
+  assert.equal(api.snapshot().dismissedNotices, 2);
+  assert.equal(api.snapshot().dismissedSurfaces, 1);
+  assert.equal(runtime.textObservationCount, 1);
+  shell.remove();
+  // A delivery can arrive even if another observer already handled the removal.
+  runtime.emit([{ type: "attributes", attributeName: "title", target: runtime.body }], { flush: false });
+  assert.equal(api.snapshot().dismissedNotices, 0);
+  assert.equal(api.snapshot().dismissedSurfaces, 0);
+  assert.equal(runtime.textObservationCount, 0);
+});
+
+test("removing a partially scanned root releases the queued traversal before the next timer", () => {
+  const runtime = createRuntime();
+  runtime.flushTimers();
+  const { top } = createWideTree();
+  runtime.body.appendChild(top);
+  runtime.emit([{ type: "childList", target: runtime.body, addedNodes: [top] }], { flush: false });
+  runtime.flushNextTimer();
+  const snapshot = () => runtime.window.__codeyQuotaNoticeDismiss.snapshot();
+  assert.equal(snapshot().pendingRoots, 1);
+  const before = snapshot().scannedElements;
+  top.remove();
+  runtime.emit([{ type: "childList", target: runtime.body, removedNodes: [top] }], { flush: false });
+  assert.equal(snapshot().pendingRoots, 0);
+  runtime.flushTimers();
+  assert.equal(snapshot().scannedElements, before);
 });
 
 test("pending roots are bounded and still include a notice in the same batch", () => {
