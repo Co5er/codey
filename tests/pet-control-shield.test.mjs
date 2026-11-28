@@ -67,7 +67,7 @@ class FakeElement extends FakeElementCore {
   }
 }
 
-function loadShield(enabled) {
+function loadShield(enabled, bridgeSource = bridgeTemplate) {
   const semantic = new FakeElement();
   semantic.__reactProps$test = {
     children: { props: { id: "settings.overview.pets" } },
@@ -191,7 +191,7 @@ function loadShield(enabled) {
     WeakMap,
     window,
   };
-  vm.runInNewContext(bridgeTemplate, sandbox);
+  vm.runInNewContext(bridgeSource, sandbox);
   vm.runInNewContext(
     template.replace("__CODEY_SLIM_PET__", enabled ? "true" : "false"),
     sandbox,
@@ -348,7 +348,7 @@ test("disabling pet slim mode restores native pet controls", () => {
   assert.equal(runtime.window.__codeyBlockNativePetControls(), 0);
 });
 
-test("pet slim mode blocks inserted menu controls before a deferred flush", () => {
+test("pet slim mode blocks controls in an inserted menu in the first animation frame", () => {
   const runtime = loadShield(true);
   const dynamic = new FakeElement("显示宠物");
   const menu = new FakeElement("", false, [dynamic]);
@@ -359,6 +359,8 @@ test("pet slim mode blocks inserted menu controls before a deferred flush", () =
     type: "childList",
   }]);
 
+  assert.equal(dynamic.getAttribute("data-codey-pet-control-blocked"), null);
+  runtime.runPendingAnimationFrames();
   assert.equal(dynamic.getAttribute("data-codey-pet-control-blocked"), "true");
   assert.equal(dynamic.getAttribute("aria-hidden"), "true");
   assert.equal(dynamic.getAttribute("inert"), "");
@@ -372,8 +374,12 @@ test("pet slim mode blocks inserted menu controls before a deferred flush", () =
 });
 
 test("turn-external mutation batches coalesce into a single deferred sweep", () => {
-  const runtime = loadShield(true);
+  const runtime = loadShield(true, bridgeTemplate.replace(
+    /const flushPendingRoots = \([^)]*\) => \{/,
+    "$&\n      window.shieldSweeps = (window.shieldSweeps || 0) + 1;",
+  ));
   const flushesAfterLoad = runtime.scheduledFlushes;
+  const inspected = [];
   const dynamics = Array.from(
     { length: 12 },
     (_, index) => {
@@ -386,6 +392,8 @@ test("turn-external mutation batches coalesce into a single deferred sweep", () 
       for (let childIndex = 0; childIndex < 70; childIndex += 1) {
         node.appendChild(new FakeElement("子节点" + childIndex, false));
       }
+      const last = node.appendChild(new FakeElement("普通按钮"));
+      Object.defineProperty(last, "textContent", { get() { inspected.push(index); return "普通按钮"; } });
       return node;
     },
   );
@@ -406,8 +414,25 @@ test("turn-external mutation batches coalesce into a single deferred sweep", () 
   assert.equal(runtime.pendingFlushCount, 1);
   assert.equal(runtime.pendingTimerCount, 0);
   assert.equal(runtime.pendingAnimationFrameCount, 1);
+  assert.equal(runtime.window.shieldSweeps ?? 0, 0);
 
   runtime.runPendingAnimationFrames();
+  assert.deepEqual(inspected, dynamics.map((_, index) => index), "one shield sweep reaches each root exactly once");
+  assert.equal(runtime.window.__codeyObserverStats["bridge.dispatchMutations"].deferredFrames, 1);
+  assert.equal(runtime.window.shieldSweeps, 1);
+  assert.equal(runtime.scheduledFlushes - flushesAfterLoad, 1);
+  assert.equal(runtime.pendingFlushCount, 0);
+});
+
+test("a pet control after 100 dialog nodes is blocked in the first frame", () => {
+  const runtime = loadShield(true);
+  const dialog = runtime.documentElement.appendChild(new FakeElement("", false, [], { role: "dialog" }));
+  for (let index = 0; index < 100; index += 1) dialog.appendChild(new FakeElement("", false));
+  const pet = dialog.appendChild(new FakeElement("显示宠物"));
+  runtime.mutationCallback([{ type: "childList", target: runtime.documentElement, addedNodes: [dialog] }]);
+  assert.equal(pet.getAttribute("data-codey-pet-control-blocked"), null);
+  runtime.runPendingAnimationFrames();
+  assert.equal(pet.getAttribute("data-codey-pet-control-blocked"), "true");
   assert.equal(runtime.pendingFlushCount, 0);
 });
 
@@ -516,35 +541,48 @@ test("pet control text changes are picked up without a React update", () => {
   // prop update at all.
   control.textContent = "唤醒宠物";
   assert.equal(runtime.window.__codeyPetControlShield.isPetControl(control), true);
+  control.textContent = "设置";
+  control.__reactProps$test = { id: "codex.localConversation.remoteHostedPip.sendToPet" };
+  assert.equal(runtime.window.__codeyPetControlShield.isPetControl(control), true);
 });
 
 test("streaming child insertions inside a mounted turn are skipped", () => {
   const runtime = loadShield(true);
   const turn = new FakeElement("", false, [], { "data-turn-key": "turn-1" });
-  const stream = new FakeElement("普通流式节点");
+  const stream = turn.appendChild(new FakeElement("普通流式节点", false));
+  const copy = turn.appendChild(new FakeElement("Copy Code"));
+  copy.tagName = "BUTTON";
   const before = runtime.scheduledFlushes;
 
   runtime.mutationCallback([{
-    addedNodes: [stream],
+    addedNodes: [stream, copy],
     target: turn,
     type: "childList",
   }]);
 
-  assert.equal(runtime.scheduledFlushes, before);
+  assert.equal(runtime.scheduledFlushes, before + 1);
+  runtime.runPendingAnimationFrames();
+  assert.equal(runtime.scheduledFlushes, before + 1, "streaming markup does not queue a subtree sweep");
+  assert.equal(copy.getAttribute("data-codey-pet-control-blocked"), null);
   assert.equal(runtime.pendingFlushCount, 0);
 });
 
 test("direct pet buttons inserted in a mounted turn remain immediately eligible", () => {
   const runtime = loadShield(true);
   const turn = new FakeElement("", false, [], { "data-turn-key": "turn-1" });
-  const pet = new FakeElement("显示宠物");
+  const pet = turn.appendChild(new FakeElement("显示宠物"));
+  const semantic = turn.appendChild(new FakeElement("Send"));
+  semantic.__reactProps$test = { id: "codex.localConversation.remoteHostedPip.sendToPet" };
+  const copy = turn.appendChild(new FakeElement("Copy"));
 
   runtime.mutationCallback([{
-    addedNodes: [pet],
+    addedNodes: [copy, semantic],
     target: turn,
     type: "childList",
   }]);
-
+  assert.equal(semantic.getAttribute("data-codey-pet-control-blocked"), "true");
+  assert.equal(copy.getAttribute("data-codey-pet-control-blocked"), null);
+  runtime.mutationCallback([{ addedNodes: [pet], target: turn, type: "childList" }]);
   assert.equal(pet.getAttribute("data-codey-pet-control-blocked"), "true");
   assert.equal(runtime.pendingFlushCount, 0);
 });
@@ -576,9 +614,10 @@ test("overlay, composer, and sidebar containers stay eligible inside a turn", ()
   const contexts = [
     { role: "alertdialog" },
     { "aria-modal": "true" },
-    { "data-testid": "modal" },
-    { "data-testid": "composer" },
-    { "data-testid": "sidebar" },
+    { "data-testid": "settings-modal" },
+    { "data-testid": "chat-composer-field" },
+    { "data-testid": "sidebar-row" },
+    { "data-slot": "sheet" },
     { "data-radix-portal": "true" },
   ].map((attributes) => {
     const container = new FakeElement("", false, [], attributes);
@@ -588,15 +627,21 @@ test("overlay, composer, and sidebar containers stay eligible inside a turn", ()
     return { container, control };
   });
 
-  runtime.mutationCallback(contexts.map(({ container, control }) => ({
-    addedNodes: [control],
-    target: container,
-    type: "childList",
-  })));
-
-  contexts.forEach(({ control }) => {
+  contexts.forEach(({ container, control }) => {
+    runtime.mutationCallback([{ addedNodes: [control], target: container, type: "childList" }]);
     assert.equal(control.getAttribute("data-codey-pet-control-blocked"), "true");
   });
+});
+
+test("a direct control moved from a streaming target to a portal is blocked synchronously", () => {
+  const runtime = loadShield(true);
+  const turn = new FakeElement("", false, [], { "data-turn-key": "turn-1" });
+  const pet = turn.appendChild(new FakeElement("显示宠物"));
+  const portal = turn.appendChild(new FakeElement("", false, [], { "data-radix-portal": "" }));
+  portal.appendChild(pet);
+  runtime.mutationCallback([{ type: "childList", target: turn, addedNodes: [pet] }]);
+  assert.equal(pet.getAttribute("data-codey-pet-control-blocked"), "true");
+  assert.equal(runtime.pendingAnimationFrameCount, 0);
 });
 
 test("deferred pet scans have a node budget and reach the trailing pet", () => {
@@ -649,4 +694,116 @@ test("pet shield cleanup disconnects the insertion observer", () => {
 
   assert.equal(runtime.observerDisconnected, true);
   assert.equal(runtime.listeners.size, 0);
+});
+
+function installRealisticFrameModel(runtime) {
+  let queue = new Map();
+  let nextId = 1;
+  let timestamp = 1000;
+  runtime.window.requestAnimationFrame = (callback) => {
+    const id = nextId;
+    nextId += 1;
+    queue.set(id, callback);
+    return id;
+  };
+  runtime.window.cancelAnimationFrame = (id) => {
+    queue.delete(id);
+  };
+  return {
+    frame() {
+      const callbacks = [...queue.values()];
+      queue = new Map();
+      timestamp += 16.7;
+      for (const callback of callbacks) callback(timestamp);
+    },
+    get pending() {
+      return queue.size;
+    },
+  };
+}
+
+for (const petIndex of [1, 100]) {
+  test(`menu mounted during a continuing large-root scan blocks its pet item (index ${petIndex}) before next paint`, () => {
+    const runtime = loadShield(true);
+    const frames = installRealisticFrameModel(runtime);
+    const big = runtime.documentElement.appendChild(new FakeElement("", false));
+    for (let index = 0; index < 700; index += 1) {
+      big.appendChild(new FakeElement("行" + index, false));
+    }
+    runtime.mutationCallback([{
+      type: "childList",
+      target: runtime.documentElement,
+      addedNodes: [big],
+    }]);
+    frames.frame(); // frame 1: delivery + first 256-node slice of big root
+
+    const menu = runtime.documentElement.appendChild(new FakeElement("", false, [], { role: "menu" }));
+    for (let index = 0; index < petIndex; index += 1) {
+      menu.appendChild(new FakeElement("条目" + index, false));
+    }
+    const pet = menu.appendChild(new FakeElement("显示宠物"));
+    runtime.mutationCallback([{
+      type: "childList",
+      target: runtime.documentElement,
+      addedNodes: [menu],
+    }]);
+
+    frames.frame(); // frame 2: shield continuation rAF and dispatcher rAF share the same timestamp
+    assert.equal(
+      pet.getAttribute("data-codey-pet-control-blocked"),
+      "true",
+      "newly mounted menu pet item must be blocked before frame 2 paints",
+    );
+  });
+}
+
+test("two uncoalesced batches in one frame both block their pet items before paint", () => {
+  const runtime = loadShield(true);
+  const frames = installRealisticFrameModel(runtime);
+  const first = runtime.documentElement.appendChild(new FakeElement("", false, [], { role: "menu" }));
+  first.appendChild(new FakeElement("设置"));
+  runtime.mutationCallback([{
+    type: "childList",
+    target: runtime.documentElement,
+    addedNodes: [first],
+  }]);
+  // A subscriber change between two observer callbacks in the same frame bumps subscriberEpoch.
+  runtime.window.__codeyMutationDispatcher.subscribe(() => {}, { childList: true });
+  const second = runtime.documentElement.appendChild(new FakeElement("", false, [], { role: "menu" }));
+  const pet = second.appendChild(new FakeElement("显示宠物"));
+  runtime.mutationCallback([{
+    type: "childList",
+    target: runtime.documentElement,
+    addedNodes: [second],
+  }]);
+
+  frames.frame();
+  assert.equal(pet.getAttribute("data-codey-pet-control-blocked"), "true");
+});
+
+test("an ordinary menu following a synchronous batch in the same frame is blocked before paint", () => {
+  const runtime = loadShield(true);
+  const frames = installRealisticFrameModel(runtime);
+  const direct = runtime.documentElement.appendChild(new FakeElement("隐藏宠物"));
+  const panel = runtime.documentElement.appendChild(new FakeElement("", false));
+  for (let index = 0; index < 300; index += 1) {
+    panel.appendChild(new FakeElement("行" + index, false));
+  }
+  runtime.mutationCallback([{
+    type: "childList",
+    target: runtime.documentElement,
+    addedNodes: [direct, panel],
+  }]);
+  assert.equal(direct.getAttribute("data-codey-pet-control-blocked"), "true");
+
+  const menu = runtime.documentElement.appendChild(new FakeElement("", false, [], { role: "menu" }));
+  const pet = menu.appendChild(new FakeElement("显示宠物"));
+  runtime.mutationCallback([{
+    type: "childList",
+    target: runtime.documentElement,
+    addedNodes: [menu],
+  }]);
+
+  frames.frame();
+  assert.equal(pet.getAttribute("data-codey-pet-control-blocked"), "true");
 });

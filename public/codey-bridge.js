@@ -72,38 +72,59 @@
     }
     return null;
   };
-  const reactInternals = (element, options = {}) =>
-    reactInternalKeys(element, options).flatMap((key) => {
+  const reactInternals = (element, options = {}) => {
+    const keys = reactInternalKeys(element, options);
+    if (!keys.length) return keys;
+    const values = [];
+    for (const key of keys) {
       try {
-        return [element[key]];
+        values.push(element[key]);
       } catch {
-        return [];
       }
-    });
+    }
+    return values;
+  };
 
+  const graphVisitBudget = (maxVisits) => ({
+    remaining: Number.isFinite(maxVisits) ? Math.max(1, Math.floor(maxVisits)) : 256,
+  });
   const objectGraphIncludes = (value, predicate, options = {}) => {
     const ignoredKeys = options.ignoredKeys instanceof Set
       ? options.ignoredKeys
       : new Set(options.ignoredKeys || []);
     const maxDepth = Number.isFinite(options.maxDepth) ? options.maxDepth : 7;
-    const seen = new WeakSet();
+    const seen = options.seen ?? new WeakMap();
+    const budget = options.budget ?? graphVisitBudget(options.maxVisits);
     const visit = (current, depth) => {
+      if (budget.remaining <= 0) return false;
+      budget.remaining -= 1;
       if (typeof current === "string") return predicate(current);
-      if (
-        !current
-        || typeof current !== "object"
-        || depth > maxDepth
-        || seen.has(current)
-      ) return false;
-      seen.add(current);
-      let entries;
+      if (!current || typeof current !== "object" || depth > maxDepth) return false;
+      if (typeof seen.get === "function") {
+        const previousDepth = seen.get(current);
+        if (previousDepth !== undefined && previousDepth <= depth) return false;
+        seen.set(current, depth);
+      } else {
+        // Keep the original deduplication contract for callers supplying a WeakSet.
+        if (seen.has(current)) return false;
+        seen.add(current);
+      }
+      let keys;
       try {
-        entries = Object.entries(current);
+        keys = Object.keys(current);
       } catch {
         return false;
       }
-      for (const [key, child] of entries) {
+      for (let index = 0; index < keys.length && budget.remaining > 0; index += 1) {
+        const key = keys[index];
         if (ignoredKeys.has(key)) continue;
+        let child;
+        try {
+          child = current[key];
+        } catch {
+          budget.remaining -= 1;
+          continue;
+        }
         if (visit(child, depth + 1)) return true;
       }
       return false;
@@ -120,31 +141,36 @@
     const ancestorDepth = Number.isFinite(options.ancestorDepth)
       ? Math.max(0, options.ancestorDepth)
       : 0;
-    return reactInternals(element).some((internal) => {
+    const budget = graphVisitBudget(options.maxVisits);
+    const traversal = { ignoredKeys, maxDepth, budget, seen: options.seen ?? new WeakMap() };
+    const internals = options.internals ?? reactInternals(element);
+    for (const internal of internals) {
+      if (budget.remaining <= 0) return false;
       try {
-        if (objectGraphIncludes(internal?.memoizedProps ?? internal, predicate, {
-          ignoredKeys,
-          maxDepth,
-        })) {
+        if (objectGraphIncludes(internal?.memoizedProps ?? internal, predicate, traversal)) {
           return true;
         }
-        let ancestor = internal?.memoizedProps && ancestorDepth > 0
-          ? internal.return
-          : null;
-        for (let depth = 0; ancestor && depth < ancestorDepth; depth += 1) {
-          if (objectGraphIncludes(ancestor.memoizedProps, predicate, {
-            ignoredKeys: ancestorIgnoredKeys,
-            maxDepth,
-          })) {
+      } catch {
+      }
+    }
+    if (!ancestorDepth) return false;
+    const ancestorTraversal = ancestorIgnoredKeys === ignoredKeys
+      ? traversal
+      : { ...traversal, ignoredKeys: ancestorIgnoredKeys, seen: new WeakMap() };
+    for (const internal of internals) {
+      if (budget.remaining <= 0) break;
+      try {
+        let ancestor = internal?.memoizedProps ? internal.return : null;
+        for (let depth = 0; ancestor && depth < ancestorDepth && budget.remaining > 0; depth += 1) {
+          if (objectGraphIncludes(ancestor.memoizedProps, predicate, ancestorTraversal)) {
             return true;
           }
           ancestor = ancestor.return;
         }
-        return false;
       } catch {
-        return false;
       }
-    });
+    }
+    return false;
   };
 
   const fetchInterceptors = new Map();
@@ -211,7 +237,7 @@
 
   // Lightweight observer telemetry: per-handler call count, mutation count and
   // wall time, exposed on window.__codeyObserverStats for performance triage.
-  const codeyTimed = (name, count, run) => {
+  const codeyTimed = (name, count, run, counter = "calls") => {
     const stats = (window.__codeyObserverStats ||= {});
     const entry = (stats[name] ||= { calls: 0, items: 0, totalMs: 0, maxMs: 0 });
     const startedAt = codeyNow();
@@ -219,7 +245,7 @@
       return run();
     } finally {
       const elapsed = codeyNow() - startedAt;
-      entry.calls += 1;
+      entry[counter] = (entry[counter] || 0) + 1;
       entry.items += count;
       entry.totalMs += elapsed;
       if (elapsed > entry.maxMs) entry.maxMs = elapsed;
@@ -380,10 +406,15 @@
   const mutationSubscribers = new Map();
   let mutationObserver = null;
   let installedMutationOptions = null;
+  let observesTurnIdentity = false;
   let nextMutationSubscriberId = 1;
+  let subscriberEpoch = 0;
   const pendingMutationBatches = [];
+  const pendingSynchronousBatches = new Set();
+  let pendingBatchIndex = 0;
   let mutationDispatchRunning = false;
-  let mutationDispatchScheduled = false;
+  let scheduledMutationDispatch = null;
+  let deliveringScheduledFrame = null;
   const mutationDispatchBudgetMs = 8;
   const maxMutationSubscribersPerFrame = 16;
 
@@ -421,33 +452,49 @@
     return filtered === null ? mutations : filtered;
   };
 
-  let dispatchMutationsFrame = null;
-  const scheduleMutationDispatch = () => {
-    if (
-      mutationDispatchScheduled
-      || mutationDispatchRunning
-      || !pendingMutationBatches.length
-    ) return;
-    if (typeof window.requestAnimationFrame === "function") {
-      mutationDispatchScheduled = true;
-      window.requestAnimationFrame(() => {
-        mutationDispatchScheduled = false;
-        dispatchMutationsFrame();
-      });
-      return;
+  // Session tools start their own debounced scan on turn mount. Give the
+  // first mount a budgeted slice in the same microtask checkpoint so its scan
+  // deadline starts there. The frame still owns any overflow.
+  const hasTurnMount = (mutations) => {
+    if (!observesTurnIdentity || !Array.isArray(mutations)) return false;
+    let remaining = 8;
+    for (let index = 0; index < mutations.length && index < 8; index += 1) {
+      const mutation = mutations[index];
+      if (mutation?.type !== "childList") continue;
+      for (const node of mutation.addedNodes || []) {
+        if (node?.hasAttribute?.("data-turn-key")) return true;
+        if (--remaining === 0) return false;
+      }
     }
-    const scheduleTimer =
-      typeof window.setTimeout === "function"
-        ? window.setTimeout.bind(window)
-        : typeof globalThis.setTimeout === "function"
-          ? globalThis.setTimeout
-          : null;
-    if (!scheduleTimer) return;
-    mutationDispatchScheduled = true;
-    scheduleTimer(() => {
-      mutationDispatchScheduled = false;
-      dispatchMutationsFrame();
-    }, 0);
+    return false;
+  };
+
+  const cancelScheduledMutationDispatch = () => {
+    if (!scheduledMutationDispatch) return;
+    const { frame, id } = scheduledMutationDispatch;
+    scheduledMutationDispatch = null;
+    if (frame) window.cancelAnimationFrame?.(id);
+    else (window.clearTimeout || globalThis.clearTimeout)?.call(window, id);
+  };
+  const runScheduledMutationDispatch = (scheduled, timestamp) => {
+    if (scheduledMutationDispatch !== scheduled) return;
+    scheduledMutationDispatch = null;
+    if (!pendingMutationBatches.length) return;
+    deliveringScheduledFrame = scheduled.frame ? (timestamp ?? {}) : null;
+    try {
+      codeyTimed("bridge.dispatchMutations", 0, dispatchMutationsFrame, "deferredFrames");
+    } finally {
+      deliveringScheduledFrame = null;
+    }
+  };
+  const scheduleMutationDispatch = () => {
+    if (scheduledMutationDispatch || mutationDispatchRunning || !pendingMutationBatches.length) return;
+    const frame = document.visibilityState !== "hidden" && typeof window.requestAnimationFrame === "function";
+    const request = frame ? window.requestAnimationFrame : window.setTimeout || globalThis.setTimeout;
+    if (!request) return;
+    const scheduled = { frame, id: 0 };
+    scheduledMutationDispatch = scheduled;
+    scheduled.id = request.call(window, (timestamp) => runScheduledMutationDispatch(scheduled, timestamp), 0);
   };
 
   const batchSynchronousIndex = (batch) => {
@@ -460,9 +507,11 @@
     let found = -1;
     for (let index = batch.index; index < batch.subscribers.length; index += 1) {
       const candidate = batch.subscribers[index];
-      if (mutationSubscribers.get(candidate.id) !== candidate) continue;
+      if (!candidate.requiresSynchronousDelivery || mutationSubscribers.get(candidate.id) !== candidate) continue;
       try {
-        if (candidate.requiresSynchronousDelivery?.(batch.mutations) === true) {
+        const own = mutationsFor(batch.mutations, candidate);
+        if (Array.isArray(own) && !own.length) continue;
+        if (candidate.requiresSynchronousDelivery(own) === true) {
           found = index;
           break;
         }
@@ -472,36 +521,31 @@
     batch.synchronousIndex = found;
     return found;
   };
-  const nextSynchronousDelivery = () => {
-    for (const batch of pendingMutationBatches) {
-      const index = batchSynchronousIndex(batch);
-      if (index >= 0) return { batch, index };
+  const hasPendingSynchronousDelivery = () => {
+    for (const batch of pendingSynchronousBatches) {
+      if (batchSynchronousIndex(batch) >= 0) return true;
+      pendingSynchronousBatches.delete(batch);
     }
-    return null;
+    return false;
   };
 
-  dispatchMutationsFrame = () => {
+  const dispatchMutationsFrame = () => {
     if (mutationDispatchRunning) return;
     mutationDispatchRunning = true;
+    const hidden = document.visibilityState === "hidden";
     const deadline = codeyNow() + mutationDispatchBudgetMs;
     let processedSubscribers = 0;
     try {
-      while (pendingMutationBatches.length) {
-        const batch = pendingMutationBatches[0];
+      while (pendingBatchIndex < pendingMutationBatches.length) {
+        const batch = pendingMutationBatches[pendingBatchIndex];
         if (batch.index >= batch.subscribers.length) {
-          pendingMutationBatches.shift();
+          pendingSynchronousBatches.delete(batch);
+          pendingMutationBatches[pendingBatchIndex++] = null;
           continue;
         }
-        if (
-          processedSubscribers >= maxMutationSubscribersPerFrame
-          || codeyNow() >= deadline
-        ) {
-          // Direct controls must keep their pre-paint path. Continue earlier
-          // batches in order until that subscriber has run, then resume the
-          // normal per-frame budget.
-          const synchronous = nextSynchronousDelivery();
-          if (!synchronous) break;
-        }
+        // Finish the ordered prefix through the last pre-paint subscriber.
+        if (!hidden && (processedSubscribers >= maxMutationSubscribersPerFrame || codeyNow() >= deadline)
+          && !hasPendingSynchronousDelivery()) break;
 
         const subscriber = batch.subscribers[batch.index];
         batch.index += 1;
@@ -516,32 +560,74 @@
         }
       }
     } finally {
+      if (pendingBatchIndex && pendingBatchIndex * 2 >= pendingMutationBatches.length) {
+        pendingMutationBatches.splice(0, pendingBatchIndex);
+        pendingBatchIndex = 0;
+      }
       mutationDispatchRunning = false;
     }
     if (pendingMutationBatches.length) scheduleMutationDispatch();
   };
   const dispatchMutationsImpl = (mutations) => {
+    if (!mutationSubscribers.size) return;
     const batch = {
       index: 0,
       mutations,
       subscribers: [...mutationSubscribers.values()],
+      subscriberEpoch,
       synchronousIndex: undefined,
     };
-    pendingMutationBatches.push(batch);
     const hasSynchronousDelivery = batchSynchronousIndex(batch) >= 0;
-    if (
-      !mutationDispatchRunning
-      && (!mutationDispatchScheduled || hasSynchronousDelivery)
-    ) {
+    const tail = pendingMutationBatches.at(-1);
+    if (!hasSynchronousDelivery && tail?.index === 0 && tail.synchronousIndex === -1
+      && tail.subscriberEpoch === batch.subscriberEpoch && Array.isArray(tail.mutations) && Array.isArray(mutations)) {
+      if (!tail.ownsMutations) {
+        tail.mutations = tail.mutations.slice();
+        tail.ownsMutations = true;
+      }
+      for (const mutation of mutations) tail.mutations.push(mutation);
+    } else {
+      pendingMutationBatches.push(batch);
+      if (hasSynchronousDelivery) pendingSynchronousBatches.add(batch);
+    }
+    if (mutationDispatchRunning) return;
+    const hidden = document.visibilityState === "hidden";
+    const missingFrame = typeof window.requestAnimationFrame !== "function";
+    if (hidden || (missingFrame && scheduledMutationDispatch?.frame)) cancelScheduledMutationDispatch();
+    if (hasSynchronousDelivery || hidden || missingFrame) {
       dispatchMutationsFrame();
+    } else {
+      scheduleMutationDispatch();
+      const scheduled = scheduledMutationDispatch;
+      const enqueue = window.queueMicrotask || globalThis.queueMicrotask;
+      if (typeof enqueue === "function" && scheduled?.frame && !scheduled.turnMountQueued && hasTurnMount(mutations)) {
+        scheduled.turnMountQueued = true;
+        enqueue.call(window, () => {
+          if (scheduled === scheduledMutationDispatch && pendingMutationBatches.length) {
+            codeyTimed("bridge.dispatchMutations", 0, dispatchMutationsFrame, "deferredTasks");
+          }
+        });
+      }
     }
   };
 
+  const handleMutationVisibility = () => {
+    if (document.visibilityState !== "hidden" || !pendingMutationBatches.length) return;
+    cancelScheduledMutationDispatch();
+    codeyTimed("bridge.dispatchMutations", 0, dispatchMutationsFrame, "visibilityFlushes");
+  };
   const syncMutationObserver = () => {
     const stopObserving = () => {
+      document.removeEventListener?.("visibilitychange", handleMutationVisibility);
       mutationObserver?.disconnect();
       mutationObserver = null;
       installedMutationOptions = null;
+      if (!mutationSubscribers.size) {
+        cancelScheduledMutationDispatch();
+        pendingMutationBatches.length = 0;
+        pendingBatchIndex = 0;
+        pendingSynchronousBatches.clear();
+      }
     };
     if (
       !mutationSubscribers.size
@@ -573,13 +659,17 @@
       return;
     }
 
+    observesTurnIdentity = attributeFilter.has("data-turn-key");
     const options = { attributes, childList, subtree: true };
     if (attributes && attributeOldValue) options.attributeOldValue = true;
     if (attributes && !observeAllAttributes && attributeFilter.size) {
       options.attributeFilter = [...attributeFilter];
     }
     // 对同一节点重新 observe 只替换选项；disconnect 会丢掉尚未投递的记录。
-    mutationObserver ||= new MutationObserver(dispatchMutations);
+    if (!mutationObserver) {
+      mutationObserver = new MutationObserver(dispatchMutations);
+      document.addEventListener?.("visibilitychange", handleMutationVisibility);
+    }
     mutationObserver.observe(document.documentElement, options);
     installedMutationOptions = options;
   };
@@ -630,6 +720,7 @@
         : null,
     };
     mutationSubscribers.set(id, subscriber);
+    subscriberEpoch += 1;
     syncMutationObserver();
 
     let subscribed = true;
@@ -637,6 +728,7 @@
       if (!subscribed) return;
       subscribed = false;
       mutationSubscribers.delete(id);
+      subscriberEpoch += 1;
       syncMutationObserver();
     };
   };
@@ -648,34 +740,23 @@
   ].filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
 
   const defaultStreamingTurnSelector = "[data-turn-key]";
-  const defaultCriticalContextSelector = [
-    "dialog",
-    "[role='dialog']",
-    "[role='alertdialog']",
-    "[aria-modal='true']",
-    "[data-codey-critical-context]",
-    "aside",
-    "[data-above-composer-conversation-id]",
-    "[data-app-action-sidebar-thread-active]",
-    "[data-app-action-sidebar-thread-id]",
-    "[data-sidebar]",
-    "[data-testid*='sidebar']",
-    "[data-testid*='composer']",
-    "[data-radix-portal]",
-    "[data-testid*='portal']",
-    "[data-testid*='dialog']",
-    "[data-testid*='modal']",
-    "[data-slot='sidebar']",
-    "[data-slot='dialog']",
-    "[data-slot='popover']",
-    "[data-slot='sheet']",
-    "[data-slot='drawer']",
-  ].join(", ");
+  const criticalSlots = new Set(["sidebar", "dialog", "popover", "sheet", "drawer"]);
+  const defaultCriticalContext = (node) => {
+    if (node.tagName === "DIALOG" || node.tagName === "ASIDE") return true;
+    if (!node.getAttribute || node.hasAttributes?.() === false) return false;
+    const role = node.getAttribute("role");
+    return role === "dialog" || role === "alertdialog" || node.getAttribute("aria-modal") === "true"
+      || node.hasAttribute("data-codey-critical-context") || node.hasAttribute("data-radix-portal")
+      || node.hasAttribute("data-above-composer-conversation-id") || node.hasAttribute("data-sidebar")
+      || node.hasAttribute("data-app-action-sidebar-thread-active") || node.hasAttribute("data-app-action-sidebar-thread-id")
+      || criticalSlots.has(node.getAttribute("data-slot"))
+      || /sidebar|composer|portal|dialog|modal/.test(node.getAttribute("data-testid") || "");
+  };
 
   const createShieldLifecycle = ({
     attributeFilter,
     block,
-    criticalContextSelector = defaultCriticalContextSelector,
+    criticalContextSelector,
     eventSelector,
     frameRootLimit = 24,
     nodeLimitPerRoot = 256,
@@ -689,6 +770,9 @@
     let cancelPendingFlush = null;
     let active = true;
     let flushing = false;
+    let lastFlushFrame = null;
+    let frameRootsUsed = 0;
+    let queuedThisDelivery = null;
     const pendingRoots = new Set();
     const resumedRoots = new Set();
     const normalizedPendingRootLimit = Number.isInteger(pendingRootLimit)
@@ -724,6 +808,7 @@
         pendingRoots.delete(evicted);
       }
       pendingRoots.add(root);
+      if (queuedThisDelivery !== null) queuedThisDelivery.push(root);
     };
     const scanRoot = (
       root,
@@ -783,16 +868,19 @@
       cancelPendingFlush = () => window.clearTimeout?.(flushTimer);
     };
 
-    const flushPendingRoots = () => {
+    const flushPendingRoots = (frame) => {
       flushTimer = 0;
       cancelPendingFlush = null;
-      let remaining = normalizedFrameRootLimit;
+      if (lastFlushFrame !== frame || frame === undefined) frameRootsUsed = 0;
+      lastFlushFrame = frame;
+      let remaining = Math.max(0, normalizedFrameRootLimit - frameRootsUsed);
       flushing = true;
       try {
         while (pendingRoots.size && remaining > 0) {
           const root = pendingRoots.values().next().value;
           pendingRoots.delete(root);
           remaining -= 1;
+          frameRootsUsed += 1;
           if (root.isConnected === false) {
             clearTraversalCursor(root);
             continue;
@@ -814,13 +902,61 @@
       if (node instanceof HTMLElement) return node;
       return node?.parentElement instanceof HTMLElement ? node.parentElement : null;
     };
+    const matchesCritical = criticalContextSelector
+      ? (node) => node.matches?.(criticalContextSelector)
+      : defaultCriticalContext;
+    const emptyContext = { turn: false, critical: false, control: null };
+    const targetContext = (target, contexts) => {
+      if (!target) return emptyContext;
+      if (contexts.has(target)) return contexts.get(target);
+      // Sibling targets inherit the same turn, portal and containing control.
+      // Rebuild this map for delivery since nodes may move before the frame.
+      const path = [];
+      let ancestor = target;
+      while (ancestor && !contexts.has(ancestor)) {
+        path.push(ancestor);
+        ancestor = ancestor.parentElement;
+      }
+      let context = contexts.get(ancestor) || emptyContext;
+      for (let index = path.length - 1; index >= 0; index -= 1) {
+        const node = path[index];
+        context = {
+          turn: context.turn || node.matches?.(streamingTurnSelector),
+          critical: context.critical || matchesCritical(node),
+          control: directControlFor(node) || context.control,
+        };
+        contexts.set(node, context);
+      }
+      return context;
+    };
+    const inOrdinaryTurn = (node, target, context, contexts) => {
+      if (context.critical) return false;
+      if (node.parentElement === target) {
+        return (context.turn || node.matches?.(streamingTurnSelector)) && !matchesCritical(node);
+      }
+      const current = targetContext(node, contexts);
+      return (context.turn || current.turn) && !current.critical;
+    };
     const hasDirectControlMutation = (mutations) => {
+      const contexts = new Map();
+      const probed = new Set();
+      const probeTurnControl = (control) => {
+        if (probed.size >= 8 || probed.has(control)) return false;
+        probed.add(control);
+        return isControl(control);
+      };
       for (const mutation of mutations || []) {
         const target = mutationRoot(mutation?.target);
-        if (directControlFor(target?.closest?.(mutationSelector))) return true;
+        const control = directControlFor(target?.closest ? target.closest(mutationSelector) : target);
+        if (control) {
+          const context = targetContext(target, contexts);
+          if (!context.turn || context.critical || probeTurnControl(control)) return true;
+        }
         if (mutation?.type === "attributes") continue;
         for (const node of mutation?.addedNodes || []) {
-          if (directControlFor(node)) return true;
+          if (!directControlFor(node)) continue;
+          const context = targetContext(target, contexts);
+          if (!inOrdinaryTurn(node, target, context, contexts) || probeTurnControl(node)) return true;
         }
       }
       return false;
@@ -828,12 +964,6 @@
 
     const blockBeforePaint = (root) => {
       if (!(root instanceof HTMLElement) || root.isConnected === false) return 0;
-      const directControl = directControlFor(root);
-      if (directControl) {
-        if (!isControl(directControl)) return 0;
-        scanRoot(root, { restart: true });
-        return 1;
-      }
       if (normalizedProbeNodeLimit === 0) return 0;
       // Probe a bounded prefix before deferring. A deep querySelector() would
       // still traverse the entire streamed subtree even though the following
@@ -847,13 +977,16 @@
       return result.progressed ? 1 : 0;
     };
 
-    const queueMutationRoot = (root, { probeBudget } = {}) => {
-      if (!(root instanceof HTMLElement) || !active) return;
-      if (directControlFor(root)) {
+    const queueMutationRoot = (root, probeBudget, direct) => {
+      if (!active) return;
+      if (direct) {
         if (isControl(root)) scanRoot(root, { restart: true });
         return;
       }
-      if (probeBudget && probeBudget.remaining > 0) {
+      if (
+        (deliveringScheduledFrame === null || lastFlushFrame === deliveringScheduledFrame)
+        && probeBudget.remaining > 0
+      ) {
         probeBudget.remaining -= 1;
         if (blockBeforePaint(root) > 0) return;
       }
@@ -862,34 +995,51 @@
 
     const unsubscribeMutations = document.documentElement
       ? subscribeMutations((mutations) => {
+        const contexts = new Map();
         const probeBudget = { remaining: 8 };
-        for (const mutation of mutations) {
-          const target = mutationRoot(mutation.target);
-          const targetTurn = target?.closest?.(streamingTurnSelector);
-          const targetCritical = Boolean(target?.closest?.(criticalContextSelector));
-          const containingControl = target?.closest?.(mutationSelector);
-          if (containingControl && (containingControl === target || !targetTurn)) {
-            queueMutationRoot(containingControl, { probeBudget });
-          }
-          if (mutation.type === "attributes") continue;
+        const deliveredRoots = [];
+        queuedThisDelivery = deliveredRoots;
+        try {
+          for (const mutation of mutations) {
+            const target = mutationRoot(mutation.target);
+            const context = targetContext(target, contexts);
+            if (context.control) queueMutationRoot(context.control, probeBudget, true);
+            if (mutation.type === "attributes") continue;
 
-          for (const node of mutation.addedNodes || []) {
-            if (!(node instanceof HTMLElement)) continue;
-            const nodeCritical = Boolean(
-              node.matches?.(criticalContextSelector)
-                || node.closest?.(criticalContextSelector),
-            );
-            const nodeTurn = targetTurn || node.closest?.(streamingTurnSelector);
-            const nodeDirectControl = directControlFor(node);
-            if (nodeTurn && !targetCritical && !nodeCritical && !nodeDirectControl) {
-              continue;
+            for (const node of mutation.addedNodes || []) {
+              if (!(node instanceof HTMLElement)) continue;
+              const direct = directControlFor(node);
+              if (direct || !inOrdinaryTurn(node, target, context, contexts)) {
+                queueMutationRoot(node, probeBudget, direct);
+              }
             }
-            queueMutationRoot(node, {
-              probeBudget,
-            });
+          }
+        } finally {
+          queuedThisDelivery = null;
+        }
+        if (pendingRoots.size) {
+          if (deliveringScheduledFrame !== null && lastFlushFrame !== deliveringScheduledFrame) {
+            cancelPendingFlush?.();
+            flushPendingRoots(deliveringScheduledFrame);
+          } else if (deliveringScheduledFrame !== null && deliveredRoots.length) {
+            // This frame already ran an earlier flush (e.g. a continuing root or prior batch).
+            // Scan roots queued by this delivery within the remaining frame root budget so
+            // newly mounted menus/portals are still blocked before the current frame paints.
+            for (const root of deliveredRoots) {
+              if (frameRootsUsed >= normalizedFrameRootLimit) break;
+              if (!pendingRoots.delete(root)) continue;
+              frameRootsUsed += 1;
+              if (root.isConnected === false) {
+                clearTraversalCursor(root);
+                continue;
+              }
+              scanRoot(root);
+            }
+            if (pendingRoots.size && active) schedulePendingFlush();
+          } else {
+            schedulePendingFlush();
           }
         }
-        if (pendingRoots.size) schedulePendingFlush();
       }, {
         attributes: true,
         attributeFilter,
@@ -920,6 +1070,9 @@
         if (flushTimer) cancelPendingFlush?.();
         flushTimer = 0;
         cancelPendingFlush = null;
+        lastFlushFrame = null;
+        frameRootsUsed = 0;
+        queuedThisDelivery = null;
         pendingRoots.clear();
         resumedRoots.clear();
         eventNames.forEach((eventName) => {

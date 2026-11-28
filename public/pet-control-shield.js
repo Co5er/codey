@@ -61,24 +61,20 @@
     petControlIds.has(value)
       || petControlIdPrefixes.some((prefix) => value.startsWith(prefix));
 
-  const reactPayloadSnapshot = (control) => {
-    const internals = window.__codeySharedRuntime?.reactInternals?.(control);
-    if (!Array.isArray(internals) || internals.length === 0) return [];
-    return internals.map((internal) => internal?.memoizedProps ?? internal);
-  };
+  const reactPayload = (internal) => internal?.memoizedProps ?? internal;
 
   const isPetControl = (control) => {
     if (!(control instanceof HTMLElement)) return false;
     const descriptor = window.__codeyMutationDispatcher.controlDescriptor(control);
     if (fallbackLabelPattern.test(descriptor)) return true;
 
-    const payloads = reactPayloadSnapshot(control);
-    if (payloads.length === 0) return false;
+    const internals = window.__codeySharedRuntime?.reactInternals?.(control);
+    if (!Array.isArray(internals) || internals.length === 0) return false;
     const cached = controlVerdictCache?.get(control);
     if (
       cached
-      && cached.payloads.length === payloads.length
-      && cached.payloads.every((payload, index) => payload === payloads[index])
+      && cached.payloads.length === internals.length
+      && internals.every((internal, index) => reactPayload(internal) === cached.payloads[index])
     ) {
       return cached.verdict;
     }
@@ -86,8 +82,9 @@
     const verdict = window.__codeySharedRuntime.reactInternalGraphIncludes(
       control,
       isPetControlId,
+      { internals },
     );
-    controlVerdictCache?.set(control, { payloads, verdict });
+    controlVerdictCache?.set(control, { payloads: internals.map(reactPayload), verdict });
     return verdict;
   };
 

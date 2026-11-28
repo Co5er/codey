@@ -385,6 +385,132 @@ test("attribute filters use set membership and preserve record order within a li
   );
 });
 
+test("ordinary batches share one animation frame and account for deferred callback time", () => {
+  const runtime = createMutationDispatchRuntime();
+  const deliveries = [];
+  runtime.window.__codeyMutationDispatcher.subscribe((records) => {
+    deliveries.push(records);
+    runtime.advance(2);
+  }, { childList: true });
+  const first = [{ type: "childList" }];
+  const second = [{ type: "childList" }, { type: "childList" }];
+  runtime.observe(first);
+  runtime.advance(50);
+  runtime.observe(second);
+  assert.deepEqual(deliveries, []);
+  assert.equal(runtime.animationFrames.size, 1);
+  runtime.runNextAnimationFrame();
+  assert.deepEqual(deliveries, [[...first, ...second]]);
+  assert.equal(runtime.animationFrames.size, 0);
+  const stats = runtime.window.__codeyObserverStats["bridge.dispatchMutations"];
+  assert.equal(stats.items, 3);
+  assert.equal(stats.calls, 2);
+  assert.equal(stats.deferredFrames, 1);
+  assert.equal(stats.totalMs, 2);
+  assert.equal(stats.maxMs, 2);
+});
+
+test("nine subscribers receive every record from three deliveries once per frame without backlog", () => {
+  const runtime = createMutationDispatchRuntime();
+  const deliveries = Array.from({ length: 9 }, () => []);
+  for (const seen of deliveries) {
+    runtime.window.__codeyMutationDispatcher.subscribe((records) => seen.push([...records]), { childList: true });
+  }
+  for (let frame = 0; frame < 120; frame += 1) {
+    const records = Array.from({ length: 3 }, (_, index) => ({ type: "childList", frame, index }));
+    for (const record of records) runtime.observe(Object.freeze([record]));
+    assert.equal(runtime.animationFrames.size, 1);
+    runtime.runNextAnimationFrame();
+    assert.equal(runtime.animationFrames.size, 0);
+    for (const seen of deliveries) {
+      assert.equal(seen.length, frame + 1);
+      assert.deepEqual(seen[frame], records);
+    }
+  }
+  const stats = runtime.window.__codeyObserverStats["bridge.dispatchMutations"];
+  assert.equal(stats.calls, 360);
+  assert.equal(stats.deferredFrames, 120);
+  assert.equal(stats.items, 360);
+});
+
+test("subscription changes and non-array deliveries keep their original batch boundaries", () => {
+  const runtime = createMutationDispatchRuntime();
+  const dispatcher = runtime.window.__codeyMutationDispatcher;
+  const first = [], second = [];
+  const off = dispatcher.subscribe((records) => first.push(records), { childList: true });
+  const a = [{ type: "childList" }], b = [{ type: "childList" }], c = [{ type: "childList" }];
+  runtime.observe(a);
+  dispatcher.subscribe((records) => second.push(records), { childList: true });
+  runtime.observe(b);
+  const opaque = { length: 1 };
+  runtime.observe(opaque);
+  runtime.observe(c);
+  runtime.runNextAnimationFrame();
+  assert.deepEqual(first, [a, b, opaque, c]);
+  assert.deepEqual(second, [b, opaque, c]);
+  runtime.observe(a);
+  off();
+  runtime.observe(b);
+  runtime.runNextAnimationFrame();
+  assert.deepEqual(second.slice(-2), [a, b]);
+});
+
+test("hiding a window drains its queued frame and 3600 hidden deliveries before a synchronous record", () => {
+  const runtime = createMutationDispatchRuntime();
+  const dispatcher = runtime.window.__codeyMutationDispatcher;
+  const counts = Array(9).fill(0);
+  const records = [{ type: "childList" }];
+  for (let index = 0; index < counts.length; index += 1) {
+    dispatcher.subscribe((own) => {
+      counts[index] += own.length;
+      if (!index) runtime.advance(9);
+    }, { childList: true, requiresSynchronousDelivery: index === 8 ? (own) => own.some((r) => r.direct) : null });
+  }
+  runtime.document.visibilityState = "visible";
+  runtime.observe(records);
+  assert.equal(runtime.animationFrames.size, 1);
+  runtime.document.visibilityState = "hidden";
+  runtime.document.activeEventListeners.get("visibilitychange")();
+  assert.deepEqual(counts, Array(9).fill(1));
+  for (let index = 0; index < 3600; index += 1) runtime.observe(records);
+  assert.deepEqual(counts, Array(9).fill(3601));
+  runtime.observe([{ type: "childList", direct: true }]);
+  assert.deepEqual(counts, Array(9).fill(3602));
+  assert.equal(runtime.animationFrames.size + runtime.timeouts.size, 0);
+  assert.equal(runtime.window.__codeyObserverStats["bridge.dispatchMutations"].calls, 3602);
+});
+
+test("a synchronous delivery scans a backlog with different subscriber snapshots in linear time", () => {
+  const runtime = createMutationDispatchRuntime({
+    sourceTransform: (bridge) => bridge.replace("const pendingMutationBatches = [];", `
+      window.batchReads = 0;
+      const pendingMutationBatches = new Proxy([], {
+        get(array, key) {
+          if (typeof key === "string" && /^\\d+$/.test(key)) window.batchReads += 1;
+          return array[key];
+        },
+      });
+    `),
+  });
+  const dispatcher = runtime.window.__codeyMutationDispatcher;
+  const delivered = [];
+  dispatcher.subscribe((records) => delivered.push(...records), {
+    childList: true, requiresSynchronousDelivery: (records) => records.some((record) => record.direct),
+  });
+  const records = Array.from({ length: 400 }, () => ({ type: "childList" }));
+  for (const record of records) {
+    const off = dispatcher.subscribe(() => {}, { childList: true });
+    runtime.observe([record]);
+    off();
+  }
+  const urgent = { type: "childList", direct: true };
+  assert.deepEqual(delivered, []);
+  runtime.window.batchReads = 0;
+  runtime.observe([urgent]);
+  assert.deepEqual(delivered, [...records, urgent]);
+  assert.ok(runtime.window.batchReads > 0 && runtime.window.batchReads < records.length * 10);
+});
+
 test("mutation dispatcher defers later subscribers and preserves batch order across frames", () => {
   const runtime = createMutationDispatchRuntime({
     sourceTransform: (bridgeSource) => bridgeSource
@@ -412,6 +538,8 @@ test("mutation dispatcher defers later subscribers and preserves batch order acr
   const firstBatch = [{ id: 1, type: "childList" }];
   const secondBatch = [{ id: 2, type: "childList" }];
   runtime.observe(firstBatch);
+  assert.deepEqual(calls, []);
+  runtime.runNextAnimationFrame();
   runtime.advance(20);
   runtime.observe(secondBatch);
   assert.deepEqual(calls, [
@@ -464,19 +592,55 @@ test("mutation dispatcher uses a zero-delay timer when rAF is unavailable", () =
       )
       .replace("const mutationDispatchBudgetMs = 8;", "const mutationDispatchBudgetMs = Infinity;"),
   });
-  runtime.window.requestAnimationFrame = undefined;
   const calls = [];
   const dispatcher = runtime.window.__codeyMutationDispatcher;
   dispatcher.subscribe(() => calls.push("first"), { childList: true });
   dispatcher.subscribe(() => calls.push("second"), { childList: true });
   runtime.observe([{ id: 1, type: "childList" }]);
+  assert.equal(runtime.animationFrames.size, 1);
+  runtime.window.requestAnimationFrame = undefined;
+  runtime.observe([{ id: 2, type: "childList" }]);
+  assert.equal(runtime.animationFrames.size, 0);
+  assert.deepEqual(calls, ["first"]);
   assert.equal(runtime.timeouts.size, 1);
   runtime.advance(20);
   runtime.runNextTimeout();
   assert.deepEqual(calls, ["first", "second"]);
 });
 
-test("mutation dispatcher stops dispatching when the synchronous time budget is exhausted", () => {
+test("a turn mount starts the session scan deadline at arrival and yields to the frame budget", () => {
+  const runtime = createMutationDispatchRuntime();
+  const dispatcher = runtime.window.__codeyMutationDispatcher;
+  const deliveries = [];
+  const microtasks = [];
+  runtime.window.queueMicrotask = (run) => microtasks.push(run);
+  dispatcher.subscribe((records) => {
+    deliveries.push(["session", ...records]);
+    runtime.advance(9);
+  }, { childList: true, attributes: true, attributeFilter: ["data-turn-key"] });
+  dispatcher.subscribe((records) => deliveries.push(["tail", ...records]), { childList: true });
+  const mount = { type: "childList", addedNodes: [{ hasAttribute: (name) => name === "data-turn-key" }] };
+  runtime.observe([mount]);
+  runtime.observe([mount]);
+  assert.deepEqual(deliveries, []);
+  assert.equal(microtasks.length, 1);
+  microtasks.shift()();
+  assert.deepEqual(deliveries, [["session", mount, mount]]);
+  const later = { type: "childList", addedNodes: [] };
+  runtime.observe([later]);
+  runtime.observe([later]);
+  assert.equal(runtime.animationFrames.size, 1);
+  runtime.runAllAnimationFrames();
+  assert.deepEqual(deliveries, [
+    ["session", mount, mount], ["tail", mount, mount], ["session", later, later], ["tail", later, later],
+  ]);
+  const stats = runtime.window.__codeyObserverStats["bridge.dispatchMutations"];
+  assert.equal(stats.calls, 4);
+  assert.equal(stats.deferredTasks, 1);
+  assert.equal(stats.totalMs, 18);
+});
+
+test("mutation dispatcher stops dispatching when the frame time budget is exhausted", () => {
   const runtime = createMutationDispatchRuntime();
   const calls = [];
   const dispatcher = runtime.window.__codeyMutationDispatcher;
@@ -487,6 +651,8 @@ test("mutation dispatcher stops dispatching when the synchronous time budget is 
   dispatcher.subscribe(() => calls.push("second"), { childList: true });
   runtime.observe([{ id: 1, type: "childList" }]);
 
+  assert.deepEqual(calls, []);
+  runtime.runNextAnimationFrame();
   assert.deepEqual(calls, ["first"]);
   assert.equal(runtime.animationFrames.size, 1);
   runtime.runNextAnimationFrame();
@@ -511,6 +677,7 @@ test("mutation dispatcher skips removed subscribers in a deferred batch", () => 
   );
   const records = [{ id: 1, type: "childList" }];
   runtime.observe(records);
+  runtime.runNextAnimationFrame();
   unsubscribeSecond();
   runtime.advance(20);
   runtime.runNextAnimationFrame();
@@ -569,6 +736,7 @@ test("mutation dispatcher keeps unknown records fail-open and delivery objects i
   });
   runtime.observe([unknown, anonymous]);
   runtime.advance(20);
+  runtime.runNextAnimationFrame();
   runtime.runNextAnimationFrame();
 
   assert.deepEqual(calls, [
@@ -671,13 +839,16 @@ test("direct control mutations remain synchronous when subscriber delivery is de
   assert.equal(lifecycles.at(-1), directControl);
 });
 
-test("direct controls stay synchronous after an earlier subscriber exhausts the budget", () => {
+test("a real pet button inside a turn stays synchronous after an earlier subscriber exhausts the budget", () => {
   const runtime = createMutationDispatchRuntime();
   const directControl = new runtime.FakeHTMLElement();
   directControl.isConnected = true;
   directControl.contains = () => false;
   directControl.closest = () => null;
-  directControl.parentElement = null;
+  const turn = Object.assign(new runtime.FakeHTMLElement(), {
+    matches: (selector) => selector === "[data-turn-key]",
+  });
+  directControl.parentElement = turn;
   directControl.matches = (selector) => selector === "button";
   const calls = [];
   const dispatcher = runtime.window.__codeyMutationDispatcher;
@@ -700,14 +871,98 @@ test("direct controls stay synchronous after an earlier subscriber exhausts the 
 
   runtime.observe([{
     addedNodes: [directControl],
-    target: runtime.document.documentElement,
+    target: turn,
     type: "childList",
   }]);
 
   assert.deepEqual(calls, ["expensive", "direct"]);
+  assert.equal(runtime.window.__codeyObserverStats["bridge.dispatchMutations"].totalMs, 9);
   assert.equal(runtime.animationFrames.size, 1);
   runtime.runNextAnimationFrame();
   assert.deepEqual(calls, ["expensive", "direct", "tail"]);
+});
+
+for (const [budget, subscriberCount] of [["8 ms", 1], ["16 subscribers", 16]]) {
+  test(`ordinary buttons added to streaming turns respect the ${budget} frame budget`, () => {
+    const runtime = createMutationDispatchRuntime();
+    const dispatcher = runtime.window.__codeyMutationDispatcher;
+    const turn = Object.assign(new runtime.FakeHTMLElement(), {
+      matches: (selector) => selector === "[data-turn-key]",
+    });
+    const button = Object.assign(new runtime.FakeHTMLElement(), {
+      parentElement: turn,
+      matches: (selector) => selector === "button",
+    });
+    const calls = [];
+    let probes = 0;
+    for (let index = 0; index < subscriberCount; index += 1) {
+      dispatcher.subscribe(() => {
+        calls.push(index);
+        if (subscriberCount === 1) runtime.advance(8);
+      }, { childList: true });
+    }
+    dispatcher.createShieldLifecycle({
+      eventSelector: "button",
+      isControl: () => { probes += 1; return false; },
+      block: (node) => calls.push(node),
+    });
+    runtime.observe([{ type: "childList", target: turn, addedNodes: [button] }]);
+    assert.deepEqual(calls, []);
+    assert.equal(probes, 1);
+    runtime.runNextAnimationFrame();
+    assert.deepEqual(calls, Array.from({ length: subscriberCount }, (_, index) => index));
+    assert.equal(probes, 1, "the budget yields before shield delivery");
+    runtime.runNextAnimationFrame();
+    assert.equal(probes, 2);
+    assert.equal(calls.includes(button), false);
+    assert.equal(runtime.animationFrames.size, 0);
+  });
+}
+
+test("a shield only probes its own attributes on external controls", () => {
+  const runtime = createMutationDispatchRuntime();
+  const dispatcher = runtime.window.__codeyMutationDispatcher;
+  const button = Object.assign(new runtime.FakeHTMLElement(), {
+    matches: (selector) => selector === "button",
+  });
+  const seen = [];
+  dispatcher.subscribe((records) => seen.push(...records), { attributes: true });
+  dispatcher.createShieldLifecycle({
+    eventSelector: "button", attributeFilter: ["aria-label"], isControl: () => true, block() {},
+  });
+  const unrelated = ["data-state", "class"].map((attributeName) => ({ type: "attributes", attributeName, target: button }));
+  runtime.observe(unrelated);
+  assert.deepEqual(seen, []);
+  runtime.runNextAnimationFrame();
+  assert.deepEqual(seen, unrelated);
+  const label = { ...unrelated[0], attributeName: "aria-label" };
+  runtime.observe([label]);
+  assert.equal(seen.at(-1), label);
+});
+
+test("non-control streaming records skip context lookup and turn buttons get at most eight synchronous probes", () => {
+  const runtime = createMutationDispatchRuntime();
+  const dispatcher = runtime.window.__codeyMutationDispatcher;
+  let contexts = 0, probes = 0;
+  const turn = Object.assign(new runtime.FakeHTMLElement(), {
+    matches(selector) {
+      if (selector === "[data-turn-key]") { contexts += 1; return true; }
+      return false;
+    },
+  });
+  dispatcher.createShieldLifecycle({
+    eventSelector: "button", isControl() { probes += 1; return false; }, block() {},
+  });
+  const stream = Object.assign(new runtime.FakeHTMLElement(), { parentElement: turn, matches: () => false });
+  runtime.observe([{ type: "childList", target: turn, addedNodes: [stream] }]);
+  assert.equal(contexts, 0);
+  const buttons = Array.from({ length: 20 }, () => Object.assign(new runtime.FakeHTMLElement(), {
+    parentElement: turn, matches: (selector) => selector === "button",
+  }));
+  runtime.observe([{ type: "childList", target: turn, addedNodes: buttons }]);
+  assert.equal(probes, 8);
+  runtime.runNextAnimationFrame();
+  assert.equal(probes, 8 + buttons.length);
 });
 
 test("shared runtime caches sorted fetch interceptors and exposes common helpers", async () => {
@@ -1053,6 +1308,60 @@ test("shared React graph walking preserves direct, ancestor, and container seman
     ),
     false,
   );
+});
+
+test("React graph searches share visited objects and a hard visit budget across roots and ancestors", () => {
+  const shared = createRuntime().window.__codeySharedRuntime;
+  let reads = 0;
+  const payload = { get label() { reads += 1; return "ordinary"; } };
+  const control = {
+    __reactProps$test: payload,
+    __reactFiber$test: { memoizedProps: payload, return: { memoizedProps: payload } },
+  };
+  assert.equal(shared.reactInternalGraphIncludes(control, () => false, { ancestorDepth: 2 }), false);
+  assert.equal(reads, 1);
+  const seen = new WeakSet([payload]);
+  assert.equal(shared.objectGraphIncludes(payload, () => true, { seen }), false);
+  assert.equal(reads, 1);
+
+  const wide = Array.from({ length: 300 }, () => "ordinary");
+  let strings = 0;
+  assert.equal(shared.objectGraphIncludes(wide, () => { strings += 1; return false; }), false);
+  assert.equal(strings, 255, "the root and its first 255 values exhaust the default budget");
+  control.__reactProps$test = { first: "ordinary" };
+  control.__reactFiber$test = { memoizedProps: {}, return: { memoizedProps: { label: "pet" } } };
+  const isPet = (value) => value === "pet";
+  assert.equal(shared.reactInternalGraphIncludes(control, isPet, { ancestorDepth: 1, maxVisits: 4.9 }), false);
+  assert.equal(shared.reactInternalGraphIncludes(control, isPet, { ancestorDepth: 1, maxVisits: 5 }), true);
+
+  const direct = { children: { label: "pet" } };
+  const ancestorFirst = {
+    __reactFiber$test: { memoizedProps: {}, return: { memoizedProps: direct } },
+    __reactProps$test: direct,
+  };
+  assert.equal(shared.reactInternalGraphIncludes(ancestorFirst, isPet, {
+    ancestorDepth: 1, ancestorIgnoredKeys: ["children"],
+  }), true, "an ancestor's stricter filter must not hide a direct prop");
+});
+
+test("React graph searches revisit shared objects reached at a shallower depth", () => {
+  const shared = createRuntime().window.__codeySharedRuntime;
+  const payload = { nested: { id: "pet" } };
+  const control = { __reactFiber$test: {
+    memoizedProps: { first: { deep: payload } }, return: { memoizedProps: { shallow: payload } },
+  } };
+  assert.equal(shared.reactInternalGraphIncludes(control, (value) => value === "pet", {
+    maxDepth: 2, ancestorDepth: 1,
+  }), true);
+});
+
+test("an ancestor with a different key filter can inspect an object already visited in direct props", () => {
+  const shared = createRuntime().window.__codeySharedRuntime;
+  const payload = { children: { id: "pet" } };
+  const control = { __reactFiber$test: { memoizedProps: payload, return: { memoizedProps: payload } } };
+  assert.equal(shared.reactInternalGraphIncludes(control, (value) => value === "pet", {
+    ignoredKeys: ["children", "return"], ancestorIgnoredKeys: ["return"], ancestorDepth: 1,
+  }), true);
 });
 
 test("fetch interceptors share one stable wrapper and unregister independently", async () => {

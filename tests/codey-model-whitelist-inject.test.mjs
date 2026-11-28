@@ -1152,7 +1152,7 @@ test("a backend-pushed catalog updates immediately without a nested bridge reque
   const { patch } = runtime;
   const eventsBeforePush = client.events.length;
 
-  assert.equal(patch.version, "86");
+  assert.equal(patch.version, "87");
   assert.equal(await patch.setCatalog({
     status: "ok",
     models: ["gpt-5.6-sol", "provider-hot-pushed"],
@@ -4320,7 +4320,7 @@ test("a recent successful discovery reuses mounted roots before the next full sc
     queryClient,
   });
 
-  assert.equal(runtime.wildcardScanCount(), 1);
+  assert.equal(runtime.wildcardScanCount(), 0, "the primary root holds the initial client");
   assert.deepEqual(queryClient.models(), catalog.models);
   body.__reactFiber$codeyTest = {
     memoizedProps: { queryClient: replacementQueryClient },
@@ -4328,7 +4328,7 @@ test("a recent successful discovery reuses mounted roots before the next full sc
   runtime.dispatchDocumentEvent("pointerdown", { target: modelButton });
   await runtime.runTimer(40);
 
-  assert.equal(runtime.wildcardScanCount(), 1, "the mounted-root pass must avoid the full document scan");
+  assert.equal(runtime.wildcardScanCount(), 0, "the mounted-root pass must avoid the full document scan");
   assert.deepEqual(replacementQueryClient.models(), catalog.models);
   assert.deepEqual(queryClient.models(), catalog.models);
 
@@ -4336,8 +4336,96 @@ test("a recent successful discovery reuses mounted roots before the next full sc
     ...catalog,
     models: ["gpt-5.6-sol", "provider-new"],
   });
-  assert.equal(runtime.wildcardScanCount(), 1, "a recent discovery does not repeat the full document walk");
+  assert.equal(runtime.wildcardScanCount(), 0);
   assert.deepEqual(replacementQueryClient.models(), ["gpt-5.6-sol", "provider-new"]);
+  runtime.patch.dispose();
+});
+
+test("a live QueryClient prevents exhaustive discovery through 60 seconds of focus, retries and picker use", async () => {
+  const catalog = { status: "ok", models: ["current"], default_model: "current" };
+  const body = new FakeElementCore("body");
+  const button = body.appendChild(new FakeElementCore("button", { attributes: { "aria-haspopup": "menu" } }));
+  const queryClient = activeModelQueryClient(["old"]);
+  let now = 0;
+  let page;
+  const runtime = await loadPatch(catalog, [statsigClient()], {
+    documentBody: body, queryClient,
+    clock: class extends Date { static now() { return now; } },
+    beforeInstall: ({ window }) => { page = window; },
+  });
+  const stats = page.__codeyObserverStats;
+  const mounted = () => stats["model-whitelist.scanReactObjectGraph"]?.calls ?? 0;
+  assert.deepEqual(queryClient.models(), ["current"]);
+  for (let interval = 0; interval < 6; interval += 1) {
+    const beforeFocus = mounted();
+    now += 10_000;
+    await runtime.runPendingTimers();
+    runtime.dispatchWindowEvent("focus");
+    await runtime.patch.refresh();
+    assert.equal(mounted(), beforeFocus + 1, "due focus and retries share a mounted-root liveness check");
+    runtime.dispatchDocumentEvent("click", { target: button });
+    await runtime.runTimer(40);
+    assert.equal(mounted(), beforeFocus + 2, "picker interaction still checks mounted roots");
+  }
+  assert.equal(stats["model-whitelist.scanReactObjectGraph.exhaustive"]?.calls ?? 0, 0);
+  assert.equal(runtime.wildcardScanCount(), 0);
+  runtime.patch.dispose();
+});
+
+test("a callable unmounted QueryClient does not hide wildcard replacements or cause periodic wildcard scans", async () => {
+  const catalog = { status: "ok", models: ["current"], default_model: "current" };
+  const body = new FakeElementCore("body", { connected: true });
+  const button = body.appendChild(new FakeElementCore("button", { attributes: { "aria-haspopup": "menu" } }));
+  const zombie = activeModelQueryClient(["old"]);
+  let now = 0;
+  const runtime = await loadPatch(catalog, [statsigClient()], {
+    documentBody: body, queryClient: zombie, clock: class extends Date { static now() { return now; } },
+  });
+  assert.deepEqual(zombie.models(), catalog.models);
+  delete body.__reactFiber$codeyTest;
+  const attach = (client) => {
+    const node = body.appendChild(new FakeElementCore("section"));
+    node.__reactFiber$test = { memoizedProps: { queryClient: client } };
+    return node;
+  };
+  const older = attach(zombie);
+  const replacement = activeModelQueryClient(["old"]);
+  let anchor = attach(replacement);
+  const tail = body.appendChild(new FakeElementCore("footer"));
+  let tailReads = 0;
+  Object.defineProperty(tail, "__reactFiber$tail", { enumerable: true, get() { tailReads += 1; return {}; } });
+  const queryAll = body.querySelectorAll.bind(body);
+  body.querySelectorAll = (selector) => selector === "*" ? [...body.children] : queryAll(selector);
+
+  now += 10_000;
+  runtime.dispatchWindowEvent("focus");
+  await runtime.patch.refresh();
+  assert.equal(runtime.wildcardScanCount(), 1);
+  assert.equal(tailReads, 0, "wildcard passes old clients and stops at the first new one");
+  assert.deepEqual(replacement.models(), catalog.models);
+  older.remove();
+  for (let interval = 0; interval < 6; interval += 1) {
+    now += 10_000;
+    runtime.dispatchDocumentEvent("click", { target: button });
+    await runtime.runTimer(40);
+    runtime.dispatchWindowEvent("focus");
+    await runtime.patch.refresh();
+  }
+  await runtime.patch.setCatalog({ ...catalog, models: ["updated"] });
+  assert.deepEqual(replacement.models(), ["updated"]);
+  assert.equal(runtime.wildcardScanCount(), 1, "the connected wildcard anchor still holds the replacement");
+
+  for (const invalidate of ["replace fiber", "detach anchor"]) {
+    if (invalidate === "replace fiber") delete anchor.__reactFiber$test;
+    else anchor.remove();
+    const next = activeModelQueryClient(["old"]);
+    anchor = attach(next);
+    now += 10_000;
+    runtime.dispatchDocumentEvent("pointerdown", { target: button });
+    await runtime.runTimer(40);
+    assert.deepEqual(next.models(), ["updated"]);
+    assert.equal(runtime.wildcardScanCount(), invalidate === "replace fiber" ? 2 : 3);
+  }
   runtime.patch.dispose();
 });
 
@@ -4355,20 +4443,34 @@ test("losing every known QueryClient re-enables the next forced discovery", asyn
     queryClient: firstQueryClient,
   });
 
+  const readFirst = firstQueryClient.getQueriesData;
   firstQueryClient.getQueriesData = () => null;
-  delete body.__reactFiber$codeyTest;
   await runtime.patch.setCatalog(catalog);
-  assert.equal(runtime.wildcardScanCount(), 1, "a missing client alone does not force a scan");
+  assert.equal(runtime.wildcardScanCount(), 0, "a missing client alone does not force a scan");
 
-  body.__reactFiber$codeyTest = {
+  const replacement = body.appendChild(new FakeElementCore("section"));
+  replacement.__reactFiber$codeyTest = {
     memoizedProps: { queryClient: replacementQueryClient },
   };
+  const tail = body.appendChild(new FakeElementCore("section"));
+  let tailReads = 0;
+  Object.defineProperty(tail, "__reactFiber$tail", {
+    enumerable: true, get() { tailReads += 1; return {}; },
+  });
+  const queryAll = body.querySelectorAll.bind(body);
+  body.querySelectorAll = (selector) => selector === "*" ? [replacement, tail] : queryAll(selector);
   await runtime.patch.setCatalog({
     ...catalog,
     models: ["gpt-5.6-sol", "provider-recovered"],
   });
-  assert.equal(runtime.wildcardScanCount(), 2, "new graph evidence can rediscover after the cache is lost");
+  assert.equal(runtime.wildcardScanCount(), 1, "new graph evidence can rediscover after the cache is lost");
+  assert.equal(tailReads, 0, "wildcard discovery stops at the first client");
   assert.deepEqual(replacementQueryClient.models(), ["gpt-5.6-sol", "provider-recovered"]);
+  firstQueryClient.getQueriesData = readFirst;
+  await runtime.patch.setCatalog({ ...catalog, models: ["latest"] });
+  assert.deepEqual(firstQueryClient.models(), ["latest"], "a temporarily unreadable mounted client can recover");
+  assert.deepEqual(replacementQueryClient.models(), ["latest"]);
+  assert.equal(runtime.wildcardScanCount(), 1);
   runtime.patch.dispose();
 });
 
@@ -4450,7 +4552,7 @@ test("【自动化测试】模型指针和键盘事件合并成一次延迟扫�
   await runtime.runTimer(40);
   assert.equal(graphVisits, 1);
   assert.deepEqual(nextClient.models(), ["current"]);
-  assert.equal(runtime.wildcardScanCount(), 1);
+  assert.equal(runtime.wildcardScanCount(), 0);
   runtime.patch.dispose();
 });
 
@@ -4528,7 +4630,7 @@ test("reopening the model picker discovers each replacement QueryClient", async 
   assert.deepEqual(secondReplacementQueryClient.models(), ["gpt-5.6-sol", routeModel]);
   assert.equal(
     runtime.wildcardScanCount(),
-    1,
+    0,
     "picker interaction should rediscover mounted roots without repeating the full document scan",
   );
   runtime.patch.dispose();
@@ -5739,6 +5841,91 @@ for (const fallback of ["自定义", "Custom", "自訂"]) {
     assert.equal(textNode.nodeValue, fallback);
   });
 }
+
+test("unchanged non-picker triggers reuse text negative cache and notice a new label or fiber", async () => {
+  const body = new FakeElementCore("body", { connected: true });
+  const control = composerModelTrigger(body, "Settings", { reactPicker: false });
+  const late = composerModelTrigger(body, "Custom", { reactPicker: false });
+  const reparented = composerModelTrigger(body, "Custom", { reactPicker: false });
+  let textWalks = 0;
+  const nodes = control.label.childNodes;
+  Object.defineProperty(control.label, "childNodes", { get() { textWalks += 1; return nodes; } });
+  Object.defineProperty(control.trigger, "textContent", { get: () => control.textNode.nodeValue });
+  const runtime = await loadPatch(composerCatalog(), [statsigClient()], { documentBody: body });
+  const interact = (trigger) => runtime.dispatchDocumentEvent("click", { target: trigger });
+  interact(control.trigger);
+  const initialTextWalks = textWalks;
+  assert.ok(initialTextWalks > 0);
+  for (let index = 0; index < 5; index += 1) {
+    runtime.dispatchObserverMutations(body, [{ type: "childList", target: control.trigger, addedNodes: [] }]);
+  }
+  assert.equal(textWalks, initialTextWalks);
+  interact(control.trigger);
+  assert.equal(textWalks, initialTextWalks, "unchanged text reuses the negative text verdict");
+
+  control.textNode.nodeValue = composerRouteModel;
+  interact(control.trigger);
+  assert.equal(control.textNode.nodeValue, "GPT-6 Astra");
+  const picker = { model: composerRouteModel, models: [], onSelectModel() {} };
+  late.trigger.__reactFiber$test = { memoizedProps: picker };
+  interact(late.trigger);
+  assert.equal(late.textNode.nodeValue, "GPT-6 Astra");
+  let ownerReads = 0;
+  reparented.trigger.__reactFiber$test = {
+    return: {
+      return: { get memoizedProps() { ownerReads += 1; return picker; } },
+    },
+  };
+  interact(reparented.trigger);
+  assert.equal(reparented.textNode.nodeValue, "GPT-6 Astra");
+  assert.equal(ownerReads, 1, "observation and all label nodes share a single picker lookup");
+  picker.model = "unknown";
+  runtime.dispatchObserverMutations(reparented.trigger, [{ type: "characterData", target: reparented.textNode }]);
+  assert.equal(reparented.textNode.nodeValue, "Custom");
+  assert.equal(ownerReads, 2, "the next update reads the live selected model once");
+  runtime.patch.dispose();
+});
+
+test("late model props three ancestors above an unchanged host are found on mutation and interaction", async () => {
+  const body = new FakeElementCore("body", { connected: true });
+  const interactionTarget = composerModelTrigger(body, "Custom", { reactPicker: false });
+  const interactionComponent = { memoizedProps: {} };
+  interactionTarget.trigger.__reactFiber$test = {
+    memoizedProps: {},
+    return: { memoizedProps: {}, return: { memoizedProps: {}, return: interactionComponent } },
+  };
+  const mutationTarget = composerModelTrigger(body, "Custom", { reactPicker: false });
+  const mutationComponent = { memoizedProps: {} };
+  mutationTarget.trigger.__reactFiber$test = {
+    memoizedProps: {},
+    return: { memoizedProps: {}, return: { memoizedProps: {}, return: mutationComponent } },
+  };
+  const runtime = await loadPatch(composerCatalog(), [statsigClient()], { documentBody: body });
+
+  runtime.dispatchDocumentEvent("click", { target: interactionTarget.trigger });
+  assert.equal(interactionTarget.textNode.nodeValue, "Custom");
+  interactionComponent.memoizedProps = { model: composerRouteModel, models: [], onSelectModel() {} };
+  runtime.dispatchDocumentEvent("click", { target: interactionTarget.trigger });
+  assert.equal(interactionTarget.textNode.nodeValue, "GPT-6 Astra");
+
+  runtime.dispatchObserverMutations(body, [{
+    type: "childList",
+    target: body,
+    addedNodes: [mutationTarget.trigger],
+    removedNodes: [],
+  }]);
+  assert.equal(mutationTarget.textNode.nodeValue, "Custom");
+  mutationComponent.memoizedProps = { model: composerRouteModel, models: [], onSelectModel() {} };
+  mutationTarget.effortNode.nodeValue = "高";
+  runtime.dispatchObserverMutations(body, [{
+    type: "childList",
+    target: mutationTarget.trigger,
+    addedNodes: [],
+    removedNodes: [],
+  }]);
+  assert.equal(mutationTarget.textNode.nodeValue, "GPT-6 Astra");
+  runtime.patch.dispose();
+});
 
 test("composer trigger handles late catalogs and model changes from native labels", async () => {
   const body = new FakeElementCore("body", { connected: true });

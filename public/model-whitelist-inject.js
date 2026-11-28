@@ -1,6 +1,6 @@
 // Keep Codex's native model allowlist aligned with the current Codey channel.
 (() => {
-  const patchVersion = "86";
+  const patchVersion = "87";
   const nativeSelectionOnly = window.__codeyNativeModelSelectionOnly === true;
   const officialProviderId = "openai";
   const localRouterProviderId = "codey_router";
@@ -88,8 +88,10 @@
   const maxReactScanNodes = 120;
   const maxReactScanVisits = 6_000;
   let nextFullReactDiscoveryAt = 0;
+  let nextMountedReactDiscoveryAt = 0;
   const modelListRequestIds = new Set();
-  const knownModelQueryClients = new Set();
+  const knownModelQueryClientAnchors = new Map();
+  const unreadableModelQueryClients = new WeakSet();
   let originalDispatchEvent = null;
   let patchedDispatchEvent = null;
   let groupedMenuTimer = 0;
@@ -106,6 +108,7 @@
   let routeUsageRefreshTimer = 0;
   const subagentModelLabels = new Map();
   const modelPickerTriggers = new Map();
+  const nonPickerFibers = new WeakMap();
   const patchedProviderKey = Symbol("codeyPatchedModelProvider");
   const patchedRouteKey = Symbol("codeyPatchedRoute");
   const blockedProviderRequestKey = Symbol("codeyBlockedProviderRequest");
@@ -1900,11 +1903,12 @@
   };
 
   const modelPickerProps = (element) => {
-    let fiber = reactFiberKeys(element).map((key) => element[key]).find(Boolean);
-    for (let hops = 0; fiber && hops < 80; fiber = fiber.return, hops += 1) {
-      const props = fiber.memoizedProps;
+    const fiber = window.__codeySharedRuntime.reactFiberFor(element);
+    for (let current = fiber, hops = 0; current && hops < 80; current = current.return, hops += 1) {
+      const props = current.memoizedProps;
       if (typeof props?.model === "string" && Array.isArray(props.models)
         && (Object.hasOwn(props, "onSelectModel") || Object.hasOwn(props, "onSelectServiceTier"))) {
+        nonPickerFibers.delete(element);
         return props;
       }
       if (props && Object.hasOwn(props, "conversationId") && Object.hasOwn(props, "hideLabel")) break;
@@ -1912,17 +1916,15 @@
     return null;
   };
 
-  const pickerFallbackText = (element, text) => {
+  const pickerFallbackText = (model, text) => {
     const parts = /^(\s*)(Custom|自定义|自訂)(?=\s|·|$)([\s\S]*)$/i.exec(text);
     if (!parts) return null;
-    const model = modelPickerProps(element)?.model;
     if (typeof model !== "string" || !pickerModelText(model)) return null;
     return { model, prefix: parts[1], nativeLabel: parts[2], suffix: parts[3], nativeText: text };
   };
 
-  const pickerDisplayText = (element, text) => {
+  const pickerDisplayText = (model, text) => {
     if (nativeSelectionOnly) return null;
-    const model = modelPickerProps(element)?.model;
     if (typeof model !== "string" || !catalog.modelNamesByKey.has(modelKey(model))) return null;
     const presentation = modelPresentation(model);
     const prefix = /^\s*/.exec(text)[0];
@@ -1936,9 +1938,10 @@
     return null;
   };
 
-  const updateModelPickerTrigger = (element) => {
+  const updateModelPickerTrigger = (element, props) => {
     const state = modelPickerTriggers.get(element);
     if (!state || disposed || !catalog.loaded || element.isConnected === false) return;
+    const model = (props === undefined ? modelPickerProps(element) : props)?.model;
     const nodes = new Set(pickerTextNodes(element));
     for (const [node, textState] of state.nodes) {
       if (nodes.has(node)) continue;
@@ -1949,7 +1952,7 @@
       let text = node.nodeValue || "";
       let textState = state.nodes.get(node);
       if (textState?.fallback && text === textState.renderedText
-        && modelPickerProps(element)?.model !== textState.model) {
+        && model !== textState.model) {
         restorePickerText(node, textState);
         text = node.nodeValue || "";
         textState = null;
@@ -1960,7 +1963,7 @@
         const previousLabel = textState && `${textState.prefix}${textState.displayName}`;
         const retainedLabel = previousLabel && text.startsWith(previousLabel)
           && /^(?:\s|·|$)/.test(text.slice(previousLabel.length));
-        const fallbackState = pickerFallbackText(element, text) || pickerDisplayText(element, text);
+        const fallbackState = pickerFallbackText(model, text) || pickerDisplayText(model, text);
         textState = fallbackState
           ? { ...fallbackState, fallback: true }
           : retainedLabel
@@ -1992,10 +1995,18 @@
   const observeModelPickerTrigger = (element, allowTurn = false) => {
     if (disposed || !element?.matches?.(modelPickerTriggerSelector)
       || (!allowTurn && element.closest?.("[data-turn-key]"))) return false;
+    let props;
     if (!modelPickerTriggers.has(element)) {
-      const isPicker = !!modelPickerProps(element);
-      if (!isPicker && !pickerTextNodes(element).some((node) => pickerModelText(node.nodeValue || ""))) {
-        return false;
+      const text = element.textContent;
+      props = modelPickerProps(element);
+      if (!props) {
+        const cached = nonPickerFibers.get(element);
+        if (cached && cached.text === text && cached.revision === catalogRevision) return false;
+        if (!pickerTextNodes(element).some((node) => pickerModelText(node.nodeValue || ""))) {
+          nonPickerFibers.set(element, { text, revision: catalogRevision });
+          return false;
+        }
+        nonPickerFibers.delete(element);
       }
       const MutationObserver = window.MutationObserver || globalThis.MutationObserver;
       const observer = typeof MutationObserver === "function"
@@ -2004,7 +2015,7 @@
       modelPickerTriggers.set(element, { observer, nodes: new Map() });
       observer?.observe(element, { childList: true, characterData: true, subtree: true });
     }
-    updateModelPickerTrigger(element);
+    updateModelPickerTrigger(element, props);
     return true;
   };
 
@@ -2164,57 +2175,32 @@
   const reactFiberKeys = (element) =>
     window.__codeySharedRuntime.reactInternalKeys(element, { includeContainer: true });
 
-  const reactModelStateNodes = (forceScan = false) => {
-    const primary = [
+  const reactModelStateNodes = () =>
+    new Set([
       document.body,
       document.documentElement,
       document.getElementById?.("root"),
       ...Array.from(document.querySelectorAll?.(
         "[role='menu'], [role='dialog'], [role='listbox'], [data-radix-popper-content-wrapper]",
       ) || []),
-    ].filter(Boolean);
-    const seen = new Set(primary);
-    const primaryCount = seen.size;
-    if (forceScan) {
-      const allNodes = document.querySelectorAll?.("*") || [];
-      const limit = Math.min(allNodes.length || 0, maxReactScanNodes);
-      for (let index = 0; index < limit; index += 1) {
-        const node = allNodes[index];
-        if (node) seen.add(node);
-      }
-    }
-    return { nodes: [...seen], primaryCount };
-  };
+    ].filter(Boolean));
 
-  const scanReactObjectGraph = (forceScan = false, discover = false) =>
-    codeyTimed(
-      forceScan ? "model-whitelist.scanReactObjectGraph.exhaustive" : "model-whitelist.scanReactObjectGraph",
-      1,
-      () => scanReactObjectGraphImpl(forceScan, discover),
-    );
-  const scanReactObjectGraphImpl = (forceScan = false, discover = false) => {
-    if (!forceScan && !discover && knownModelQueryClients.size > 0) {
-      return {
-        queryClients: [...knownModelQueryClients],
-        reactContainers: 0,
-      };
-    }
-    const queryClients = new Set(knownModelQueryClients);
-    const initialClientCount = queryClients.size;
+  const scanReactObjectGraphImpl = (allowWildcard) => {
+    const queryClients = new Set(knownModelQueryClientAnchors.keys());
     const visited = new WeakSet();
     let visitedCount = 0;
 
-    const visit = (value, depth = 0) => {
+    const visit = (value, depth, seen, onClient) => {
       if (
         !value
         || (typeof value !== "object" && typeof value !== "function")
-        || visited.has(value)
+        || seen.has(value)
         || visitedCount >= maxReactScanVisits
         // Current renderer builds wrap the query client in deep provider
         // stacks; the visited cap above keeps the wider hop budget bounded.
         || depth > 12
       ) return;
-      visited.add(value);
+      seen.add(value);
       visitedCount += 1;
 
       try {
@@ -2223,15 +2209,14 @@
           && typeof value.setQueryData === "function"
           && typeof value.invalidateQueries === "function"
         ) {
-          queryClients.add(value);
-          rememberBounded(
-            knownModelQueryClients,
-            value,
-            maxKnownModelQueryClients,
-          );
+          // A stale provider may still be mounted ahead of its replacement.
+          if (unreadableModelQueryClients.has(value)) {
+            if (!readModelQueryEntries(value)) return;
+            unreadableModelQueryClients.delete(value);
+          }
           // The recognized client is the discovery result. Walking its cache
           // exposes unrelated provider state and scales with every model entry.
-          return;
+          return onClient(value);
         }
       } catch {
         // Ignore proxy-backed values that reject capability probes.
@@ -2248,6 +2233,7 @@
         return;
       }
       for (const key of keys) {
+        if (visitedCount >= maxReactScanVisits) break;
         if (
           key === "ownerDocument"
           || key === "parentElement"
@@ -2261,63 +2247,91 @@
         } catch {
           continue;
         }
-        visit(child, depth + 1);
+        if (visit(child, depth + 1, seen, onClient)) return true;
       }
     };
 
-    const { nodes, primaryCount } = reactModelStateNodes(forceScan);
-    for (let index = 0; index < nodes.length; index += 1) {
-      if (index >= primaryCount && queryClients.size > initialClientCount) {
-        break;
-      }
-      const node = nodes[index];
+    const visitNode = (node, onClient, seen = visited) => {
       for (const key of reactFiberKeys(node)) {
+        if (visitedCount >= maxReactScanVisits) break;
         let root;
         try {
           root = node[key];
         } catch {
           continue;
         }
-        visit(root);
+        if (visit(root, 0, seen, onClient)) return true;
+      }
+      return false;
+    };
+    const rememberClient = (client, node) => {
+      const isNew = !queryClients.has(client);
+      queryClients.add(client);
+      rememberBoundedMap(knownModelQueryClientAnchors, client, node, maxKnownModelQueryClients);
+      return isNew;
+    };
+    const primary = reactModelStateNodes();
+    let foundOnPrimary = false;
+    for (const node of primary) {
+      if (visitedCount >= maxReactScanVisits) break;
+      visitNode(node, (client) => {
+        foundOnPrimary = true;
+        rememberClient(client, node);
+      });
+    }
+    if (allowWildcard && !foundOnPrimary && visitedCount < maxReactScanVisits) {
+      // A readable cache can outlive its provider. Verify the actual fiber on
+      // the saved element before using it to suppress document-wide discovery.
+      let liveAnchor = false;
+      for (const [client, node] of knownModelQueryClientAnchors) {
+        if (primary.has(node) || node.isConnected === false) continue;
+        if (visitNode(node, (candidate) => candidate === client, new WeakSet())) {
+          liveAnchor = true;
+          break;
+        }
+      }
+      if (!liveAnchor && visitedCount < maxReactScanVisits) {
+        nextFullReactDiscoveryAt = Date.now() + fullReactDiscoveryIntervalMs;
+        codeyTimed("model-whitelist.scanReactObjectGraph.exhaustive", 1, () => {
+          const nodes = document.querySelectorAll?.("*") || [];
+          const limit = Math.min(nodes.length, maxReactScanNodes);
+          for (let index = 0; index < limit && visitedCount < maxReactScanVisits; index += 1) {
+            const node = nodes[index];
+            if (!primary.has(node) && visitNode(node, (client) => rememberClient(client, node))) break;
+          }
+        });
       }
     }
     return { queryClients: [...queryClients], reactContainers: 0 };
   };
 
   const scanReactObjectGraphWhenDue = (forceScan = false, discover = false, knownClientsOnly = false) => {
-    // 普通点击只修复已识别的 QueryClient 缓存，不触发周期性全页扫描。
-    if (knownClientsOnly) {
-      return { queryClients: [...knownModelQueryClients], reactContainers: 0 };
-    }
     const now = Date.now();
-    // Mounted roots are enough to find clients after a recent successful
-    // discovery. A full document walk is reserved for the periodic fallback
-    // or for deliveries that still need to discover their first client.
-    const runFullScan = (
-      now >= nextFullReactDiscoveryAt
-      || (forceScan && knownModelQueryClients.size === 0)
-    );
-    const effectiveDiscover = discover || (forceScan && !runFullScan);
-    if (!runFullScan && knownModelQueryClients.size === 0 && !discover) {
-      return { queryClients: [], reactContainers: 0 };
+    if (knownClientsOnly || (!forceScan && !discover && now < nextMountedReactDiscoveryAt)) {
+      return { queryClients: [...knownModelQueryClientAnchors.keys()], reactContainers: 0 };
     }
-    if (runFullScan) {
-      nextFullReactDiscoveryAt = now + fullReactDiscoveryIntervalMs;
+    if (forceScan || now >= nextMountedReactDiscoveryAt) {
+      nextMountedReactDiscoveryAt = now + fullReactDiscoveryIntervalMs;
     }
-    return scanReactObjectGraph(runFullScan, effectiveDiscover);
+    return codeyTimed("model-whitelist.scanReactObjectGraph", 1,
+      () => scanReactObjectGraphImpl(forceScan || now >= nextFullReactDiscoveryAt));
   };
 
   const currentDelivery = (revision) => !disposed && revision === catalogRevision;
 
   const readModelQueryEntries = (client) => {
-    const entries = client.getQueriesData({ queryKey: modelQueryKey, exact: false });
-    if (!entries || typeof entries[Symbol.iterator] !== "function") return null;
-    return Array.from(entries).filter((entry) => (
-      Array.isArray(entry)
-      && entry.length >= 2
-      && Array.isArray(entry[0])
-      && modelQueryKey.every((part, index) => entry[0][index] === part)
-    ));
+    try {
+      const entries = client.getQueriesData({ queryKey: modelQueryKey, exact: false });
+      if (!entries || typeof entries[Symbol.iterator] !== "function") return null;
+      return Array.from(entries).filter((entry) => (
+        Array.isArray(entry)
+        && entry.length >= 2
+        && Array.isArray(entry[0])
+        && modelQueryKey.every((part, index) => entry[0][index] === part)
+      ));
+    } catch {
+      return null;
+    }
   };
 
   const patchModelQueryClients = async ({
@@ -2335,14 +2349,10 @@
 
     for (const client of scan.queryClients) {
       if (!currentDelivery(revision)) break;
-      let entries;
-      try {
-        entries = readModelQueryEntries(client);
-      } catch {
-        entries = null;
-      }
+      const entries = readModelQueryEntries(client);
       if (!entries) {
-        knownModelQueryClients.delete(client);
+        knownModelQueryClientAnchors.delete(client);
+        unreadableModelQueryClients.add(client);
         continue;
       }
       for (const [queryKey, current] of entries) {
@@ -2515,7 +2525,7 @@
     const revision = catalogRevision;
     try {
       return await deliverModelCatalog({
-        discoverQueryClients: !changed,
+        discoverQueryClients: !changed && knownModelQueryClientAnchors.size === 0,
         invalidate: changed,
       });
     } finally {
@@ -4407,7 +4417,7 @@
       }
       originalDispatchEvent = null;
       patchedDispatchEvent = null;
-      knownModelQueryClients.clear();
+      knownModelQueryClientAnchors.clear();
       modelListRequestIds.clear();
       pendingThreadRequests.clear();
       threadPersistedProviders.clear();

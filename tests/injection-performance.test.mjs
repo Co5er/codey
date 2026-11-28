@@ -184,7 +184,7 @@ test("renderer core loads session tools after idle time or sidebar use", async (
   const modelWhitelist = await readSource("public/model-whitelist-inject.js");
   assert.match(modelWhitelist, /const maxTrackedModelListRequests = 256/);
   assert.match(modelWhitelist, /const maxKnownModelQueryClients = 8/);
-  assert.match(modelWhitelist, /knownModelQueryClients\.delete\(client\)/);
+  assert.match(modelWhitelist, /knownModelQueryClientAnchors\.delete\(client\)/);
   assert.match(modelWhitelist, /dispatcher\.subscribe\(handleGroupedMenuMutations/);
   assert.match(modelWhitelist, /groupedMenuObserver\.observe\(document\.body, \{/);
   assert.doesNotMatch(
