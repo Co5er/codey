@@ -1,3 +1,4 @@
+import { useLayoutEffect } from "react";
 import ReactDOM from "react-dom/client";
 // react-aria 用同一份模块实例读取该开关，必须从 react-stately 内部路径导入才能生效。
 import { enableShadowDOM } from "react-stately/private/flags/flags";
@@ -18,11 +19,59 @@ import { SETTINGS_OPENED_EVENT } from "./useRuntimeStatus";
 import { installOverlayTheme } from "./overlayTheme";
 
 type OverlayController = {
-  open: () => void;
+  open: (clickedAt?: number) => void;
   close: () => void;
   toggle: () => void;
   isOpen: () => boolean;
 };
+
+type OpenTiming = {
+  clickedAt: number;
+  openStartedAt: number;
+  firstCommitAt: number | null;
+  firstFrameAt: number | null;
+  preloaded: boolean;
+};
+
+type LoaderTiming = {
+  clickedAt: number | null;
+  loadStartedAt: number | null;
+  passiveLoad: boolean;
+  preloadTrigger: "click" | "hover" | "press" | "focus" | "passive" | null;
+};
+
+const now = () => typeof window.performance?.now === "function" ? window.performance.now() : Date.now();
+
+function CommitTiming({ timing }: { timing: OpenTiming | null }) {
+  useLayoutEffect(() => {
+    if (!timing) return;
+    timing.firstCommitAt = now();
+    if (typeof window.requestAnimationFrame !== "function") return;
+    let channel: MessageChannel | undefined;
+    let timer: number | undefined;
+    const painted = () => {
+      timing.firstFrameAt = now();
+      channel?.port1.close();
+      channel?.port2.close();
+    };
+    const frame = window.requestAnimationFrame(() => {
+      if (typeof window.MessageChannel === "function") {
+        channel = new window.MessageChannel();
+        channel.port1.onmessage = painted;
+        channel.port2.postMessage(null);
+      } else {
+        timer = window.setTimeout(painted, 0);
+      }
+    });
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.clearTimeout(timer);
+      channel?.port1.close();
+      channel?.port2.close();
+    };
+  }, [timing]);
+  return null;
+}
 
 declare global {
   interface Window {
@@ -46,6 +95,10 @@ window.__codeyInvokeApi = async (command, args) => {
 };
 
 if (!window.__codeySettingsOverlay) {
+  const loader = Object.getOwnPropertyDescriptor(window, "__codeyOverlayTimings")?.get?.call(window) as LoaderTiming | undefined;
+  let firstOpen: OpenTiming | null = null;
+  const reopens: OpenTiming[] = [];
+  let currentOpen: OpenTiming | null = null;
   const host = document.createElement("div");
   host.id = "codey-settings-overlay-host";
   host.style.display = "none";
@@ -63,6 +116,7 @@ if (!window.__codeySettingsOverlay) {
   host.style.setProperty("background", "transparent", "important");
   host.setAttribute("aria-hidden", "true");
   const shadow = host.attachShadow({ mode: "open" });
+  const stylesStartedAt = now();
   shadow.adoptedStyleSheets = [
     shadowStyleSheet(
       utilityStyles,
@@ -75,6 +129,7 @@ if (!window.__codeySettingsOverlay) {
       responsiveStyles,
     ),
   ];
+  const stylesInstalledAt = now();
   // HeroUI 的主题变量声明在 :root / [data-theme] 上，ShadowRoot 内没有 :root，
   // 因此在两个挂载容器上显式声明主题；react-aria 也需要开启 Shadow DOM 感知。
   enableShadowDOM();
@@ -117,6 +172,7 @@ if (!window.__codeySettingsOverlay) {
           onAfterClose={hide}
           onClose={close}
         />
+        <CommitTiming timing={nextVisible ? currentOpen : null} />
       </UiProvider>,
     );
   };
@@ -127,8 +183,21 @@ if (!window.__codeySettingsOverlay) {
     window.clearTimeout(hideTimer);
     hideTimer = window.setTimeout(hide, 450);
   };
-  const open = () => {
+  const scriptEvaluatedAt = now();
+  const open = (buttonClick?: number) => {
     if (visible) return;
+    const openStartedAt = now();
+    const clickedAt = buttonClick ?? openStartedAt;
+    currentOpen = {
+      clickedAt, openStartedAt, firstCommitAt: null, firstFrameAt: null,
+      preloaded: !firstOpen && loader?.passiveLoad === true && scriptEvaluatedAt <= clickedAt,
+    };
+    if (firstOpen) {
+      if (reopens.length >= 19) reopens.shift();
+      reopens.push(currentOpen);
+    } else {
+      firstOpen = currentOpen;
+    }
     const alreadyMounted = mounted;
     visible = true;
     window.clearTimeout(hideTimer);
@@ -150,6 +219,32 @@ if (!window.__codeySettingsOverlay) {
     open,
     close,
     isOpen,
-    toggle: () => (visible ? close() : open()),
+    toggle: () => (visible ? close() : open(now())),
   };
+  const loadStartedAt = loader?.loadStartedAt ?? null;
+  const loadTiming = {
+    loadStartedAt, scriptEvaluatedAt, stylesInstalledAt, preloadTrigger: loader?.preloadTrigger ?? null,
+    scriptLoadMs: loadStartedAt === null ? null : scriptEvaluatedAt - loadStartedAt,
+    stylesInstallMs: stylesInstalledAt - stylesStartedAt,
+  };
+  // Build immutable views on demand, outside the open/commit/frame paths.
+  const snapshot = (entry: OpenTiming) => Object.freeze({
+    ...entry,
+    clickToOpenMs: entry.openStartedAt - entry.clickedAt,
+    openToCommitMs: entry.firstCommitAt === null ? null : entry.firstCommitAt - entry.openStartedAt,
+    commitToFrameMs: entry.firstFrameAt === null || entry.firstCommitAt === null ? null : entry.firstFrameAt - entry.firstCommitAt,
+    clickToFrameMs: entry.firstFrameAt === null ? null : entry.firstFrameAt - entry.clickedAt,
+  });
+  Object.defineProperty(window, "__codeyOverlayTimings", {
+    configurable: true,
+    get: () => Object.freeze({
+      ...loadTiming,
+      ...(currentOpen ? snapshot(currentOpen) : {
+        clickedAt: loader?.clickedAt ?? null, preloaded: loader?.passiveLoad === true,
+        openStartedAt: null, firstCommitAt: null, firstFrameAt: null,
+      }),
+      firstOpen: firstOpen && Object.freeze({ ...loadTiming, ...snapshot(firstOpen) }),
+      reopens: Object.freeze(reopens.map(snapshot)),
+    }),
+  });
 }

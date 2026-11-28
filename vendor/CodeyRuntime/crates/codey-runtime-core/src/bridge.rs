@@ -273,6 +273,53 @@ pub struct BridgeInstallOptions<'a> {
     pub readiness_probe: Option<&'a str>,
 }
 
+/// Accumulate before rounding to milliseconds, including stages cancelled mid-await.
+#[derive(Default)]
+pub struct StageDuration {
+    micros: AtomicU64,
+}
+
+impl StageDuration {
+    #[must_use]
+    pub fn measure(&self) -> impl Drop + '_ {
+        struct Measurement<'a>(&'a StageDuration, tokio::time::Instant);
+        impl Drop for Measurement<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .micros
+                    .fetch_add(self.1.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+        }
+        Measurement(self, tokio::time::Instant::now())
+    }
+
+    pub fn as_millis(&self) -> u64 {
+        self.micros.load(Ordering::Relaxed) / 1000
+    }
+}
+
+#[derive(Default)]
+pub struct BridgeInstallTimings {
+    pub attach: StageDuration,
+    pub eval: StageDuration,
+    pub probe: StageDuration,
+}
+
+// Preserve existing callers that construct BridgeInstallOptions with a struct literal.
+pub struct MeasuredBridgeOptions<'a> {
+    options: BridgeInstallOptions<'a>,
+    timings: Option<&'a BridgeInstallTimings>,
+}
+
+impl<'a> BridgeInstallOptions<'a> {
+    pub fn with_timings(self, timings: &'a BridgeInstallTimings) -> MeasuredBridgeOptions<'a> {
+        MeasuredBridgeOptions {
+            options: self,
+            timings: Some(timings),
+        }
+    }
+}
+
 pub async fn install_bridge_with_options(
     websocket_url: &str,
     binding_name: &str,
@@ -280,6 +327,27 @@ pub async fn install_bridge_with_options(
     new_document_scripts: &[String],
     options: BridgeInstallOptions<'_>,
 ) -> anyhow::Result<(BridgePumpHandle, Option<Value>)> {
+    install_bridge_with_timings(
+        websocket_url,
+        binding_name,
+        handler,
+        new_document_scripts,
+        MeasuredBridgeOptions {
+            options,
+            timings: None,
+        },
+    )
+    .await
+}
+
+pub async fn install_bridge_with_timings(
+    websocket_url: &str,
+    binding_name: &str,
+    handler: BridgeHandler,
+    new_document_scripts: &[String],
+    MeasuredBridgeOptions { options, timings }: MeasuredBridgeOptions<'_>,
+) -> anyhow::Result<(BridgePumpHandle, Option<Value>)> {
+    let attach = timings.map(|t| t.attach.measure());
     let socket = connect_cdp_websocket(websocket_url).await?;
     let session_token = format!("bridge-{}", next_message_id());
     let mut session = CdpSession::new(socket)
@@ -357,6 +425,8 @@ pub async fn install_bridge_with_options(
         }
     };
 
+    drop(attach);
+    let eval = timings.map(|t| t.eval.measure());
     let bridge_script = build_bridge_script_for_session(binding_name, &session_token);
     if page_enabled {
         let mut bridge_responses = session
@@ -420,6 +490,10 @@ pub async fn install_bridge_with_options(
         }
     }
 
+    drop(eval);
+    let probe_timer = timings
+        .filter(|_| options.readiness_probe.is_some())
+        .map(|t| t.probe.measure());
     let probe = match options.readiness_probe {
         Some(script) => session
             .send_command(
@@ -432,6 +506,7 @@ pub async fn install_bridge_with_options(
             .ok(),
         None => None,
     };
+    drop(probe_timer);
 
     let closing = Arc::new(AtomicBool::new(false));
     let shutdown = Arc::new(Notify::new());

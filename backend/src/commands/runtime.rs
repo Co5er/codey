@@ -482,9 +482,11 @@ async fn launch_codey_inner_locked_for_intent(
         .await
         .map_err(anyhow::Error::msg)?;
     let routes_ms = routes_started.elapsed().as_millis() as u64;
+    let model_sync_started = std::time::Instant::now();
     let imported_default_route = super::ensure_default_route_imported(state).await;
+    let default_route_import_ms = model_sync_started.elapsed().as_millis() as u64;
     let config = sync_provider_models_for_launch(state, imported_default_route).await;
-    let model_sync_ms = routes_started.elapsed().as_millis() as u64 - routes_ms;
+    let model_sync_ms = model_sync_started.elapsed().as_millis() as u64;
     let _ = codey_runtime_core::diagnostic_log::append_diagnostic_log(
         "launcher.prelaunch_timings",
         json!({
@@ -492,6 +494,8 @@ async fn launch_codey_inner_locked_for_intent(
             "restorePreparationMs": restore_preparation_ms,
             "prepareRoutesMs": routes_ms,
             "modelSyncMs": model_sync_ms,
+            "defaultRouteImportMs": default_route_import_ms,
+            "modelCatalogSyncMs": model_sync_ms - default_route_import_ms,
             "totalMs": launch_started.elapsed().as_millis() as u64,
         }),
     );

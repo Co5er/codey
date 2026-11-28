@@ -7,10 +7,16 @@ import { loadInjectAppIconDataUrl, writeBuildOutputs } from "./build-output.mjs"
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const configFile = join(root, "vite.overlay.config.ts");
 
+function withSourceUrl(code, name) {
+  return `${code.trimEnd()}\n//# sourceURL=codey/${name}\n`;
+}
+
 function collectOutputs(outputs, result) {
   for (const chunk of [result].flat()) {
     for (const asset of chunk.output) {
-      outputs.set(asset.fileName, asset.type === "chunk" ? asset.code : asset.source);
+      outputs.set(asset.fileName, asset.type === "chunk"
+        ? withSourceUrl(asset.code, asset.fileName)
+        : asset.source);
     }
   }
 }
@@ -60,7 +66,7 @@ for (const name of readdirSync(publicDir).filter((entry) => entry.endsWith(".js"
     sourcemap: false,
   });
   const lostMarkers = markers.filter((marker) => !code.includes(marker));
-  const output = lostMarkers.length > 0 ? source : code;
+  const output = withSourceUrl(lostMarkers.length > 0 ? source : code, `inject/${name}`);
   if (lostMarkers.length > 0) {
     console.log(
       `[overlay] kept ${name} unminified (folded markers: ${lostMarkers.join(", ")})`,

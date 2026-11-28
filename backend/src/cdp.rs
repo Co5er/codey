@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use codey_runtime_core::bridge::{
-    BridgeHandler, BridgeInstallOptions, BridgePumpHandle, bridge_health_check_script,
-    install_bridge_with_options,
+    BridgeHandler, BridgeInstallOptions, BridgeInstallTimings, BridgePumpHandle, StageDuration,
+    bridge_health_check_script, install_bridge_with_timings,
 };
 use codey_runtime_core::cdp::{CdpTarget, list_targets, pick_injectable_codex_page_target};
 use serde::{Deserialize, Serialize};
@@ -443,6 +443,12 @@ pub fn prepare_injection_scripts(
     );
     let mut descriptors = Vec::with_capacity(builtin_scripts.len() + user_scripts.len());
     for (id, name, script, probe, visibility) in builtin_scripts {
+        // V8 assigns one source URL per evaluation, including all guarded built-ins.
+        let script = script.trim_end();
+        let script = match script.rsplit_once('\n') {
+            Some((body, last_line)) if last_line.trim_start().starts_with("//# sourceURL=") => body,
+            _ => script,
+        };
         let descriptor = InjectionScriptDescriptor {
             id: id.to_string(),
             name: name.to_string(),
@@ -463,6 +469,7 @@ pub fn prepare_injection_scripts(
     }
 
     let mut scripts = Vec::with_capacity(1 + user_scripts.len());
+    core_bundle.push_str("\n//# sourceURL=codey/inject/core-bundle.js");
     scripts.push(core_bundle);
     for (index, script) in user_scripts
         .iter()
@@ -584,6 +591,7 @@ pub async fn retry_inject_with_scripts(
     // 先限时交接预取，再运行常规枚举，避免重复轮询与预取独占总预算。
     let mut prefetched_target = match prefetched_target {
         Some(prefetch) => {
+            let _wait = stats.wait_target.measure();
             let (target, diagnostics) = prefetch
                 .wait(prefetch_handoff_deadline(started, deadline))
                 .await;
@@ -593,7 +601,6 @@ pub async fn retry_inject_with_scripts(
         None => None,
     };
     let mut delay = INITIAL_RETRY_INTERVAL;
-    let phase = Arc::new(AtomicU8::new(InjectionPhase::DiscoverTargets as u8));
     let mut previous_error = stats
         .prefetch
         .as_ref()
@@ -604,7 +611,7 @@ pub async fn retry_inject_with_scripts(
     let (last_error, detail) = loop {
         stats.attempts += 1;
         let attempt_started = tokio::time::Instant::now();
-        match tokio::time::timeout_at(
+        let outcome = tokio::time::timeout_at(
             deadline,
             run_injection_attempt(
                 retained_bridge.take(),
@@ -612,12 +619,12 @@ pub async fn retry_inject_with_scripts(
                 debug_port,
                 handler.clone(),
                 scripts,
-                &phase,
+                &stats,
                 deadline,
             ),
         )
-        .await
-        {
+        .await;
+        match outcome {
             Ok(AttemptOutcome::Injected { target, readiness }) => {
                 stats.readiness = Some(readiness);
                 stats.report(source, "injected", started.elapsed(), None);
@@ -625,7 +632,7 @@ pub async fn retry_inject_with_scripts(
             }
             Ok(AttemptOutcome::Retry { error, retained }) => {
                 retained_bridge = retained;
-                let current_phase = InjectionPhase::from_raw(phase.load(Ordering::Acquire));
+                let current_phase = InjectionPhase::from_raw(stats.phase.load(Ordering::Acquire));
                 let failure_cost = attempt_started.elapsed();
                 stats.record_failure(current_phase, failure_cost);
                 let detail = injection_failure_detail(&error);
@@ -662,11 +669,14 @@ pub async fn retry_inject_with_scripts(
                     );
                 }
                 previous_error = Some(safe_injection_error_summary(&error));
+                let _wait = current_phase
+                    .is_discovery()
+                    .then(|| stats.wait_target.measure());
                 tokio::time::sleep(delay).await;
                 delay = next_injection_retry_delay(delay, current_phase, failure_cost);
             }
             Err(_) => {
-                let current_phase = InjectionPhase::from_raw(phase.load(Ordering::Acquire));
+                let current_phase = InjectionPhase::from_raw(stats.phase.load(Ordering::Acquire));
                 stats.record_failure(current_phase, attempt_started.elapsed());
                 let detail = injection_deadline_detail(
                     current_phase,
@@ -724,6 +734,9 @@ fn next_injection_retry_delay(
 /// 汇总，不随重试次数增长。
 #[derive(Default)]
 struct InjectionRetryStats {
+    phase: AtomicU8,
+    wait_target: StageDuration,
+    bridge_timings: BridgeInstallTimings,
     prefetch: Option<crate::target_prefetch::PrefetchDiagnostics>,
     /// 成功轮次的就绪探针摘要（页面地址形态、模型补丁是否在位）。
     readiness: Option<serde_json::Value>,
@@ -785,6 +798,14 @@ impl InjectionRetryStats {
                 )
             })
             .collect();
+        let total_ms = elapsed.as_millis() as u64;
+        let wait_ms = self.wait_target.as_millis();
+        let attach_ms = self.bridge_timings.attach.as_millis();
+        let eval_ms = self.bridge_timings.eval.as_millis();
+        let probe_ms = self.bridge_timings.probe.as_millis();
+        // Remaining wall time includes non-discovery backoff, bridge teardown,
+        // bookkeeping and sub-millisecond rounding. Failure expense overlaps stages.
+        let retry_overhead_ms = total_ms.saturating_sub(wait_ms + attach_ms + eval_ms + probe_ms);
         let mut detail = serde_json::json!({
             "source": source.key(),
             "outcome": outcome,
@@ -794,7 +815,12 @@ impl InjectionRetryStats {
             "failures": failures,
             "failureExpenseMs": self.failure_expense_ms,
             "lastFailurePhase": self.last_failure_phase.map(InjectionPhase::key),
-            "totalMs": elapsed.as_millis() as u64,
+            "waitTargetMs": wait_ms,
+            "attachMs": attach_ms,
+            "evalMs": eval_ms,
+            "probeMs": probe_ms,
+            "retryOverheadMs": retry_overhead_ms,
+            "totalMs": total_ms,
         });
         // 汇总文案只保留归类结果，完整错误链随最后一次尝试一起进诊断记录。
         if let Some(last_error) = last_error {
@@ -1391,7 +1417,7 @@ async fn run_injection_attempt(
     debug_port: u16,
     handler: BridgeHandler,
     scripts: &PreparedInjectionScripts,
-    phase: &AtomicU8,
+    stats: &InjectionRetryStats,
     deadline: tokio::time::Instant,
 ) -> AttemptOutcome {
     let mut bridge = match retained.filter(|bridge| !bridge.pump.is_finished()) {
@@ -1399,7 +1425,7 @@ async fn run_injection_attempt(
         // 没有可复用的桥接（首轮，或上一轮留下的桥接泵已随页面导航/目标关闭
         // 而结束）时回到发现阶段整轮重建。
         None => {
-            match establish_injection(debug_port, prefetched_target, handler, scripts, phase).await
+            match establish_injection(debug_port, prefetched_target, handler, scripts, stats).await
             {
                 Ok(bridge) => bridge,
                 Err(error) => {
@@ -1411,7 +1437,7 @@ async fn run_injection_attempt(
             }
         }
     };
-    match verify_injection(&mut bridge, phase, deadline).await {
+    match verify_injection(&mut bridge, stats, deadline).await {
         Ok(probe) => {
             // 状态探测只用于诊断，不进启动关键路径：桥接与浮层已证明注入可用，
             // 真实状态由界面请求时的 refresh_injection_statuses 补齐。
@@ -1446,11 +1472,13 @@ async fn establish_injection(
     prefetched_target: Option<CdpTarget>,
     handler: BridgeHandler,
     scripts: &PreparedInjectionScripts,
-    phase: &AtomicU8,
+    stats: &InjectionRetryStats,
 ) -> Result<EstablishedInjection> {
     // 补丁服务通常在 Codex 启动前已拉起；看门狗重注入或 Codex 自行重启后
     // 由这里补上。服务独立于桥接，失败不阻断注入。
     crate::renderer_asset_patch::ensure_service(debug_port, scripts.disable_pet);
+    let wait = stats.wait_target.measure();
+    let phase = &stats.phase;
     phase.store(InjectionPhase::DiscoverTargets as u8, Ordering::Release);
     // 握手窗口内已锁定目标：两个发现阶段视作已过，直接建连。
     let target = match prefetched_target {
@@ -1477,16 +1505,18 @@ async fn establish_injection(
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("Codex 页面没有 CDP WebSocket 地址"))?,
     );
+    drop(wait);
     let handler = with_lazy_loaders(handler, websocket_url.clone());
     phase.store(InjectionPhase::InstallBridge as u8, Ordering::Release);
-    let (pump, install_probe) = install_bridge_with_options(
+    let (pump, install_probe) = install_bridge_with_timings(
         &websocket_url,
         codey_runtime_core::bridge::BRIDGE_BINDING_NAME,
         handler,
         &scripts.scripts,
         BridgeInstallOptions {
             readiness_probe: Some(READINESS_PROBE_SCRIPT),
-        },
+        }
+        .with_timings(&stats.bridge_timings),
     )
     .await
     .with_context(|| format!("向 Codex renderer {} 安装 CDP bridge 失败", target.id))?;
@@ -1502,15 +1532,20 @@ async fn establish_injection(
 /// 等 Codex 自建 request client，交给后台轮询，不参与注入成败。
 async fn verify_injection(
     bridge: &mut EstablishedInjection,
-    phase: &AtomicU8,
+    stats: &InjectionRetryStats,
     deadline: tokio::time::Instant,
 ) -> std::result::Result<ReadinessProbe, VerifyFailure> {
-    phase.store(InjectionPhase::VerifyReadiness as u8, Ordering::Release);
+    stats
+        .phase
+        .store(InjectionPhase::VerifyReadiness as u8, Ordering::Release);
     let response = match bridge.install_probe.take() {
         Some(response) => response,
-        None => probe_readiness(&bridge.websocket_url, deadline)
-            .await
-            .map_err(|error| VerifyFailure::retain(error.context("确认页面注入就绪失败")))?,
+        None => {
+            let _probe = stats.bridge_timings.probe.measure();
+            probe_readiness(&bridge.websocket_url, deadline)
+                .await
+                .map_err(|error| VerifyFailure::retain(error.context("确认页面注入就绪失败")))?
+        }
     };
     let probe = ReadinessProbe::from_response(&response).map_err(VerifyFailure::retain)?;
     judge_readiness(probe)
@@ -2072,6 +2107,24 @@ fn lazy_settings_overlay_loader_script() -> &'static str {
   const loadTimeoutMs = 15000;
   let loading = null;
   let opening = false;
+  const now = () => typeof window.performance?.now === "function" ? window.performance.now() : Date.now();
+  let clickedAt = null;
+  let loadStartedAt = null;
+  let passiveLoad = false;
+  let intent = null;
+  let preloadTrigger = null;
+  const intentEvents = { pointerenter: "hover", pointerdown: "press", focus: "focus" };
+  const noteIntent = (event) => {
+    if (event.target?.closest?.('#codey-settings-button')) intent = intentEvents[event.type];
+  };
+  for (const type of Object.keys(intentEvents)) window.addEventListener?.(type, noteIntent, { capture: true, passive: true });
+  Object.defineProperty(window, "__codeyOverlayTimings", {
+    configurable: true,
+    get: () => Object.freeze({
+      clickedAt, loadStartedAt, passiveLoad, preloadTrigger,
+      firstOpen: null, reopens: Object.freeze([]),
+    }),
+  });
   const formatError = (error) => error instanceof Error
     ? `${error.name}: ${error.message}`
     : String(error || "未知错误");
@@ -2088,7 +2141,10 @@ fn lazy_settings_overlay_loader_script() -> &'static str {
     if (result?.code === "bridge_reinstalled" && !retried) return requestLoad(true);
     // 后端求值超时后页面仍可能执行完脚本，以浮层是否就绪为准。
     const overlay = readyOverlay();
-    if (overlay) return overlay;
+    if (overlay) {
+      for (const type of Object.keys(intentEvents)) window.removeEventListener?.(type, noteIntent, true);
+      return overlay;
+    }
     if (!result || result.status !== "ok") {
       throw new Error(result?.message || "配置面板加载请求失败");
     }
@@ -2104,6 +2160,10 @@ fn lazy_settings_overlay_loader_script() -> &'static str {
         return Promise.reject(new Error("Codey bridge 尚未就绪"));
       }
       // 失败的加载不能留在缓存里，否则悬停预加载失败后点击再也无法重试。
+      loadStartedAt = now();
+      passiveLoad = !opening;
+      preloadTrigger = passiveLoad ? intent ?? "passive" : "click";
+      intent = null;
       loading = requestLoad(false).catch((error) => {
         loading = null;
         throw error;
@@ -2116,15 +2176,18 @@ fn lazy_settings_overlay_loader_script() -> &'static str {
     toggle() {
       // 预加载进行中的点击等同一次加载完成后再打开，只防止重复打开。
       if (opening) return;
+      // The production button calls toggle synchronously. Ignored clicks never arm a timestamp.
+      clickedAt = now();
       opening = true;
       void this.load().then((overlay) => {
-        if (typeof overlay.open === "function") overlay.open();
+        if (typeof overlay.open === "function") overlay.open(clickedAt);
         else overlay.toggle();
       }).catch((error) => {
         const message = formatError(error);
         window.__codeyOverlayError = message;
         window.alert(`Codey 内嵌配置面板加载失败：${message}`);
       }).finally(() => {
+        clickedAt = null;
         opening = false;
       });
     },
@@ -3086,6 +3149,28 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn stage_duration_counts_a_cancelled_attempt_once_on_the_retry_clock() {
+        let stage = StageDuration::default();
+        {
+            let _first = stage.measure();
+            tokio::time::advance(Duration::from_millis(11)).await;
+        }
+        {
+            let attempt = tokio::time::timeout(Duration::from_millis(37), async {
+                let _retry = stage.measure();
+                std::future::pending::<()>().await;
+            });
+            tokio::pin!(attempt);
+            assert!(futures_util::poll!(&mut attempt).is_pending());
+            tokio::time::advance(Duration::from_millis(37)).await;
+            assert!(attempt.await.is_err());
+        }
+        assert_eq!(stage.as_millis(), 48);
+        tokio::time::advance(Duration::from_millis(20)).await;
+        assert_eq!(stage.as_millis(), 48);
+    }
+
     #[test]
     fn retry_stats_separate_cheap_discovery_failures_from_bridge_failures() {
         let mut stats = InjectionRetryStats {
@@ -3387,6 +3472,8 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
 
         assert_eq!(prepared.scripts.len(), 2);
         let core = &prepared.scripts[0];
+        assert_eq!(core.matches("//# sourceURL=").count(), 1);
+        assert!(core.ends_with("\n//# sourceURL=codey/inject/core-bundle.js"));
         assert!(core.contains("window.__codeyBridgeHelpersInstalled"));
         assert!(!core.contains("__codeyGitRequestGuard"));
         assert!(!core.contains("__codeyWindowsWmiSamplerGuard"));
@@ -3474,6 +3561,8 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
     #[test]
     fn disabled_local_router_installs_only_native_model_selection_mode() {
         let prepared = prepare_injection_scripts(false, false, false, &[]);
+        assert_eq!(prepared.scripts[0].matches("//# sourceURL=").count(), 1);
+        assert!(prepared.scripts[0].ends_with("\n//# sourceURL=codey/inject/core-bundle.js"));
 
         assert!(
             prepared
