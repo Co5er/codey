@@ -132,8 +132,14 @@ const createEnvironment = (options = {}) => {
     querySelector: (selector) => documentElement.querySelector(selector),
     querySelectorAll: (selector) => documentElement.querySelectorAll(selector),
     listeners: new Map(),
-    addEventListener: FakeElementCore.prototype.addEventListener,
-    removeEventListener: FakeElementCore.prototype.removeEventListener,
+    addEventListener(type, handler, listenerOptions) {
+      options.onDocumentListener?.("add", type, handler, listenerOptions);
+      FakeElementCore.prototype.addEventListener.call(this, type, handler);
+    },
+    removeEventListener(type, handler, listenerOptions) {
+      options.onDocumentListener?.("remove", type, handler, listenerOptions);
+      FakeElementCore.prototype.removeEventListener.call(this, type, handler);
+    },
     dispatchEvent: FakeElementCore.prototype.dispatchEvent,
   };
   for (const element of [documentElement, body, scope, anchor, textarea]) element.ownerDocument = document;
@@ -185,6 +191,7 @@ const createEnvironment = (options = {}) => {
   };
   if (options.ResizeObserver) window.ResizeObserver = options.ResizeObserver;
   const sandbox = {
+    Date,
     document,
     window,
     location,
@@ -235,6 +242,7 @@ const createEnvironment = (options = {}) => {
       }
     },
     resizeObservers,
+    mutationObservers,
     rerun: () => vm.runInContext(source, context),
     dispose: () => context.window.__codeyConversationStats.dispose(),
     animationFrames,
@@ -442,29 +450,32 @@ test("unchanged refreshes with an open panel reduce geometry reads and repeated 
   }
 });
 
-test("periodic polls reuse cached composer anchor and skip layout reads when geometry is clean", async () => {
+test("streaming polls update summary text without scheduling frames or measuring the composer or bar", async () => {
   const polls = pollTimers();
+  const runningStats = { ...STATS, lastTurn: { ...LAST_TURN, status: "running" } };
   const env = createEnvironment({
     onTimer: polls.onTimer,
-    statsBySession: {
-      "conversation-1": { ...STATS, lastTurn: { ...LAST_TURN, status: "running" } },
-    },
+    statsBySession: { "conversation-1": runningStats },
   });
   try {
     await flushTimers(30);
+    env.runAnimationFrames();
+    assert.equal(env.animationFrames.size, 0);
     const counts = observeRenderWork(env);
-    let hostRectReads = 0;
-    let inputRectReads = 0;
-    const origHostRect = env.scope.getBoundingClientRect.bind(env.scope);
-    env.scope.getBoundingClientRect = () => { hostRectReads += 1; return origHostRect(); };
-    const origInputRect = env.textarea.getBoundingClientRect.bind(env.textarea);
-    env.textarea.getBoundingClientRect = () => { inputRectReads += 1; return origInputRect(); };
+    const rectReads = { host: 0, card: 0, bar: 0 };
+    for (const [key, element] of [["host", env.scope], ["card", env.textarea], ["bar", env.bar()]]) {
+      const readRect = element.getBoundingClientRect.bind(element);
+      element.getBoundingClientRect = () => { rectReads[key]++; return readRect(); };
+    }
 
-    assert.equal(await polls.fireLatest(), 1_100);
-    assert.equal(await polls.fireLatest(), 1_100);
+    for (const totalTokens of [501, 502]) {
+      env.setStats("conversation-1", { ...runningStats, totalTokens });
+      assert.equal(await polls.fireLatest(), 1_100);
+      assert.equal(metric(env.bar(), "total"), `总计 ${totalTokens} Tokens`);
+      assert.equal(env.animationFrames.size, 0);
+    }
     assert.equal(counts.composerScans, 0);
-    assert.equal(hostRectReads, 0);
-    assert.equal(inputRectReads, 0);
+    assert.deepEqual(rectReads, { host: 0, card: 0, bar: 0 });
   } finally {
     env.dispose();
   }
@@ -539,16 +550,22 @@ test("keeps an open panel theme current without rewriting unchanged style proper
   }
 });
 
-test("mounts promptly when a textarea itself is inserted beside the composer marker", async () => {
+test("mounts promptly when a textarea itself is inserted beside the composer marker", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const env = createEnvironment({ inputVisible: false, statsBySession: { "conversation-1": STATS } });
   try {
     env.textarea.remove();
-    await flushTimers(30);
+    t.mock.timers.tick(0);
+    await flushMicrotasks();
     assert.equal(env.bar(), null);
     env.textarea.visible = true;
     env.scope.appendChild(env.textarea);
     env.emitMutation([{ type: "childList", target: env.scope, addedNodes: [env.textarea] }]);
-    await flushTimers(160);
+    t.mock.timers.tick(119);
+    assert.equal(env.bar(), null);
+    t.mock.timers.tick(1);
+    t.mock.timers.tick(1);
+    await flushMicrotasks();
     assert.equal(field(env.bar(), "totalTokens"), "131,500 Tokens");
     assert.equal(env.calls.length, 1);
   } finally {
@@ -1066,17 +1083,32 @@ test("coalesces scroll and resize repositioning into one measurement per frame",
   }
 });
 
-test("tracks split layout and parent-only movement without requesting stats", async () => {
+test("tracks a fixed-width composer on ancestor resize and scroll without polling or style observers", async () => {
   const env = createEnvironment({ statsBySession: { "conversation-1": STATS } });
   try {
     await flushTimers(30);
     let host = { left: 400, width: 736, bottom: 780 };
+    assert.equal(env.resizeObservers.length, 1);
+    assert.deepEqual(env.resizeObservers[0].targets, new Set([env.scope, env.textarea, env.document.body, env.document.documentElement]));
+    assert.ok(env.mutationObservers.every(observer => !observer.options?.attributeFilter
+      ?.some(name => name === "style" || name === "class")));
     env.scope.getBoundingClientRect = () => host;
     env.textarea.getBoundingClientRect = () => ({ width: 500, height: 40, top: 660, bottom: 740 });
     const requests = env.calls.length;
     env.emitResize(env.scope);
     env.runAnimationFrames();
     assert.equal(env.bar().style.left, "400px");
+    env.runAnimationFrames();
+    host = { ...host, left: 140 };
+    env.emitLayoutMutation(env.document.body, "style");
+    env.emitLayoutMutation(env.scope, "class");
+    assert.equal(env.animationFrames.size, 0);
+    env.emitResize(env.document.body);
+    assert.equal(env.animationFrames.size, 1);
+    assert.equal(env.bar().style.left, "400px");
+    env.runAnimationFrames();
+    assert.equal(env.bar().style.left, "140px");
+    assert.equal(env.bar().style.width, "736px");
     host = { left: 20, width: 510, bottom: 780 };
     for (let index = 0; index < 5; index += 1) env.emitResize(env.scope);
     assert.equal(env.animationFrames.size, 1);
@@ -1085,36 +1117,57 @@ test("tracks split layout and parent-only movement without requesting stats", as
     env.runAnimationFrames();
     assert.equal(env.bar().style.left, "20px");
     assert.equal(env.bar().style.width, "510px");
-    host = { ...host, left: 140 };
-    env.emitResize(env.document.body);
     env.runAnimationFrames();
-    assert.equal(env.bar().style.left, "140px", "ancestor resize can move a fixed-width input");
+    host = { ...host, left: 180 };
+    env.document.dispatchEvent({ type: "scroll", target: env.document.body });
+    env.runAnimationFrames();
+    assert.equal(env.bar().style.left, "180px", "ancestor scrolling can move a fixed-width input");
     host = { ...host, left: 240 };
-    env.emitLayoutMutation(env.scope);
+    env.window.dispatchEvent({ type: "resize" });
     env.runAnimationFrames();
-    assert.equal(env.bar().style.left, "240px", "style-only position change needs no resize");
+    assert.equal(env.bar().style.left, "240px");
     assert.equal(env.calls.length, requests, "layout must not trigger extra stats requests");
     env.document.dispatchEvent({ type: "scroll", target: new FakeElement("div") });
     assert.equal(env.animationFrames.size, 0, "unrelated message scrolling does not measure layout");
   } finally { env.dispose(); }
 });
 
-test("reserves actual wrapped height and follows card movement outside the old bottom range", async () => {
+test("bar geometry reads precede writes, reserve the new tier's height and reuse it on scroll", async () => {
   const env = createEnvironment({ statsBySession: { "conversation-1": STATS } });
   try {
     await flushTimers(30);
-    env.bar().getBoundingClientRect = () => ({ height: 60 });
-    env.textarea.getBoundingClientRect = () => ({ width: 500, height: 40, top: 600, bottom: 640 });
-    env.emitResize(env.bar());
     env.runAnimationFrames();
-    assert.equal(env.scope.style.getPropertyValue("--codey-cs-space"), "60px");
-    assert.equal(env.bar().style.top, "640px");
-    env.bar().getBoundingClientRect = () => ({ height: 34 });
-    env.textarea.getBoundingClientRect = () => ({ width: 700, height: 40, top: 700, bottom: 740 });
-    env.emitResize(env.bar());
+    const bar = env.bar();
+    const trace = [];
+    let bottom = 640;
+    env.scope.getBoundingClientRect = () => { trace.push("read:host"); return { left: 15, width: 380 }; };
+    env.textarea.getBoundingClientRect = () => { trace.push("read:card"); return { bottom }; };
+    bar.getBoundingClientRect = () => {
+      trace.push("read:bar");
+      return { height: bar.dataset.density === "compact" ? 34.25 : 60 };
+    };
+    bar.dataset = new Proxy(bar.dataset, {
+      set(data, key, value) { trace.push(`write:${key}`); return Reflect.set(data, key, value); },
+    });
+    for (const element of [bar, env.scope]) {
+      const set = element.style.setProperty;
+      element.style.setProperty = (key, value) => { trace.push(`write:${key}`); set(key, value); };
+    }
+    env.emitResize(env.scope);
     env.runAnimationFrames();
-    assert.equal(env.scope.style.getPropertyValue("--codey-cs-space"), "34px");
-    assert.equal(env.bar().style.top, "740px");
+    assert.deepEqual(trace, ["read:host", "read:card", "read:bar", "write:density", "write:left", "write:width", "write:top"]);
+    assert.equal(bar.style.top, "640px");
+    trace.length = 0;
+    env.runAnimationFrames();
+    assert.deepEqual(trace, ["read:host", "read:card", "read:bar", "write:--codey-cs-space"]);
+    assert.equal(env.scope.style.getPropertyValue("--codey-cs-space"), "35px");
+    assert.equal(env.animationFrames.size, 0);
+    bottom = 740;
+    trace.length = 0;
+    env.document.dispatchEvent({ type: "scroll", target: env.document });
+    env.runAnimationFrames();
+    assert.deepEqual(trace, ["read:host", "read:card", "write:top"]);
+    assert.equal(bar.style.top, "740px");
   } finally { env.dispose(); }
 });
 
@@ -1140,27 +1193,107 @@ test("rebinds layout observers on composer replacement and cleans up reserved sp
   assert.equal(env.animationFrames.size, 0);
 });
 
-test("measures the panel after lifting a stale height limit", async () => {
+test("measures theme, trigger and unclamped panel height before writing the new placement", async () => {
   const env = createEnvironment({ statsBySession: { "conversation-1": STATS } });
   try {
     await flushTimers(30);
-    summary(env).getBoundingClientRect = () => ({ left: 200, top: 300, width: 400, height: 28 });
+    env.runAnimationFrames();
+    const trace = [];
+    let top = 300;
+    let color = "red";
+    env.window.innerHeight = 350;
+    env.window.getComputedStyle = () => {
+      trace.push("read:theme");
+      return { colorScheme: "light", getPropertyValue: () => { trace.push("read:color"); return color; } };
+    };
+    summary(env).getBoundingClientRect = () => { trace.push("read:button"); return { left: 200, top, width: 400, height: 28 }; };
     // 浮层实际高度受 max-height 限制：内容 500px，上限多少就渲染多高。
     panel(env).getBoundingClientRect = () => {
+      trace.push("read:panel");
       const limit = Number.parseFloat(panel(env).style.maxHeight);
       return { width: 420, height: Number.isFinite(limit) ? Math.min(500, limit) : 500 };
     };
+    Object.defineProperties(panel(env), {
+      clientHeight: { get() {
+        const limit = Number.parseFloat(panel(env).style.maxHeight);
+        return Math.min(500, Number.isFinite(limit) ? limit : 500) - 2;
+      } },
+      scrollHeight: { get() { trace.push("read:scrollHeight"); return 498; } },
+    });
+    const overlayStyle = env.bar().__codeyCs.overlay.style;
+    const setProperty = overlayStyle.setProperty;
+    overlayStyle.setProperty = (...args) => { trace.push("write:theme"); setProperty(...args); };
+    panel(env).style = new Proxy(panel(env).style, {
+      set(style, key, value) { trace.push(`write:${key}`); return Reflect.set(style, key, value); },
+    });
     click(summary(env));
     assert.equal(panel(env).style.top, "12px");
+    const checkOrder = () => {
+      const firstWrite = trace.findIndex(event => event.startsWith("write:"));
+      assert.ok(firstWrite > trace.indexOf("read:panel") && trace.includes("read:theme") && trace.includes("read:scrollHeight"));
+      assert.ok(trace.slice(firstWrite).every(event => event.startsWith("write:")), trace.join(", "));
+      assert.ok(trace.includes("write:theme") && trace.includes("write:maxHeight") && trace.includes("write:top"));
+    };
+    checkOrder();
 
-    summary(env).getBoundingClientRect = () => ({ left: 200, top: 700, width: 400, height: 28 });
+    trace.length = 0;
+    top = 700;
+    color = "blue";
+    env.window.innerHeight = 800;
     env.window.dispatchEvent({ type: "resize" });
     env.runAnimationFrames();
     assert.equal(panel(env).style.maxHeight, "680px");
     assert.equal(panel(env).style.top, "192px", "应按新上限下的高度贴近入口");
+    checkOrder();
   } finally {
     env.dispose();
   }
+});
+
+test("document scroll is passive in capture and removed with the same handler and options", () => {
+  const scroll = [];
+  const env = createEnvironment({ onDocumentListener(action, type, handler, options) {
+    if (type === "scroll") scroll.push({ action, handler, options });
+  } });
+  env.dispose();
+  assert.deepEqual(scroll.map(({ action }) => action), ["add", "remove"]);
+  assert.deepEqual({ ...scroll[0].options }, { capture: true, passive: true });
+  assert.equal(scroll[1].options, scroll[0].options);
+  assert.equal(scroll[1].handler, scroll[0].handler);
+});
+
+test("focus storms schedule a single staggered stats poll per cooldown", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10_000 });
+  const delays = [];
+  const env = createEnvironment({ onTimer: delay => delays.push(delay) });
+  try {
+    t.mock.timers.tick(0);
+    await flushMicrotasks();
+    const before = env.calls.length;
+    delays.length = 0;
+    const focus = () => env.window.dispatchEvent({ type: "focus" });
+    focus();
+    t.mock.timers.tick(200);
+    focus();
+    assert.deepEqual(delays, [250]);
+    assert.equal(env.calls.length, before);
+    t.mock.timers.tick(50);
+    await flushMicrotasks();
+    assert.equal(env.calls.length, before + 1);
+    t.mock.timers.tick(1_249);
+    focus();
+    assert.equal(delays.filter(ms => ms === 250).length, 1);
+    t.mock.timers.tick(1);
+    focus();
+    t.mock.timers.tick(250);
+    await flushMicrotasks();
+    assert.equal(delays.filter(ms => ms === 250).length, 2);
+    assert.equal(env.calls.length, before + 2);
+    t.mock.timers.setTime(5_000);
+    focus();
+    focus();
+    assert.equal(delays.filter(ms => ms === 250).length, 3, "a backward clock starts a fresh cooldown");
+  } finally { env.dispose(); }
 });
 
 test("Escape restores focus only when focus was inside the stats bar", async () => {

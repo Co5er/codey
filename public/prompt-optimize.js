@@ -28,6 +28,7 @@
   const prosemirrorSelector = ".ProseMirror";
   const composerCandidateSelector =
     ".ProseMirror[contenteditable='true'], [contenteditable='true'], [role='textbox']";
+  const composerSubtreeSelector = `${composerAnchorSelector}, ${composerCandidateSelector}`;
   const composerFallbackSelector =
     "main .ProseMirror[contenteditable='true'], main [contenteditable='true'], main [role='textbox'], .ProseMirror[contenteditable='true'], [contenteditable='true'][role='textbox']";
   const composerControlSelector = "button, [role='button']";
@@ -585,6 +586,40 @@
       : null;
   };
 
+  const composerBlockTags = new Set([
+    "P", "DIV", "LI", "H1", "H2", "H3", "H4", "H5", "H6",
+    "BLOCKQUOTE", "PRE", "TR", "SECTION", "ARTICLE", "HEADER", "FOOTER",
+  ]);
+  const serializeContentEditableText = (element) => {
+    const lines = [];
+    let line = "";
+    const appendChildren = (parent) => {
+      const children = parent.childNodes;
+      if (!children) {
+        line += parent.textContent || "";
+        return;
+      }
+      for (const node of children) {
+        if (node.nodeType === 3) {
+          line += node.nodeValue ?? node.textContent ?? "";
+        } else if (node.tagName === "BR") {
+          // 结束当前行，段末的占位换行不会额外产生一行。
+          lines.push(line);
+          line = "";
+        } else if (composerBlockTags.has(node.tagName)) {
+          if (line) lines.push(line);
+          lines.push(serializeContentEditableText(node));
+          line = "";
+        } else if (node.tagName) {
+          appendChildren(node);
+        }
+      }
+    };
+    appendChildren(element);
+    if (line) lines.push(line);
+    return lines.join("\n");
+  };
+
   const readComposerText = (element = inputElement) => {
     if (!element) return "";
     const view = resolveProseMirrorView(element);
@@ -594,7 +629,8 @@
     if (typeof view?.state?.doc?.textContent === "string") {
       return view.state.doc.textContent;
     }
-    return element.innerText || "";
+    if (element.tagName === "TEXTAREA" || element.tagName === "INPUT") return element.value || "";
+    return serializeContentEditableText(element);
   };
 
   const findComposerConversationId = (element) => {
@@ -652,7 +688,7 @@
     readComposerText(context.element) === context.text;
 
   const updateButtonState = (element = inputElement) => {
-    // 立即更新已包含排队中的读取，取消它以免重复读 innerText。
+    // 立即更新已包含排队中的读取，取消它以免重复读取输入内容。
     if (buttonStateTimer && buttonStateElement === element) {
       clearTimeout(buttonStateTimer);
       buttonStateTimer = 0;
@@ -688,8 +724,7 @@
     if (buttonStateTimer && buttonStateElement === element) return;
     clearTimeout(buttonStateTimer);
     buttonStateElement = element;
-    // innerText can force layout. Read only the current composer once after
-    // the input event or observer callback has returned.
+    // 输入事件和观察器回调共用一次延后读取。
     buttonStateTimer = setTimeout(() => {
       buttonStateTimer = 0;
       const scheduledElement = buttonStateElement;
@@ -714,7 +749,13 @@
       scheduleButtonStateUpdate(element);
       return;
     }
-    element.innerText = text;
+    if (element.tagName === "TEXTAREA" || element.tagName === "INPUT") {
+      const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), "value")?.set;
+      if (setter) setter.call(element, text);
+      else element.value = text;
+    } else {
+      element.innerText = text;
+    }
     element.dispatchEvent(
       new InputEvent("input", {
         bubbles: true,
@@ -737,12 +778,12 @@
   };
 
   const applyPendingOptimization = (element) => {
-    if (!element) return false;
+    if (!element || !pendingOptimizations.size) return false;
     const context = captureComposerContext(element);
     const pending = pendingOptimizations.get(context.key);
     if (!pending) return false;
     pendingOptimizations.delete(context.key);
-    if (readComposerText(element) !== pending.text) return false;
+    if (context.text !== pending.text) return false;
     replaceComposerText(pending.optimized, element);
     return true;
   };
@@ -874,22 +915,13 @@
     scheduleReposition();
   };
 
-  // A thread replacement can contain hundreds of turns and no composer.
-  // Inspect only the branches outside turns, including an anchor on the root itself.
+  const isConversationTurn = (node) => node?.hasAttribute?.("data-turn-key");
   const composerSubtreeKind = (root) => {
-    const stack = [root];
-    let onlyTurns = true;
-    while (stack.length) {
-      const node = stack.pop();
-      if (node?.hasAttribute?.("data-turn-key") ?? node?.matches?.("[data-turn-key]")) continue;
-      if (isComposerInput(node) || node?.matches?.(composerAnchorSelector)) return "composer";
-      const children = node?.children;
-      if (!children?.length) onlyTurns = false;
-      else for (const child of children) stack.push(child);
-    }
-    return onlyTurns ? "turns" : "other";
+    if (isConversationTurn(root) || root?.closest?.("[data-turn-key]")) return "turns";
+    if (root?.matches?.(composerSubtreeSelector)) return "composer";
+    if (!root?.children?.length) return "other";
+    return Array.prototype.every.call(root.children, isConversationTurn) ? "turns" : "mixed";
   };
-  const nodeContainsComposerCandidate = (node) => composerSubtreeKind(node) === "composer";
 
   const nodeContainsButton = (node) =>
     Boolean(node === button || node?.contains?.(button));
@@ -915,8 +947,7 @@
     "tabindex",
   ]);
 
-  const isPlainTrackedInputMutation = (mutation) => {
-    if (!mutationInsideTrackedInput(mutation)) return false;
+  const isPlainTrackedInputMutation = (mutation, subtreeKind) => {
     if (mutation.type === "characterData") return true;
     if (mutation.type === "childList") {
       const changedNodes = [
@@ -926,7 +957,7 @@
       return !changedNodes.some(
         (node) =>
           nodeContainsButton(node) ||
-          nodeContainsComposerCandidate(node),
+          subtreeKind(node) === "composer",
       );
     }
     return (
@@ -935,7 +966,7 @@
     );
   };
 
-  const composerRegionChanged = (mutation, cachedAnchorParent) => {
+  const composerRegionChanged = (mutation, cachedAnchorParent, subtreeKind) => {
     const changedNodes = [
       ...(mutation?.addedNodes || []),
       ...(mutation?.removedNodes || []),
@@ -975,15 +1006,8 @@
       (node) =>
         nodeInsideComposerRegion(node) ||
         nodeInsideTrackedInput(node) ||
-        nodeContainsComposerCandidate(node),
+        subtreeKind(node) === "composer",
     );
-  };
-
-  const mutationRequiresComposerScan = (mutation, getAnchorParent) => {
-    if (!inputElement?.isConnected || !button?.isConnected) return true;
-    if (buttonHiddenWithoutTarget) return composerRegionChanged(mutation, getAnchorParent());
-    if (isPlainTrackedInputMutation(mutation)) return false;
-    return composerRegionChanged(mutation, getAnchorParent());
   };
 
   const codeyTimed = (name, count, run) => {
@@ -996,6 +1020,22 @@
     codeyTimed("prompt-optimize.composerMutations", mutations?.length ?? 0, () => handleComposerMutationsImpl(mutations));
   const handleComposerMutationsImpl = (mutations) => {
     if (!enabled || !Array.isArray(mutations)) return;
+    const subtreeKinds = new Map();
+    const subtreeKind = (node, inspectDescendants = true) => {
+      let kind = subtreeKinds.get(node) ?? composerSubtreeKind(node);
+      // 判断是否全是 turn 只看根和直接子元素，确需识别输入框时才搜索混合子树。
+      if (kind === "mixed" && inspectDescendants) {
+        kind = "other";
+        for (const candidate of node.querySelectorAll(composerSubtreeSelector)) {
+          if (!candidate.closest?.("[data-turn-key]")) {
+            kind = "composer";
+            break;
+          }
+        }
+      }
+      subtreeKinds.set(node, kind);
+      return kind;
+    };
     let conversationChanged = false;
     let composerChanged = false;
     const buttonConnected = button?.isConnected === true;
@@ -1029,7 +1069,7 @@
         const turn = targetEl?.closest?.("[data-turn-key]");
         if (turn && turn.isConnected !== false) continue;
         const changedNodes = [...(mutation.addedNodes || []), ...(mutation.removedNodes || [])];
-        if (changedNodes.length && changedNodes.every((node) => composerSubtreeKind(node) === "turns")) continue;
+        if (changedNodes.length && changedNodes.every((node) => subtreeKind(node, false) === "turns")) continue;
       }
       if (
         mutation.type === "attributes" &&
@@ -1042,7 +1082,7 @@
       if (insideInput) {
         scheduleButtonStateUpdate();
         if (!buttonConnected) composerChanged = true;
-        if (isPlainTrackedInputMutation(mutation)) continue;
+        if (isPlainTrackedInputMutation(mutation, subtreeKind)) continue;
       }
       if (
         mutation.type === "attributes" &&
@@ -1052,7 +1092,7 @@
         conversationChanged = true;
         continue;
       }
-      if (mutationRequiresComposerScan(mutation, getAnchorParent)) {
+      if (!inputConnected || !buttonConnected || composerRegionChanged(mutation, getAnchorParent(), subtreeKind)) {
         composerChanged = true;
       }
     }
@@ -1187,14 +1227,14 @@
 
   const handleNavigationScan = () => scheduleScan(true);
   const handleDocumentInput = (event) => {
-    // innerText 会强制布局；输入事件与 DOM 变化共用一次延后读取。
     if (nodeInsideTrackedInput(event.target)) scheduleButtonStateUpdate();
   };
 
+  const scrollListenerOptions = { capture: true, passive: true };
   const bindActiveListeners = () => {
     if (listenersBound) return;
     listenersBound = true;
-    window.addEventListener?.("scroll", handleScrollReposition, true);
+    window.addEventListener?.("scroll", handleScrollReposition, scrollListenerOptions);
     window.addEventListener?.("resize", scheduleReposition);
     window.addEventListener?.("hashchange", handleNavigationScan);
     window.addEventListener?.("popstate", handleNavigationScan);
@@ -1204,7 +1244,7 @@
   const unbindActiveListeners = () => {
     if (!listenersBound) return;
     listenersBound = false;
-    window.removeEventListener?.("scroll", handleScrollReposition, true);
+    window.removeEventListener?.("scroll", handleScrollReposition, scrollListenerOptions);
     window.removeEventListener?.("resize", scheduleReposition);
     window.removeEventListener?.("hashchange", handleNavigationScan);
     window.removeEventListener?.("popstate", handleNavigationScan);

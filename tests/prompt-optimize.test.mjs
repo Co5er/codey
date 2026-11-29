@@ -15,7 +15,6 @@ class FakeElement extends FakeElementCore {
     super(tagName);
     this.visible = visible;
     this.value = "";
-    this.innerText = "";
     this.disabled = false;
     this.isContentEditable = false;
     this.readOnly = false;
@@ -83,6 +82,10 @@ class FakeElement extends FakeElementCore {
     if (name === "contenteditable") {
       this.isContentEditable = String(value) === "true";
     }
+  }
+
+  set innerText(text) {
+    this.textContent = text;
   }
 }
 
@@ -152,7 +155,7 @@ const createEnvironment = (options = {}) => {
   textarea.setAttribute("class", "ProseMirror");
   textarea.setAttribute("contenteditable", "true");
   textarea.setAttribute("role", "textbox");
-  textarea.innerText = options.initialText ?? "";
+  textarea.textContent = options.initialText ?? "";
   if (options.pmViewDesc) {
     textarea.pmViewDesc = options.pmViewDesc;
   }
@@ -160,7 +163,7 @@ const createEnvironment = (options = {}) => {
   newChatInput.setAttribute("class", "ProseMirror");
   newChatInput.setAttribute("contenteditable", "true");
   newChatInput.setAttribute("role", "textbox");
-  newChatInput.innerText = options.newChatInitialText ?? "";
+  newChatInput.textContent = options.newChatInitialText ?? "";
   const composerInnerControl = new FakeElement("button", {
     rect: {
       bottom: 290,
@@ -233,7 +236,7 @@ const createEnvironment = (options = {}) => {
   dialogInput.setAttribute("class", "ProseMirror");
   dialogInput.setAttribute("contenteditable", "true");
   dialogInput.setAttribute("role", "textbox");
-  dialogInput.innerText = options.dialogInitialText ?? "Git 提交信息";
+  dialogInput.textContent = options.dialogInitialText ?? "Git 提交信息";
   const dialogToolbar = new FakeElement("div");
   const dialogControl = new FakeElement("button", {
     rect: {
@@ -285,7 +288,7 @@ const createEnvironment = (options = {}) => {
   });
   settingsInput.setAttribute("contenteditable", "true");
   settingsInput.setAttribute("role", "textbox");
-  settingsInput.innerText = options.settingsInitialText ?? "自定义语气";
+  settingsInput.textContent = options.settingsInitialText ?? "自定义语气";
   const settingsToneControl = new FakeElement("button", {
     rect: {
       bottom: 290,
@@ -473,12 +476,14 @@ const createEnvironment = (options = {}) => {
     __codeyInjectionStatus: {
       "prompt-optimize": { status: "executed", detail: null, error: null },
     },
-    addEventListener(type, handler) {
+    addEventListener(type, handler, listenerOptions) {
+      options.onWindowListener?.("add", type, handler, listenerOptions);
       const handlers = windowListeners.get(type) || [];
       handlers.push(handler);
       windowListeners.set(type, handlers);
     },
-    removeEventListener(type, handler) {
+    removeEventListener(type, handler, listenerOptions) {
+      options.onWindowListener?.("remove", type, handler, listenerOptions);
       const handlers = windowListeners.get(type);
       if (!handlers) return;
       windowListeners.set(type, handlers.filter((candidate) => candidate !== handler));
@@ -743,7 +748,7 @@ test("keeps raw turn changes from scanning while the mounted button has no inser
   assert.equal(env.getComposerQueryCount(), beforeQueries);
   assert.equal(env.getGeometryMeasureCount(), beforeMeasurements);
 
-  env.newChatInput.innerText = "连续 turn 后仍需写入";
+  env.newChatInput.textContent = "连续 turn 后仍需写入";
   env.emitInput(env.newChatInput);
   await flush();
   assert.equal(button.disabled, false);
@@ -958,18 +963,18 @@ test("enables the optimize button only while the composer has content", async ()
   await flush();
   const button = env.getElementById("codey-prompt-optimize-button");
 
-  env.textarea.innerText = "   ";
+  env.textarea.textContent = "   ";
   env.emitInput();
   await flush();
   assert.equal(button.disabled, true);
 
-  env.textarea.innerText = "需要优化的提示词";
+  env.textarea.textContent = "需要优化的提示词";
   env.emitInput();
   await flush();
   assert.equal(button.disabled, false);
   assert.equal(button.getAttribute("aria-disabled"), "false");
 
-  env.textarea.innerText = "";
+  env.textarea.textContent = "";
   env.emitInput();
   await flush();
   assert.equal(button.disabled, true);
@@ -1088,8 +1093,8 @@ test("ignores Git commit textboxes inside modal dialogs", async () => {
     (call) => call.path === "/api/optimize_prompt",
   );
   assert.equal(optimizeCall?.payload.text, "正常对话提示词");
-  assert.equal(env.textarea.innerText, "优化后的提示词");
-  assert.equal(env.dialogInput.innerText, "Git 提交信息");
+  assert.equal(env.textarea.textContent, "优化后的提示词");
+  assert.equal(env.dialogInput.textContent, "Git 提交信息");
 });
 
 test("does not use controls inside modal dialogs as insertion targets", async () => {
@@ -1206,7 +1211,7 @@ test("rescans when a connected composer is replaced during navigation", async ()
   const nextInput = new FakeElement("div");
   nextInput.setAttribute("contenteditable", "true");
   nextInput.setAttribute("role", "textbox");
-  nextInput.innerText = "新对话里的提示词";
+  nextInput.textContent = "新对话里的提示词";
   env.scope.appendChild(nextInput);
   env.setFallbackInputs([env.textarea, nextInput]);
   env.emitMutation([
@@ -1226,8 +1231,8 @@ test("rescans when a connected composer is replaced during navigation", async ()
   });
   await flush();
 
-  assert.equal(nextInput.innerText, "优化后的提示词");
-  assert.equal(env.textarea.innerText, "");
+  assert.equal(nextInput.textContent, "优化后的提示词");
+  assert.equal(env.textarea.textContent, "");
 });
 
 test("skips geometry scans for child and character changes inside the tracked input", async () => {
@@ -1273,7 +1278,7 @@ test("skips geometry scans for child and character changes inside the tracked in
   assert.equal(env.getComposerQueryCount(), before);
   assert.equal(button.parentElement, env.toolbar);
 
-  env.newChatInput.innerText = "即时状态";
+  env.newChatInput.textContent = "即时状态";
   env.emitInput(text);
   await flush();
   assert.equal(button.disabled, false);
@@ -1332,7 +1337,7 @@ test("【自动化测试】合并观察器状态更新并只修复实际变化�
   await flush();
   const button = env.getElementById("codey-prompt-optimize-button");
   let reads = 0;
-  Object.defineProperty(env.newChatInput, "innerText", {
+  Object.defineProperty(env.newChatInput, "textContent", {
     get() {
       reads += 1;
       return "draft";
@@ -1366,7 +1371,7 @@ test("【自动化测试】合并观察器状态更新并只修复实际变化�
     env.emitInput(env.newChatInput);
     env.emitMutation([mutation]);
   }
-  assert.equal(reads, 0, "输入事件和观察器回调不得同步读取 innerText");
+  assert.equal(reads, 0, "输入事件和观察器回调不得同步读取 textContent");
   await flush();
   assert.equal(reads, 1);
   assert.deepEqual(
@@ -1398,7 +1403,7 @@ test("【自动化测试】禁用提示词优化时取消排队的状态读取",
   const env = createEnvironment({ anchors: false, newChatComposer: true });
   await flush();
   let reads = 0;
-  Object.defineProperty(env.newChatInput, "innerText", {
+  Object.defineProperty(env.newChatInput, "textContent", {
     get() {
       reads += 1;
       return "draft";
@@ -1429,7 +1434,7 @@ test("【自动化测试】输入框切换后丢弃旧输入框排队的状态�
   const oldInput = env.newChatInput;
   let oldReads = 0;
   let nextReads = 0;
-  Object.defineProperty(oldInput, "innerText", {
+  Object.defineProperty(oldInput, "textContent", {
     configurable: true,
     get() {
       oldReads += 1;
@@ -1459,7 +1464,7 @@ test("【自动化测试】输入框切换后丢弃旧输入框排队的状态�
   nextInput.setAttribute("role", "textbox");
   env.scope.appendChild(nextInput);
   env.setFallbackInputs([nextInput]);
-  Object.defineProperty(nextInput, "innerText", {
+  Object.defineProperty(nextInput, "textContent", {
     configurable: true,
     get() {
       nextReads += 1;
@@ -1478,33 +1483,92 @@ test("【自动化测试】输入框切换后丢弃旧输入框排队的状态�
   assert.equal(env.getElementById("codey-prompt-optimize-button").disabled, false);
 });
 
-test("clicking the button calls the bridge and replaces the composer text", async () => {
-  const env = createEnvironment({
-    enabled: true,
-    apiKeyConfigured: true,
-    initialText: "写一个关于 Rust 的博客",
+test("multiline contenteditable prompts preserve paragraphs and hard breaks without any innerText getter reads", async () => {
+  const text = nodeValue => ({ nodeType: 3, nodeValue });
+  const element = (tagName, ...childNodes) => ({ nodeType: 1, tagName, childNodes });
+  const br = element("BR");
+  const optimized = "先修复问题\n再补充测试";
+  const cases = [
+    [[element("P", text("1. 修复 bug")), element("P", text("2. 写测试"))], "1. 修复 bug\n2. 写测试"],
+    [[text("a"), br, text("b")], "a\nb"],
+    [[element("DIV", text("a"), br), element("DIV", br), element("DIV", text("b"))], "a\n\nb"],
+    [[element("P", element("STRONG", text("a")), br, br), element("P", text("b"))], "a\n\nb"],
+  ];
+  for (const [childNodes, expected] of cases) {
+    const env = createEnvironment({ optimizeResult: { optimized } });
+    const input = env.textarea;
+    let reads = 0;
+    const writes = [];
+    Object.defineProperty(input, "innerText", {
+      get() { reads++; return "stale"; },
+      set(value) {
+        writes.push(value);
+        this.childNodes = value.split("\n").flatMap((line, i) => i ? [br, text(line)] : [text(line)]);
+        this.textContent = value.replaceAll("\n", "");
+      },
+    });
+    await flush();
+    const button = env.getElementById("codey-prompt-optimize-button");
+    assert.equal(button.disabled, true);
+    input.childNodes = childNodes;
+    input.textContent = expected.replaceAll("\n", "");
+    env.emitInput(input);
+    env.emitMutation([{ type: "characterData", target: input }]);
+    await flush();
+    assert.equal(button.disabled, false);
+
+    const optimize = () => button.dispatchEvent({ type: "click", preventDefault() {}, stopPropagation() {} });
+    optimize();
+    await flush();
+    assert.equal(env.calls.find(call => call.path === "/api/optimize_prompt")?.payload.text, expected);
+    assert.deepEqual(writes, [optimized]);
+    assert.equal(button.dataset.busy, "false");
+    optimize();
+    await flush();
+    assert.equal(env.calls.filter(call => call.path === "/api/optimize_prompt").at(-1).payload.text, optimized);
+    assert.equal(reads, 0);
+  }
+});
+
+test("native editable controls read and replace their live value", async () => {
+  for (const tag of ["TEXTAREA", "INPUT"]) {
+    const env = createEnvironment();
+    env.textarea.tagName = tag;
+    env.textarea.value = "live value";
+    env.textarea.textContent = "initial DOM text";
+    await flush();
+    const button = env.getElementById("codey-prompt-optimize-button");
+    assert.equal(button.disabled, false);
+    button.dispatchEvent({ type: "click", preventDefault() {}, stopPropagation() {} });
+    await flush();
+    assert.equal(env.calls.find(call => call.path === "/api/optimize_prompt")?.payload.text, "live value");
+    assert.equal(env.textarea.value, "优化后的提示词");
+    assert.equal(env.textarea.textContent, "initial DOM text");
+  }
+});
+
+test("replacement uses the native value setter behind a controlled input", async () => {
+  const env = createEnvironment();
+  const input = env.textarea;
+  input.tagName = "INPUT";
+  let value = "受控输入";
+  const proto = Object.create(Object.getPrototypeOf(input), {
+    value: { set(next) { value = next; } },
+  });
+  Object.setPrototypeOf(input, proto);
+  Object.defineProperty(input, "value", {
+    get: () => value,
+    set: () => assert.fail("the instance setter would hide the change from React"),
+  });
+  const events = [];
+  input.addEventListener("input", () => events.push(input.value));
+  await flush();
+  env.getElementById("codey-prompt-optimize-button").dispatchEvent({
+    type: "click", preventDefault() {}, stopPropagation() {},
   });
   await flush();
-  const button = env.getElementById("codey-prompt-optimize-button");
-  assert.equal(button.disabled, false);
-
-  button.dispatchEvent({
-    type: "click",
-    preventDefault() {},
-    stopPropagation() {},
-  });
-  await flush();
-
-  const optimizeCall = env.calls.find(
-    (call) => call.path === "/api/optimize_prompt",
-  );
-  assert.ok(
-    optimizeCall,
-    "optimize_prompt should be called through the bridge",
-  );
-  assert.equal(optimizeCall.payload.text, "写一个关于 Rust 的博客");
-  assert.equal(env.textarea.innerText, "优化后的提示词");
-  assert.equal(button.dataset.busy, "false");
+  assert.equal(env.calls.find(call => call.path === "/api/optimize_prompt")?.payload.text, "受控输入");
+  assert.deepEqual(events, ["优化后的提示词"]);
 });
 
 test("shows a disabled loading state while optimization is pending", async () => {
@@ -1538,7 +1602,7 @@ test("shows a disabled loading state while optimization is pending", async () =>
   assert.equal(button.disabled, false);
   assert.equal(button.dataset.busy, "false");
   assert.equal(button.getAttribute("aria-busy"), "false");
-  assert.equal(env.textarea.innerText, "优化完成");
+  assert.equal(env.textarea.textContent, "优化完成");
 });
 
 test("restores a pending optimization to its original composer after navigation", async () => {
@@ -1567,7 +1631,7 @@ test("restores a pending optimization to its original composer after navigation"
   const nextInput = new FakeElement("div");
   nextInput.setAttribute("contenteditable", "true");
   nextInput.setAttribute("role", "textbox");
-  nextInput.innerText = "新会话提示词";
+  nextInput.textContent = "新会话提示词";
   env.scope.appendChild(nextInput);
   env.setFallbackInputs([env.textarea, nextInput]);
   env.emitMutation([
@@ -1583,8 +1647,8 @@ test("restores a pending optimization to its original composer after navigation"
   resolveOptimization({ optimized: "旧会话优化结果" });
   await flush();
 
-  assert.equal(nextInput.innerText, "新会话提示词");
-  assert.equal(env.textarea.innerText, "旧会话提示词");
+  assert.equal(nextInput.textContent, "新会话提示词");
+  assert.equal(env.textarea.textContent, "旧会话提示词");
   assert.equal(button.dataset.busy, "false");
 
   env.setLocationHref("codex://conversation/1");
@@ -1601,8 +1665,8 @@ test("restores a pending optimization to its original composer after navigation"
   ]);
   await flush(280);
 
-  assert.equal(env.textarea.innerText, "旧会话优化结果");
-  assert.equal(nextInput.innerText, "新会话提示词");
+  assert.equal(env.textarea.textContent, "旧会话优化结果");
+  assert.equal(nextInput.textContent, "新会话提示词");
 });
 
 test("restores a pending optimization when the original conversation reuses a composer", async () => {
@@ -1632,7 +1696,7 @@ test("restores a pending optimization when the original conversation reuses a co
   resolveOptimization({ optimized: "旧会话优化结果" });
   await flush();
 
-  assert.equal(env.textarea.innerText, "相同提示词");
+  assert.equal(env.textarea.textContent, "相同提示词");
   assert.equal(button.dataset.busy, "false");
 
   env.anchor.setAttribute(
@@ -1648,7 +1712,7 @@ test("restores a pending optimization when the original conversation reuses a co
   ]);
   await flush(280);
 
-  assert.equal(env.textarea.innerText, "旧会话优化结果");
+  assert.equal(env.textarea.textContent, "旧会话优化结果");
 });
 
 test("failed optimization keeps the original text and uses the global toast", async () => {
@@ -1668,7 +1732,7 @@ test("failed optimization keeps the original text and uses the global toast", as
   });
   await flush();
 
-  assert.equal(env.textarea.innerText, "原文");
+  assert.equal(env.textarea.textContent, "原文");
   const toast = env.getElementById("codey-runtime-toast");
   assert.ok(toast, "global error toast should be created");
   assert.equal(toast.dataset.tone, "error");
@@ -1681,7 +1745,7 @@ test("清空输入框后在延后的状态更新前点击，仍不发送空的�
   await flush();
   const button = env.getElementById("codey-prompt-optimize-button");
   assert.equal(button.disabled, false);
-  env.textarea.innerText = "";
+  env.textarea.textContent = "";
   env.emitInput();
 
   button.dispatchEvent({
@@ -1781,7 +1845,12 @@ test("ignores outer container attribute mutations and scroll events while the in
 });
 
 test("binds active listeners only while enabled and fast-skips turn-internal mutations", async () => {
-  const env = createEnvironment({ enabled: false, apiKeyConfigured: true });
+  const scroll = [];
+  const env = createEnvironment({ enabled: false, apiKeyConfigured: true,
+    onWindowListener(action, type, handler, options) {
+      if (type === "scroll") scroll.push({ action, handler, options });
+    },
+  });
   await flush();
   for (const type of ["scroll", "resize", "hashchange", "popstate"]) {
     assert.equal(env.getListenerCount("window", type), 0, `${type} stays unbound while disabled`);
@@ -1814,6 +1883,56 @@ test("binds active listeners only while enabled and fast-skips turn-internal mut
     assert.equal(env.getListenerCount("window", type), 0, `${type} unbinds when disabled`);
   }
   assert.equal(env.getListenerCount("document", "input"), 0);
+  assert.deepEqual(scroll.map(({ action }) => action), ["add", "remove"]);
+  assert.deepEqual({ ...scroll[0].options }, { capture: true, passive: true });
+  assert.equal(scroll[1].options, scroll[0].options);
+  assert.equal(scroll[1].handler, scroll[0].handler);
+});
+
+test("turn wrappers skip subtree queries and mixed subtrees use one native candidate search per delivery", async () => {
+  const env = createEnvironment();
+  await flush();
+  const outside = new FakeElement("aside");
+  const turns = outside.appendChild(new FakeElement());
+  const turn = turns.appendChild(new FakeElement("article"));
+  turn.setAttribute("data-turn-key", "turn");
+  const historical = turn.appendChild(new FakeElement("div"));
+  historical.setAttribute("role", "textbox");
+  turns.querySelectorAll = turn.querySelectorAll = () => assert.fail("turn-only subtree searched");
+  const mixed = outside.appendChild(new FakeElement());
+  mixed.appendChild(turns);
+  const otherBranch = mixed.appendChild(new FakeElement("section"));
+  Object.defineProperty(otherBranch, "children", { get() { assert.fail("walked a non-turn subtree in JS"); } });
+  let queries = 0;
+  let candidates = [historical];
+  mixed.querySelectorAll = selector => {
+    queries++;
+    assert.match(selector, /data-above-composer-conversation-id/);
+    assert.match(selector, /contenteditable/);
+    return candidates;
+  };
+  const change = node => ({ type: "childList", target: outside, addedNodes: [node] });
+  const before = env.getComposerQueryCount();
+  env.emitMutation([change(turn), change(turns), change(mixed), change(mixed)]);
+  await flush(280);
+  assert.equal(queries, 1);
+  assert.equal(env.getComposerQueryCount(), before, "an editor inside a turn is not a composer");
+
+  const editor = mixed.appendChild(new FakeElement());
+  editor.setAttribute("role", "textbox");
+  const later = new FakeElement();
+  later.closest = () => assert.fail("search continued after a live composer candidate");
+  candidates = [historical, editor, later];
+  env.emitMutation([change(mixed), change(mixed)]);
+  await flush(280);
+  assert.equal(queries, 2, "a new delivery must see changed descendants");
+  assert.ok(env.getComposerQueryCount() > before);
+
+  env.getElementById("codey-prompt-optimize-button").remove();
+  env.emitMutation([change(mixed)]);
+  assert.equal(queries, 2, "a pending mount only needs the shallow turn check");
+  await flush();
+  assert.ok(env.getElementById("codey-prompt-optimize-button"));
 });
 
 test("writes optimized text through ProseMirror pmViewDesc.view.dispatch without clobbering innerText", async () => {

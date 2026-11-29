@@ -2052,11 +2052,16 @@
   window.__codeyPatchOpenStateStylesheets = patchLoadedOpenStateStylesheets;
   window.__codeySyncOpenWithinContainers = syncOpenWithinContainers;
 
+  const focusCooldownMs = 1_500;
+  let lastFocusAt = -Infinity;
   window.addEventListener?.("focus", () => {
+    const now = Date.now();
+    if (now >= lastFocusAt && now - lastFocusAt < focusCooldownMs) return;
+    lastFocusAt = now;
     void loadSessionTools();
-    scan();
-    scheduleRuntimeHealthCheck(0);
-    scheduleAccountUsageCheck(0);
+    scheduleScan();
+    scheduleRuntimeHealthCheck(300);
+    scheduleAccountUsageCheck(600);
   });
   document.addEventListener?.("visibilitychange", () => {
     if (document.visibilityState !== "hidden") void loadSessionTools();

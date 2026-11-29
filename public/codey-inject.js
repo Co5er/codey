@@ -50,6 +50,8 @@
     </svg>
   `;
   let lastSelectedRow = null;
+  let hasPhysicalSelection = false;
+  let selectionSyncFrame = null;
   let messageDeleteInFlight = false;
   let scanTimer = 0;
   let initialScanHandle = 0;
@@ -59,6 +61,9 @@
   const maxScanLatencyMs = 250;
   const sidebarTitleCache = new Map();
   let watcherWakeTimer = 0;
+  const focusRefreshTimers = new Set();
+  const focusCooldownMs = 1_500;
+  let lastFocusAt = -Infinity;
   let completionReconcileInFlight = false;
   let completionNextReconcileAt = 0;
   let completionReconcileSessionId = "";
@@ -112,6 +117,10 @@
     "data-above-composer-conversation-id",
     "data-conversation-id",
   ];
+  const turnIdentityAttributes = new Set([
+    "data-turn-key", "data-message-id", "data-messageid", "data-item-id", "data-id",
+    "data-message-author-role", ...sessionIdentityAttributes,
+  ]);
   const sessionIdentitySelector = sessionIdentityAttributes
     .map((attribute) => `[${attribute}]`)
     .join(", ");
@@ -295,6 +304,11 @@
     if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) wakeSessionWatcher();
   };
 
+  const cancelFocusRefresh = () => {
+    for (const id of focusRefreshTimers) window.clearTimeout(id);
+    focusRefreshTimers.clear();
+  };
+
   // #11026 / #20767: CJK 输入法组合态及 compositionend 后 60ms 保护窗内，阻止候选确认
   // Enter 穿透提交回答、阻止取消拼音/假名 Escape 冒泡触发全局打断生成。
   // #59463: 语音听写控制条激活时，阻止焦点误落取消按钮或全局未组合 Enter 误触丢弃录音。
@@ -307,7 +321,19 @@
     "[contenteditable='plaintext-only']",
     "[role='textbox']",
   ].join(", ");
-  const dictationSubmitLabelPattern = /^(?:transcribe and send|send dictated message|end voice input and submit|转录并发送|结束语音输入并提交|发送语音输入的消息|轉錄並傳送|結束語音輸入並提交|傳送語音輸入的訊息)$/i;
+  const dictationSubmitLabels = [
+    "Transcribe and send", "Send dictated message", "End voice input and submit",
+    "转录并发送", "结束语音输入并提交", "发送语音输入的消息", "轉錄並傳送", "結束語音輸入並提交", "傳送語音輸入的訊息",
+  ];
+  const dictationSubmitLabelPattern = new RegExp(`^(?:${dictationSubmitLabels.join("|")})$`, "i");
+  const supportsLabelCaseFlag = window.CSS?.supports?.('selector([aria-label="a" i])');
+  const dictationSubmitSelector = dictationSubmitLabels.map((label) => {
+    if (supportsLabelCaseFlag) return `[aria-label="${label}" i]`;
+    const exact = `[aria-label="${label}"]`;
+    const lowercase = label.toLowerCase();
+    return label === lowercase ? exact : `${exact}, [aria-label="${lowercase}"]`;
+  }).join(", ");
+  let dictationSubmitRef = null;
   const dictationStopInsertLabelPattern = /^(?:stop dictation|停止听写|停止聽寫)$/i;
   let imeComposingTarget = null;
   let imeCompositionEndedTarget = null;
@@ -360,14 +386,33 @@
     return result;
   };
 
-  const findActiveDictationSubmitButton = () => {
-    for (const candidate of collectMatchingElements("button[aria-label], [role=button]")) {
-      if (!(candidate instanceof HTMLElement) || candidate.isConnected === false) continue;
-      if (candidate.closest?.("[hidden], [aria-hidden='true']")) continue;
-      const label = String(candidate.getAttribute?.("aria-label") || "").replace(/\s+/g, " ").trim();
-      if (label && dictationSubmitLabelPattern.test(label)) return candidate;
+  const isActiveDictationSubmit = (candidate) => {
+    if (!candidate?.isConnected || !candidate.matches("button, [role=button]")) return false;
+    const label = (candidate.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim();
+    return dictationSubmitLabelPattern.test(label)
+      && !candidate.closest("[hidden], [aria-hidden='true']")
+      && (candidate.checkVisibility?.({ visibilityProperty: true }) ?? isRenderedSessionElement(candidate));
+  };
+
+  const findActiveDictationSubmitButton = (focusTarget) => {
+    const modal = focusTarget?.closest?.("dialog, [role='dialog'], [role='alertdialog'], [aria-modal='true']");
+    const cached = dictationSubmitRef?.deref();
+    if (cached && (!modal || modal.contains(cached)) && isActiveDictationSubmit(cached)) return cached;
+    const findIn = (root, selector) => {
+      for (const candidate of root.querySelectorAll?.(selector) || []) {
+        if (!isActiveDictationSubmit(candidate)) continue;
+        if (typeof WeakRef === "function") dictationSubmitRef = new WeakRef(candidate);
+        return candidate;
+      }
+      return null;
+    };
+    let scope = focusTarget?.closest?.(canonicalConversationTurnSelector) ? null : focusTarget;
+    for (let depth = 0; scope && depth <= 4; depth++, scope = scope.parentElement) {
+      if (scope === modal || scope === document.body || scope === document.documentElement || scope.tagName === "MAIN") break;
+      const button = findIn(scope, "button[aria-label], [role=button][aria-label]");
+      if (button) return button;
     }
-    return null;
+    return findIn(modal || document, dictationSubmitSelector);
   };
 
   const handleWindowCaptureKeyDown = (event) => {
@@ -424,13 +469,13 @@
     ) {
       return;
     }
-    const submitButton = findActiveDictationSubmitButton();
-    if (!submitButton) return;
     const focusTarget = event.target instanceof HTMLElement
       ? event.target
       : document.activeElement instanceof HTMLElement
         ? document.activeElement
         : null;
+    const submitButton = findActiveDictationSubmitButton(focusTarget);
+    if (!submitButton) return;
     if (focusTarget) {
       if (focusTarget === submitButton || submitButton.contains?.(focusTarget)) return;
       const focusedButton = focusTarget.closest?.("button, [role=button]");
@@ -438,8 +483,6 @@
         const focusedLabel = String(focusedButton.getAttribute?.("aria-label") || "").replace(/\s+/g, " ").trim();
         if (focusedLabel && dictationStopInsertLabelPattern.test(focusedLabel)) return;
       }
-      const modal = focusTarget.closest?.("dialog, [role='dialog'], [role='alertdialog'], [aria-modal='true']");
-      if (modal && !modal.contains?.(submitButton)) return;
     }
     event.preventDefault?.();
     event.stopPropagation?.();
@@ -3338,15 +3381,13 @@
     });
   };
 
-  const updateToolbar = () => {
+  const updateToolbar = (count) => {
     const toolbar = document.getElementById(toolbarId);
     if (!toolbar) return;
-    const sessionId = selectedLogicalMessageIdsByKey.size ? getSessionId() : "";
-    const persistedCount = sessionId ? logicalMessageSelectionGroups(sessionId).length : 0;
-    const count = persistedCount || selectedRows().length;
-    toolbar.hidden = count === 0;
+    if (toolbar.hidden !== (count === 0)) toolbar.hidden = count === 0;
     const label = toolbar.querySelector("[data-codey-count]");
-    if (label) label.textContent = `已选 ${count} 轮`;
+    const text = `已选 ${count} 轮`;
+    if (label && label.textContent !== text) label.textContent = text;
   };
 
   const updateSelectionButton = (row) => {
@@ -3359,10 +3400,10 @@
     button.textContent = selected ? "✓" : "○";
   };
 
-  const setLogicalRowSelected = (row, selected) => {
+  const setLogicalRowSelected = (row, selected, sessionId) => {
     const anchor = logicalAnchorForMessageRow(row);
     rememberLogicalMessageSelection(
-      getSessionId(),
+      sessionId,
       logicalMessageIdsForRow(anchor),
       selected,
     );
@@ -3373,38 +3414,74 @@
     updateSelectionButton(anchor);
   };
 
+  const setSelectionEdge = (row, key, joined) => {
+    if (joined) {
+      if (row.dataset[key] !== "true") row.dataset[key] = "true";
+    } else if (row.dataset[key] !== undefined) {
+      delete row.dataset[key];
+    }
+  };
+
   const syncSelectionGroups = () => {
-    const rows = [...document.querySelectorAll("[data-codey-message-id]")]
-      .filter(isRenderedSessionElement);
-    rows.forEach((row, index) => {
-      delete row.dataset.codeySelectedPrevious;
-      delete row.dataset.codeySelectedNext;
-      if (!row.classList?.contains(selectedClass)) return;
-      if (rows[index - 1]?.classList?.contains(selectedClass)) {
-        row.dataset.codeySelectedPrevious = "true";
-      }
-      if (rows[index + 1]?.classList?.contains(selectedClass)) {
-        row.dataset.codeySelectedNext = "true";
-      }
+    const rows = [...document.querySelectorAll("[data-codey-message-id]")];
+    const visible = rows.filter(isRenderedSessionElement);
+    const selected = new Set(visible.filter((row) => row.classList.contains(selectedClass)));
+    hasPhysicalSelection = selected.size > 0;
+    let index = 0;
+    let count = 0;
+    for (const row of rows) {
+      const active = selected.has(row);
+      setSelectionEdge(row, "codeySelectedPrevious", active && selected.has(visible[index - 1]));
+      setSelectionEdge(row, "codeySelectedNext", active && selected.has(visible[index + 1]));
+      if (active && row.dataset.codeyLogicalTurn !== "continuation") count++;
+      if (row === visible[index]) index++;
+    }
+    return count;
+  };
+
+  const syncMessageSelection = (sessionId) => {
+    if (selectionSyncFrame !== null) window.cancelAnimationFrame?.(selectionSyncFrame);
+    selectionSyncFrame = null;
+    if (disposed) return;
+    const persisted = selectedLogicalMessageIdsByKey.size
+      ? logicalMessageSelectionGroups(sessionId ?? getSessionId()).length : 0;
+    const count = syncSelectionGroups();
+    updateToolbar(persisted || count);
+  };
+
+  const scheduleSelectionSync = (rows) => {
+    if (selectionSyncFrame !== null) return;
+    const hasSelectionUI = selectedLogicalMessageIdsByKey.size || hasPhysicalSelection
+      || document.getElementById(toolbarId)?.hidden === false
+      || rows.some((row) => row.classList.contains(selectedClass)
+        || row.dataset.codeySelectedPrevious !== undefined || row.dataset.codeySelectedNext !== undefined);
+    if (!hasSelectionUI) return;
+    if (typeof window.requestAnimationFrame !== "function") {
+      syncMessageSelection();
+      return;
+    }
+    selectionSyncFrame = window.requestAnimationFrame(() => {
+      selectionSyncFrame = null;
+      syncMessageSelection();
     });
   };
 
   const selectRow = (row, event) => {
     if (disposed) return;
     const anchor = logicalAnchorForMessageRow(row);
-    const rows = logicalSelectionRows();
-    if (event?.shiftKey && lastSelectedRow && rows.includes(lastSelectedRow)) {
+    const sessionId = getSessionId();
+    const rows = event?.shiftKey && lastSelectedRow ? logicalSelectionRows() : null;
+    if (rows?.includes(lastSelectedRow)) {
       const start = rows.indexOf(lastSelectedRow);
       const end = rows.indexOf(anchor);
       rows.slice(Math.min(start, end), Math.max(start, end) + 1).forEach((item) => {
-        setLogicalRowSelected(item, true);
+        setLogicalRowSelected(item, true, sessionId);
       });
     } else {
-      setLogicalRowSelected(anchor, !anchor.classList.contains(selectedClass));
+      setLogicalRowSelected(anchor, !anchor.classList.contains(selectedClass), sessionId);
     }
     lastSelectedRow = anchor;
-    syncSelectionGroups();
-    updateToolbar();
+    syncMessageSelection(sessionId);
   };
 
   const deleteSelected = async () => {
@@ -3503,8 +3580,7 @@
       rememberHardDeletedMessages(sessionId, deletedIds);
       physicalRows.forEach((row) => row.classList.remove(selectedClass));
       lastSelectedRow = null;
-      syncSelectionGroups();
-      updateToolbar();
+      syncMessageSelection();
       showRuntimeToast(`已永久删除 ${logicalCount} 轮对话`);
     } finally {
       if (prepared) {
@@ -3521,11 +3597,11 @@
 
   const clearMessageSelection = () => {
     if (disposed) return;
-    clearLogicalMessageSelections(getSessionId());
-    selectedRows().forEach((row) => setLogicalRowSelected(row, false));
+    const sessionId = getSessionId();
+    clearLogicalMessageSelections(sessionId);
+    selectedRows().forEach((row) => setLogicalRowSelected(row, false, sessionId));
     lastSelectedRow = null;
-    syncSelectionGroups();
-    updateToolbar();
+    syncMessageSelection(sessionId);
   };
 
   const mountToolbar = () => {
@@ -3736,7 +3812,7 @@
     const existingButton = messageSelectButtonForRow(row);
     if (existingButton) {
       messageSelectButtons.set(row, messageElementRef(existingButton));
-      return { button: existingButton, installed: false };
+      return existingButton;
     }
     const button = document.createElement("button");
     button.type = "button";
@@ -3755,7 +3831,7 @@
     row.dataset.codeyMessageRow = "true";
     row.appendChild(button);
     messageSelectButtons.set(row, messageElementRef(button));
-    return { button, installed: true };
+    return button;
   };
 
   const adjacentMessageSelectionRows = (root) => {
@@ -3805,24 +3881,18 @@
     root instanceof HTMLElement
     && root.matches?.(canonicalConversationTurnSelector)
     && !hasCanonicalTurnAncestor(root)
-    && isRenderedSessionElement(root)
   );
 
   const installMessageSelection = (root = document) => {
     if (disposed) return;
     mountToolbar();
     if (lastSelectedRow?.isConnected === false) lastSelectedRow = null;
-    let rows = directMessageSelectionRoot(root)
-      ? [root]
-      : messageSelectionRowsWithin(root);
-    if (!rows.length) return;
-    let installed = false;
-    const directCanonicalRow = (
-      rows.length === 1
-      && rows[0] === root
-      && root instanceof HTMLElement
-      && root.matches?.(canonicalConversationTurnSelector)
-    );
+    const directCanonicalRow = directMessageSelectionRoot(root);
+    let rows = directCanonicalRow ? [root] : messageSelectionRowsWithin(root);
+    if (!rows.length) {
+      if (root === document) scheduleSelectionSync(rows);
+      return;
+    }
     let sessionId = "";
     if (directCanonicalRow) {
       const record = messageSelectionRecord(root);
@@ -3838,10 +3908,9 @@
         && (previousLogicalAnchor === root || previousLogicalAnchor.isConnected === false)
       );
       sessionId = hardDeletedMessageKeys.size ? getSessionId() : "";
-      if (record && isHardDeletedMessage(sessionId, record.messageId)) {
+      if (record && isHardDeletedMessage(sessionId, record.messageId) && isRenderedSessionElement(root)) {
         root.remove();
-        syncSelectionGroups();
-        updateToolbar();
+        scheduleSelectionSync(rows);
         return;
       }
       if (
@@ -3849,7 +3918,11 @@
         && cachedButtonMounted
         && root.dataset.codeySelectionSignature === record.signature
         && !logicalTopologyChanged
-      ) return;
+      ) {
+        scheduleSelectionSync(rows);
+        return;
+      }
+      if (!isRenderedSessionElement(root)) return;
       // A new, hydrated, completed, or virtualized physical row can change its
       // relationship with the immediately preceding turn. Recompute the
       // mounted conversation once for those bounded transitions; stable
@@ -3866,7 +3939,6 @@
       if (!record) return null;
       if (isHardDeletedMessage(sessionId, record.messageId)) {
         row.remove();
-        installed = true;
         return null;
       }
       const previousMessageId = row.dataset.codeyMessageId || "";
@@ -3884,7 +3956,7 @@
         ) {
           const previousAnchor = logicalAnchorForMessageRow(row);
           if (previousAnchor === row) {
-            setLogicalRowSelected(previousAnchor, false);
+            setLogicalRowSelected(previousAnchor, false, sessionId);
             if (lastSelectedRow === previousAnchor) lastSelectedRow = null;
           } else {
             row.classList.remove(selectedClass);
@@ -3893,12 +3965,9 @@
           }
         }
         row.dataset.codeyMessageId = record.messageId;
-        installed = true;
       }
       row.dataset.codeyMessageRow = "true";
-      const buttonResult = installMessageSelectButton(row);
-      record.button = buttonResult.button;
-      installed = installed || buttonResult.installed;
+      record.button = installMessageSelectButton(row);
       return record;
     });
 
@@ -3921,7 +3990,6 @@
       group.records.forEach((record, index) => {
         const { button, row } = record;
         const logicalTurn = index === 0 ? "anchor" : "continuation";
-        if (row.dataset.codeyLogicalTurn !== logicalTurn) installed = true;
         messageLogicalAnchorByRow.set(row, rowRefs[0]);
         row.dataset.codeyLogicalTurn = logicalTurn;
         row.dataset.codeySelectionSignature = record.signature;
@@ -3937,10 +4005,7 @@
       });
       updateSelectionButton(anchor);
     });
-    if (installed || records.some(Boolean)) {
-      syncSelectionGroups();
-      updateToolbar();
-    }
+    scheduleSelectionSync(rows);
   };
 
   const scan = (root = document, syncTitles = true) => {
@@ -4737,16 +4802,16 @@
       window.queueMicrotask(runDeferredMutationFlush);
     }
   };
-  const isTurnInternalChildListMutation = (mutation, cache) => {
-    if (mutation?.type !== "childList") return false;
+  const isTurnInternalMutation = (mutation, cache) => {
+    if (mutation.type !== "childList" && mutation.type !== "attributes") return false;
     const target = mutation.target instanceof HTMLElement
       ? mutation.target
       : mutation.target?.parentElement;
     if (!(target instanceof HTMLElement)) return false;
-    if (cache.has(target)) return Boolean(cache.get(target));
-    const conversationTurn = target.closest?.(canonicalConversationTurnSelector) || null;
-    cache.set(target, conversationTurn);
-    return Boolean(conversationTurn);
+    if (!cache.has(target)) cache.set(target, target.closest?.(canonicalConversationTurnSelector) || null);
+    const turn = cache.get(target);
+    return Boolean(turn) && !(mutation.type === "attributes" && target === turn
+      && turnIdentityAttributes.has(mutation.attributeName));
   };
   const handleSessionToolMutations = (
     mutations,
@@ -4777,9 +4842,8 @@
         sawRemoval = true;
       }
       if (countTotals) totalNodes += mutationNodeCount(mutation);
-      // Fast-skip streaming childList churn inside a mounted turn before
-      // boundary probing, array slicing, or deferred queue bookkeeping.
-      if (isTurnInternalChildListMutation(mutation, turnTargetCache)) continue;
+      // Only a turn row's own identity changes can require selection hydration.
+      if (isTurnInternalMutation(mutation, turnTargetCache)) continue;
       relevantMutations.push(mutation);
     }
     if (sawRemoval) pruneDetachedSessionElements();
@@ -5039,15 +5103,8 @@
     attributeFilter: [
       "aria-expanded",
       "class",
-      "data-turn-key",
-      "data-message-id",
-      "data-messageid",
-      "data-item-id",
-      "data-id",
-      "data-message-author-role",
+      ...turnIdentityAttributes,
       "data-testid",
-      "data-above-composer-conversation-id",
-      "data-conversation-id",
       "data-app-action-sidebar-thread-active",
       "data-app-action-sidebar-thread-host-id",
       "data-app-action-sidebar-thread-id",
@@ -5127,6 +5184,9 @@
     installedListeners.length = 0;
     for (const id of installedIntervals) window.clearInterval?.(id);
     installedIntervals.length = 0;
+    cancelFocusRefresh();
+    if (selectionSyncFrame !== null) window.cancelAnimationFrame?.(selectionSyncFrame);
+    selectionSyncFrame = null;
     for (const project of projectImportRows) unbindProjectImportRow(project);
     pruneFallbackMessageRefs();
     for (const id of [
@@ -5230,6 +5290,22 @@
       void reconcileStaleCompletedTask();
     }
   };
+  const handleWindowFocus = () => {
+    if (disposed) return;
+    const now = Date.now();
+    if (now >= lastFocusAt && now - lastFocusAt < focusCooldownMs) return;
+    lastFocusAt = now;
+    cancelFocusRefresh();
+    for (const [delay, refresh] of [
+      [100, wakeSessionWatcher], [400, refreshThreadUpdatedTimesOnReturn], [500, reconcileStaleCompletedTask],
+    ]) {
+      const id = window.setTimeout(() => {
+        focusRefreshTimers.delete(id);
+        if (!disposed && document.visibilityState !== "hidden") void refresh();
+      }, delay);
+      focusRefreshTimers.add(id);
+    }
+  };
   if (typeof document.addEventListener === "function") {
     const pointerdownOptions = { capture: true, passive: true };
     installedListeners.push(
@@ -5252,18 +5328,15 @@
       [window, "compositionstart", handleWindowCompositionStart, true],
       [window, "compositionend", handleWindowCompositionEnd, true],
       [window, "keydown", handleWindowCaptureKeyDown, true],
+      [window, "focus", handleWindowFocus, undefined],
     );
     window.addEventListener("compositionstart", handleWindowCompositionStart, true);
     window.addEventListener("compositionend", handleWindowCompositionEnd, true);
     window.addEventListener("keydown", handleWindowCaptureKeyDown, true);
-    for (const type of ["focus", "pageshow"]) {
-      for (const handler of [wakeSessionWatcher, refreshThreadUpdatedTimesOnReturn, reconcileStaleCompletedTask]) {
-        installedListeners.push([window, type, handler, undefined]);
-      }
+    for (const handler of [wakeSessionWatcher, refreshThreadUpdatedTimesOnReturn, reconcileStaleCompletedTask]) {
+      installedListeners.push([window, "pageshow", handler, undefined]);
     }
-    window.addEventListener("focus", wakeSessionWatcher);
-    window.addEventListener("focus", refreshThreadUpdatedTimesOnReturn);
-    window.addEventListener("focus", reconcileStaleCompletedTask);
+    window.addEventListener("focus", handleWindowFocus);
     window.addEventListener("pageshow", wakeSessionWatcher);
     window.addEventListener("pageshow", refreshThreadUpdatedTimesOnReturn);
     window.addEventListener("pageshow", reconcileStaleCompletedTask);

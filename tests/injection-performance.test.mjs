@@ -47,7 +47,10 @@ test("renderer core loads session tools after idle time or sidebar use", async (
     /window\.requestIdleCallback\(run, \{ timeout: sessionToolsIdleLoadTimeoutMs \}\)/,
   );
   assert.match(inject, /window\.setTimeout\(run, 1_000\)/);
-  assert.match(inject, /window\.addEventListener\?\.\("focus", \(\) => \{\s*void loadSessionTools\(\)/);
+  const rendererFocus = inject.match(/window\.addEventListener\?\.\("focus", \(\) => \{([\s\S]*?)\n  \}\);/)?.[1] ?? "";
+  assert.match(inject, /const focusCooldownMs = 1_500/);
+  assert.match(rendererFocus, /if \(now >= lastFocusAt && now - lastFocusAt < focusCooldownMs\) return;\s*lastFocusAt = now;/);
+  assert.match(rendererFocus, /void loadSessionTools\(\);\s*scheduleScan\(\);\s*scheduleRuntimeHealthCheck\(300\);\s*scheduleAccountUsageCheck\(600\)/);
   assert.doesNotMatch(inject, /SessionToolsRunningProbe|loadSessionToolsForRunningTask|__codeyNativeTaskRunning/);
   assert.match(inject, /disarmSessionToolsInteraction\(\);\s*bootstrapObserver\?\.disconnect/);
   assert.match(inject, /bootstrapObserver\?\.disconnect\(\)/);
@@ -104,7 +107,7 @@ test("renderer core loads session tools after idle time or sidebar use", async (
     sessionTools,
     /window\.setInterval\(\(\) => \{\s*void reconcileStaleCompletedTask\(\);\s*\}, completedTaskReconcileIntervalMs\)/,
   );
-  assert.match(sessionTools, /window\.addEventListener\("focus", reconcileStaleCompletedTask\)/);
+  assert.match(sessionTools, /window\.addEventListener\("focus", handleWindowFocus\)/);
   assert.match(sessionTools, /window\.addEventListener\("pageshow", reconcileStaleCompletedTask\)/);
   const reconcileBody = sessionTools.match(
     /const reconcileStaleCompletedTask = async \(\) => \{([\s\S]*?)\n  \};/,
@@ -620,9 +623,31 @@ test("adjacent selected turns render as one continuous outline", async () => {
 test("selection changes resynchronize adjacent-turn grouping", async () => {
   const source = await readSource("public/codey-inject.js");
   assert.match(source, /const syncSelectionGroups = \(\) => \{/);
-  assert.match(source, /lastSelectedRow = anchor;\s*syncSelectionGroups\(\);/s);
-  assert.match(source, /row\.dataset\.codeySelectedPrevious = "true"/);
-  assert.match(source, /row\.dataset\.codeySelectedNext = "true"/);
+  assert.match(source, /lastSelectedRow = anchor;\s*syncMessageSelection\(sessionId\);/);
+  assert.match(source, /setSelectionEdge\(row, "codeySelectedPrevious", active && selected\.has\(visible\[index - 1\]\)\)/);
+  assert.match(source, /setSelectionEdge\(row, "codeySelectedNext", active && selected\.has\(visible\[index \+ 1\]\)\)/);
+});
+
+test("main-window layout, scroll and focus paths keep their bounded work contracts", async () => {
+  const [stats, prompt, session] = await Promise.all([
+    readSource("public/conversation-stats-inject.js"), readSource("public/prompt-optimize.js"), readSource("public/codey-inject.js"),
+  ]);
+  assert.doesNotMatch(stats, /layoutMutationObserver|attributeFilter:\s*\["style", "class"\]/);
+  assert.match(stats, /listen\(document, "scroll", schedulePanelPosition, \{ capture: true, passive: true \}\)/);
+  assert.match(stats, /const FOCUS_COOLDOWN_MS = 1_500/);
+  assert.match(stats, /if \(now >= lastFocusAt && now - lastFocusAt < FOCUS_COOLDOWN_MS\) return;\s*lastFocusAt = now;\s*wake\(FOCUS_STAGGER_MS\)/);
+  assert.doesNotMatch(prompt, /\.innerText\b(?!\s*=(?!=))/);
+  assert.match(prompt, /const scrollListenerOptions = \{ capture: true, passive: true \}/);
+  for (const method of ["addEventListener", "removeEventListener"]) {
+    assert.ok(prompt.includes(`window.${method}?.("scroll", handleScrollReposition, scrollListenerOptions)`));
+  }
+  assert.match(session, /if \(isTurnInternalMutation\(mutation, turnTargetCache\)\) continue;\s*relevantMutations\.push/);
+  assert.match(session, /selectionSyncFrame = window\.requestAnimationFrame\([\s\S]*?syncMessageSelection\(\)/);
+  assert.match(session, /findActiveDictationSubmitButton\(focusTarget\)/);
+  assert.doesNotMatch(session, /collectMatchingElements\("button\[aria-label\]/);
+  assert.match(session, /const focusCooldownMs = 1_500/);
+  assert.match(session, /now >= lastFocusAt && now - lastFocusAt < focusCooldownMs\) return/);
+  assert.match(session, /\[100, wakeSessionWatcher\], \[400, refreshThreadUpdatedTimesOnReturn\], \[500, reconcileStaleCompletedTask\]/);
 });
 
 test("adjacent message rows are collected from live sibling collections", async () => {

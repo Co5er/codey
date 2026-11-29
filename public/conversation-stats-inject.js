@@ -2,7 +2,7 @@
 // /session/stats 返回统计范围；会话 id 取自可见 composer，隐藏会话不参与。
 (() => {
   const PROBE_KEY = "__codeyConversationStats";
-  const VERSION = 22;
+  const VERSION = 23;
   const previous = window[PROBE_KEY];
   if (previous?.installed && (previous.version === VERSION || !previous.dispose)) return;
   previous?.dispose?.();
@@ -39,20 +39,22 @@
   const SUBMIT_WATCH_MS = 15_000;
   const RESCAN_DEBOUNCE_MS = 120;
   const LOADING_CLEAR_DELAY_MS = 20;
+  const FOCUS_COOLDOWN_MS = 1_500;
+  const FOCUS_STAGGER_MS = 250;
   const COMPACT_MAX_WIDTH = 459;
   const MINIMAL_MAX_WIDTH = 309;
   const compositionKeys = ["cachedInputTokens", "uncachedInputTokens", "outputTokens"];
 
   let statsElement = null;
   let composerHost = null;
-  let barPositionedForHost = null;
   let barGeometryDirty = true;
+  let lastBarHeight = 0;
+  let needsHeightMeasure = true;
   let cachedAnchor = null;
   let contextDirty = true;
   let currentDensity = "full";
-  let layoutTargets = [];
+  let observedCard = null;
   let layoutResizeObserver = null;
-  let layoutMutationObserver = null;
   let resizePending = false;
   let currentSessionId = "";
   let stats = null;
@@ -68,6 +70,7 @@
   let idleStreak = 0;
   let lastStatsKey = "";
   let watchUntil = 0;
+  let lastFocusAt = -Infinity;
   let disposed = false;
   const invalidateContext = () => {
     contextDirty = true;
@@ -328,34 +331,27 @@
       : "full"
   );
 
-  // 只观察当前输入区和它的布局父级，不扫描消息节点。父级宽度变化也要
-  // 跟随：输入框达到最大宽度后，开关侧栏仍会改变它的水平位置。
+  // 输入区达到最大宽度后，祖先尺寸变化仍会移动它的水平位置。
   const observeComposerLayout = (host) => {
-    const targets = host?.lastElementChild ? [host.lastElementChild] : [];
-    for (let element = host; element; element = element.parentElement) targets.push(element);
-    if (composerHost === host && targets.length === layoutTargets.length
-      && targets.every((target, index) => target === layoutTargets[index])) return;
-    barGeometryDirty = true;
+    const card = host?.lastElementChild ?? null;
+    if (composerHost === host && observedCard === card) return;
     layoutResizeObserver?.disconnect();
-    layoutMutationObserver?.disconnect();
     if (composerHost && composerHost !== host) {
       composerHost.style.removeProperty("--codey-cs-space");
       delete composerHost.__codeyCsStyle?.["--codey-cs-space"];
     }
     composerHost = host;
-    layoutTargets = targets;
+    observedCard = card;
     if (!host) return;
     const changed = () => schedulePanelPosition({ type: "resize" });
     const Observer = typeof ResizeObserver === "function" ? ResizeObserver : window.ResizeObserver;
     if (typeof Observer === "function") {
       layoutResizeObserver ||= new Observer(changed);
-      for (const target of targets) layoutResizeObserver.observe(target);
-      layoutResizeObserver.observe(statsElement);
-    }
-    // 位移不一定改变尺寸；局部 style/class 变化也合并到同一帧更新。
-    layoutMutationObserver ||= new MutationObserver(changed);
-    for (const target of targets) {
-      layoutMutationObserver.observe(target, { attributes: true, attributeFilter: ["style", "class"] });
+      layoutResizeObserver.observe(host);
+      if (card) layoutResizeObserver.observe(card);
+      for (let element = host.parentElement; element; element = element.parentElement) {
+        layoutResizeObserver.observe(element);
+      }
     }
   };
 
@@ -368,35 +364,50 @@
   ) => {
     if (!statsElement || !host) {
       observeComposerLayout(null);
-      barPositionedForHost = null;
       barGeometryDirty = true;
       return false;
     }
-    observeComposerLayout(host);
+    const card = host.lastElementChild;
+    const hostChanged = host !== composerHost || card !== observedCard;
     if (
       !force
       && !barGeometryDirty
-      && host === barPositionedForHost
+      && !hostChanged
       && host.isConnected !== false
       && statsElement.isConnected
     ) {
       return false;
     }
     const rect = host.getBoundingClientRect?.();
-    if (!rect || rect.width <= 0) return false;
-    barPositionedForHost = host;
-    barGeometryDirty = false;
+    if (!rect || rect.width <= 0) {
+      barGeometryDirty = true;
+      observeComposerLayout(host);
+      return false;
+    }
+    const cardRect = card && card !== anchor ? card.getBoundingClientRect() : null;
     const nextDensity = resolveDensity(rect.width);
     const densityChanged = nextDensity !== currentDensity;
+    const width = `${rect.width}px`;
+    const widthChanged = statsElement.__codeyCsStyle?.width !== width;
+    const height = !densityChanged && !hostChanged && !needsHeightMeasure && lastBarHeight > 0 && statsElement.isConnected
+      ? lastBarHeight : Math.ceil(statsElement.getBoundingClientRect().height) || 34;
+    const left = `${rect.left}px`;
+    const top = `${cardRect?.bottom ?? rect.bottom}px`;
+    const moved = statsElement.__codeyCsStyle?.left !== left || statsElement.__codeyCsStyle?.top !== top;
+
+    observeComposerLayout(host);
+    barGeometryDirty = false;
     currentDensity = nextDensity;
+    lastBarHeight = height;
     setValue(statsElement.dataset, "density", nextDensity);
-    const card = host.lastElementChild;
-    const top = card && card !== anchor ? card.getBoundingClientRect().bottom : rect.bottom;
-    const height = Math.ceil(statsElement.getBoundingClientRect().height) || 34;
-    setStyle(statsElement, "left", `${rect.left}px`);
-    setStyle(statsElement, "width", `${rect.width}px`);
-    setStyle(statsElement, "top", `${top}px`);
+    setStyle(statsElement, "left", left);
+    setStyle(statsElement, "width", width);
+    setStyle(statsElement, "top", top);
     setStyle(host, "--codey-cs-space", `${height}px`);
+    // 宽度或密度改变后，下一帧才有新样式下的实际高度。
+    needsHeightMeasure = false;
+    if (widthChanged || densityChanged) scheduleBarHeightMeasure();
+    else if (moved && statsElement.__codeyCs.active) schedulePanelPosition();
     return densityChanged;
   };
 
@@ -576,6 +587,8 @@
       root.appendChild(overlay);
     }
     statsElement = bar;
+    if (needsMeasure) needsHeightMeasure = true;
+    setValue(bar, "hidden", false);
     positionBar(host, anchor, needsMeasure);
     return bar;
   };
@@ -584,19 +597,6 @@
     statsElement?.contains(target) || statsElement?.__codeyCs?.overlay.contains(target)
   ));
 
-  const syncPanelTheme = () => {
-    const overlay = statsElement?.__codeyCs?.overlay;
-    const computed = statsElement && window.getComputedStyle?.(statsElement);
-    if (!overlay || !computed) return;
-    for (const name of ["--text-primary", "--bg-primary", "--cs-text", "--cs-muted", "--cs-line", "--cs-surface"]) {
-      const value = computed.getPropertyValue(name).trim();
-      if (overlay.style.getPropertyValue(name) === value) continue;
-      if (value) overlay.style.setProperty(name, value);
-      else overlay.style.removeProperty(name);
-    }
-    setValue(overlay.style, "colorScheme", computed.colorScheme);
-  };
-
   const formatTokenCount = (value) => {
     if (value == null || !Number.isFinite(value)) return "—";
     if (value < 1_000) return `${Math.round(value)}`;
@@ -604,35 +604,52 @@
     return `${(value / 1_000_000).toFixed(1)}M`;
   };
 
-  const positionPanel = (anchor, onlyIfMoved = false) => {
+  const themeProperties = ["--text-primary", "--bg-primary", "--cs-text", "--cs-muted", "--cs-line", "--cs-surface"];
+  const measurePanelPosition = (anchor, onlyIfMoved = false) => {
     const refs = statsElement?.__codeyCs;
     if (!refs?.active) return;
-    if (!statsElement.isConnected || !(anchor === undefined ? findVisibleComposerAnchor() : anchor)) { setExpanded(false); return; }
-    syncPanelTheme();
+    if (!statsElement.isConnected || !(anchor === undefined ? findVisibleComposerAnchor() : anchor)) return () => setExpanded(false);
+    const computed = window.getComputedStyle?.(statsElement);
+    const theme = computed && themeProperties.map((name) => [name, computed.getPropertyValue(name).trim()])
+      .filter(([name, value]) => refs.overlay.style.getPropertyValue(name) !== value);
+    const colorScheme = computed?.colorScheme;
     const panel = refs.panels[refs.active];
     const rect = refs.buttons[refs.active].getBoundingClientRect();
     const height = window.innerHeight || document.documentElement.clientHeight;
     const width = window.innerWidth || document.documentElement.clientWidth;
     const placement = [refs.active, rect.left, rect.top, rect.width, rect.height, width, height].join(":");
-    if (onlyIfMoved && refs.placement === placement) return;
-    refs.placement = placement;
-    // 气泡贴近入口，鼠标可以直接移入；只覆盖编辑器，不推动页面布局。
+    const panelRect = onlyIfMoved && refs.placement === placement ? null : panel.getBoundingClientRect();
     const available = Math.max(80, rect.top - 20);
-    // 先更新高度上限再测量：窗口变高时沿用旧上限会把浮层推到入口下方。
-    panel.style.maxHeight = `${Math.min(height - 24, available)}px`;
-    const panelRect = panel.getBoundingClientRect();
-    panel.style.left = `${Math.max(12, Math.min(rect.left + (rect.width - panelRect.width) / 2, width - panelRect.width - 12))}px`;
-    panel.style.top = `${Math.max(12, rect.top - Math.min(panelRect.height, available) - 8)}px`;
+    const maxHeight = Math.max(0, Math.min(height - 24, available));
+    // scrollHeight 包含被旧上限截掉的内容，不包含边框。
+    const borderHeight = panelRect && Math.max(0, panelRect.height - (panel.clientHeight ?? panelRect.height));
+    const panelHeight = panelRect && Math.min(Math.max(panelRect.height, (panel.scrollHeight || 0) + borderHeight), maxHeight);
+    return () => {
+      if (theme) {
+        const style = refs.overlay.style;
+        for (const [name, value] of theme) {
+          if (value) style.setProperty(name, value);
+          else style.removeProperty(name);
+        }
+        setValue(style, "colorScheme", colorScheme);
+      }
+      if (!panelRect) return;
+      refs.placement = placement;
+      setValue(panel.style, "maxHeight", `${maxHeight}px`);
+      setValue(panel.style, "left", `${Math.max(12, Math.min(rect.left + (rect.width - panelRect.width) / 2, width - panelRect.width - 12))}px`);
+      setValue(panel.style, "top", `${Math.max(12, rect.top - panelHeight - 8)}px`);
+    };
   };
+  const positionPanel = (anchor, onlyIfMoved) => measurePanelPosition(anchor, onlyIfMoved)?.();
 
   // 滚动和缩放事件可能一帧多次，合并到下一帧测量一次。
   const schedulePanelPosition = (event) => {
     if (disposed) return;
     // 消息列表滚动与输入区布局无关，不为流式消息或普通聊天滚动读布局。
-    const layoutScroll = event?.type === "scroll"
-      && (event.target === document || layoutTargets.includes(event.target));
+    const layoutScroll = event?.type === "scroll" && (
+      event.target === document || event.target === observedCard || (composerHost && event.target?.contains?.(composerHost))
+    );
     if ((event?.type === "resize" || layoutScroll) && statsElement && !statsElement.hidden) {
-      barGeometryDirty = true;
       resizePending = true;
     }
     const active = Boolean(statsElement?.__codeyCs?.active);
@@ -644,10 +661,17 @@
       const shouldPositionBar = resizePending;
       resizePending = false;
       if (disposed) return;
+      const placePanel = measurePanelPosition();
       const densityChanged = shouldPositionBar ? positionBar(undefined, null, true) : false;
       if (densityChanged && statsElement && !clearTimer) syncSummaryText(statsElement);
-      if (statsElement?.__codeyCs?.active) positionPanel();
+      placePanel?.();
     });
+  };
+
+  const scheduleBarHeightMeasure = () => {
+    needsHeightMeasure = true;
+    resizePending = true;
+    schedulePanelPosition();
   };
 
   const setExpanded = (expanded, restoreFocus = false, kind = null) => {
@@ -790,15 +814,12 @@
     const bar = ensureBar(anchor);
     if (!bar) {
       observeComposerLayout(null);
-      barPositionedForHost = null;
       barGeometryDirty = true;
       // 输入框不可见（例如离开会话页）时，若旧宿主仍在隐藏会话里，显式
       // 隐藏状态条，避免恢复可见时短暂展示过期数据。
       if (statsElement) { setValue(statsElement, "hidden", true); setExpanded(false); }
-      observeComposerLayout(null);
       return;
     }
-    setValue(bar, "hidden", false);
     const data = { ...stats };
     const sessionUsage = data.usageSource === "rollout" && data.usageScope === "session";
     const runtimeRequests = data.requestsScope === "runtime"
@@ -1099,7 +1120,12 @@
       window.__codeyConversationStatsObserver = observer;
     }
     listen(document, "visibilitychange", () => wake());
-    listen(window, "focus", () => wake());
+    listen(window, "focus", () => {
+      const now = Date.now();
+      if (now >= lastFocusAt && now - lastFocusAt < FOCUS_COOLDOWN_MS) return;
+      lastFocusAt = now;
+      wake(FOCUS_STAGGER_MS);
+    });
     listen(window, "pageshow", () => wake());
     // 发送入口只看当前输入卡片：Enter 提交或点击卡片内按钮。误判只多一次轮询。
     const activeComposerHost = () => !statsElement?.hidden && composerHost?.isConnected ? composerHost : null;
@@ -1113,7 +1139,7 @@
       if (inComposer(event.target) && event.target.closest?.("button")) wake(SUBMIT_POLL_DELAY_MS, true);
     }, true);
     listen(window, "resize", schedulePanelPosition);
-    listen(document, "scroll", schedulePanelPosition, true);
+    listen(document, "scroll", schedulePanelPosition, { capture: true, passive: true });
     listen(document, "pointerdown", (event) => {
       if (statsElement && !containsStats(event.target)) setExpanded(false);
     });
@@ -1157,7 +1183,6 @@
         statsElement?.__codeyCs?.overlay.remove();
         statsElement?.remove();
         observeComposerLayout(null);
-        barPositionedForHost = null;
         barGeometryDirty = true;
         cachedAnchor = null;
         contextDirty = true;

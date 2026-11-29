@@ -31,6 +31,11 @@ class FakeElement extends FakeElementCore {
     return index > 0 ? this.parentElement.children[index - 1] : null;
   }
 
+  hasAttribute(name) {
+    return (name === "data-codey-message-id" && this.dataset.codeyMessageId !== undefined)
+      || super.hasAttribute(name);
+  }
+
   getBoundingClientRect() {
     return { top: 100, bottom: 124, left: 100, right: 124, width: 24, height: 24 };
   }
@@ -59,6 +64,7 @@ function withSessionMutationTestHooks(runtimeSource) {
 
 function fixture({ replacements = {}, sourceTransform = null } = {}) {
   let sequence = 0;
+  let now = 1_800_000_000_000;
   const timeouts = new Map();
   const intervals = new Map();
   const idleCallbacks = new Map();
@@ -75,7 +81,11 @@ function fixture({ replacements = {}, sourceTransform = null } = {}) {
   document.createElement = (tag) => new FakeElement(tag);
   const placeholders = new Map();
   document.getElementById = (id) => {
-    if (!placeholders.has(id)) placeholders.set(id, new FakeElement("div", { id }));
+    if (!placeholders.has(id)) {
+      const element = new FakeElement("div", { id });
+      if (id === "codey-message-toolbar") element.hidden = true;
+      placeholders.set(id, element);
+    }
     return placeholders.get(id);
   };
   document.querySelectorAll = (selector) => (
@@ -84,7 +94,6 @@ function fixture({ replacements = {}, sourceTransform = null } = {}) {
 
   const window = new FakeElement("window");
   Object.assign(window, {
-    addEventListener() {},
     cancelAnimationFrame: (id) => animationFrames.delete(id),
     cancelIdleCallback: (id) => idleCallbacks.delete(id),
     clearInterval: (id) => intervals.delete(id),
@@ -94,7 +103,6 @@ function fixture({ replacements = {}, sourceTransform = null } = {}) {
     queueMicrotask(callback) {
       microtasks.push(callback);
     },
-    removeEventListener() {},
     requestAnimationFrame: (callback) => {
       const id = ++sequence;
       animationFrames.set(id, callback);
@@ -129,6 +137,7 @@ function fixture({ replacements = {}, sourceTransform = null } = {}) {
     atob: (value) => Buffer.from(value, "base64").toString("binary"),
     btoa: (value) => Buffer.from(value, "binary").toString("base64"),
     console,
+    Date: class extends Date { static now() { return now; } },
     document,
     Element: FakeElement,
     HTMLElement: FakeElement,
@@ -159,6 +168,7 @@ function fixture({ replacements = {}, sourceTransform = null } = {}) {
   });
 
   return {
+    advanceNow(ms) { now += ms; },
     animationFrames,
     document,
     emit: (mutations) => observers[0]?.callback(mutations),
@@ -207,7 +217,8 @@ function orderedTarget(label, events) {
   const target = new FakeElement("div");
   const closest = target.closest.bind(target);
   target.closest = (selector) => {
-    if (selector === "[data-turn-key]") events.push(label);
+    // Turn containment is checked on intake. Sidebar context is resolved only on delivery.
+    if (selector === "[data-app-action-sidebar-thread-row]") events.push(label);
     return closest(selector);
   };
   return target;
@@ -730,6 +741,208 @@ test("the mutation observer watches identity attributes and excludes display-onl
     assert.equal(filter.includes(attribute), false, `unexpected ${attribute}`);
   }
   runtime.window.__codeySessionToolsInstall.dispose();
+});
+
+test("turn-internal attributes use no deferred or completion budget while row identity still hydrates", () => {
+  const runtime = fixture({ replacements: { maxIncrementalMutationRecordsPerBatch: 1 } });
+  runtime.load();
+  const row = runtime.document.body.appendChild(new FakeElement("article", { "data-turn-key": "" }));
+  const child = row.appendChild(new FakeElement("span"));
+  let otherProbes = 0;
+  const closest = child.closest.bind(child);
+  child.closest = selector => {
+    if (selector !== "[data-turn-key]") otherProbes++;
+    return closest(selector);
+  };
+  const changes = ["class", "data-testid", "aria-expanded", "data-message-id", "data-conversation-id"]
+    .map(name => attributeMutation(child, name));
+  runtime.emit([...changes, attributeMutation(row, "aria-expanded"), attributeMutation(row, "class")]);
+  const stats = () => runtime.window.__codeyObserverStats["codey-inject.sessionToolMutations"];
+  assert.equal(stats().mutations, 7);
+  assert.equal(stats().processedNodes, 0);
+  assert.equal(stats().pending, 0);
+  assert.equal(otherProbes, 0);
+  assert.equal(runtime.microtasks.length + runtime.animationFrames.size + runtime.timeouts.size, 0);
+
+  for (const [name, id] of [["data-message-id", "hydrated-message"], ["data-turn-key", "stable-turn"]]) {
+    row.setAttribute(name, id);
+    runtime.emit([attributeMutation(child, name), attributeMutation(row, name)]);
+    assert.equal(stats().pending, 1);
+    runtime.runTimeout(60);
+    assert.equal(row.dataset.codeyMessageId, id);
+    assert.equal(stats().pending, 0);
+  }
+  runtime.window.__codeySessionToolsInstall.dispose();
+});
+
+test("automatic selection skips empty UI, coalesces active groups and reads all rows before any edge write", () => {
+  const runtime = fixture();
+  runtime.load();
+  const install = runtime.window.__codeyInstallMessageSelection;
+  const api = runtime.window.__codeySessionToolsInstall;
+  const toolbar = runtime.document.getElementById("codey-message-toolbar");
+  const wrapper = runtime.document.body.appendChild(new FakeElement("section"));
+  const rows = ["one", "two"].map(id => wrapper.appendChild(new FakeElement("article", { "data-turn-key": id })));
+  const events = [];
+  const query = runtime.document.querySelectorAll.bind(runtime.document);
+  runtime.document.querySelectorAll = selector => {
+    if (selector === "[data-codey-message-id]") events.push("query");
+    return query(selector);
+  };
+  for (const row of rows) {
+    const rects = row.getClientRects.bind(row);
+    row.getClientRects = () => { events.push("rect"); return rects(); };
+    row.dataset = new Proxy(row.dataset, {
+      set(data, key, value) {
+        events.push(key.startsWith("codeySelected") ? "edge" : "install");
+        return Reflect.set(data, key, value);
+      },
+      deleteProperty(data, key) {
+        if (key.startsWith("codeySelected")) events.push("edge");
+        return Reflect.deleteProperty(data, key);
+      },
+    });
+  }
+  install(wrapper);
+  assert.ok(events.includes("install"));
+  assert.equal(events.includes("query"), false);
+  assert.equal(events.slice(events.indexOf("install")).includes("rect"), false);
+  assert.equal(runtime.animationFrames.size, 0);
+  events.length = 0;
+  install(rows[0]);
+  assert.deepEqual(events, [], "a stable empty turn needs no layout read");
+
+  api.selectRow(rows[0], {});
+  api.selectRow(rows[1], {});
+  assert.equal(toolbar.hidden, false);
+  assert.equal(rows[1].dataset.codeySelectedPrevious, "true", "interactive selection is synchronous");
+  delete rows[0].dataset.codeySelectedNext;
+  events.length = 0;
+  install(wrapper);
+  install(wrapper);
+  assert.ok(events.includes("install"));
+  assert.equal(events.includes("query"), false);
+  assert.equal(runtime.animationFrames.size, 1);
+  events.length = 0;
+  runtime.runAnimationFrame();
+  assert.deepEqual(events, ["query", "rect", "rect", "edge"]);
+  assert.equal(rows[0].dataset.codeySelectedNext, "true");
+  install(wrapper);
+  events.length = 0;
+  runtime.runAnimationFrame();
+  assert.deepEqual(events, ["query", "rect", "rect"], "unchanged grouping performs no edge writes");
+
+  install(wrapper);
+  api.clearMessageSelection();
+  assert.equal(toolbar.hidden, true);
+  assert.equal(runtime.animationFrames.size, 0);
+  rows[1].dataset.codeySelectedNext = "true";
+  install(rows[1]);
+  runtime.runAnimationFrame();
+  assert.equal(rows[1].dataset.codeySelectedNext, undefined, "residual grouping is cleared with no selection");
+  toolbar.hidden = false;
+  install(wrapper);
+  assert.equal(runtime.animationFrames.size, 1);
+  api.dispose();
+  assert.equal(runtime.animationFrames.size, 0);
+});
+
+test("Enter searches near focus, revalidates its dictation cache and never sweeps all document buttons", () => {
+  const runtime = fixture();
+  runtime.load();
+  const { document, window } = runtime;
+  const main = document.body.appendChild(new FakeElement("main"));
+  const footer = main.appendChild(new FakeElement("footer"));
+  const input = footer.appendChild(new FakeElement("textarea"));
+  const globalQueries = [];
+  const queryDocument = document.querySelectorAll.bind(document);
+  document.querySelectorAll = selector => {
+    globalQueries.push(selector);
+    assert.ok(selector.split(", ").every(part => /^\[aria-label="[^"]+"(?: i)?\]$/.test(part)), selector);
+    return queryDocument(selector);
+  };
+  document.body.querySelectorAll = document.documentElement.querySelectorAll = () => assert.fail("rescanned document roots");
+  const enter = target => {
+    let blocked = false;
+    window.dispatchEvent({ type: "keydown", target, key: "Enter", preventDefault() { blocked = true; } });
+    return blocked;
+  };
+  assert.equal(enter(input), false);
+  assert.equal(globalQueries.length, 1);
+  const cancel = footer.appendChild(new FakeElement("button", { "aria-label": "Cancel" }));
+  const submit = footer.appendChild(new FakeElement("button", { "aria-label": "Transcribe and send" }));
+  let clicks = 0;
+  submit.click = () => clicks++;
+  assert.equal(enter(cancel), true);
+  assert.equal(globalQueries.length, 1, "local dictation does not query the document");
+  const queryFooter = footer.querySelectorAll;
+  footer.querySelectorAll = () => assert.fail("valid cached button was searched again");
+  assert.equal(enter(input), true);
+  assert.equal(clicks, 2);
+  footer.querySelectorAll = queryFooter;
+  const dialog = document.body.appendChild(new FakeElement("dialog"));
+  assert.equal(enter(dialog), false);
+  assert.equal(globalQueries.length, 1, "an unrelated modal never falls back to a global search");
+  submit.setAttribute("aria-label", "Stop dictation");
+  assert.equal(enter(cancel), false);
+  submit.remove();
+  const globalSubmit = document.body.appendChild(new FakeElement("button", { "aria-label": "Send dictated message" }));
+  let globalClicks = 0;
+  globalSubmit.click = () => globalClicks++;
+  const queriesBeforeFallback = globalQueries.length;
+  assert.equal(enter(input), true);
+  assert.equal(globalQueries.length, queriesBeforeFallback + 1);
+  assert.equal(globalClicks, 1);
+  assert.equal(clicks, 2);
+  globalSubmit.setAttribute("hidden", "");
+  assert.equal(enter(input), false);
+  globalSubmit.removeAttribute("hidden");
+
+  let nested = dialog;
+  for (let depth = 0; depth < 6; depth++) nested = nested.appendChild(new FakeElement("div"));
+  const modalInput = nested.appendChild(new FakeElement("textarea"));
+  const modalSubmit = dialog.appendChild(new FakeElement("button", { "aria-label": "转录并发送" }));
+  let modalClicks = 0;
+  modalSubmit.click = () => modalClicks++;
+  const queriesBeforeModal = globalQueries.length;
+  assert.equal(enter(modalInput), true);
+  assert.equal(modalClicks, 1);
+  assert.equal(globalQueries.length, queriesBeforeModal);
+  assert.equal(globalClicks, 1, "the modal ignores the cached button outside it");
+  modalSubmit.remove();
+  assert.equal(enter(modalInput), false);
+  assert.equal(globalQueries.length, queriesBeforeModal);
+  window.__codeySessionToolsInstall.dispose();
+});
+
+test("window focus staggers session work once per cooldown and disposal cancels outstanding timers", () => {
+  const runtime = fixture();
+  const calls = [];
+  runtime.window.__codexSessionDeleteBridge = async path => { calls.push(path); return { status: "ok" }; };
+  runtime.load();
+  const focus = () => runtime.window.dispatchEvent({ type: "focus" });
+  const delays = () => [...runtime.timeouts.values()].map(timer => timer.delay);
+  focus();
+  focus();
+  assert.deepEqual(delays(), [100, 400, 500]);
+  assert.deepEqual(calls, []);
+  runtime.runTimeout(100);
+  assert.deepEqual(calls, ["/session/wake-watcher"]);
+  runtime.runTimeout(400);
+  runtime.runTimeout(500);
+  runtime.advanceNow(1_499);
+  focus();
+  assert.deepEqual(delays(), [30_000]);
+  runtime.advanceNow(1);
+  focus();
+  assert.deepEqual(delays(), [30_000, 100, 400, 500]);
+  runtime.runTimeout(100);
+  runtime.advanceNow(-5_000);
+  focus();
+  assert.deepEqual(delays(), [30_000, 100, 400, 500], "a backward clock starts a fresh cooldown");
+  runtime.window.__codeySessionToolsInstall.dispose();
+  focus();
+  assert.deepEqual(delays(), []);
 });
 
 test("telemetry cumulatively counts immediate and deferred flush work", () => {
