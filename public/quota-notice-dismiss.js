@@ -1,7 +1,6 @@
 // Adds an accessible close control to native Codex, Work and Team quota notices.
 (() => {
   if (window.__codeyQuotaNoticeDismissInstalled) return;
-  window.__codeyQuotaNoticeDismissInstalled = true;
 
   const styleId = "codey-quota-notice-dismiss-style";
   const noticeAttribute = "data-codey-quota-notice";
@@ -9,20 +8,14 @@
   const closeAttribute = "data-codey-quota-notice-close";
   const controlSelector = "button, [role=button], a[href]";
   const conversationTurnSelector = "[data-turn-key]";
-  const warningSurfaceSelector = [
-    "dialog",
-    "[role='dialog']",
-    "[role='alertdialog']",
-    "[aria-modal='true']",
-    ".ProseMirror",
-    "[contenteditable='true']",
-    "[role='textbox']",
-    "[data-app-action-sidebar-section]",
-    "[data-app-action-sidebar-thread-row]",
-    "[data-app-action-sidebar-project-row]",
-    "[data-radix-portal]",
-    "[data-portal]",
-  ].join(", ");
+  const {
+    addedPositionedSurfaces, createElementContinuation: createContinuation,
+    hasElementContinuation: hasContinuation, isConversationTurn, isPrunedWarningTurn,
+    positionedSurfaceSelector, walkWarningElementsBudgeted, warningBoundaryInTurn, warningScanContains,
+  } = window.__codeySharedRuntime || {};
+  if (typeof positionedSurfaceSelector !== "string" || ![addedPositionedSurfaces, createContinuation, hasContinuation,
+    isConversationTurn, isPrunedWarningTurn, walkWarningElementsBudgeted, warningBoundaryInTurn, warningScanContains,
+  ].every((helper) => typeof helper === "function")) return;
   const scanningRootLimit = 24;
   const batchElementLimit = 160;
   const scanDelayMs = 40;
@@ -393,7 +386,7 @@
     const direct = directText(element);
     if (direct && goalBannerPrefixPattern.test(direct)) return true;
     return [...(element.children || [])].some((child) => (
-      (child.children?.length || 0) === 0
+      !isConversationTurn(child) && (child.children?.length || 0) === 0
       && goalBannerPrefixPattern.test(directText(child))
     ));
   };
@@ -409,7 +402,7 @@
     let visited = 0;
     while (stack.length > 0 && visited < 48 && !goal) {
       const node = stack.pop();
-      if (!(node instanceof Element)) continue;
+      if (!(node instanceof Element) || isPrunedWarningTurn(node)) continue;
       visited += 1;
       const childOwn = inspectElementReactSignals(node);
       if (isOwnGoalElement(node, childOwn)) {
@@ -493,31 +486,6 @@
     );
   };
 
-  const shouldSkipMountedTurnMutation = (mutation, target, isNotice) => {
-    if (
-      (mutation.type !== "childList" && mutation.type !== "characterData")
-      || !target?.closest?.(conversationTurnSelector)
-    ) {
-      return false;
-    }
-    const targetSurface = target.closest?.(warningSurfaceSelector);
-    const targetPortal = target.closest?.("[data-radix-portal], [data-portal]");
-    if (targetSurface && targetSurface !== targetPortal) {
-      return false;
-    }
-    if (targetPortal && isNotice(targetPortal)) return false;
-    return ![...(mutation.addedNodes || [])].some((node) => (
-      node instanceof Element
-      && (
-        node.matches?.(warningSurfaceSelector)
-        || [...(node.children || [])].some((child) => (
-          child.matches?.(warningSurfaceSelector)
-          || child.querySelector?.(warningSurfaceSelector)
-        ))
-      )
-    ));
-  };
-
   const hasNoticeControl = (element, includeDismissed = false) => (
     typeof element?.querySelectorAll === "function"
     && [...element.querySelectorAll(controlSelector)].some((control) => isNoticeControl(control, null, includeDismissed))
@@ -558,7 +526,6 @@
     "[role='main']",
     "nav",
     composerStopSelector,
-    conversationTurnSelector,
     sidebarStopSelector,
   ].join(", ");
 
@@ -571,8 +538,8 @@
       || element.matches?.(surfaceStopSelector)
       || element.closest?.(conversationTurnSelector)
       || element.closest?.(sidebarStopSelector)
-      || element.querySelector?.(composerStopSelector)
       || element.querySelector?.(conversationTurnSelector)
+      || element.querySelector?.(composerStopSelector)
     ) {
       return false;
     }
@@ -631,9 +598,9 @@
       }
       if (
         element.closest?.(sidebarStopSelector)
-        || (element.closest?.(conversationTurnSelector) && !element.closest?.(positionedSurfaceSelector))
-        || element.querySelector?.(composerStopSelector)
+        || isPrunedWarningTurn(warningBoundaryInTurn(element))
         || element.querySelector?.(conversationTurnSelector)
+        || element.querySelector?.(composerStopSelector)
         || (!includeDismissed && element.querySelector?.(`[${dismissedAttribute}="true"]`))
       ) {
         return false;
@@ -663,18 +630,11 @@
 
   const isQuotaNotice = (element) => createNoticeDetector()(element);
 
-  const createContinuation = (root, continuation = null) => (
-    window.__codeySharedRuntime.createElementContinuation(root, continuation)
-  );
-  const hasContinuation = (continuation) => (
-    window.__codeySharedRuntime.hasElementContinuation(continuation)
-  );
-
   const anchorsWithin = (root, { continuation = null, remaining = null } = {}) => {
     const titleAnchors = [];
     const noticeControls = [];
     const actionControls = [];
-    const traversal = window.__codeySharedRuntime.walkElementsBudgeted(
+    const traversal = walkWarningElementsBudgeted(
       root,
       (element) => {
         const dismissedTarget = element.getAttribute?.(dismissedAttribute) === "true"
@@ -731,6 +691,8 @@
   };
 
   const resolveNotice = (start) => {
+    const element = start instanceof Element ? start : start?.parentElement;
+    if (isPrunedWarningTurn(warningBoundaryInTurn(element))) return null;
     const isNotice = createNoticeDetector();
     const notice = nearestNotice(start, isNotice);
     const searchRoot = notice || (start instanceof Element ? start : null);
@@ -800,14 +762,6 @@
     )
   );
   // 已定位的浮层本身就是可见表面，停在它身上，不并入外面的纯包裹。
-  const positionedSurfaceSelector = [
-    "dialog",
-    "[role='dialog']",
-    "[role='alertdialog']",
-    "[aria-modal='true']",
-    "[data-radix-portal]",
-    "[data-portal]",
-  ].join(", ");
   const noticeSurface = (resolved) => {
     let surface = resolved;
     for (let depth = 0; depth < 12; depth += 1) {
@@ -1090,7 +1044,7 @@
   const addPendingRoot = (root) => {
     if (!(root instanceof Element) || root.isConnected === false) return;
     for (const pending of pendingRoots) {
-      if (pending === root || pending.contains?.(root)) {
+      if (warningScanContains(pending, root)) {
         // A nested change under a partially scanned root may sit after the
         // ancestor's saved traversal position. Add that child as a resumed
         // root instead of dropping the mutation or restarting from the top.
@@ -1112,13 +1066,16 @@
         return;
       }
     }
-    let mergedContinuation = pendingRootStates.get(root) || { segments: [] };
+    let mergedContinuation = pendingRootStates.get(root);
     for (const pending of pendingRoots) {
-      if (root.contains?.(pending)) {
-        mergedContinuation = mergeContinuations(
-          pendingRootStates.get(pending) || createContinuation(pending),
-          mergedContinuation,
-        );
+      if (warningScanContains(root, pending)) {
+        // A fresh parent will visit the whole subtree, including its turn surfaces.
+        if (hasContinuation(mergedContinuation)) {
+          mergedContinuation = mergeContinuations(
+            pendingRootStates.get(pending) || createContinuation(pending),
+            mergedContinuation,
+          );
+        }
         pendingRoots.delete(pending);
         pendingRootStates.delete(pending);
       }
@@ -1221,7 +1178,16 @@
       const target = mutation.target instanceof Element
         ? mutation.target
         : mutation.target?.parentElement;
-      if (shouldSkipMountedTurnMutation(mutation, target, isNotice)) continue;
+      const boundary = warningBoundaryInTurn(target);
+      if (boundary && boundary.isConnected !== false && (isPrunedWarningTurn(boundary)
+        || ((mutation.type === "childList" || mutation.type === "characterData")
+          && boundary.matches("[data-radix-portal], [data-portal]") && !isNotice(boundary)))) {
+        for (const surface of addedPositionedSurfaces(mutation.addedNodes)) {
+          addPendingRoot(surface);
+          changed = true;
+        }
+        continue;
+      }
       if (mutation.type === "attributes" && target) {
         addPendingRoot(target);
         changed = true;
@@ -1229,8 +1195,11 @@
       let addedText = false;
       for (const node of mutation.addedNodes || []) {
         if (node instanceof Element) {
-          addPendingRoot(node);
-          changed = true;
+          const roots = isPrunedWarningTurn(node) ? addedPositionedSurfaces([node]) : [node];
+          for (const root of roots) {
+            addPendingRoot(root);
+            changed = true;
+          }
         } else if (node?.nodeType === 3 || node?.nodeType === 4) {
           addedText = true;
         }
@@ -1256,6 +1225,7 @@
         attributes: true,
         attributeFilter: ["aria-label", "title"],
         childList: true,
+        skipConversationTurn: "unlessWarningSurface",
       },
     );
   };
@@ -1296,4 +1266,5 @@
   ensureObserver();
   addPendingRoot(document.documentElement);
   scheduleScan();
+  window.__codeyQuotaNoticeDismissInstalled = true;
 })();

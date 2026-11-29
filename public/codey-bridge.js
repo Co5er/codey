@@ -3,10 +3,18 @@
     window.__codeyBridgeHelpersInstalled
     && window.__codeyMutationDispatcher?.createShieldLifecycle
     && window.__codeyMutationDispatcher?.controlDescriptor
+    && window.__codeySharedRuntime?.addedPositionedSurfaces
     && window.__codeySharedRuntime?.appServerRequestClient
     && window.__codeySharedRuntime?.callBridge
     && window.__codeySharedRuntime?.codeyTimed
+    && window.__codeySharedRuntime?.createElementContinuation
+    && window.__codeySharedRuntime?.hasElementContinuation
+    && window.__codeySharedRuntime?.isConversationTurn
+    && window.__codeySharedRuntime?.isPositionedWarningSurface
+    && window.__codeySharedRuntime?.isPrunedWarningTurn
+    && window.__codeySharedRuntime?.positionedSurfaceSelector
     && window.__codeySharedRuntime?.publishInjectionStatus
+    && window.__codeySharedRuntime?.queryOutsideConversationTurns
     && window.__codeySharedRuntime?.reactFiberFor
     && window.__codeySharedRuntime?.reactInternalGraphIncludes
     && window.__codeySharedRuntime?.reactInternalKeys
@@ -14,6 +22,9 @@
     && window.__codeySharedRuntime?.showRuntimeToast
     && window.__codeySharedRuntime?.statsigClients
     && window.__codeySharedRuntime?.walkElementsBudgeted
+    && window.__codeySharedRuntime?.walkWarningElementsBudgeted
+    && window.__codeySharedRuntime?.warningBoundaryInTurn
+    && window.__codeySharedRuntime?.warningScanContains
   ) return;
   window.__codeyBridgeHelpersInstalled = true;
 
@@ -381,7 +392,109 @@
     };
   };
 
+  const conversationTurnSelector = "[data-turn-key]";
+  const isConversationTurn = (node) => (
+    node?.hasAttribute?.("data-turn-key") ?? node?.matches?.(conversationTurnSelector) ?? false
+  );
+  const positionedSurfaceSelector =
+    "dialog, [role='dialog'], [role='alertdialog'], [aria-modal='true'], [data-radix-portal], [data-portal]";
+  const isPositionedWarningSurface = (node) => {
+    if (node?.tagName === "DIALOG") return true;
+    const role = node?.getAttribute?.("role");
+    return role === "dialog" || role === "alertdialog" || node?.getAttribute?.("aria-modal") === "true"
+      || node?.hasAttribute?.("data-radix-portal") || node?.hasAttribute?.("data-portal");
+  };
+  const isPrunedWarningTurn = (node) => isConversationTurn(node) && !isPositionedWarningSurface(node);
+  // A dialog outside a turn does not make the quoted content inside it a warning.
+  const warningBoundaryInTurn = (element) => {
+    const turn = element?.closest?.(conversationTurnSelector);
+    if (!turn) return null;
+    for (let node = element; node && node !== turn; node = node.parentElement) {
+      if (isPositionedWarningSurface(node)) return node;
+    }
+    return turn;
+  };
+  let frameAddedSurfaces = null;
+  function* addedPositionedSurfaces(nodes, cache = frameAddedSurfaces) {
+    for (const node of nodes || []) {
+      if (isPositionedWarningSurface(node)) {
+        yield node;
+        continue;
+      }
+      if (!node?.querySelectorAll || node.children?.length === 0) continue;
+      let outermost = cache?.get(node);
+      if (!outermost) {
+        outermost = [];
+        for (const surface of node.querySelectorAll(positionedSurfaceSelector)) {
+          if (!outermost.at(-1)?.contains(surface)) outermost.push(surface);
+        }
+        cache?.set(node, outermost);
+      }
+      yield* outermost;
+    }
+  }
+
+  // Keep independently mounted portals eligible even if an outer scan has
+  // already passed the turn and harvested its then-current surfaces.
+  const warningScanContains = (root, node) => {
+    if (root === node) return true;
+    if (typeof root?.contains === "function" && !root.contains(node)) return false;
+    for (let current = node; current; current = current.parentElement) {
+      if (isPrunedWarningTurn(current)) break;
+      if (current === root) return !isPrunedWarningTurn(warningBoundaryInTurn(root));
+    }
+    return false;
+  };
+
+  const walkWarningElementsBudgeted = (root, visitor, { continuation, remaining } = {}) => {
+    const state = continuation || createElementContinuation(root instanceof Element ? root : document.documentElement);
+    return walkElementsBudgeted(root, (element) => {
+      const origin = state.segments[0][0];
+      const startsInTurn = element === origin.element && isPrunedWarningTurn(warningBoundaryInTurn(element));
+      if (!startsInTurn && !isPrunedWarningTurn(element)) return visitor(element);
+      if (!origin.turnSurfacesQueued && origin.element.children?.length !== 0) {
+        // The origin frame survives both budget yields and continuation merges.
+        // One native query covers every skipped turn in this traversal.
+        origin.turnSurfacesQueued = true;
+        const surfaces = [];
+        for (const surface of origin.element.querySelectorAll?.(positionedSurfaceSelector) || []) {
+          for (let parent = surface.parentElement; parent; parent = parent.parentElement) {
+            if (isPrunedWarningTurn(parent) || (startsInTurn && parent === origin.element)) {
+              surfaces.push([{ ...createElementFrame(surface), turnSurfacesQueued: true }]);
+              break;
+            }
+            // An outer surface already visits this one unless a turn intervenes.
+            if (parent === origin.element || isPositionedWarningSurface(parent)) break;
+          }
+        }
+        if (surfaces.length) state.segments = surfaces.concat(state.segments);
+      }
+      return false;
+    }, { continuation: state, remaining });
+  };
+
+  // Mirror querySelectorAll's descendant order, pruning message bodies at their root.
+  function* queryOutsideConversationTurns(root, selector) {
+    if (!root || isConversationTurn(root) || root.parentElement?.closest?.(conversationTurnSelector)) return;
+    if (root.childElementCount === 0) return;
+    if (!root.children?.length) {
+      for (const match of root.querySelectorAll?.(selector) || []) {
+        if (!isConversationTurn(match) && !match.closest?.(conversationTurnSelector)) yield match;
+      }
+      return;
+    }
+    const stack = Array.from(root.children).reverse();
+    while (stack.length) {
+      const node = stack.pop();
+      if (isConversationTurn(node)) continue;
+      if (node.matches?.(selector)) yield node;
+      const children = node.children;
+      for (let index = (children?.length ?? 0) - 1; index >= 0; index--) stack.push(children[index]);
+    }
+  }
+
   window.__codeySharedRuntime = Object.freeze({
+    addedPositionedSurfaces,
     appServerRequestClient,
     callBridge,
     codeyTimed,
@@ -391,8 +504,13 @@
       interceptorCount: fetchInterceptors.size,
     }),
     hasElementContinuation,
+    isConversationTurn,
+    isPositionedWarningSurface,
+    isPrunedWarningTurn,
     objectGraphIncludes,
+    positionedSurfaceSelector,
     publishInjectionStatus,
+    queryOutsideConversationTurns,
     reactFiberFor,
     reactInternalGraphIncludes,
     reactInternalKeys,
@@ -401,6 +519,9 @@
     showRuntimeToast,
     statsigClients,
     walkElementsBudgeted,
+    walkWarningElementsBudgeted,
+    warningBoundaryInTurn,
+    warningScanContains,
   });
 
   const mutationSubscribers = new Map();
@@ -427,21 +548,59 @@
   // anywhere in the document would otherwise wake the childList-only shields.
   // Hand each subscriber only the records its own options would have produced;
   // records of an unknown type are delivered to everyone (fail open).
-  const mutationBelongsTo = (mutation, subscriber) => {
+  const createTurnCache = () => ({ ancestors: new Map(), addedSurfaces: new Map() });
+  const emptyTurnContext = { turn: null, surface: null };
+  const turnContextFor = (target, ancestors) => {
+    if (target?.nodeType === 3 || target?.nodeType === 4) target = target.parentElement;
+    if (!target || typeof target !== "object") return emptyTurnContext;
+    if (ancestors.has(target)) return ancestors.get(target);
+    const path = [];
+    let node = target;
+    while (node && !ancestors.has(node)) {
+      path.push(node);
+      node = node.parentElement;
+    }
+    let context = ancestors.get(node) || emptyTurnContext;
+    for (let index = path.length - 1; index >= 0; index--) {
+      const element = path[index];
+      let turn = context.turn;
+      if (isConversationTurn(element)) turn = element;
+      else if (!("parentElement" in element)) turn = element.closest?.(conversationTurnSelector) || turn;
+      let surface = turn === context.turn ? context.surface : null;
+      if (turn && isPositionedWarningSurface(element)) surface = element;
+      if (turn !== context.turn || surface !== context.surface) context = { turn, surface };
+      ancestors.set(element, context);
+    }
+    return context;
+  };
+
+  // Opt-in filters keep attribute changes and removals for state/cleanup.
+  // "unlessWarningSurface" also delivers dialog/portal content and nested mounts.
+  const mutationBelongsTo = (mutation, subscriber, turnCache) => {
     const type = mutation?.type;
-    if (type === "childList") return subscriber.childList;
+    if (type === "childList" && !subscriber.childList) return false;
     if (type === "attributes") {
       if (!subscriber.attributes) return false;
       if (subscriber.attributeFilter === null) return true;
       return subscriber.attributeFilter.has(mutation.attributeName);
     }
+    if (subscriber.skipConversationTurn && (type === "characterData"
+      || (type === "childList" && !mutation.removedNodes?.length))) {
+      const { turn, surface } = turnContextFor(mutation.target, turnCache.ancestors);
+      if (turn && turn.isConnected !== false) {
+        if (subscriber.skipConversationTurn === true) return false;
+        if (surface) return true;
+        if (!mutation.addedNodes?.length) return false;
+        return !addedPositionedSurfaces(mutation.addedNodes, turnCache.addedSurfaces).next().done;
+      }
+    }
     return true;
   };
-  const mutationsFor = (mutations, subscriber) => {
+  const mutationsFor = (mutations, subscriber, turnCache) => {
     if (!Array.isArray(mutations)) return mutations;
     let filtered = null;
     for (let index = 0; index < mutations.length; index += 1) {
-      const belongs = mutationBelongsTo(mutations[index], subscriber);
+      const belongs = mutationBelongsTo(mutations[index], subscriber, turnCache);
       if (filtered === null) {
         if (belongs) continue;
         filtered = mutations.slice(0, index);
@@ -497,7 +656,7 @@
     scheduled.id = request.call(window, (timestamp) => runScheduledMutationDispatch(scheduled, timestamp), 0);
   };
 
-  const batchSynchronousIndex = (batch) => {
+  const batchSynchronousIndex = (batch, turnCache) => {
     const cached = batch.synchronousIndex;
     if (cached === -1) return cached;
     if (cached !== undefined && cached >= batch.index) {
@@ -509,7 +668,7 @@
       const candidate = batch.subscribers[index];
       if (!candidate.requiresSynchronousDelivery || mutationSubscribers.get(candidate.id) !== candidate) continue;
       try {
-        const own = mutationsFor(batch.mutations, candidate);
+        const own = mutationsFor(batch.mutations, candidate, turnCache);
         if (Array.isArray(own) && !own.length) continue;
         if (candidate.requiresSynchronousDelivery(own) === true) {
           found = index;
@@ -521,17 +680,18 @@
     batch.synchronousIndex = found;
     return found;
   };
-  const hasPendingSynchronousDelivery = () => {
+  const hasPendingSynchronousDelivery = (turnCache) => {
     for (const batch of pendingSynchronousBatches) {
-      if (batchSynchronousIndex(batch) >= 0) return true;
+      if (batchSynchronousIndex(batch, turnCache) >= 0) return true;
       pendingSynchronousBatches.delete(batch);
     }
     return false;
   };
 
-  const dispatchMutationsFrame = () => {
+  const dispatchMutationsFrame = (turnCache = createTurnCache()) => {
     if (mutationDispatchRunning) return;
     mutationDispatchRunning = true;
+    frameAddedSurfaces = turnCache.addedSurfaces;
     const hidden = document.visibilityState === "hidden";
     const deadline = codeyNow() + mutationDispatchBudgetMs;
     let processedSubscribers = 0;
@@ -545,13 +705,13 @@
         }
         // Finish the ordered prefix through the last pre-paint subscriber.
         if (!hidden && (processedSubscribers >= maxMutationSubscribersPerFrame || codeyNow() >= deadline)
-          && !hasPendingSynchronousDelivery()) break;
+          && !hasPendingSynchronousDelivery(turnCache)) break;
 
         const subscriber = batch.subscribers[batch.index];
         batch.index += 1;
         processedSubscribers += 1;
         if (mutationSubscribers.get(subscriber.id) !== subscriber) continue;
-        const own = mutationsFor(batch.mutations, subscriber);
+        const own = mutationsFor(batch.mutations, subscriber, turnCache);
         if (Array.isArray(own) && own.length === 0) continue;
         try {
           subscriber.callback(own);
@@ -565,6 +725,7 @@
         pendingBatchIndex = 0;
       }
       mutationDispatchRunning = false;
+      frameAddedSurfaces = null;
     }
     if (pendingMutationBatches.length) scheduleMutationDispatch();
   };
@@ -577,7 +738,8 @@
       subscriberEpoch,
       synchronousIndex: undefined,
     };
-    const hasSynchronousDelivery = batchSynchronousIndex(batch) >= 0;
+    const turnCache = createTurnCache();
+    const hasSynchronousDelivery = batchSynchronousIndex(batch, turnCache) >= 0;
     const tail = pendingMutationBatches.at(-1);
     if (!hasSynchronousDelivery && tail?.index === 0 && tail.synchronousIndex === -1
       && tail.subscriberEpoch === batch.subscriberEpoch && Array.isArray(tail.mutations) && Array.isArray(mutations)) {
@@ -595,7 +757,7 @@
     const missingFrame = typeof window.requestAnimationFrame !== "function";
     if (hidden || (missingFrame && scheduledMutationDispatch?.frame)) cancelScheduledMutationDispatch();
     if (hasSynchronousDelivery || hidden || missingFrame) {
-      dispatchMutationsFrame();
+      dispatchMutationsFrame(turnCache);
     } else {
       scheduleMutationDispatch();
       const scheduled = scheduledMutationDispatch;
@@ -711,6 +873,8 @@
       attributes,
       attributeOldValue: attributes && options.attributeOldValue === true,
       childList: options.childList === true,
+      skipConversationTurn: options.skipConversationTurn === "unlessWarningSurface"
+        ? "unlessWarningSurface" : options.skipConversationTurn === true,
       attributeFilter: attributes && Array.isArray(options.attributeFilter)
         ? new Set(options.attributeFilter.map(String))
         : null,
@@ -739,14 +903,13 @@
     control?.textContent,
   ].filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
 
-  const defaultStreamingTurnSelector = "[data-turn-key]";
   const criticalSlots = new Set(["sidebar", "dialog", "popover", "sheet", "drawer"]);
   const defaultCriticalContext = (node) => {
     if (node.tagName === "DIALOG" || node.tagName === "ASIDE") return true;
     if (!node.getAttribute || node.hasAttributes?.() === false) return false;
     const role = node.getAttribute("role");
     return role === "dialog" || role === "alertdialog" || node.getAttribute("aria-modal") === "true"
-      || node.hasAttribute("data-codey-critical-context") || node.hasAttribute("data-radix-portal")
+      || node.hasAttribute("data-codey-critical-context") || node.hasAttribute("data-radix-portal") || node.hasAttribute("data-portal")
       || node.hasAttribute("data-above-composer-conversation-id") || node.hasAttribute("data-sidebar")
       || node.hasAttribute("data-app-action-sidebar-thread-active") || node.hasAttribute("data-app-action-sidebar-thread-id")
       || criticalSlots.has(node.getAttribute("data-slot"))
@@ -764,7 +927,7 @@
     mutationSelector = eventSelector,
     pendingRootLimit = 64,
     probeNodeLimit = 0,
-    streamingTurnSelector = defaultStreamingTurnSelector,
+    streamingTurnSelector = conversationTurnSelector,
   }) => {
     let flushTimer = 0;
     let cancelPendingFlush = null;
@@ -895,9 +1058,17 @@
       if (pendingRoots.size && active) schedulePendingFlush();
     };
 
-    const directControlFor = (root) => (
-      root instanceof HTMLElement && root.matches?.(mutationSelector) ? root : null
-    );
+    const buttonOrRoleControls = /^button(?:,\s*\[role=[\w-]+\])*$/.test(mutationSelector);
+    const directControlFor = (root) => {
+      if (!(root instanceof HTMLElement)) return null;
+      // Native buttons and role controls are the common shield selector. A
+      // plain turn or text wrapper cannot match any of its role alternatives.
+      if (buttonOrRoleControls && root.nodeType === 1) {
+        if (root.tagName === "BUTTON") return root;
+        if (root.hasAttribute?.("role") === false) return null;
+      }
+      return root.matches?.(mutationSelector) ? root : null;
+    };
     const mutationRoot = (node) => {
       if (node instanceof HTMLElement) return node;
       return node?.parentElement instanceof HTMLElement ? node.parentElement : null;
@@ -905,6 +1076,8 @@
     const matchesCritical = criticalContextSelector
       ? (node) => node.matches?.(criticalContextSelector)
       : defaultCriticalContext;
+    const matchesTurn = streamingTurnSelector === conversationTurnSelector
+      ? isConversationTurn : (node) => node.matches?.(streamingTurnSelector);
     const emptyContext = { turn: false, critical: false, control: null };
     const targetContext = (target, contexts) => {
       if (!target) return emptyContext;
@@ -921,7 +1094,7 @@
       for (let index = path.length - 1; index >= 0; index -= 1) {
         const node = path[index];
         context = {
-          turn: context.turn || node.matches?.(streamingTurnSelector),
+          turn: context.turn || matchesTurn(node),
           critical: context.critical || matchesCritical(node),
           control: directControlFor(node) || context.control,
         };
@@ -932,7 +1105,7 @@
     const inOrdinaryTurn = (node, target, context, contexts) => {
       if (context.critical) return false;
       if (node.parentElement === target) {
-        return (context.turn || node.matches?.(streamingTurnSelector)) && !matchesCritical(node);
+        return (context.turn || matchesTurn(node)) && !matchesCritical(node);
       }
       const current = targetContext(node, contexts);
       return (context.turn || current.turn) && !current.critical;
@@ -947,8 +1120,8 @@
       };
       for (const mutation of mutations || []) {
         const target = mutationRoot(mutation?.target);
-        const control = directControlFor(target?.closest ? target.closest(mutationSelector) : target);
-        if (control) {
+        const control = target?.closest ? target.closest(mutationSelector) : directControlFor(target);
+        if (control instanceof HTMLElement) {
           const context = targetContext(target, contexts);
           if (!context.turn || context.critical || probeTurnControl(control)) return true;
         }
@@ -1009,9 +1182,27 @@
             for (const node of mutation.addedNodes || []) {
               if (!(node instanceof HTMLElement)) continue;
               const direct = directControlFor(node);
-              if (direct || !inOrdinaryTurn(node, target, context, contexts)) {
-                queueMutationRoot(node, probeBudget, direct);
+              if (!direct && inOrdinaryTurn(node, target, context, contexts)) continue;
+              // A thread can mount hundreds of turns in one childList record.
+              // Keep menus as single resumable roots and split only turn containers.
+              if (!direct && !context.critical && node.children?.length
+                && Array.prototype.some.call(node.children, matchesTurn) && !targetContext(node, contexts).critical) {
+                const availableSlots = Math.max(0, normalizedPendingRootLimit - pendingRoots.size);
+                const eligible = [];
+                for (const child of node.children) {
+                  if (!(child instanceof HTMLElement)) continue;
+                  const control = directControlFor(child);
+                  if (control || !matchesTurn(child) || matchesCritical(child)) {
+                    eligible.push([child, control]);
+                    if (eligible.length > availableSlots) break;
+                  }
+                }
+                if (eligible.length <= availableSlots) {
+                  for (const [child, control] of eligible) queueMutationRoot(child, probeBudget, control);
+                  continue;
+                }
               }
+              queueMutationRoot(node, probeBudget, direct);
             }
           }
         } finally {

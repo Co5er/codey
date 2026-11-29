@@ -84,7 +84,7 @@ function createWideTree(width = 600) {
   return { top };
 }
 
-function createRuntime({ beforeInstall, weakMap = WeakMap } = {}) {
+function createRuntime({ beforeInstall, weakMap = WeakMap, realDispatcher = false } = {}) {
   const html = createElement("html");
   const body = html.appendChild(createElement("body"));
   let mutationCallback = null;
@@ -98,6 +98,10 @@ function createRuntime({ beforeInstall, weakMap = WeakMap } = {}) {
       scopedObservers.push(this);
     }
     observe(target, options) {
+      if (realDispatcher && target === html && options.childList) {
+        mutationCallback = this.callback;
+        return;
+      }
       assert.deepEqual(Object.keys(options).sort(), ["characterData", "subtree"]);
       assert.equal(options.characterData, true);
       assert.equal(options.subtree, true);
@@ -118,18 +122,9 @@ function createRuntime({ beforeInstall, weakMap = WeakMap } = {}) {
     documentElement: html,
     createElement,
     getElementById: (id) => findById(html, id),
-    querySelectorAll: () => findAll(html, () => true),
+    querySelectorAll: (selector) => html.querySelectorAll(selector),
   };
   window.window = window;
-  window.__codeyMutationDispatcher = {
-    subscribe(callback) {
-      subscriptions += 1;
-      mutationCallback = callback;
-      return () => {
-        unsubscriptions += 1;
-      };
-    },
-  };
   const timers = [];
   window.setTimeout = (callback) => {
     timers.push(callback);
@@ -164,15 +159,15 @@ function createRuntime({ beforeInstall, weakMap = WeakMap } = {}) {
   };
   const context = vm.createContext(sandbox);
   vm.runInContext(bridgeSource, context);
-  window.__codeyMutationDispatcher = {
-    subscribe(callback) {
-      subscriptions += 1;
-      mutationCallback = callback;
-      return () => {
-        unsubscriptions += 1;
-      };
-    },
-  };
+  if (!realDispatcher) {
+    window.__codeyMutationDispatcher = {
+      subscribe(callback) {
+        subscriptions += 1;
+        mutationCallback = callback;
+        return () => { unsubscriptions += 1; };
+      },
+    };
+  }
   beforeInstall?.({ body, document, window });
   vm.runInContext(source, context);
   return {
@@ -1173,6 +1168,143 @@ test("ignores streamed turn updates and still handles a late notice outside the 
     type: "childList",
   }]);
   assert.ok(findCloseButton(later.notice));
+});
+
+test("document scans, turn mounts, session replacements and quoted dismissals never read message React internals", () => {
+  const runtime = createRuntime();
+  runtime.flushTimers();
+  const api = runtime.window.__codeyQuotaNoticeDismiss;
+  const main = runtime.body.appendChild(createElement("main"));
+  const previous = main.appendChild(createElement("section"));
+  const reads = { fiber: 0, props: 0 };
+  const appendTurn = (thread, id) => {
+    const turn = thread.appendChild(createElement("article"));
+    turn.setAttribute("data-turn-key", String(id));
+    const { notice } = appendNotice(turn);
+    for (const element of findAll(turn, () => true)) {
+      Object.defineProperties(element, {
+        __reactFiber$test: { enumerable: true, get() { reads.fiber += 1; return { memoizedProps: {} }; } },
+        __reactProps$test: { enumerable: true, get() { reads.props += 1; return {}; } },
+      });
+    }
+    return { turn, notice };
+  };
+  const { notice: quoted } = appendTurn(previous, 0);
+  const outside = appendNotice(main).notice;
+  let outsideReads = 0;
+  Object.defineProperty(outside, "__reactProps$test", {
+    enumerable: true, get() { outsideReads += 1; return {}; },
+  });
+  api.scan(main);
+  assert.deepEqual(reads, { fiber: 0, props: 0 });
+  api.scan();
+  assert.deepEqual(reads, { fiber: 0, props: 0 });
+  assert.ok(outsideReads > 0);
+  findCloseButton(outside).click();
+  assert.equal(outside.style.display, "none:important");
+  assert.equal(api.dismiss(quoted), false);
+  assert.deepEqual(reads, { fiber: 0, props: 0 });
+
+  const mounted = appendTurn(previous, 1);
+  runtime.emit([{ type: "childList", target: previous, addedNodes: [mounted.turn] }]);
+  assert.deepEqual(reads, { fiber: 0, props: 0 });
+  const next = createElement("section");
+  for (let index = 0; index < 200; index++) appendTurn(next, index);
+  previous.remove();
+  main.appendChild(next);
+  runtime.emit([{ type: "childList", target: main, addedNodes: [next], removedNodes: [previous] }]);
+  assert.deepEqual(reads, { fiber: 0, props: 0 });
+  assert.equal(findCloseButton(next), null);
+});
+
+for (const entry of ["nested insertion", "document scan", "main scan", "session switch", "turn mount", "startup"]) {
+  test(`quota finds a deeply nested turn surface on ${entry} without reading ordinary Fibers`, () => {
+    const runtime = createRuntime({ realDispatcher: true });
+    const api = runtime.window.__codeyQuotaNoticeDismiss;
+    if (entry !== "startup") runtime.flushTimers();
+    const main = runtime.body.appendChild(createElement("main"));
+    const previous = main.appendChild(createElement("section"));
+    const thread = main.appendChild(createElement("section"));
+    if (entry === "session switch") {
+      previous.remove();
+      for (let i = 0; i < 200; i++) thread.appendChild(createElement("article")).setAttribute("data-turn-key", String(i));
+    }
+    const turn = thread.appendChild(createElement("article"));
+    turn.setAttribute("data-turn-key", "last");
+    const quoted = appendNotice(turn).notice;
+    const host = turn.appendChild(createElement("div"));
+    const wrapper = host.appendChild(createElement("div"));
+    const parent = entry === "session switch" ? turn : wrapper.appendChild(createElement("div"));
+    const { notice } = appendNotice(parent);
+    if (entry === "document scan" || entry === "session switch") notice.setAttribute("data-radix-portal", "");
+    else notice.setAttribute("role", "dialog");
+    let reads = 0;
+    for (const element of findAll(turn, (node) => !notice.contains(node))) {
+      Object.defineProperty(element, "__reactFiber$test", { enumerable: true, get() { reads++; return {}; } });
+    }
+    let surfaceQueries = 0;
+    const query = thread.querySelectorAll.bind(thread);
+    thread.querySelectorAll = (selector) => {
+      if (selector === runtime.window.__codeySharedRuntime.positionedSurfaceSelector) surfaceQueries++;
+      return query(selector);
+    };
+    assert.equal(api.dismiss(quoted), false);
+    if (entry === "document scan") api.scan();
+    if (entry === "main scan") api.scan(main);
+    if (entry === "startup") runtime.flushTimers();
+    if (entry === "nested insertion") runtime.emit([{ type: "childList", target: host, addedNodes: [wrapper] }]);
+    if (entry === "turn mount") runtime.emit([{ type: "childList", target: thread, addedNodes: [turn] }]);
+    if (entry === "session switch") {
+      runtime.emit([{ type: "childList", target: main, addedNodes: [thread], removedNodes: [previous] }], { flush: false });
+      runtime.flushNextTimer();
+      assert.ok(findCloseButton(notice), "the first budgeted slice reaches the last turn's portal");
+      runtime.flushTimers();
+      assert.equal(surfaceQueries, 1);
+    }
+    assert.ok(findCloseButton(notice));
+    assert.equal(findCloseButton(quoted), null);
+    assert.equal(reads, 0);
+  });
+}
+
+test("queued outer scans and turn-nested warning surfaces survive root coalescing in either order", () => {
+  for (const outerFirst of [true, false]) {
+    const runtime = createRuntime();
+    runtime.flushTimers();
+    const main = runtime.body.appendChild(createElement("main"));
+    const turn = main.appendChild(createElement("article"));
+    turn.setAttribute("data-turn-key", "t");
+    const host = turn.appendChild(createElement("section"));
+    const quoted = appendNotice(host).notice;
+    const surface = host.appendChild(createElement(outerFirst ? "div" : "dialog"));
+    if (outerFirst) surface.setAttribute("data-radix-portal", "");
+    surface.appendChild(createElement("h2", "Codex 和工作使用额度已用完"));
+    surface.appendChild(createElement("p", "你的速率限制将于 17:31 重置。"));
+    surface.appendChild(createElement("button", "重置使用量"));
+    const outerMount = { type: "childList", target: runtime.body, addedNodes: [main] };
+    const surfaceMount = { type: "childList", target: host, addedNodes: [surface] };
+    for (const record of outerFirst ? [outerMount, surfaceMount] : [surfaceMount, outerMount]) {
+      runtime.emit([record], { flush: false });
+    }
+    assert.equal(runtime.window.__codeyQuotaNoticeDismiss.snapshot().pendingRoots, 2);
+    runtime.flushTimers();
+    findCloseButton(surface).click();
+    assert.equal(surface.style.display, "none:important");
+    assert.equal(findCloseButton(quoted), null);
+    assert.equal(turn.style.display, undefined);
+  }
+});
+
+test("a reparented notice remains eligible when a record targets its detached former turn", () => {
+  const runtime = createRuntime();
+  runtime.flushTimers();
+  const turn = runtime.body.appendChild(createElement("article"));
+  turn.setAttribute("data-turn-key", "detached");
+  const { notice } = appendNotice(turn);
+  turn.remove();
+  runtime.body.appendChild(notice);
+  runtime.emit([{ type: "childList", target: turn, addedNodes: [notice] }]);
+  assert.ok(findCloseButton(notice));
 });
 
 test("keeps warning dialogs inside a conversation turn eligible", () => {

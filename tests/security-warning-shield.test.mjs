@@ -31,24 +31,14 @@ class FakeElement extends FakeElementCore {
     );
   }
 
-  querySelectorAll() {
+  querySelectorAll(selector) {
     this.querySelectorAllCalls += 1;
     this.manualQueryCount += 1;
-    const matches = [];
-    const visit = (node) => {
-      for (const child of node.children) {
-        if (child.tagName === "BUTTON" || child.getAttribute("role") === "button") {
-          matches.push(child);
-        }
-        visit(child);
-      }
-    };
-    visit(this);
-    return matches;
+    return super.querySelectorAll(selector);
   }
 }
 
-function createRuntime(config, { deferTimers = false } = {}) {
+function createRuntime(config, { deferTimers = false, filterInDispatcher = true } = {}) {
   const html = new FakeElement("html");
   const body = html.appendChild(new FakeElement("body"));
   const listeners = new Map();
@@ -101,6 +91,11 @@ function createRuntime(config, { deferTimers = false } = {}) {
     window,
   };
   vm.runInNewContext(bridgeSource, sandbox);
+  if (!filterInDispatcher) {
+    window.__codeyMutationDispatcher = {
+      subscribe(callback) { mutationCallback = callback; return () => {}; },
+    };
+  }
   vm.runInNewContext(source, sandbox);
   return {
     body,
@@ -365,6 +360,151 @@ test("ignores streamed turn updates and still handles a late warning outside the
   }]);
   runtime.flushNextTimer();
   assert.equal(later.button.clicks, 1);
+});
+
+test("full scans, turn mounts and session replacements never collect ordinary message controls", async () => {
+  const runtime = createRuntime({ hideFullAccessWarning: true }, { deferTimers: true });
+  await new Promise((resolve) => setImmediate(resolve));
+  runtime.flushTimers();
+  const api = runtime.window.__codeySecurityWarningShield;
+  const main = runtime.body.appendChild(new FakeElement("main"));
+  const previous = main.appendChild(new FakeElement("section"));
+  let ordinaryControlChecks = 0;
+  const appendTurn = (thread, id) => {
+    const turn = thread.appendChild(new FakeElement("article"));
+    turn.setAttribute("data-turn-key", String(id));
+    const { warning, button } = appendEnglishWarning(turn);
+    for (const element of [turn, warning, button]) {
+      const matches = element.matches.bind(element);
+      element.matches = (selector) => {
+        if (selector === "button, [role=button]") ordinaryControlChecks++;
+        return matches(selector);
+      };
+    }
+    return { turn, warning, button };
+  };
+  const quoted = appendTurn(previous, 0);
+  const before = api.snapshot().scannedElements;
+  assert.equal(api.dismissWarnings(), 0);
+  assert.equal(api.snapshot().scannedElements - before, 5); // html, body, main, thread, turn
+  assert.equal(api.dismissWarnings(quoted.warning), 0);
+  assert.equal(api.dismissWarnings(main, [quoted.button]), 0);
+  assert.equal(ordinaryControlChecks, 0);
+
+  const mounted = appendTurn(previous, 1);
+  runtime.mutationCallback([{ type: "childList", target: previous, addedNodes: [mounted.turn] }]);
+  runtime.flushTimers();
+  assert.equal(ordinaryControlChecks, 0);
+  const next = new FakeElement("section");
+  const rows = Array.from({ length: 200 }, (_, index) => appendTurn(next, index));
+  const outside = appendEnglishWarning(next);
+  previous.remove();
+  main.appendChild(next);
+  runtime.mutationCallback([{ type: "childList", target: main, addedNodes: [next], removedNodes: [previous] }]);
+  runtime.flushTimers();
+  assert.equal(ordinaryControlChecks, 0);
+  assert.ok(rows.every(({ button }) => button.clicks === 0));
+  assert.equal(outside.button.clicks, 1);
+});
+
+test("mounted turn wrappers get one positioned-surface query and leaves get none with shared or direct delivery", async () => {
+  for (const filterInDispatcher of [true, false]) {
+    const runtime = createRuntime({ hideFullAccessWarning: true }, { deferTimers: true, filterInDispatcher });
+    await new Promise((resolve) => setImmediate(resolve));
+    runtime.flushTimers();
+    const turn = runtime.body.appendChild(new FakeElement("article"));
+    turn.setAttribute("data-turn-key", "t");
+    const wrapper = turn.appendChild(new FakeElement("div"));
+    const child = wrapper.appendChild(new FakeElement("section"));
+    const { warning, button } = appendEnglishWarning(child);
+    const queries = [];
+    for (const element of [turn, wrapper, child, warning, button]) {
+      for (const name of ["querySelector", "querySelectorAll"]) {
+        const original = element[name].bind(element);
+        element[name] = (selector) => { queries.push([element, name, selector]); return original(selector); };
+      }
+    }
+    const before = runtime.window.__codeySecurityWarningShield.snapshot();
+    runtime.mutationCallback([
+      { type: "childList", target: turn, addedNodes: [wrapper] },
+      { type: "childList", target: warning, addedNodes: [button] },
+    ]);
+    runtime.flushTimers();
+    assert.deepEqual(queries, [[wrapper, "querySelectorAll", runtime.window.__codeySharedRuntime.positionedSurfaceSelector]]);
+    assert.deepEqual(runtime.window.__codeySecurityWarningShield.snapshot(), before);
+    assert.equal(button.clicks, 0);
+  }
+});
+
+for (const entry of ["nested insertion", "document scan", "main scan", "session switch", "turn mount", "startup"]) {
+  test(`shield finds a deeply nested turn warning on ${entry} without collecting ordinary controls`, async () => {
+    const runtime = createRuntime({ hideFullAccessWarning: true }, { deferTimers: true });
+    await new Promise((resolve) => setImmediate(resolve));
+    const api = runtime.window.__codeySecurityWarningShield;
+    if (entry !== "startup") runtime.flushTimers();
+    const main = runtime.body.appendChild(new FakeElement("main"));
+    const previous = main.appendChild(new FakeElement("section"));
+    const thread = main.appendChild(new FakeElement("section"));
+    if (entry === "session switch") {
+      previous.remove();
+      for (let i = 0; i < 200; i++) thread.appendChild(new FakeElement("article")).setAttribute("data-turn-key", String(i));
+    }
+    const turn = thread.appendChild(new FakeElement("article"));
+    turn.setAttribute("data-turn-key", "last");
+    const quoted = appendEnglishWarning(turn);
+    const host = turn.appendChild(new FakeElement("div"));
+    const wrapper = host.appendChild(new FakeElement("div"));
+    const parent = entry === "session switch" ? turn : wrapper.appendChild(new FakeElement("div"));
+    const { warning, button } = appendEnglishWarning(parent);
+    if (entry === "document scan" || entry === "session switch") warning.setAttribute("data-radix-portal", "");
+    else warning.setAttribute("role", "dialog");
+    let ordinaryControlChecks = 0;
+    for (const node of new Set([turn, host, wrapper, parent, quoted.warning, quoted.button])) {
+      const matches = node.matches.bind(node);
+      node.matches = (selector) => {
+        if (selector === "button, [role=button]") ordinaryControlChecks++;
+        return matches(selector);
+      };
+    }
+    if (entry === "document scan") assert.equal(api.dismissWarnings(), 1);
+    if (entry === "main scan") assert.equal(api.dismissWarnings(main), 1);
+    if (entry === "startup") runtime.flushTimers();
+    if (entry === "nested insertion" || entry === "turn mount") {
+      const [target, added] = entry === "turn mount" ? [thread, turn] : [host, wrapper];
+      runtime.mutationCallback([{ type: "childList", target, addedNodes: [added] }]);
+      runtime.flushTimers();
+    }
+    if (entry === "session switch") {
+      runtime.mutationCallback([{ type: "childList", target: main, addedNodes: [thread], removedNodes: [previous] }]);
+      runtime.flushNextTimer();
+      assert.equal(button.clicks, 1, "the first budgeted slice reaches the last turn's portal");
+      runtime.flushTimers();
+      assert.equal(thread.querySelectorAllCalls, 1);
+    }
+    assert.equal(button.clicks, 1);
+    assert.equal(quoted.button.clicks, 0);
+    assert.equal(ordinaryControlChecks, 0);
+  });
+}
+
+test("an enqueued conversation scan cannot absorb a turn-nested warning portal", async () => {
+  const runtime = createRuntime({ hideFullAccessWarning: true }, { deferTimers: true });
+  await new Promise((resolve) => setImmediate(resolve));
+  runtime.flushTimers();
+  const main = runtime.body.appendChild(new FakeElement("main"));
+  const turn = main.appendChild(new FakeElement("article"));
+  turn.setAttribute("data-turn-key", "t");
+  const quoted = appendEnglishWarning(turn);
+  const portal = turn.appendChild(new FakeElement("div"));
+  portal.setAttribute("data-radix-portal", "");
+  const actual = appendEnglishWarning(portal);
+  runtime.mutationCallback([
+    { type: "childList", target: runtime.body, addedNodes: [main] },
+    { type: "childList", target: turn, addedNodes: [portal] },
+  ]);
+  runtime.flushTimers();
+  assert.equal(actual.button.clicks, 1);
+  assert.equal(quoted.button.clicks, 0);
 });
 
 test("keeps warning dialogs inside a conversation turn eligible", async () => {

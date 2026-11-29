@@ -1566,9 +1566,8 @@
   };
   const collectAddedOpenStateElements = (nodes) => {
     let dirty = false;
-    for (const node of nodes || []) {
-      const element = node instanceof HTMLElement ? node : null;
-      if (!element) continue;
+    for (const element of nodes || []) {
+      if (!(element instanceof HTMLElement)) continue;
       if (element.tagName === "LINK") {
         bindStylesheetPatchOnLink(element);
       }
@@ -1579,12 +1578,10 @@
         openStateElements.add(element);
         dirty = true;
       }
-      if (typeof element.querySelectorAll === "function") {
-        for (const descendant of element.querySelectorAll('[data-state="open"]')) {
-          if (!openStateElements.has(descendant)) {
-            openStateElements.add(descendant);
-            dirty = true;
-          }
+      for (const descendant of element.querySelectorAll?.('[data-state="open"]') || []) {
+        if (!openStateElements.has(descendant)) {
+          openStateElements.add(descendant);
+          dirty = true;
         }
       }
     }
@@ -1896,6 +1893,7 @@
       () => handleOpenStateMutationsImpl(mutations),
     );
   const openStateMutationOptions = {
+    skipConversationTurn: true,
     attributes: true,
     attributeFilter: ["data-state"],
     childList: true,
@@ -2012,6 +2010,7 @@
     }
   };
   const bootstrapMutationOptions = {
+    skipConversationTurn: true,
     attributes: true,
     attributeFilter: [
       "data-app-navigation-rail",

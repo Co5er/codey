@@ -1,6 +1,5 @@
 (() => {
   if (window.__codeySecurityWarningShieldInstalled) return;
-  window.__codeySecurityWarningShieldInstalled = true;
 
   const configEventName = "codey:config-changed";
   const injectionStatusId = "security-warning-shield";
@@ -42,20 +41,22 @@
     /数据丢失|資料遺失/,
     /(?:开启|啟用|開啟)\s*ultra\s*和完整(?:访问权限后|存取權限(?:時|後))/i,
   ];
-  const conversationTurnSelector = "[data-turn-key]";
+  const {
+    addedPositionedSurfaces, createElementContinuation: createContinuation,
+    hasElementContinuation: hasContinuation, isPrunedWarningTurn,
+    positionedSurfaceSelector, walkWarningElementsBudgeted, warningBoundaryInTurn, warningScanContains,
+  } = window.__codeySharedRuntime || {};
+  if (typeof positionedSurfaceSelector !== "string" || ![addedPositionedSurfaces, createContinuation, hasContinuation,
+    isPrunedWarningTurn, walkWarningElementsBudgeted, warningBoundaryInTurn, warningScanContains,
+  ].every((helper) => typeof helper === "function")) return;
   const warningSurfaceSelector = [
-    "dialog",
-    "[role='dialog']",
-    "[role='alertdialog']",
-    "[aria-modal='true']",
+    positionedSurfaceSelector,
     ".ProseMirror",
     "[contenteditable='true']",
     "[role='textbox']",
     "[data-app-action-sidebar-section]",
     "[data-app-action-sidebar-thread-row]",
     "[data-app-action-sidebar-project-row]",
-    "[data-radix-portal]",
-    "[data-portal]",
   ].join(", ");
   let enabled = false;
   let scanTimer = 0;
@@ -92,46 +93,12 @@
     || hasWarningControl(root)
   );
 
-  const shouldSkipMountedTurnMutation = (mutation, target) => {
-    if (
-      (mutation.type !== "childList" && mutation.type !== "characterData")
-      || !target?.closest?.(conversationTurnSelector)
-    ) {
-      return false;
-    }
-    const targetSurface = target.closest?.(warningSurfaceSelector);
-    const targetPortal = target.closest?.("[data-radix-portal], [data-portal]");
-    if (
-      targetSurface
-      && (
-        targetSurface !== targetPortal
-        || (
-          targetPortal
-          && (
-            matchesAny(normalizedText(targetPortal), titlePatterns)
-            || hasWarningControl(targetPortal)
-          )
-        )
-      )
-    ) {
-      return false;
-    }
-    return ![...(mutation.addedNodes || [])].some((node) => (
-      node instanceof Element
-      && (
-        node.matches?.(warningSurfaceSelector) && hasMountedWarning(node)
-        || [...(node.children || [])].some((child) => (
-          child.matches?.(warningSurfaceSelector)
-          || child.querySelector?.(warningSurfaceSelector)
-        ))
-      )
-    ));
-  };
-
   const warningContainerFor = (control) => {
+    if (isPrunedWarningTurn(warningBoundaryInTurn(control))) return null;
     let candidate = control?.parentElement || null;
     for (let depth = 0; candidate && depth < 8; depth += 1) {
       if (candidate === document.body || candidate === document.documentElement) break;
+      if (isPrunedWarningTurn(candidate)) break;
       const text = normalizedText(candidate);
       if (matchesAny(text, titlePatterns) && matchesAny(text, riskPatterns)) {
         return candidate;
@@ -141,19 +108,12 @@
     return null;
   };
 
-  const createContinuation = (root, continuation = null) => (
-    window.__codeySharedRuntime.createElementContinuation(root, continuation)
-  );
-  const hasContinuation = (continuation) => (
-    window.__codeySharedRuntime.hasElementContinuation(continuation)
-  );
-
   const controlsWithin = (
     root,
     { continuation = null, remaining = null } = {},
   ) => {
     const controls = [];
-    const traversal = window.__codeySharedRuntime.walkElementsBudgeted(
+    const traversal = walkWarningElementsBudgeted(
       root,
       (element) => {
         if (element.matches?.("button, [role=button]")) controls.push(element);
@@ -179,6 +139,7 @@
     while (stack.length && visited < 32) {
       const element = stack.shift();
       if (!(element instanceof Element)) continue;
+      if (isPrunedWarningTurn(element)) continue;
       visited += 1;
       if (
         !element.disabled
@@ -292,10 +253,10 @@
   addPendingRoot = (root, continuation = pendingRootStates.get(root)) => {
     if (!(root instanceof Element) || root.isConnected === false) return;
     for (const pendingRoot of pendingRoots) {
-      if (pendingRoot === root || pendingRoot.contains?.(root)) {
+      if (warningScanContains(pendingRoot, root)) {
         const rootState = pendingRootStates.get(root);
         const pendingState = pendingRootStates.get(pendingRoot);
-        if (hasContinuation(rootState) || hasContinuation(pendingState)) {
+        if (hasContinuation(pendingState)) {
           pendingRootStates.set(
             pendingRoot,
             mergeContinuations(
@@ -309,15 +270,15 @@
         return;
       }
     }
-    let mergedContinuation = pendingRootStates.get(root) || pendingRootStates.get(
-      [...pendingRoots].find((pendingRoot) => pendingRoot.contains?.(root)),
-    ) || { segments: [] };
+    let mergedContinuation = pendingRootStates.get(root);
     for (const pendingRoot of [...pendingRoots]) {
-      if (!root.contains?.(pendingRoot)) continue;
-      mergedContinuation = mergeContinuations(
-        mergedContinuation,
-        pendingRootStates.get(pendingRoot) || createContinuation(pendingRoot),
-      );
+      if (!warningScanContains(root, pendingRoot)) continue;
+      if (hasContinuation(mergedContinuation)) {
+        mergedContinuation = mergeContinuations(
+          mergedContinuation,
+          pendingRootStates.get(pendingRoot) || createContinuation(pendingRoot),
+        );
+      }
       pendingRoots.delete(pendingRoot);
       pendingRootStates.delete(pendingRoot);
     }
@@ -384,35 +345,28 @@
       const addBatchRoot = (root, immediate) => {
         if (!(root instanceof Element)) return;
         for (const [candidate, candidateImmediate] of batchRoots) {
-          if (candidate === root || candidate.contains?.(root)) {
+          if (warningScanContains(candidate, root)) {
             if (!immediate && candidateImmediate) batchRoots.set(candidate, false);
             return;
           }
         }
         for (const candidate of [...batchRoots.keys()]) {
-          if (root.contains?.(candidate)) batchRoots.delete(candidate);
+          if (warningScanContains(root, candidate)) batchRoots.delete(candidate);
         }
         batchRoots.set(root, immediate);
       };
       for (const mutation of mutations) {
-        if (!(mutation.addedNodes?.length > 0)) continue;
+        if (!mutation.addedNodes?.length && mutation.type !== "characterData") continue;
         // The warning label often arrives as a text node inside an existing
         // button, so scan that button instead of its arbitrary parent subtree.
         const target = mutation.target instanceof Element
           ? mutation.target
           : mutation.target?.parentElement;
-        if (shouldSkipMountedTurnMutation(mutation, target)) continue;
-        const targetSurface = target?.closest?.(warningSurfaceSelector);
-        const targetPortal = target?.closest?.("[data-radix-portal], [data-portal]");
-        if (
-          targetSurface
-          && targetPortal
-          && (
-            matchesAny(normalizedText(targetSurface), titlePatterns)
-            || hasWarningControl(targetSurface)
-          )
-        ) {
-          addBatchRoot(targetSurface, false);
+        const boundary = warningBoundaryInTurn(target);
+        if (boundary && boundary.isConnected !== false && (isPrunedWarningTurn(boundary)
+          || (boundary.matches("[data-radix-portal], [data-portal]") && !hasMountedWarning(boundary)))) {
+          for (const surface of addedPositionedSurfaces(mutation.addedNodes)) addBatchRoot(surface, false);
+          continue;
         }
         if (target) {
           const scanRoot = target.closest?.("button, [role=button]");
@@ -420,11 +374,12 @@
           const warningSurface = target.closest?.(warningSurfaceSelector);
           if (warningSurface) addBatchRoot(warningSurface, false);
         }
-        for (const node of mutation.addedNodes) {
+        for (const node of mutation.addedNodes || []) {
           if (!(node instanceof Element)) continue;
           // Check a direct control now. A wrapper can contain a large streaming
           // subtree, so defer that traversal to the next short batch.
-          addBatchRoot(node, node.matches?.("button, [role=button]") === true);
+          const roots = isPrunedWarningTurn(node) ? addedPositionedSurfaces([node]) : [node];
+          for (const root of roots) addBatchRoot(root, root.matches?.("button, [role=button]") === true);
         }
       }
       const remaining = { value: batchElementLimit };
@@ -451,7 +406,7 @@
         }
       }
       scheduleScan();
-    }, { childList: true });
+    }, { childList: true, skipConversationTurn: "unlessWarningSurface" });
   };
 
   window.addEventListener?.(configEventName, (event) => {
@@ -479,4 +434,5 @@
   };
 
   void refreshConfig();
+  window.__codeySecurityWarningShieldInstalled = true;
 })();

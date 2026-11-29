@@ -30,6 +30,8 @@
   const groupedMenuItemSelector = "[role='menuitem'], [role='menuitemradio'], [role='option']";
   const subagentModelLabelSelector = "[class*='max-w-1/2']";
   const modelPickerTriggerSelector = "button[aria-haspopup='menu'], button[aria-haspopup='listbox'], [data-model-picker-view-toggle]";
+  const modelDiscoverySelector = [subagentModelLabelSelector, modelPickerTriggerSelector,
+    ...(nativeSelectionOnly ? [] : [groupedMenuSelector])].join(", ");
   const modelQueryKey = ["models", "list"];
   const modelResponseEvent = "message";
   const modelRequestEvent = "codex-message-from-view";
@@ -1744,19 +1746,15 @@
     refreshVisibleRouteUsage();
   };
 
-  const scheduleGroupedModelMenuEnhancement = (...args) => {
-    const [roots] = args;
+  const scheduleGroupedModelMenuEnhancement = (menus = null) => {
     if (nativeSelectionOnly) return;
     if (disposed || !catalog.loaded) return;
-    if (roots == null) {
+    if (menus == null) {
       pendingFullGroupedMenuScan = true;
       pendingGroupedMenuRoots.clear();
     } else {
-      for (const root of roots || []) {
-        const element = groupedMenuElement(root);
-        if (!element || element.isConnected === false) continue;
-        pendingGroupedMenuRoots.add(element);
-        for (const menu of menusWithin(element)) pendingGroupedMenuRoots.add(menu);
+      for (const menu of menus) {
+        if (menu.isConnected !== false) pendingGroupedMenuRoots.add(menu);
       }
       if (pendingGroupedMenuRoots.size === 0) return;
     }
@@ -1850,27 +1848,6 @@
     }
     updateSubagentModelLabel(element);
     return true;
-  };
-
-  const discoverSubagentModelLabels = (node, {
-    allowTurn = false,
-    probe = null,
-  } = {}) => {
-    const element = groupedMenuElement(node);
-    if (!element || (!allowTurn && element.closest?.("[data-turn-key]"))) return;
-    if (element.matches?.(subagentModelLabelSelector)) {
-      observeSubagentModelLabel(element);
-    }
-    const roots = element.closest?.("[class*='h-toolbar-pane']")
-      ? [element]
-      : Array.from(element.querySelectorAll?.("[class*='h-toolbar-pane']") || []);
-    for (const root of roots) {
-      if (!allowTurn && root.closest?.("[data-turn-key]")) continue;
-      for (const label of root.querySelectorAll?.(subagentModelLabelSelector) || []) {
-        if (probe && !probe.admit(label)) break;
-        observeSubagentModelLabel(label);
-      }
-    }
   };
 
   const refreshSubagentModelLabels = () => {
@@ -1995,9 +1972,9 @@
     modelPickerTriggers.delete(element);
   };
 
-  const observeModelPickerTrigger = (element, allowTurn = false) => {
+  const observeModelPickerTrigger = (element) => {
     if (disposed || element?.isConnected === false || !element?.matches?.(modelPickerTriggerSelector)
-      || (!allowTurn && element.closest?.("[data-turn-key]"))) return false;
+      || element.closest?.("[data-turn-key]")) return false;
     let props;
     if (!modelPickerTriggers.has(element)) {
       const text = element.textContent;
@@ -2022,23 +1999,6 @@
     return true;
   };
 
-  const discoverModelPickerTriggers = (node, {
-    allowTurn = false,
-    probe = null,
-  } = {}) => {
-    const element = groupedMenuElement(node);
-    if (!element || (!allowTurn && element.closest?.("[data-turn-key]"))) return;
-    observeModelPickerTrigger(element, allowTurn);
-    for (const trigger of element.querySelectorAll?.(modelPickerTriggerSelector) || []) {
-      if (probe) {
-        if (!probe.admit(trigger)) break;
-        observeModelPickerTrigger(trigger, allowTurn);
-      } else {
-        observeModelPickerTrigger(trigger, allowTurn);
-      }
-    }
-  };
-
   const refreshModelPickerTriggers = () => {
     for (const element of modelPickerTriggers.keys()) {
       if (element.isConnected === false) stopModelPickerTrigger(element);
@@ -2053,15 +2013,18 @@
     return element.closest?.(groupedMenuSelector) || null;
   };
 
-  const menusWithin = (node) => {
+  const discoverModelElements = (node, menus) => {
     const element = groupedMenuElement(node);
-    if (!element) return [];
-    const menus = [];
-    if (element.matches?.(groupedMenuSelector)) menus.push(element);
-    if (typeof element.querySelectorAll === "function") {
-      menus.push(...element.querySelectorAll(groupedMenuSelector));
+    if (!element || turnAncestor(element)) return;
+    const collect = (candidate) => {
+      if (candidate.tagName === "SPAN") observeSubagentModelLabel(candidate);
+      observeModelPickerTrigger(candidate);
+      if (!nativeSelectionOnly && candidate.matches(groupedMenuSelector)) menus.add(candidate);
+    };
+    if (element.matches(modelDiscoverySelector)) collect(element);
+    for (const candidate of window.__codeySharedRuntime.queryOutsideConversationTurns(element, modelDiscoverySelector)) {
+      collect(candidate);
     }
-    return menus;
   };
 
   const turnAncestor = (target) => target?.closest?.("[data-turn-key]") || null;
@@ -2089,45 +2052,26 @@
     groupedMenuTextObservers.set(container, observer);
   };
 
-  const syncGroupedMenuTextObservers = (roots = []) => {
-    if (disposed || nativeSelectionOnly) return;
-    const menus = roots.length > 0
-      ? roots.flatMap(menusWithin)
-      : Array.from(document.querySelectorAll?.(groupedMenuSelector) || []);
-    for (const menu of menus) observeGroupedMenuText(menu);
-  };
-
   const codeyTimed = window.__codeySharedRuntime.codeyTimed;
   const handleGroupedMenuMutations = (mutations) =>
     codeyTimed("model-whitelist.groupedMenuMutations", mutations?.length ?? 0, () => handleGroupedMenuMutationsImpl(mutations));
   const handleGroupedMenuMutationsImpl = (mutations) => {
     if (disposed) return;
-    const discoveredMenus = [];
-    let relevant = false;
+    const discoveredMenus = new Set();
     for (const mutation of mutations) {
       const target = groupedMenuElement(mutation.target);
-      if (turnAncestor(target)) continue;
+      const turn = turnAncestor(target);
+      if (turn && turn.isConnected !== false) continue;
       const label = target?.closest?.(subagentModelLabelSelector);
       if (label) observeSubagentModelLabel(label);
       const trigger = target?.closest?.(modelPickerTriggerSelector);
       if (trigger) observeModelPickerTrigger(trigger);
       const targetMenu = nativeSelectionOnly ? null : groupedMenuContainer(target);
-      if (targetMenu) {
-        relevant = true;
-        discoveredMenus.push(targetMenu);
-      }
+      if (targetMenu) discoveredMenus.add(targetMenu);
       if (mutation.type === "characterData") continue;
-      const addedNodes = mutation.addedNodes || [];
-      for (const node of addedNodes) {
-        discoverSubagentModelLabels(node);
-        discoverModelPickerTriggers(node);
-        const menus = nativeSelectionOnly ? [] : menusWithin(node);
-        if (menus.length === 0) continue;
-        relevant = true;
-        discoveredMenus.push(...menus);
-      }
+      for (const node of mutation.addedNodes || []) discoverModelElements(node, discoveredMenus);
     }
-    if (discoveredMenus.length) syncGroupedMenuTextObservers(discoveredMenus);
+    for (const menu of discoveredMenus) observeGroupedMenuText(menu);
     for (const container of groupedMenuTextObservers.keys()) {
       if (container.isConnected === false) stopGroupedMenuTextObserver(container);
     }
@@ -2135,11 +2079,7 @@
       if (root.isConnected === false) pendingGroupedMenuRoots.delete(root);
     }
     if (mutations.some((mutation) => mutation.removedNodes?.length)) pruneModelQueryClientAnchors();
-    if (relevant) {
-      scheduleGroupedModelMenuEnhancement(
-        discoveredMenus.length > 0 ? discoveredMenus : null,
-      );
-    }
+    if (discoveredMenus.size) scheduleGroupedModelMenuEnhancement(discoveredMenus);
     for (const element of subagentModelLabels.keys()) {
       if (element.isConnected === false) stopSubagentModelLabel(element);
     }
@@ -2150,16 +2090,17 @@
 
   const installGroupedModelMenuObserver = () => {
     if (groupedMenuObserver || !document.body) return;
-    discoverSubagentModelLabels(document.body);
-    discoverModelPickerTriggers(document.body);
+    const menus = new Set();
+    discoverModelElements(document.body, menus);
     const dispatcher = window.__codeyMutationDispatcher;
     if (typeof dispatcher?.subscribe === "function") {
       const unsubscribe = dispatcher.subscribe(handleGroupedMenuMutations, {
         childList: true,
+        skipConversationTurn: true,
       });
       if (dispatcher.snapshot?.().observerInstalled) {
         groupedMenuObserver = { disconnect: unsubscribe };
-        syncGroupedMenuTextObservers();
+        for (const menu of menus) observeGroupedMenuText(menu);
         return;
       }
       unsubscribe?.();
@@ -2171,7 +2112,7 @@
       childList: true,
       subtree: true,
     });
-    syncGroupedMenuTextObservers();
+    for (const menu of menus) observeGroupedMenuText(menu);
   };
 
   const reactFiberKeys = (element) =>

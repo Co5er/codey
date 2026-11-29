@@ -3,6 +3,8 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
 
+import { FakeElementCore } from "./helpers/fake-element.mjs";
+
 const source = await readFile(
   new URL("../public/codey-bridge.js", import.meta.url),
   "utf8",
@@ -10,13 +12,13 @@ const source = await readFile(
 
 function createRuntime({
   fetch = undefined,
-  now = undefined,
+  HTMLElement: FakeHTMLElement = class {},
+  now = () => 0,
   requestAnimationFrame = undefined,
   statsig = undefined,
   setTimeout = undefined,
 } = {}) {
   const observers = [];
-  class FakeHTMLElement {}
   class FakeMutationObserver {
     constructor(callback) {
       this.callback = callback;
@@ -46,9 +48,10 @@ function createRuntime({
   const context = {
     Date,
     document,
+    Element: FakeHTMLElement,
     HTMLElement: FakeHTMLElement,
     MutationObserver: FakeMutationObserver,
-    performance: now ? { now } : undefined,
+    performance: { now },
     window: null,
   };
   const window = {
@@ -70,10 +73,11 @@ function createRuntime({
   };
 }
 
-function createLifecycleRuntime() {
+function createLifecycleRuntime(HTMLElement) {
   const animationFrames = new Map();
   let nextAnimationFrameId = 1;
   const runtime = createRuntime({
+    HTMLElement,
     requestAnimationFrame(callback) {
       const id = nextAnimationFrameId;
       nextAnimationFrameId += 1;
@@ -310,6 +314,162 @@ test("mutation dispatcher reuses one observer while subscriptions change", () =>
   assert.notEqual(runtime.observers.at(-1), observer, "清空后重新订阅应新建观察器");
 });
 
+test("opt-in turn filtering shares ancestry lookups and preserves removals, attributes and detached records", () => {
+  const runtime = createMutationDispatchRuntime();
+  const reads = new Map();
+  let turnSelectorCalls = 0;
+  class CountedElement extends FakeElementCore {
+    hasAttribute(name) {
+      if (name === "data-turn-key") reads.set(this, (reads.get(this) || 0) + 1);
+      return super.hasAttribute(name);
+    }
+    matches(selector) {
+      if (selector === "[data-turn-key]") turnSelectorCalls += 1;
+      return super.matches(selector);
+    }
+    closest(selector) {
+      if (selector === "[data-turn-key]") turnSelectorCalls += 1;
+      return super.closest(selector);
+    }
+  }
+  const main = new CountedElement("main");
+  const turn = main.appendChild(new CountedElement("article", { attributes: { "data-turn-key": "t" } }));
+  const first = turn.appendChild(new CountedElement("p"));
+  const second = turn.appendChild(new CountedElement("p"));
+  const records = [
+    { type: "childList", target: first, addedNodes: [first.appendChild(new FakeElementCore())], removedNodes: [] },
+    { type: "characterData", target: { nodeType: 3, parentElement: first } },
+    { type: "childList", target: second, addedNodes: [] },
+  ];
+  const subscribe = (mode) => {
+    const calls = [];
+    runtime.window.__codeyMutationDispatcher.subscribe((batch) => calls.push([...batch]), {
+      attributes: true, attributeFilter: ["title"], childList: true, skipConversationTurn: mode,
+    });
+    return calls;
+  };
+  const unfiltered = subscribe(false);
+  const filtered = [true, "unlessWarningSurface", true, "unlessWarningSurface"].map(subscribe);
+  runtime.observe(records);
+  runtime.runAllAnimationFrames();
+  assert.deepEqual(unfiltered, [records]);
+  for (const calls of filtered) assert.deepEqual(calls, []);
+  for (const node of [main, turn, first, second]) assert.equal(reads.get(node), 1);
+  assert.equal(turnSelectorCalls, 0);
+
+  const attribute = { type: "attributes", target: first, attributeName: "title" };
+  const removal = { type: "childList", target: second, addedNodes: [], removedNodes: [new FakeElementCore()] };
+  runtime.observe([records[0], attribute, records[1], removal]);
+  runtime.runAllAnimationFrames();
+  for (const calls of filtered) assert.deepEqual(calls, [[attribute, removal]]);
+
+  runtime.observe(records);
+  turn.remove();
+  runtime.runAllAnimationFrames();
+  for (const calls of filtered) assert.deepEqual(calls, [[attribute, removal], records]);
+});
+
+test("warning subscribers receive positioned surfaces within the nearest turn at any mount depth", () => {
+  const runtime = createMutationDispatchRuntime();
+  const outerDialog = new FakeElementCore("dialog");
+  const turn = outerDialog.appendChild(new FakeElementCore("article", { attributes: { "data-turn-key": "t" } }));
+  const host = turn.appendChild(new FakeElementCore("section"));
+  const change = (target, node) => ({ type: "childList", target, addedNodes: [node], removedNodes: [] });
+  const ordinary = change(host, host.appendChild(new FakeElementCore("span")));
+  const ordinaryWrapper = host.appendChild(new FakeElementCore("div"));
+  ordinaryWrapper.appendChild(new FakeElementCore("div")).appendChild(new FakeElementCore("span"));
+  const records = [ordinary, change(host, ordinaryWrapper)];
+  const expected = [];
+  const outermost = [];
+  const queried = [];
+  for (const [tag, attributes] of [
+    ["dialog", {}], ["div", { role: "dialog" }], ["div", { role: "alertdialog" }],
+    ["div", { "aria-modal": "true" }], ["div", { "data-radix-portal": "" }], ["div", { "data-portal": "" }],
+  ]) {
+    const wrapper = host.appendChild(new FakeElementCore("div"));
+    const inner = wrapper.appendChild(new FakeElementCore("div"));
+    const surface = inner.appendChild(new FakeElementCore(tag, { attributes }));
+    surface.appendChild(new FakeElementCore("dialog"));
+    outermost.push(surface);
+    const original = wrapper.querySelectorAll.bind(wrapper);
+    wrapper.querySelectorAll = (selector) => { queried.push(wrapper); return original(selector); };
+    const inside = surface.appendChild(new FakeElementCore("p"));
+    const mutations = [
+      change(host, wrapper), change(inner, surface), change(surface, inside),
+      { type: "characterData", target: { nodeType: 3, parentElement: inside } },
+    ];
+    records.push(...mutations, ordinary);
+    expected.push(...mutations);
+  }
+  const strict = [];
+  const warnings = [];
+  const dispatcher = runtime.window.__codeyMutationDispatcher;
+  dispatcher.subscribe((batch) => strict.push(batch), { childList: true, skipConversationTurn: true });
+  dispatcher.subscribe((batch) => warnings.push(...batch), { childList: true, skipConversationTurn: "unlessWarningSurface" });
+  const discovered = [];
+  dispatcher.subscribe((batch) => {
+    for (const record of batch) {
+      if (record.target === host) discovered.push(...runtime.window.__codeySharedRuntime.addedPositionedSurfaces(record.addedNodes));
+    }
+  }, { childList: true, skipConversationTurn: "unlessWarningSurface" });
+  runtime.observe(records);
+  runtime.runAllAnimationFrames();
+  assert.deepEqual(strict, []);
+  assert.deepEqual(warnings, expected);
+  assert.deepEqual(discovered, outermost);
+  assert.equal(queried.length, outermost.length, "filters and subscribers share each wrapper query");
+});
+
+test("one surface query covers 200 turns across budget yields, including turns nested inside dialogs", () => {
+  const queries = [];
+  class Element extends FakeElementCore {
+    querySelectorAll(selector) {
+      queries.push(this);
+      return super.querySelectorAll(selector);
+    }
+  }
+  const walk = createRuntime({ HTMLElement: Element }).window.__codeySharedRuntime.walkWarningElementsBudgeted;
+  const root = new Element("main");
+  const turn = (parent) => parent.appendChild(new Element("article", { attributes: { "data-turn-key": "t" } }));
+  for (let i = 0; i < 200; i++) turn(root).appendChild(new Element("code"));
+  const visited = () => {
+    const elements = [];
+    let continuation;
+    do {
+      const result = walk(root, (node) => { elements.push(node); }, { continuation, remaining: { value: 16 } });
+      assert.ok(result.visited <= 16);
+      continuation = result.continuation;
+    } while (continuation.segments.length);
+    return elements;
+  };
+  assert.deepEqual(visited(), [root]);
+  assert.deepEqual(queries, [root]);
+
+  const outer = root.appendChild(new Element("dialog"));
+  const portal = turn(outer).appendChild(new Element("div", { attributes: { "data-portal": "" } }));
+  const nested = portal.appendChild(new Element("dialog"));
+  const inner = turn(nested).appendChild(new Element("dialog"));
+  queries.length = 0;
+  const visits = visited();
+  for (const node of [root, outer, portal, nested, inner]) assert.equal(visits.filter((value) => value === node).length, 1);
+  assert.equal(visits.length, 5);
+  assert.deepEqual(queries, [root]);
+});
+
+test("pruned queries preserve descendant order and filter matches from query-only DOM adapters", () => {
+  const query = createRuntime().window.__codeySharedRuntime.queryOutsideConversationTurns;
+  const main = new FakeElementCore("main");
+  const first = main.appendChild(new FakeElementCore("button"));
+  const turn = main.appendChild(new FakeElementCore("button", { attributes: { "data-turn-key": "t" } }));
+  const quoted = turn.appendChild(new FakeElementCore("button"));
+  const last = main.appendChild(new FakeElementCore("div")).appendChild(new FakeElementCore("button"));
+  assert.deepEqual([...query(main, "button")], [first, last]);
+  assert.deepEqual([...query(turn, "button")], []);
+  const adapter = Object.create({ querySelectorAll: () => [first, turn, quoted, last] });
+  adapter.children = [];
+  assert.deepEqual([...query(adapter, "button")], [first, last]);
+});
+
 test("attribute filters use set membership and preserve record order within a linear dispatch", () => {
   class CountingSet extends Set {
     static checks = 0;
@@ -343,6 +503,7 @@ test("attribute filters use set membership and preserve record order within a li
     document: runtime.document,
     HTMLElement: FakeHTMLElement,
     MutationObserver: FakeMutationObserver,
+    performance: runtime.context.performance,
     window: runtime.window,
   };
   delete runtime.window.__codeyBridgeHelpersInstalled;
@@ -1009,6 +1170,22 @@ test("shared runtime caches sorted fetch interceptors and exposes common helpers
   }
 });
 
+test("bridge reinjection repairs a partial warning or turn runtime and preserves a complete one", () => {
+  const { window, context } = createRuntime();
+  for (const name of ["addedPositionedSurfaces", "isConversationTurn", "isPositionedWarningSurface",
+    "isPrunedWarningTurn", "positionedSurfaceSelector", "queryOutsideConversationTurns",
+    "walkWarningElementsBudgeted", "warningBoundaryInTurn", "warningScanContains"]) {
+    const partial = { ...window.__codeySharedRuntime };
+    delete partial[name];
+    window.__codeySharedRuntime = partial;
+    vm.runInNewContext(source, context);
+    assert.equal(typeof window.__codeySharedRuntime[name], name === "positionedSurfaceSelector" ? "string" : "function", name);
+  }
+  const complete = window.__codeySharedRuntime;
+  vm.runInNewContext(source, context);
+  assert.equal(window.__codeySharedRuntime, complete);
+});
+
 test("shared control descriptor normalizes accessible labels and text", () => {
   const runtime = createRuntime();
   const control = {
@@ -1065,6 +1242,74 @@ test("shield lifecycle limits roots per frame and resumes in the next frame", ()
   runtime.runNextFrame();
   assert.deepEqual(scanned, roots);
   assert.equal(runtime.animationFrames.size, 0);
+});
+
+test("shield lifecycle splits a conversation container at ordinary turn roots and keeps eligible siblings", () => {
+  const selector = "button, [role=menuitem]";
+  const matchedTurns = [];
+  class Element extends FakeElementCore {
+    nodeType = 1;
+    matches(candidate) {
+      if (candidate === selector && this.hasAttribute("data-turn-key")) matchedTurns.push(this);
+      return super.matches(candidate);
+    }
+  }
+  const runtime = createLifecycleRuntime(Element);
+  const main = runtime.document.documentElement;
+  const thread = main.appendChild(new Element("section"));
+  for (let index = 0; index < 200; index++) {
+    const turn = thread.appendChild(new Element("article", { attributes: { "data-turn-key": String(index) } }));
+    turn.appendChild(new Element("button"));
+  }
+  const menu = thread.appendChild(new Element("div"));
+  const portal = thread.appendChild(new Element("div", { attributes: { "data-turn-key": "overlay", "data-portal": "" } }));
+  const direct = thread.appendChild(new Element("button", { attributes: { "data-turn-key": "control" } }));
+  const roleControl = thread.appendChild(new Element("div", { attributes: { "data-turn-key": "item", role: "menuitem" } }));
+  const scanned = [];
+  runtime.window.__codeyMutationDispatcher.createShieldLifecycle({
+    eventSelector: selector, isControl: (node) => node === direct || node === roleControl,
+    frameRootLimit: 1, probeNodeLimit: 1,
+    block(root, { onProgress }) {
+      scanned.push(root);
+      onProgress({ complete: true });
+      return 0;
+    },
+  });
+  runtime.observers.at(-1).callback([{ type: "childList", target: main, addedNodes: [thread] }]);
+  runtime.runAllFrames();
+  assert.deepEqual(new Set(scanned), new Set([direct, roleControl, menu, portal]));
+  assert.deepEqual(matchedTurns, [roleControl]);
+});
+
+test("a turn container resumes as one root when its siblings exceed the remaining queue slots", () => {
+  for (const [pendingCount, siblingCount] of [[0, 100], [0, 300], [3, 63]]) {
+    const runtime = createLifecycleRuntime(FakeElementCore);
+    const main = runtime.document.documentElement;
+    const pending = Array.from({ length: pendingCount }, () => main.appendChild(new FakeElementCore("aside")));
+    const thread = main.appendChild(new FakeElementCore("section"));
+    const turn = thread.appendChild(new FakeElementCore("article", { attributes: { "data-turn-key": "t" } }));
+    const siblings = Array.from({ length: siblingCount }, () => thread.appendChild(new FakeElementCore("div")));
+    const scanned = [];
+    const cursors = [];
+    runtime.window.__codeyMutationDispatcher.createShieldLifecycle({
+      eventSelector: "button", isControl: () => false, frameRootLimit: 1, nodeLimitPerRoot: 16,
+      block(root, { startCursor, maxNodes, onProgress }) {
+        if (root !== thread) {
+          scanned.push(root);
+          return 0;
+        }
+        const start = startCursor ?? 0;
+        cursors.push(start);
+        scanned.push(...root.children.slice(start, start + maxNodes).filter((child) => child !== turn));
+        onProgress({ complete: start + maxNodes >= root.children.length, nextIndex: start + maxNodes });
+        return 0;
+      },
+    });
+    runtime.observers.at(-1).callback([{ type: "childList", target: main, addedNodes: [...pending, thread] }]);
+    runtime.runAllFrames();
+    assert.deepEqual(scanned, [...pending, ...siblings]);
+    assert.ok(cursors.length > 1);
+  }
 });
 
 test("shield lifecycle keeps the newest roots when the pending set overflows", () => {

@@ -106,12 +106,6 @@
     return node.closest?.(composerAnchorSelector) || null;
   };
 
-  const findComposerAnchorNode = (node) => {
-    if (!node || typeof node !== "object") return null;
-    const target = findClosestComposerAnchorNode(node);
-    return target || node.querySelector?.(composerAnchorSelector) || null;
-  };
-
   const addStyle = () => {
     if (document.getElementById(styleId)) return;
     const style = document.createElement("style");
@@ -363,12 +357,11 @@
   const findComposerInput = (cache = createGeometryCache()) => {
     const seen = new Set();
     for (const anchor of document.querySelectorAll(composerAnchorSelector)) {
-      if (seen.has(anchor)) continue;
+      if (seen.has(anchor) || anchor.closest?.("[data-turn-key]")) continue;
       seen.add(anchor);
       const scope = anchor.parentElement || anchor;
-      const candidates = [...scope.querySelectorAll(composerCandidateSelector)];
-      for (const candidate of candidates) {
-        if (isVisible(candidate, cache)) return candidate;
+      for (const candidate of scope.querySelectorAll(composerCandidateSelector)) {
+        if (!candidate.closest?.("[data-turn-key]") && isVisible(candidate, cache)) return candidate;
       }
     }
     // New conversations do not have a conversation-id anchor yet. Prefer the
@@ -378,9 +371,8 @@
     let bestScore = -1;
     const viewportHeight =
       window.innerHeight || document.documentElement.clientHeight || 0;
-    for (const candidate of document.querySelectorAll(
-      composerFallbackSelector,
-    )) {
+    for (const candidate of document.querySelectorAll(composerFallbackSelector)) {
+      if (candidate.closest?.("[data-turn-key]")) continue;
       const measuredInput = measureInput(candidate, cache);
       if (!measuredInput?.visible) continue;
       if (!hasComposerActionContext(candidate, measuredInput, cache)) continue;
@@ -882,12 +874,22 @@
     scheduleReposition();
   };
 
-  const nodeContainsComposerCandidate = (node) =>
-    Boolean(
-      isComposerInput(node) ||
-        node?.querySelector?.(composerCandidateSelector) ||
-        node?.querySelector?.(composerAnchorSelector),
-    );
+  // A thread replacement can contain hundreds of turns and no composer.
+  // Inspect only the branches outside turns, including an anchor on the root itself.
+  const composerSubtreeKind = (root) => {
+    const stack = [root];
+    let onlyTurns = true;
+    while (stack.length) {
+      const node = stack.pop();
+      if (node?.hasAttribute?.("data-turn-key") ?? node?.matches?.("[data-turn-key]")) continue;
+      if (isComposerInput(node) || node?.matches?.(composerAnchorSelector)) return "composer";
+      const children = node?.children;
+      if (!children?.length) onlyTurns = false;
+      else for (const child of children) stack.push(child);
+    }
+    return onlyTurns ? "turns" : "other";
+  };
+  const nodeContainsComposerCandidate = (node) => composerSubtreeKind(node) === "composer";
 
   const nodeContainsButton = (node) =>
     Boolean(node === button || node?.contains?.(button));
@@ -940,7 +942,7 @@
     ];
     if (
       findClosestComposerAnchorNode(mutation?.target) ||
-      changedNodes.some(findComposerAnchorNode)
+      changedNodes.some(findClosestComposerAnchorNode)
     ) {
       return true;
     }
@@ -1001,7 +1003,6 @@
     const needsMount =
       (!buttonConnected || !inputConnected) ||
       (button.style.display === "none" && !buttonHiddenWithoutTarget);
-    if (!buttonConnected || !inputConnected) composerChanged = true;
     let anchorParent;
     const getAnchorParent = () => {
       if (anchorParent === undefined) {
@@ -1022,13 +1023,13 @@
         continue;
       }
       if (target.closest?.(`#${buttonId}, #${toastId}`)) continue;
-      if (
-        (mutation.type === "childList" || mutation.type === "characterData") &&
-        !mutationInsideTrackedInput(mutation)
-      ) {
+      const insideInput = mutationInsideTrackedInput(mutation);
+      if (!insideInput && (mutation.type === "childList" || mutation.type === "characterData")) {
         const targetEl = target.closest ? target : target.parentElement;
         const turn = targetEl?.closest?.("[data-turn-key]");
         if (turn && turn.isConnected !== false) continue;
+        const changedNodes = [...(mutation.addedNodes || []), ...(mutation.removedNodes || [])];
+        if (changedNodes.length && changedNodes.every((node) => composerSubtreeKind(node) === "turns")) continue;
       }
       if (
         mutation.type === "attributes" &&
@@ -1038,8 +1039,9 @@
         composerChanged = true;
         continue;
       }
-      if (mutationInsideTrackedInput(mutation)) {
+      if (insideInput) {
         scheduleButtonStateUpdate();
+        if (!buttonConnected) composerChanged = true;
         if (isPlainTrackedInputMutation(mutation)) continue;
       }
       if (
@@ -1079,6 +1081,7 @@
 
   // 全局分发器只承担结构与语义属性发现，把高频 class/style 与 characterData 限制到输入框局部容器。
   const globalComposerMutationOptions = {
+    skipConversationTurn: true,
     childList: true,
     subtree: true,
     attributes: true,

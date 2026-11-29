@@ -200,18 +200,21 @@ test("renderer core loads session tools after idle time or sidebar use", async (
   assert.doesNotMatch(bridge, /const controlsWithin = \(root, selector\) =>/);
   assert.doesNotMatch(petShield, /const controlsWithin = \(root, selector\) =>/);
   assert.match(petShield, /__codeyMutationDispatcher\?\.createShieldLifecycle/);
-  assert.match(securityShield, /__codeyMutationDispatcher\.subscribe/);
-  assert.match(quotaDismiss, /__codeyMutationDispatcher\.subscribe/);
-  assert.match(quotaDismiss, /const conversationTurnSelector = "\[data-turn-key\]"/);
-  assert.match(quotaDismiss, /shouldSkipMountedTurnMutation/);
-  assert.match(quotaDismiss, /warningSurfaceSelector[\s\S]*node\.children[\s\S]*warningSurfaceSelector/);
-  assert.match(quotaDismiss, /pendingRoots\.values\(\)\.next\(\)\.value/);
-  assert.doesNotMatch(quotaDismiss, /pendingRoots\.add\(document\.documentElement\)/);
-  assert.match(securityShield, /const conversationTurnSelector = "\[data-turn-key\]"/);
-  assert.match(securityShield, /shouldSkipMountedTurnMutation/);
-  assert.match(securityShield, /warningSurfaceSelector[\s\S]*node\.children[\s\S]*warningSurfaceSelector/);
-  assert.match(securityShield, /pendingRoots\.values\(\)\.next\(\)\.value/);
-  assert.doesNotMatch(securityShield, /pendingRoots\.add\(document\.documentElement\)/);
+  assert.match(bridge, /const conversationTurnSelector = "\[data-turn-key\]"/);
+  assert.match(bridge, /const isPrunedWarningTurn = \(node\) => isConversationTurn\(node\) && !isPositionedWarningSurface\(node\)/);
+  assert.match(inject, /const openStateMutationOptions = \{[^}]*skipConversationTurn: true/);
+  assert.match(inject, /const bootstrapMutationOptions = \{[^}]*skipConversationTurn: true/);
+  assert.match(promptOptimize, /const globalComposerMutationOptions = \{[^}]*skipConversationTurn: true/);
+  assert.match(modelWhitelist, /dispatcher\.subscribe\(handleGroupedMenuMutations, \{[^}]*skipConversationTurn: true/);
+  for (const script of [quotaDismiss, securityShield]) {
+    assert.match(script, /__codeyMutationDispatcher\.subscribe/);
+    assert.match(script, /skipConversationTurn: "unlessWarningSurface"/);
+    assert.match(script, /walkWarningElementsBudgeted\(\s*root,/);
+    assert.match(script, /addedPositionedSurfaces\(mutation\.addedNodes\)/);
+    assert.doesNotMatch(script, /child\.querySelector\??\.?\(warningSurfaceSelector\)/);
+    assert.match(script, /pendingRoots\.values\(\)\.next\(\)\.value/);
+    assert.doesNotMatch(script, /pendingRoots\.add\(document\.documentElement\)/);
+  }
   assert.doesNotMatch(petShield, /new MutationObserver/);
   assert.doesNotMatch(securityShield, /new MutationObserver/);
 });
@@ -652,25 +655,12 @@ test("adjacent message rows are collected from live sibling collections", async 
   );
 });
 
-test("integrated scripts keep global mutation dispatcher free of class, style, attributeOldValue and characterData", async () => {
+async function createInjectionRuntime() {
   const { FakeElementCore } = await import("./helpers/fake-element.mjs");
-  const { loadInjectAppIconDataUrl } = await import("../scripts/build-output.mjs");
-  const [bridgeSource, rendererSource, sessionToolsSource, promptOptimizeSource] = await Promise.all([
-    readSource("public/codey-bridge.js"),
-    readSource("public/renderer-inject.js"),
-    readSource("public/codey-inject.js"),
-    readSource("public/prompt-optimize.js"),
-  ]);
-
-  const iconUrl = loadInjectAppIconDataUrl(process.cwd());
-  const pngBytes = Buffer.from(iconUrl.replace(/^data:image\/png;base64,/, ""), "base64");
-  assert.ok(iconUrl.startsWith("data:image/png;base64,"));
-  assert.ok(pngBytes.length > 0 && pngBytes.length < 8192);
-  assert.equal(pngBytes.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
-
   class FakeHTMLElement extends FakeElementCore {}
-  const documentElement = new FakeHTMLElement("html");
+  const documentElement = new FakeHTMLElement("html", { connected: true });
   const rootObserveCalls = [];
+  let deliver;
   class RecordingMutationObserver {
     constructor(callback) {
       this.callback = callback;
@@ -680,14 +670,15 @@ test("integrated scripts keep global mutation dispatcher free of class, style, a
 
     observe(target, options) {
       if (target === documentElement) {
+        deliver = this.callback;
         rootObserveCalls.push(options);
       }
     }
   }
   const document = {
-    body: new FakeHTMLElement("body"),
+    body: documentElement.appendChild(new FakeHTMLElement("body")),
     documentElement,
-    head: new FakeHTMLElement("head"),
+    head: documentElement.appendChild(new FakeHTMLElement("head")),
     visibilityState: "visible",
     addEventListener() {},
     createElement: (tag) => new FakeHTMLElement(tag),
@@ -714,6 +705,7 @@ test("integrated scripts keep global mutation dispatcher free of class, style, a
     console,
     CustomEvent: class {},
     document,
+    Element: FakeHTMLElement,
     HTMLElement: FakeHTMLElement,
     location: { pathname: "/", search: "" },
     MutationObserver: RecordingMutationObserver,
@@ -723,8 +715,70 @@ test("integrated scripts keep global mutation dispatcher free of class, style, a
     URLSearchParams,
     window,
   });
-  vm.runInContext(bridgeSource, context);
-  vm.runInContext(rendererSource, context);
+  vm.runInContext(await readSource("public/codey-bridge.js"), context);
+  vm.runInContext(await readSource("public/renderer-inject.js"), context);
+  return { context, document, window, rootObserveCalls, emit: (records) => deliver(records) };
+}
+
+test("warning scripts can be installed after an absent or incomplete shared runtime", async () => {
+  const { context, window } = await createInjectionRuntime();
+  const complete = window.__codeySharedRuntime;
+  for (const [name, marker] of [
+    ["quota-notice-dismiss", "__codeyQuotaNoticeDismissInstalled"],
+    ["security-warning-shield", "__codeySecurityWarningShieldInstalled"],
+  ]) {
+    const script = await readSource(`public/${name}.js`);
+    for (const partial of [undefined, { ...complete, walkWarningElementsBudgeted: undefined }]) {
+      window.__codeySharedRuntime = partial;
+      vm.runInContext(script, context);
+      assert.equal(window[marker], undefined);
+    }
+    window.__codeySharedRuntime = complete;
+    vm.runInContext(script, context);
+    assert.equal(window[marker], true);
+  }
+});
+
+test("renderer syncs pre-opened controls on turn and session mounts and skips turn-internal streaming deliveries", async () => {
+  const { document, window, emit } = await createInjectionRuntime();
+  const change = (target, node) => ({ type: "childList", target, addedNodes: [node], removedNodes: [] });
+  for (const phase of ["bootstrap", "openState"]) {
+    if (phase === "openState") {
+      window.__codeySessionToolsInjectLoaded = true;
+      assert.equal(await window.__codeyLoadSessionTools(), true);
+    }
+    const thread = document.body.appendChild(document.createElement("section"));
+    const turn = thread.appendChild(document.createElement("article"));
+    turn.setAttribute("data-turn-key", phase);
+    const group = turn.appendChild(document.createElement("div"));
+    group.setAttribute("class", "group");
+    group.appendChild(document.createElement("button")).setAttribute("data-state", "open");
+    emit([phase === "bootstrap" ? change(thread, turn) : change(document.body, thread)]);
+    assert.ok(group.hasAttribute("data-codey-open-within"), phase);
+    const timing = window.__codeyObserverStats[`renderer-inject.${phase}Mutations`];
+    const before = timing.calls;
+    const streamed = turn.appendChild(document.createElement("div"));
+    streamed.setAttribute("class", "group");
+    streamed.appendChild(document.createElement("button")).setAttribute("data-state", "open");
+    emit([change(turn, streamed)]);
+    assert.equal(timing.calls, before);
+    assert.equal(streamed.hasAttribute("data-codey-open-within"), false);
+  }
+});
+
+test("integrated scripts keep global mutation dispatcher free of class, style, attributeOldValue and characterData", async () => {
+  const { loadInjectAppIconDataUrl } = await import("../scripts/build-output.mjs");
+  const [sessionToolsSource, promptOptimizeSource] = await Promise.all([
+    readSource("public/codey-inject.js"),
+    readSource("public/prompt-optimize.js"),
+  ]);
+  const iconUrl = loadInjectAppIconDataUrl(process.cwd());
+  const pngBytes = Buffer.from(iconUrl.replace(/^data:image\/png;base64,/, ""), "base64");
+  assert.ok(iconUrl.startsWith("data:image/png;base64,"));
+  assert.ok(pngBytes.length > 0 && pngBytes.length < 8192);
+  assert.equal(pngBytes.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+
+  const { window, context, rootObserveCalls } = await createInjectionRuntime();
   vm.runInContext(sessionToolsSource, context);
   vm.runInContext(
     promptOptimizeSource.replace(
