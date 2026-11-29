@@ -1,5 +1,6 @@
 import type React from "react";
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { createPortal } from "react-dom";
 import { Alert, Card, Chip, CloseButton, Pagination, Spinner, Table, Tabs } from "@heroui/react";
 import {
   IconActivity,
@@ -618,10 +619,6 @@ function subscribeCopiedId(listener: () => void) {
   };
 }
 
-function getCopiedIdSnapshot() {
-  return copiedIdSnapshot;
-}
-
 function setCopiedId(id: string | null) {
   if (Object.is(copiedIdSnapshot, id)) return;
   if (copiedIdResetTimer != null) {
@@ -663,8 +660,8 @@ function CopyIdButton({
 }) {
   // 已复制标记按按钮实例区分：相同 ID 出现在多行时，只有被点击的那个显示「已复制」。
   const copiedKey = useId();
-  const copiedId = useSyncExternalStore(subscribeCopiedId, getCopiedIdSnapshot, getCopiedIdSnapshot);
-  const copied = copiedId === copiedKey;
+  const isCopied = () => copiedIdSnapshot === copiedKey;
+  const copied = useSyncExternalStore(subscribeCopiedId, isCopied, isCopied);
   return (
     <Button
       variant="ghost"
@@ -746,8 +743,16 @@ const requestKindLabels: Record<string, string> = {
   http_rejected: "拒绝",
 };
 
+function hasUpstreamError(item: RouteRequestLogItem) {
+  return [item.statusCode, item.upstreamStatusCode].some((code) => code != null && (code < 200 || code >= 300));
+}
+
+type StreamItem = { id: string; index: number; item: RouteRequestLogItem };
+type CopyIdHandler = (id: string, options: CopyIdOptions) => void;
+
 const RequestLogRow = memo(function RequestLogRow({
   item,
+  rowIndex,
   providerLabel,
   officialAccountLabel,
   modelLabels,
@@ -756,20 +761,15 @@ const RequestLogRow = memo(function RequestLogRow({
   onCopyId,
 }: {
   item: RouteRequestLogItem;
+  rowIndex: number;
   providerLabel: string;
   officialAccountLabel: (accountId?: string | null) => string;
   modelLabels: RequestLogModelLabels;
   selected: boolean;
   onOpen: (item: RouteRequestLogItem) => void;
-  onCopyId: (requestId: string, options: CopyIdOptions) => void;
+  onCopyId: CopyIdHandler;
 }) {
   const presentation = statusPresentation[item.status] ?? { label: item.status || "未知", color: "default" as const };
-  const hasUpstreamError = [item.statusCode, item.upstreamStatusCode].some((statusCode) => statusCode != null && (statusCode < 200 || statusCode >= 300));
-  const upstreamErrorSummary = item.upstreamErrorSummary || item.errorCode || "上游未提供具体错误信息";
-  const upstreamErrorPreview = upstreamErrorSummary.length > 512
-    ? `${upstreamErrorSummary.slice(0, 512)}…（完整内容见详情）`
-    : upstreamErrorSummary;
-  const usageUnavailable = usageUnavailablePresentation(item.usageUnavailableReason);
   const cacheRate = cacheRateValue(item.inputTokens, item.cachedInputTokens);
   const cancellation = cancellationPresentation(item);
   const reasoning = reasoningLabel(item);
@@ -790,7 +790,7 @@ const RequestLogRow = memo(function RequestLogRow({
   // 回报模型与发送模型只差快照/日期后缀时按变体弱化显示，警示色留给真正换型的不一致。
   const returnedIsVariant = Boolean(returnedShown)
     && normalizeModelVariant(returnedDisplay) === normalizeModelVariant(mappedModel || sentDisplay || primaryModel);
-  const statusDetail = hasUpstreamError ? upstreamErrorPreview : cancellation?.message ?? null;
+  const hasStatusDetail = hasUpstreamError(item) || cancellation != null;
   const kindLabel = item.requestKind === "responses" ? null : requestKindLabels[item.requestKind] ?? item.requestKind;
   // 与统计区共用同一份数值格式化，避免两处对未知值给出不同结论。
   const tpsText = formatTokensPerSecondValue(item.outputTokensPerSecond);
@@ -801,225 +801,206 @@ const RequestLogRow = memo(function RequestLogRow({
       ? "按首包后耗时估算：输出 <100 Token 或窗口过短的请求不落统计值"
       : outputSpeedUnavailableReason(item);
 
-  // 只有挂提示的 pill 需要可聚焦：键盘与触屏用户才拿得到错误/中断详情。
-  const renderStatusPill = (focusable: boolean) => (
-    <Chip
-      size="sm"
-      variant={chipVariant(presentation.color)}
-      color={presentation.color}
-      tabIndex={focusable ? 0 : undefined}
-    >
-      <span className="request-log-chip-label">
-        <i className="request-log-result-dot" aria-hidden="true" />
-        {presentation.label}
-      </span>
-    </Chip>
-  );
-
-  // 行激活走 Table.Row 的 onAction：复制按钮等行内控件的交互不会触发行打开。
   return (
-    <Table.Row
-      id={`${item.timestampUnixMs}:${item.requestId}`}
-      className={`request-log-row${selected ? " is-selected" : ""}`}
-      onAction={() => onOpen(item)}
+    <tr
+      data-row-index={rowIndex}
+      aria-rowindex={rowIndex + 2}
+      className={`request-log-row scroll-mt-[36px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--codey-blue,#007aff)]${selected ? " is-selected" : ""}`}
+      tabIndex={0}
+      onClick={(event) => {
+        const target = event.target;
+        if (target instanceof Element && target.closest('button, a, input, select, textarea, [role="button"], [contenteditable="true"]')) return;
+        if (window.getSelection()?.toString()) return;
+        onOpen(item);
+      }}
+      onKeyDown={(event) => {
+        if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) {
+          event.preventDefault();
+          onOpen(item);
+        }
+      }}
     >
       {/* 时间：主行是扫读用的短时间（子代理请求紧跟子标签），请求与会话 ID 收进等宽子行 */}
-      <Table.Cell className="request-log-td">
-      <div className="request-log-cell request-log-cell-time">
-        <span className="request-log-time-row">
-          <time
-            className="request-log-time"
-            dateTime={isoTimestampOrUndefined(item.timestampUnixMs)}
-            title={formatTimestamp(item.timestampUnixMs)}
-          >
-            {formatRequestLogTime(item.timestampUnixMs)}
-          </time>
-          {item.subagent ? (
-            <Chip size="sm" variant="soft" color="accent" title="子代理请求">
-              子代理
-            </Chip>
-          ) : null}
-        </span>
-        <span className="request-log-id-line">
-          <span className="request-log-id-label">请求</span>
-          <CopyIdButton
-            id={item.requestId}
-            kind="request"
-            label={`复制请求 ID：${item.requestId}`}
-            aria-label={`复制请求 ID：${item.requestId}`}
-            className="request-log-id"
-            iconClassName="request-log-id-icon"
-            title={`请求 ID: ${item.requestId}（点击复制）`}
-            onCopy={onCopyId}
-          />
-        </span>
-        <span className="request-log-id-line">
-          <span className="request-log-id-label">会话</span>
-          {item.codexSessionId ? (
+      <td className="request-log-td">
+        <div className="request-log-cell request-log-cell-time">
+          <span className="request-log-time-row">
+            <time
+              className="request-log-time"
+              dateTime={isoTimestampOrUndefined(item.timestampUnixMs)}
+              title={formatTimestamp(item.timestampUnixMs)}
+            >
+              {formatRequestLogTime(item.timestampUnixMs)}
+            </time>
+            {item.subagent ? (
+              <Chip size="sm" variant="soft" color="accent" title="子代理请求">
+                子代理
+              </Chip>
+            ) : null}
+          </span>
+          <span className="request-log-id-line">
+            <span className="request-log-id-label">请求</span>
             <CopyIdButton
-              id={item.codexSessionId}
-              kind="session"
-              label={`复制${item.codexSessionIsParent ? "父会话" : "会话"} ID：${item.codexSessionId}`}
+              id={item.requestId}
+              kind="request"
+              label={`复制请求 ID：${item.requestId}`}
+              aria-label={`复制请求 ID：${item.requestId}`}
               className="request-log-id"
               iconClassName="request-log-id-icon"
-              title={`${item.codexSessionIsParent ? "父会话" : "会话"} ID: ${item.codexSessionId}（点击复制）`}
+              title={`请求 ID: ${item.requestId}（点击复制）`}
               onCopy={onCopyId}
             />
+          </span>
+          <span className="request-log-id-line">
+            <span className="request-log-id-label">会话</span>
+            {item.codexSessionId ? (
+              <CopyIdButton
+                id={item.codexSessionId}
+                kind="session"
+                label={`复制${item.codexSessionIsParent ? "父会话" : "会话"} ID：${item.codexSessionId}`}
+                className="request-log-id"
+                iconClassName="request-log-id-icon"
+                title={`${item.codexSessionIsParent ? "父会话" : "会话"} ID: ${item.codexSessionId}（点击复制）`}
+                onCopy={onCopyId}
+              />
+            ) : (
+              <span className="request-log-none">—</span>
+            )}
+          </span>
+        </div>
+      </td>
+
+      {/* 状态：带色点的判定 pill，出错或中断时 pill 自身就是详情提示的触发器 */}
+      <td className="request-log-td">
+        <div className="request-log-cell request-log-cell-status">
+          <Chip
+            size="sm"
+            variant={chipVariant(presentation.color)}
+            color={presentation.color}
+            data-detail-kind={hasStatusDetail ? "status" : undefined}
+            data-detail-row={hasStatusDetail ? rowIndex : undefined}
+            tabIndex={hasStatusDetail ? 0 : undefined}
+          >
+            <span className="request-log-chip-label">
+              <i className="request-log-result-dot" aria-hidden="true" />
+              {presentation.label}
+            </span>
+          </Chip>
+          {item.statusCode != null || item.errorCode || cancellation ? (
+            <span className="request-log-status-sub">
+              {item.statusCode != null
+                ? `HTTP ${item.statusCode}`
+                : cancellation?.label || item.errorCode}
+              {cancellation && item.statusCode != null
+                ? ` · ${cancellation.label}`
+                : null}
+            </span>
+          ) : null}
+        </div>
+      </td>
+
+      {/* 供应商：官方线路带「官」标，副行是账号或上游域名 */}
+      <td className="request-log-td">
+        <div className="request-log-cell request-log-cell-provider">
+          <span className="request-log-provider-main">
+            {item.officialAccountId ? (
+              <Chip size="sm" variant="soft" color="accent" title="官方账号">官</Chip>
+            ) : null}
+            <strong className="request-log-provider-name" title={providerLabel}>
+              {providerLabel}
+            </strong>
+          </span>
+          {item.officialAccountId ? (
+            <span
+              className="request-log-provider-sub"
+              title={`官方账号：${officialAccountLabel(item.officialAccountId)}`}
+            >
+              {officialAccountLabel(item.officialAccountId)}
+            </span>
+          ) : item.upstreamAuthority ? (
+            <span
+              className="request-log-provider-sub font-mono"
+              title={`上游: ${item.upstreamAuthority}`}
+            >
+              {item.upstreamAuthority}
+            </span>
+          ) : null}
+        </div>
+      </td>
+
+      {/* 上游协议 */}
+      <td className="request-log-td">
+        <div className="request-log-cell request-log-cell-protocol">
+          <Chip size="sm" variant={chipVariant(protocolChipColor(item.upstreamTransport))} color={protocolChipColor(item.upstreamTransport)}>
+            {item.upstreamTransport === "http_sse" ? "SSE" : (item.upstreamTransport || "—").toUpperCase()}
+          </Chip>
+        </div>
+      </td>
+
+      {/* 模型：主行是请求模型与标记，映射/回报不一致时各挂一条路由副行 */}
+      <td className="request-log-td">
+        <div className="request-log-cell request-log-cell-model">
+          <span className="request-log-model-main">
+            <strong
+              className="request-log-model-name"
+              title={requestedModelText || sentModelRaw ? `请求模型：${requestedModelText || sentModelRaw}` : undefined}
+            >
+              {primaryModel || "—"}
+            </strong>
+          </span>
+          {kindLabel ? (
+            <span className="request-log-model-tags">
+              <Chip size="sm" variant="secondary">{kindLabel}</Chip>
+            </span>
+          ) : null}
+          {mappedModel ? (
+            <span
+              className="request-log-model-route is-mapped"
+              title={`网关映射后发送给上游的模型：${sentModelRaw}`}
+            >
+              <IconCornerDownRight size={11} className="shrink-0" aria-hidden="true" />
+              <span className="truncate">{mappedModel}</span>
+            </span>
+          ) : null}
+          {returnedShown ? (
+            <span
+              className={`request-log-model-route ${returnedIsVariant ? "is-variant" : "is-returned"}`}
+              title={returnedIsVariant
+                ? `上游回报的同型快照变体：${returnedModelRaw}`
+                : `上游响应回报的模型与发送不一致：${returnedModelRaw}`}
+            >
+              <IconCornerDownRight size={11} className="shrink-0" aria-hidden="true" />
+              <span className="truncate">{returnedShown}</span>
+            </span>
+          ) : null}
+        </div>
+      </td>
+
+      {/* 思考强度：独立成列，档位胶囊按强度分色；无记录时留安静的占位 */}
+      <td className="request-log-td">
+        <div className="request-log-cell request-log-cell-effort">
+          {reasoning !== "—" ? (
+            <Chip
+              size="sm"
+              variant={chipVariant(reasoningChipColor(reasoning))}
+              color={reasoningChipColor(reasoning)}
+              title={`思考强度：${reasoning}`}
+            >
+              <span className="request-log-chip-label">
+                <IconBulb size={12} aria-hidden="true" />
+                {reasoning}
+              </span>
+            </Chip>
           ) : (
             <span className="request-log-none">—</span>
           )}
-        </span>
-      </div>
-      </Table.Cell>
-
-      {/* 状态：带色点的判定 pill，出错或中断时 pill 自身就是详情提示的触发器 */}
-      <Table.Cell className="request-log-td">
-      <div className="request-log-cell request-log-cell-status">
-        {statusDetail ? (
-          <Tooltip
-            content={(
-              <span className="block max-w-[420px] break-words whitespace-normal">
-                {statusDetail}
-              </span>
-            )}
-            position="top"
-          >
-            {renderStatusPill(true)}
-          </Tooltip>
-        ) : renderStatusPill(false)}
-        {item.statusCode != null || item.errorCode || cancellation ? (
-          <span className="request-log-status-sub">
-            {item.statusCode != null
-              ? `HTTP ${item.statusCode}`
-              : cancellation?.label || item.errorCode}
-            {cancellation && item.statusCode != null
-              ? ` · ${cancellation.label}`
-              : null}
-          </span>
-        ) : null}
-      </div>
-      </Table.Cell>
-
-      {/* 供应商：官方线路带「官」标，副行是账号或上游域名 */}
-      <Table.Cell className="request-log-td">
-      <div className="request-log-cell request-log-cell-provider">
-        <span className="request-log-provider-main">
-          {item.officialAccountId ? (
-            <Chip size="sm" variant="soft" color="accent" title="官方账号">官</Chip>
-          ) : null}
-          <strong className="request-log-provider-name" title={providerLabel}>
-            {providerLabel}
-          </strong>
-        </span>
-        {item.officialAccountId ? (
-          <span
-            className="request-log-provider-sub"
-            title={`官方账号：${officialAccountLabel(item.officialAccountId)}`}
-          >
-            {officialAccountLabel(item.officialAccountId)}
-          </span>
-        ) : item.upstreamAuthority ? (
-          <span
-            className="request-log-provider-sub font-mono"
-            title={`上游: ${item.upstreamAuthority}`}
-          >
-            {item.upstreamAuthority}
-          </span>
-        ) : null}
-      </div>
-      </Table.Cell>
-
-      {/* 上游协议 */}
-      <Table.Cell className="request-log-td">
-      <div className="request-log-cell request-log-cell-protocol">
-        <Chip size="sm" variant={chipVariant(protocolChipColor(item.upstreamTransport))} color={protocolChipColor(item.upstreamTransport)}>
-          {item.upstreamTransport === "http_sse" ? "SSE" : (item.upstreamTransport || "—").toUpperCase()}
-        </Chip>
-      </div>
-      </Table.Cell>
-
-      {/* 模型：主行是请求模型与标记，映射/回报不一致时各挂一条路由副行 */}
-      <Table.Cell className="request-log-td">
-      <div className="request-log-cell request-log-cell-model">
-        <span className="request-log-model-main">
-          <strong
-            className="request-log-model-name"
-            title={requestedModelText || sentModelRaw ? `请求模型：${requestedModelText || sentModelRaw}` : undefined}
-          >
-            {primaryModel || "—"}
-          </strong>
-        </span>
-        {kindLabel ? (
-          <span className="request-log-model-tags">
-            <Chip size="sm" variant="secondary">{kindLabel}</Chip>
-          </span>
-        ) : null}
-        {mappedModel ? (
-          <span
-            className="request-log-model-route is-mapped"
-            title={`网关映射后发送给上游的模型：${sentModelRaw}`}
-          >
-            <IconCornerDownRight size={11} className="shrink-0" aria-hidden="true" />
-            <span className="truncate">{mappedModel}</span>
-          </span>
-        ) : null}
-        {returnedShown ? (
-          <span
-            className={`request-log-model-route ${returnedIsVariant ? "is-variant" : "is-returned"}`}
-            title={returnedIsVariant
-              ? `上游回报的同型快照变体：${returnedModelRaw}`
-              : `上游响应回报的模型与发送不一致：${returnedModelRaw}`}
-          >
-            <IconCornerDownRight size={11} className="shrink-0" aria-hidden="true" />
-            <span className="truncate">{returnedShown}</span>
-          </span>
-        ) : null}
-      </div>
-      </Table.Cell>
-
-      {/* 思考强度：独立成列，档位胶囊按强度分色；无记录时留安静的占位 */}
-      <Table.Cell className="request-log-td">
-      <div className="request-log-cell request-log-cell-effort">
-        {reasoning !== "—" ? (
-          <Chip
-            size="sm"
-            variant={chipVariant(reasoningChipColor(reasoning))}
-            color={reasoningChipColor(reasoning)}
-            title={`思考强度：${reasoning}`}
-          >
-            <span className="request-log-chip-label">
-              <IconBulb size={12} aria-hidden="true" />
-              {reasoning}
-            </span>
-          </Chip>
-        ) : (
-          <span className="request-log-none">—</span>
-        )}
-      </div>
-      </Table.Cell>
+        </div>
+      </td>
 
       {/* 耗时：左侧竖条上半随首字档、下半随总耗时档，纵向扫读即见健康度；
           读数三行收首字/总耗时/输出速度；悬浮给出各阶段明细 */}
-      <Table.Cell className="request-log-td">
-      <div className="request-log-cell request-log-cell-latency">
-        <Tooltip
-          content={(
-            <LogCellDetail
-              title="延迟明细"
-              rows={([
-                ["排队等待", item.queueDelayMs],
-                ["路由前置", item.routerPreUpstreamMs],
-                ["上游首包", item.upstreamFirstByteMs],
-                ["上游响应头", item.upstreamHeaderMs],
-                [item.downstreamFirstContentMs != null ? "端到端首字" : "首字", displayedTtft],
-              ] as Array<[string, number | null | undefined]>)
-                .filter(([, ms]) => ms != null && Number.isFinite(ms))
-                .map(([label, ms]) => [label, formatDuration(ms)] as [string, string])}
-              total={["总耗时", formatDuration(item.totalDurationMs)]}
-            />
-          )}
-        >
-          <span className="request-log-latency-wrap" tabIndex={0}>
+      <td className="request-log-td">
+        <div className="request-log-cell request-log-cell-latency">
+          <span className="request-log-latency-wrap" tabIndex={0} data-detail-row={rowIndex} data-detail-kind="latency">
             <i
               className="request-log-latency-bar"
               style={{
@@ -1053,92 +1034,59 @@ const RequestLogRow = memo(function RequestLogRow({
               </span>
             </span>
           </span>
-        </Tooltip>
-      </div>
-      </Table.Cell>
+        </div>
+      </td>
 
       {/* Token：新鲜输入与输出是第一读数，缓存读写与思考量收进副行 */}
-      <Table.Cell className="request-log-td">
-      <div className="request-log-cell request-log-cell-tokens">
-        {item.totalTokens == null ? (
-          <Tooltip
-            content={(
-              <span className="block max-w-[360px] whitespace-normal">
-                {usageUnavailable.message}
+      <td className="request-log-td">
+        <div className="request-log-cell request-log-cell-tokens">
+          {item.totalTokens == null ? (
+            <span className="request-log-usage-none" tabIndex={0} data-detail-row={rowIndex} data-detail-kind="tokens">
+              {usageUnavailablePresentation(item.usageUnavailableReason).label}
+            </span>
+          ) : (
+            <span className="request-log-token-grid" tabIndex={0} data-detail-row={rowIndex} data-detail-kind="tokens">
+              <span
+                className="request-log-token-in"
+                title={`新鲜输入 Token（上报输入减去缓存读写）：${formatTokens(freshInputTokens(item.inputTokens, item.cachedInputTokens, item.cacheCreationInputTokens))}`}
+              >
+                <IconArrowDown size={10} aria-hidden="true" />
+                {formatTokens(freshInputTokens(item.inputTokens, item.cachedInputTokens, item.cacheCreationInputTokens))}
               </span>
-            )}
-            position="top"
-          >
-            <span className="request-log-usage-none" tabIndex={0}>
-              {usageUnavailable.label}
-            </span>
-          </Tooltip>
-        ) : (
-          <Tooltip
-            className="request-log-token-tip"
-            content={(
-              <LogCellDetail
-                title="Token 明细"
-                rows={([
-                  ["新鲜输入", freshInputTokens(item.inputTokens, item.cachedInputTokens, item.cacheCreationInputTokens)],
-                  ["缓存读取", item.cachedInputTokens],
-                  ["缓存写入", item.cacheCreationInputTokens],
-                  ["输出", item.outputTokens],
-                  ["其中思考输出", item.reasoningOutputTokens],
-                ] as Array<[string, number | null | undefined]>)
-                  .filter(([, tokens]) => tokens != null && Number.isFinite(tokens))
-                  .map(([label, tokens]) => [label, formatTokens(tokens)] as [string, string])}
-                total={["总 Token", formatTokens(item.totalTokens)]}
-              />
-            )}
-          >
-            <span className="request-log-token-grid" tabIndex={0}>
-            <span
-              className="request-log-token-in"
-              title={`新鲜输入 Token（上报输入减去缓存读写）：${formatTokens(freshInputTokens(item.inputTokens, item.cachedInputTokens, item.cacheCreationInputTokens))}`}
-            >
-              <IconArrowDown size={10} aria-hidden="true" />
-              {formatTokens(freshInputTokens(item.inputTokens, item.cachedInputTokens, item.cacheCreationInputTokens))}
-            </span>
-            <span className="request-log-token-out" title={`输出 Token：${formatTokens(item.outputTokens)}`}>
-              <IconArrowUp size={10} aria-hidden="true" />
-              {formatTokens(item.outputTokens)}
-            </span>
-            {(item.cacheCreationInputTokens != null && item.cacheCreationInputTokens > 0) || (item.reasoningOutputTokens != null && item.reasoningOutputTokens > 0) ? (
-              <span className="request-log-token-extra">
-                {item.cacheCreationInputTokens != null && item.cacheCreationInputTokens > 0 ? (
-                  <span title={`缓存写入 Token：${formatTokens(item.cacheCreationInputTokens)}`}>
-                    +{formatTokens(item.cacheCreationInputTokens)}
-                  </span>
-                ) : null}
-                {item.reasoningOutputTokens != null && item.reasoningOutputTokens > 0 ? (
-                  <span
-                    className="request-log-tokens-reasoning"
-                    title={`思考输出 Token：${formatTokens(item.reasoningOutputTokens)}`}
-                  >
-                    <IconBulb size={10} aria-hidden="true" />
-                    {formatTokens(item.reasoningOutputTokens)}
-                  </span>
-                ) : null}
+              <span className="request-log-token-out" title={`输出 Token：${formatTokens(item.outputTokens)}`}>
+                <IconArrowUp size={10} aria-hidden="true" />
+                {formatTokens(item.outputTokens)}
               </span>
-            ) : null}
+              {(item.cacheCreationInputTokens != null && item.cacheCreationInputTokens > 0) || (item.reasoningOutputTokens != null && item.reasoningOutputTokens > 0) ? (
+                <span className="request-log-token-extra">
+                  {item.cacheCreationInputTokens != null && item.cacheCreationInputTokens > 0 ? (
+                    <span title={`缓存写入 Token：${formatTokens(item.cacheCreationInputTokens)}`}>
+                      +{formatTokens(item.cacheCreationInputTokens)}
+                    </span>
+                  ) : null}
+                  {item.reasoningOutputTokens != null && item.reasoningOutputTokens > 0 ? (
+                    <span
+                      className="request-log-tokens-reasoning"
+                      title={`思考输出 Token：${formatTokens(item.reasoningOutputTokens)}`}
+                    >
+                      <IconBulb size={10} aria-hidden="true" />
+                      {formatTokens(item.reasoningOutputTokens)}
+                    </span>
+                  ) : null}
+                </span>
+              ) : null}
             </span>
-          </Tooltip>
-        )}
-      </div>
-      </Table.Cell>
+          )}
+        </div>
+      </td>
 
       {/* 缓存：读取缓存与缓存率一列上下展示 */}
-      <Table.Cell className="request-log-td">
-      <div className="request-log-cell request-log-cell-cache">
-        {item.cachedInputTokens == null ? (
-          <span className="request-log-usage-none" title="未记录缓存 Token">—</span>
-        ) : (
-          <Tooltip
-            content={`缓存命中率 ${cacheRate != null ? `${cacheRate.toFixed(1)}%` : "—"} · 缓存 ${formatTokens(item.cachedInputTokens)} / 输入 ${formatTokens(item.inputTokens)} Token`}
-            position="top"
-          >
-            <span className="request-log-cache-grid" tabIndex={0}>
+      <td className="request-log-td">
+        <div className="request-log-cell request-log-cell-cache">
+          {item.cachedInputTokens == null ? (
+            <span className="request-log-usage-none" title="未记录缓存 Token">—</span>
+          ) : (
+            <span className="request-log-cache-grid" tabIndex={0} data-detail-row={rowIndex} data-detail-kind="cache">
               <span
                 className="request-log-cache-read"
                 title={`缓存读取 Token：${formatTokens(item.cachedInputTokens)}`}
@@ -1152,19 +1100,381 @@ const RequestLogRow = memo(function RequestLogRow({
                 </Chip>
               ) : null}
             </span>
-          </Tooltip>
-        )}
-      </div>
-      </Table.Cell>
+          )}
+        </div>
+      </td>
 
-      <Table.Cell className="request-log-td">
-      <div className="request-log-cell request-log-cell-chevron">
-        <IconChevronRight size={14} className="request-log-chevron" aria-hidden="true" />
-      </div>
-      </Table.Cell>
-    </Table.Row>
+      <td className="request-log-td">
+        <div className="request-log-cell request-log-cell-chevron">
+          <IconChevronRight size={14} className="request-log-chevron" aria-hidden="true" />
+        </div>
+      </td>
+    </tr>
   );
 });
+
+type DetailKind = "status" | "latency" | "tokens" | "cache";
+
+function cellDetailContent(item: RouteRequestLogItem, kind: DetailKind) {
+  switch (kind) {
+    case "status": {
+      if (!hasUpstreamError(item)) return cancellationPresentation(item)?.message;
+      const error = item.upstreamErrorSummary || item.errorCode || "上游未提供具体错误信息";
+      return error.length > 512 ? `${error.slice(0, 512)}…（完整内容见详情）` : error;
+    }
+    case "latency": {
+      const displayedTtft = item.downstreamFirstContentMs ?? item.ttftMs;
+      return (
+        <LogCellDetail
+          title="延迟明细"
+          rows={([
+            ["排队等待", item.queueDelayMs],
+            ["路由前置", item.routerPreUpstreamMs],
+            ["上游首包", item.upstreamFirstByteMs],
+            ["上游响应头", item.upstreamHeaderMs],
+            [item.downstreamFirstContentMs != null ? "端到端首字" : "首字", displayedTtft],
+          ] as Array<[string, number | null | undefined]>)
+            .filter(([, ms]) => ms != null && Number.isFinite(ms))
+            .map(([label, ms]) => [label, formatDuration(ms)] as [string, string])}
+          total={["总耗时", formatDuration(item.totalDurationMs)]}
+        />
+      );
+    }
+    case "tokens":
+      if (item.totalTokens == null) return usageUnavailablePresentation(item.usageUnavailableReason).message;
+      return (
+        <LogCellDetail
+          title="Token 明细"
+          rows={([
+            ["新鲜输入", freshInputTokens(item.inputTokens, item.cachedInputTokens, item.cacheCreationInputTokens)],
+            ["缓存读取", item.cachedInputTokens],
+            ["缓存写入", item.cacheCreationInputTokens],
+            ["输出", item.outputTokens],
+            ["其中思考输出", item.reasoningOutputTokens],
+          ] as Array<[string, number | null | undefined]>)
+            .filter(([, tokens]) => tokens != null && Number.isFinite(tokens))
+            .map(([label, tokens]) => [label, formatTokens(tokens)] as [string, string])}
+          total={["总 Token", formatTokens(item.totalTokens)]}
+        />
+      );
+    case "cache": {
+      const cacheRate = cacheRateValue(item.inputTokens, item.cachedInputTokens);
+      return `缓存命中率 ${cacheRate != null ? `${cacheRate.toFixed(1)}%` : "—"} · 缓存 ${formatTokens(item.cachedInputTokens)} / 输入 ${formatTokens(item.inputTokens)} Token`;
+    }
+  }
+}
+
+function CellDetailPopover({ anchor, item, container, id }: {
+  anchor: HTMLElement;
+  item: RouteRequestLogItem;
+  container: HTMLElement | null;
+  id: string;
+}) {
+  const popoverRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const popover = popoverRef.current;
+    if (!popover) return;
+    const rect = anchor.getBoundingClientRect();
+    const { width, height } = popover.getBoundingClientRect();
+    const margin = 8;
+    const left = Math.min(rect.left + (rect.width - width) / 2, window.innerWidth - width - margin);
+    const top = rect.top >= height + margin ? rect.top - height - margin : rect.bottom + margin;
+    popover.style.left = `${Math.max(margin, left)}px`;
+    popover.style.top = `${Math.max(margin, Math.min(top, window.innerHeight - height - margin))}px`;
+    anchor.setAttribute("aria-describedby", id);
+    return () => anchor.removeAttribute("aria-describedby");
+  }, [anchor, id, item]);
+  return createPortal(
+    <div ref={popoverRef} role="tooltip" id={id}
+      className="pointer-events-none fixed z-[1001] max-h-[calc(100dvh-16px)] max-w-[min(420px,calc(100vw-16px))] overflow-hidden rounded-lg bg-[var(--codey-surface,#fff)] px-3 py-2 text-xs wrap-anywhere whitespace-normal text-[var(--codey-text,#1d1d1f)] shadow-lg"
+    >
+      {cellDetailContent(item, anchor.dataset.detailKind as DetailKind)}
+    </div>,
+    container ?? anchor.ownerDocument.body,
+  );
+}
+
+// 留出会话 ID、模型路由副行和种类标签同时出现的空间。
+const ROW_HEIGHT = 84;
+const STREAM_OVERSCAN = 4;
+const INITIAL_STREAM_HEIGHT = 620;
+const CELL_HOVER_DELAY_MS = 375;
+const CELL_HOVER_WARMUP_MS = 500;
+const desktopRowStyle = { "--reqlog-row-height": `${ROW_HEIGHT}px` } as React.CSSProperties;
+
+function streamRowWindow(count: number, scrollTop: number, height: number, narrow: boolean) {
+  if (narrow) return { start: 0, end: count, narrow };
+  const top = Math.max(0, scrollTop);
+  const start = Math.max(0, Math.min(count - 1, Math.floor(top / ROW_HEIGHT)) - STREAM_OVERSCAN);
+  const end = Math.min(count, Math.ceil((top + Math.max(0, height)) / ROW_HEIGHT) + STREAM_OVERSCAN);
+  return { start, end, narrow };
+}
+
+function streamSpacer(start: number, count: number) {
+  return (
+    <tr key={`spacer-${start}`} aria-hidden="true">
+      <td colSpan={REQUEST_LOG_STREAM_COLUMNS.length} style={{ padding: 0, border: 0, height: count * ROW_HEIGHT }} />
+    </tr>
+  );
+}
+
+function detailTrigger(target: EventTarget | null) {
+  return target instanceof Element ? target.closest<HTMLElement>("[data-detail-kind]") : null;
+}
+
+function streamRowIndex(target: EventTarget | null) {
+  const row = target instanceof Element ? target.closest<HTMLTableRowElement>("tr[data-row-index]") : null;
+  return row ? Number(row.dataset.rowIndex) : null;
+}
+
+const VirtualizedRequestLogBody = memo(function VirtualizedRequestLogBody({
+  className, items, scrollContainerRef, container, onOpen, children,
+}: {
+  className: string;
+  items: StreamItem[];
+  scrollContainerRef: React.RefObject<HTMLDivElement | null>;
+  container: HTMLElement | null;
+  onOpen: (item: RouteRequestLogItem) => void;
+  children: (entry: StreamItem, openRow: (item: RouteRequestLogItem) => void) => React.ReactElement;
+}) {
+  const bodyRef = useRef<HTMLTableSectionElement>(null);
+  const pendingFocus = useRef<number | null>(null);
+  const [focusedRowIndex, setFocusedRowIndex] = useState<number | null>(null);
+  const [range, setRange] = useState(() => streamRowWindow(items.length, 0, INITIAL_STREAM_HEIGHT, false));
+  const [anchor, setAnchor] = useState<HTMLElement | null>(null);
+  const hovered = useRef<HTMLElement | null>(null);
+  const focused = useRef<HTMLElement | null>(null);
+  const hoverTimer = useRef<number | undefined>(undefined);
+  const warmUntil = useRef(0);
+  const detailId = useId();
+  const cancelHover = useCallback(() => {
+    window.clearTimeout(hoverTimer.current);
+    hoverTimer.current = undefined;
+  }, []);
+  const dismiss = useCallback(() => {
+    cancelHover();
+    warmUntil.current = 0;
+    hovered.current = focused.current = null;
+    setAnchor(null);
+  }, [cancelHover]);
+  const openRow = useCallback((item: RouteRequestLogItem) => {
+    dismiss();
+    onOpen(item);
+  }, [dismiss, onOpen]);
+  const hover = (target: HTMLElement | null) => {
+    if (target === hovered.current) return;
+    cancelHover();
+    hovered.current = target;
+    if (anchor) warmUntil.current = Date.now() + CELL_HOVER_WARMUP_MS;
+    if (!target || anchor || Date.now() < warmUntil.current) {
+      setAnchor(target ?? focused.current);
+    } else {
+      hoverTimer.current = window.setTimeout(() => {
+        hoverTimer.current = undefined;
+        if (bodyRef.current?.contains(target)) setAnchor(target);
+      }, CELL_HOVER_DELAY_MS);
+    }
+  };
+  const measure = useCallback((scroller: HTMLDivElement) => {
+    const width = scroller.parentElement!.getBoundingClientRect().width;
+    const headerHeight = bodyRef.current?.previousElementSibling?.getBoundingClientRect().height ?? 0;
+    const height = (scroller.clientHeight || INITIAL_STREAM_HEIGHT) - headerHeight;
+    const next = streamRowWindow(items.length, scroller.scrollTop, height, width > 0 && width <= 780);
+    setRange(prev => prev.start === next.start && prev.end === next.end && prev.narrow === next.narrow ? prev : next);
+  }, [items.length]);
+
+  useLayoutEffect(() => {
+    // 初次提交时，tbody 的布局 effect 可能早于父滚动容器的 ref 赋值。
+    const scroller = scrollContainerRef.current ?? bodyRef.current?.closest<HTMLDivElement>(".request-log-stream-scroll");
+    if (!scroller) return;
+    const doc = scroller.ownerDocument;
+    scroller.scrollTop = 0;
+    pendingFocus.current = null;
+    setFocusedRowIndex(bodyRef.current?.contains(doc.activeElement) ? streamRowIndex(doc.activeElement) : null);
+    dismiss();
+    measure(scroller);
+    let frame: number | null = null;
+    const schedule = () => {
+      if (frame !== null) return;
+      frame = requestAnimationFrame(() => {
+        frame = null;
+        measure(scroller);
+      });
+    };
+    const onScroll = (event: Event) => {
+      dismiss();
+      if (event.target === scroller) schedule();
+    };
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") dismiss(); };
+    doc.addEventListener("scroll", onScroll, { capture: true, passive: true });
+    doc.addEventListener("keydown", onKey);
+    window.addEventListener("resize", dismiss);
+    const observer = new ResizeObserver(schedule);
+    observer.observe(scroller);
+    observer.observe(scroller.parentElement!);
+    return () => {
+      cancelHover();
+      doc.removeEventListener("scroll", onScroll, true);
+      doc.removeEventListener("keydown", onKey);
+      window.removeEventListener("resize", dismiss);
+      observer.disconnect();
+      if (frame !== null) cancelAnimationFrame(frame);
+    };
+  }, [items, scrollContainerRef, measure, dismiss, cancelHover]);
+
+  const focusRow = (index: number) => {
+    const row = bodyRef.current?.querySelector<HTMLTableRowElement>(`tr[data-row-index="${index}"]`);
+    if (row) {
+      row.focus({ preventScroll: true });
+      pendingFocus.current = null;
+    }
+    return row;
+  };
+  useLayoutEffect(() => {
+    if (pendingFocus.current !== null) focusRow(pendingFocus.current);
+  }, [range]);
+
+  const navigate = (event: React.KeyboardEvent<HTMLTableSectionElement>) => {
+    const row = event.target;
+    const scroller = scrollContainerRef.current;
+    if (!(row instanceof HTMLTableRowElement) || !scroller) return;
+    const index = Number(row.dataset.rowIndex);
+    const headerHeight = bodyRef.current?.previousElementSibling?.getBoundingClientRect().height ?? 0;
+    const viewportHeight = scroller.clientHeight || INITIAL_STREAM_HEIGHT;
+    const rowHeight = range.narrow ? row.getBoundingClientRect().height || ROW_HEIGHT : ROW_HEIGHT;
+    const pageRows = Math.max(1, Math.floor((viewportHeight - headerHeight) / rowHeight));
+    let target: number;
+    switch (event.key) {
+      case "ArrowDown": target = Math.min(index + 1, items.length - 1); break;
+      case "ArrowUp": target = Math.max(0, index - 1); break;
+      case "PageDown": target = Math.min(index + pageRows, items.length - 1); break;
+      case "PageUp": target = Math.max(0, index - pageRows); break;
+      case "Home": target = 0; break;
+      case "End": target = items.length - 1; break;
+      default: return;
+    }
+    event.preventDefault();
+    if (range.narrow) {
+      focusRow(target)?.scrollIntoView({ block: "nearest", inline: "nearest" });
+      return;
+    }
+    const rowTop = headerHeight + target * ROW_HEIGHT;
+    if (rowTop < scroller.scrollTop + headerHeight) scroller.scrollTop = rowTop - headerHeight;
+    else if (rowTop + ROW_HEIGHT > scroller.scrollTop + viewportHeight) scroller.scrollTop = rowTop + ROW_HEIGHT - viewportHeight;
+    pendingFocus.current = target;
+    measure(scroller);
+    focusRow(target);
+  };
+  const pinnedIndex = focusedRowIndex !== null && (focusedRowIndex < range.start || focusedRowIndex >= range.end)
+    ? focusedRowIndex : null;
+  const rows = useMemo(() => {
+    const visible = items.slice(range.start, range.end);
+    if (pinnedIndex !== null && items[pinnedIndex]) {
+      if (pinnedIndex < range.start) visible.unshift(items[pinnedIndex]);
+      else visible.push(items[pinnedIndex]);
+    }
+    const rows: React.ReactElement[] = [];
+    const addGap = (start: number, end: number) => {
+      if (end <= start) return;
+      // 占位行与跳过的记录数保持相同奇偶性，焦点行两侧的斑马纹才连续。
+      if ((end - start) % 2 === 0) {
+        rows.push(streamSpacer(start, 1));
+        start += 1;
+      }
+      rows.push(streamSpacer(start, end - start));
+    };
+    let next = 0;
+    for (const entry of visible) {
+      addGap(next, entry.index);
+      rows.push(children(entry, openRow));
+      next = entry.index + 1;
+    }
+    addGap(next, items.length);
+    return rows;
+  }, [items, range, pinnedIndex, children, openRow]);
+  const detailItem = anchor && items[Number(anchor.dataset.detailRow)]?.item;
+  return (
+    <tbody
+      ref={bodyRef} className={className} style={range.narrow ? undefined : desktopRowStyle}
+      onKeyDown={navigate} onClickCapture={dismiss}
+      onPointerOver={(event) => {
+        if (event.pointerType === "touch") return;
+        hover(detailTrigger(event.target));
+      }}
+      onPointerOut={(event) => {
+        if (event.pointerType === "touch") return;
+        const next = detailTrigger(event.relatedTarget);
+        hover(next && event.currentTarget.contains(next) ? next : null);
+      }}
+      onFocus={(event) => {
+        setFocusedRowIndex(streamRowIndex(event.target));
+        focused.current = detailTrigger(event.target);
+        if (focused.current) {
+          cancelHover();
+          setAnchor(focused.current);
+        }
+      }}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setFocusedRowIndex(null);
+        if (focused.current) {
+          focused.current = null;
+          warmUntil.current = Date.now() + CELL_HOVER_WARMUP_MS;
+          setAnchor(hovered.current);
+        }
+      }}
+    >
+      {rows}
+      {anchor && detailItem && (
+        <CellDetailPopover anchor={anchor} item={detailItem} container={container} id={detailId} />
+      )}
+    </tbody>
+  );
+});
+
+type LogOptions = Array<{ label: string; value: string }>;
+type LogFilterControl = { value: string; onChange: (value: string | number | null) => void };
+
+function useLogFilter(initial: string, resetPagination: () => void): readonly [string, LogFilterControl] {
+  const [value, setValue] = useState(initial);
+  const control = useMemo(() => ({
+    value,
+    onChange(next: string | number | null) {
+      setValue(String(next ?? initial));
+      resetPagination();
+    },
+  }), [value, initial, resetPagination]);
+  return [value, control];
+}
+
+type CopyToast = { text: string; subtext?: string };
+
+function createCopyToastStore() {
+  let snapshot: CopyToast | null = null;
+  const listeners = new Set<() => void>();
+  return {
+    getSnapshot: () => snapshot,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    set(value: CopyToast | null) {
+      snapshot = value;
+      listeners.forEach(listener => listener());
+    },
+  };
+}
+
+const streamHeader = (
+  <thead className="request-log-stream-header">
+    <tr>
+      {REQUEST_LOG_STREAM_COLUMNS.map(({ id, title }) => (
+        <th key={id} scope="col" className={`request-log-th request-log-th-${id}`} aria-label={title || "详情"}>
+          {title}
+        </th>
+      ))}
+    </tr>
+  </thead>
+);
 
 export function RequestLogDialog({
   catalog,
@@ -1174,27 +1484,25 @@ export function RequestLogDialog({
 }: RequestLogDialogProps) {
   const [searchInput, setSearchInput] = useState("");
   const [search, setSearch] = useState("");
-  const [provider, setProvider] = useState("all");
-  const [officialAccount, setOfficialAccount] = useState("all");
-  const [officialAccounts, setOfficialAccounts] = useState<OfficialAccount[]>([]);
-  const [model, setModel] = useState("all");
-  const [status, setStatus] = useState("all");
-  const [protocol, setProtocol] = useState("all");
   const [page, setPage] = useState(1);
-  const [pageJumpInput, setPageJumpInput] = useState("1");
   const [pageSize, setPageSize] = useState(20);
   const [cursors, setCursors] = useState<Record<number, LogCursor>>({});
   // 筛选变化时同步重置页码和游标，避免新查询使用旧筛选下的游标。
   const resetPagination = useCallback(() => {
     setPage(1);
-    setPageJumpInput("1");
     setCursors({});
   }, []);
-  const [timeRange, setTimeRange] = useState("24h");
-  const [customFrom, setCustomFrom] = useState("");
-  const [customTo, setCustomTo] = useState("");
-  const [searchMode, setSearchMode] = useState("contains");
-  const [requestKind, setRequestKind] = useState("all");
+  const [provider, providerFilter] = useLogFilter("all", resetPagination);
+  const [officialAccount, officialAccountFilter] = useLogFilter("all", resetPagination);
+  const [model, modelFilter] = useLogFilter("all", resetPagination);
+  const [status, statusFilter] = useLogFilter("all", resetPagination);
+  const [protocol, protocolFilter] = useLogFilter("all", resetPagination);
+  const [timeRange, timeRangeFilter] = useLogFilter("24h", resetPagination);
+  const [customFrom, customFromFilter] = useLogFilter("", resetPagination);
+  const [customTo, customToFilter] = useLogFilter("", resetPagination);
+  const [searchMode, searchModeFilter] = useLogFilter("contains", resetPagination);
+  const [requestKind, requestKindFilter] = useLogFilter("all", resetPagination);
+  const [officialAccounts, setOfficialAccounts] = useState<OfficialAccount[]>([]);
   const [groupBy, setGroupBy] = useState("model");
   const [stats, setStats] = useState<LogAnalytics | null>(null);
   const [statsLoading, setStatsLoading] = useState(false);
@@ -1206,31 +1514,8 @@ export function RequestLogDialog({
   const [clearConfirmationOpened, setClearConfirmationOpened] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [actionNotice, setActionNotice] = useState<ActionNotice | null>(null);
-  const [copyToast, setCopyToast] = useState<{
-    text: string;
-    subtext?: string;
-  } | null>(null);
+  const [copyToastStore] = useState(createCopyToastStore);
   const [selectedItem, setSelectedItem] = useState<RouteRequestLogItem | null>(null);
-  const [overviewCollapsed, setOverviewCollapsed] = useState(() => {
-    try {
-      const stored = window.sessionStorage.getItem("codey_request_logs_overview_collapsed");
-      return stored === null ? true : stored === "1";
-    } catch {
-      return true;
-    }
-  });
-
-  const toggleOverviewCollapsed = () => {
-    setOverviewCollapsed((prev) => {
-      const next = !prev;
-      try {
-        window.sessionStorage.setItem("codey_request_logs_overview_collapsed", next ? "1" : "0");
-      } catch {
-        // ignore
-      }
-      return next;
-    });
-  };
   const [usedModels, setUsedModels] = useState<string[]>([]);
   const [modelsCatalogNeeded, setModelsCatalogNeeded] = useState(false);
   const copyToastTimer = useRef<number | null>(null);
@@ -1257,17 +1542,17 @@ export function RequestLogDialog({
         }
         const defaultLabel = options.kind === "session" ? "会话 ID" : "请求 ID";
         const label = options?.label || defaultLabel;
-        setCopyToast({
+        copyToastStore.set({
           text: `已复制${label}`,
           subtext: options?.subtext ?? requestId,
         });
         copyToastTimer.current = window.setTimeout(() => {
-          setCopyToast(null);
+          copyToastStore.set(null);
         }, 2200);
       },
       () => undefined,
     );
-  }, []);
+  }, [copyToastStore]);
 
   const rangeEnd = useMemo(() => Date.now(), [opened, refreshRevision, timeRange, customTo]);
   const toUnixMs = timeRange === "custom" ? new Date(customTo).getTime() : rangeEnd;
@@ -1286,10 +1571,6 @@ export function RequestLogDialog({
     ...(optionalFilter(requestKind) ? { requestKind } : {}),
   }), [fromUnixMs, toUnixMs, search, searchMode, provider, officialAccount, model, status, protocol, requestKind]);
   const cursor = page === 1 ? null : cursors[page] ?? null;
-  const health = stats?.recordingHealth;
-  const dropped = health ? health.droppedFull + health.droppedClosed + health.writeDropped : 0;
-  const healthWarning = health && (dropped > 0 || !health.active || health.sampleRatePerMillion < 1_000_000
-    || health.writeFailures > 0 || health.observerPanics > 0 || health.writerPanics > 0 || health.shutdownTimeouts > 0);
 
   const providerOptions = useMemo(() => {
     const providers = new Map<string, string>();
@@ -1393,7 +1674,7 @@ export function RequestLogDialog({
       resetPagination();
     }, 300);
     return () => window.clearTimeout(timer);
-  }, [searchInput, search]);
+  }, [searchInput, search, resetPagination]);
 
   useEffect(() => {
     if (!opened) return;
@@ -1461,7 +1742,7 @@ export function RequestLogDialog({
     return () => { active = false; };
   }, [opened, filters, groupBy, validRange, refreshRevision]);
 
-  const clearRequestLogs = async () => {
+  const clearRequestLogs = useCallback(async () => {
     if (clearInFlight.current) return;
     clearInFlight.current = true;
     setClearing(true);
@@ -1477,7 +1758,7 @@ export function RequestLogDialog({
       requestRevision.current += 1;
       setLoading(false);
       resetPagination();
-            setRefreshRevision((value) => value + 1);
+      setRefreshRevision((value) => value + 1);
       setResult((current) => current
         ? {
             ...current,
@@ -1504,7 +1785,7 @@ export function RequestLogDialog({
       clearInFlight.current = false;
       setClearing(false);
     }
-  };
+  }, [resetPagination]);
 
   const hasFilters = Boolean(
     search ||
@@ -1517,392 +1798,128 @@ export function RequestLogDialog({
       timeRange !== "24h",
   );
 
-  // React Aria 集合以 item.id 作为行 React key；RequestLogRow 是包装组件拿不到 id，
-  // 这里显式包装一份带稳定 id 的 items，避免筛选/翻页时 index key 复用导致
-  // "Cannot change the id of an item" 崩溃。
   const providerIndex = useMemo(
     () => buildRequestLogProviderIndex(catalog.profiles),
     [catalog.profiles],
   );
   const groupByOptions = officialAccounts.length > 0 ? officialGroupByOptions : baseGroupByOptions;
   const streamItems = useMemo(
-    () => (result?.items ?? []).map((item) => ({ id: `${item.timestampUnixMs}:${item.requestId}`, item })),
+    () => (result?.items ?? []).map((item, index) => ({ id: `${item.timestampUnixMs}:${item.requestId}`, index, item })),
     [result?.items],
   );
-  const firstVisible = result?.items.length ? (page - 1) * pageSize + 1 : 0;
-  const lastVisible = result?.items.length ? firstVisible + result.items.length - 1 : 0;
   const totalCount = stats?.total ?? result?.total ?? 0;
-  const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
-  const jumpPage = Number(pageJumpInput);
-  const validJumpPage = /^\d+$/.test(pageJumpInput) && Number.isSafeInteger(jumpPage)
-    && jumpPage >= 1 && jumpPage <= totalPages;
-  const goToPage = (nextPage: number) => {
-    if (loading || !Number.isSafeInteger(nextPage) || nextPage < 1 || nextPage > totalPages) return;
-    setPageJumpInput(String(nextPage));
-    setPage(nextPage);
-  };
+  const streamScrollRef = useRef<HTMLDivElement>(null);
+  const renderStreamRow = useCallback(({ id, index, item }: StreamItem, onOpen: (item: RouteRequestLogItem) => void) => (
+    <RequestLogRow
+      key={id} rowIndex={index} item={item}
+      providerLabel={requestLogProviderLabel(item, catalog.profiles, providerIndex)}
+      officialAccountLabel={officialAccountLabel}
+      modelLabels={modelLabels}
+      selected={selectedItem?.requestId === item.requestId && selectedItem?.timestampUnixMs === item.timestampUnixMs}
+      onOpen={onOpen}
+      onCopyId={handleCopyId}
+    />
+  ), [catalog.profiles, providerIndex, officialAccountLabel, modelLabels, selectedItem, handleCopyId]);
+  const onRefresh = useCallback(() => {
+    setActionNotice(null);
+    resetPagination();
+    setRefreshRevision(value => value + 1);
+  }, [resetPagination]);
+  const onOpenClear = useCallback(() => {
+    setActionNotice(null);
+    setClearConfirmationOpened(true);
+  }, []);
+  const onDismissNotice = useCallback(() => setActionNotice(null), []);
+  const pageSizeControl = useMemo(() => (
+    <Select
+      aria-label="每页条数"
+      className="w-28 shrink-0"
+      disabled={loading}
+      value={pageSize}
+      optionList={pageSizeSelectOptions}
+      onChange={(value) => {
+        const newPageSize = Number(value);
+        if (!Number.isFinite(newPageSize) || newPageSize === pageSize) return;
+        setPageSize(newPageSize);
+        resetPagination();
+      }}
+    />
+  ), [loading, pageSize, resetPagination]);
+  const searchModeControl = useMemo(() => (
+    <Select aria-label="搜索方式" className="w-36 shrink-0" {...searchModeFilter} optionList={searchModeOptions} />
+  ), [searchModeFilter]);
+  const results = useMemo(() => (
+    <div className="request-log-results">
+      {loading && result ? <div className="request-log-progress" role="progressbar" aria-label="正在刷新请求日志" /> : null}
+      {error ? (
+        <div className="request-log-state">
+          <Alert status="danger">
+            <Alert.Indicator />
+            <Alert.Content>
+              <Alert.Title>请求日志加载失败</Alert.Title>
+              <Alert.Description>{error}</Alert.Description>
+            </Alert.Content>
+            <Button size="sm" variant="outline" onClick={() => setRefreshRevision((value) => value + 1)}>
+              重试
+            </Button>
+          </Alert>
+        </div>
+      ) : result?.status === "unavailable" || result?.queryable === false ? (
+        <div className="request-log-state">
+          <span className="request-log-state-icon"><IconDatabaseOff aria-hidden="true" /></span>
+          <strong>日志暂不可在线查看</strong>
+          <p>{unavailableMessage(result?.reason)}</p>
+        </div>
+      ) : !result && loading ? (
+        <div className="request-log-state" role="status">
+          <Spinner size="md" />
+          <p>正在加载请求日志…</p>
+        </div>
+      ) : result?.items.length === 0 ? (
+        <div className="request-log-state">
+          <span className="request-log-state-icon"><IconSearch aria-hidden="true" /></span>
+          <strong>{hasFilters ? "没有匹配的请求日志" : "暂无请求日志"}</strong>
+          <p>{hasFilters ? "调整搜索或筛选条件后重试。" : "新请求完成后会在这里显示。"}</p>
+        </div>
+      ) : (
+        <div
+          className={`request-log-stream grid [&_.request-log-td]:py-0! ${loading && result ? "is-refreshing" : ""}`}
+          aria-busy={loading}
+        >
+          <div ref={streamScrollRef} className="request-log-stream-scroll">
+            <table
+              className="request-log-table border-separate border-spacing-0 w-full text-left [&_.request-log-row]:h-(--reqlog-row-height)! [&_.request-log-cell]:max-h-[calc(var(--reqlog-row-height)-1px)] [&_.request-log-cell]:overflow-y-clip"
+              aria-label="请求日志记录，点击行查看详情" aria-rowcount={streamItems.length + 1}
+            >
+              {streamHeader}
+              <VirtualizedRequestLogBody
+                className="request-log-stream-body" items={streamItems} scrollContainerRef={streamScrollRef} container={container}
+                onOpen={setSelectedItem}
+              >
+                {renderStreamRow}
+              </VirtualizedRequestLogBody>
+            </table>
+          </div>
+        </div>
+      )}
+    </div>
+  ), [result, loading, error, hasFilters, streamItems, container, renderStreamRow]);
 
   if (!opened) return null;
-
-  const successRateTone = (rate: number | null | undefined) =>
-    rate != null && rate >= 95 ? "is-good" : rate != null && rate >= 80 ? "is-warn" : "is-bad";
-  const healthTitle = health
-    ? `当前记录周期已处理 ${health.entriesWritten.toLocaleString()} 条 · 待写入 ${health.pendingEntries.toLocaleString()} 条 · 异步记录；异常退出可能丢失尚未落盘的日志。${
-      healthWarning
-        ? ` · 丢弃 ${dropped} 条 · 写入失败 ${health.writeFailures} 次 · 采样省略 ${health.sampledOut} 条 · 记录器异常 ${health.observerPanics + health.writerPanics + health.shutdownTimeouts} 次`
-        : ""
-    }${health.sampleRatePerMillion < 1_000_000 ? " · 已配置采样，统计不代表全部请求" : ""}`
-    : "";
-  const statPending = statsLoading ? "正在统计所选范围…" : "暂无统计";
 
   return (
     <div className="request-log-workspace flex h-full min-h-0 flex-1 flex-col">
       <div className="request-log-page">
-        <header className="request-log-header">
-          <div className="request-log-heading">
-            <div className="request-log-title-row">
-              <h1 className="request-log-title">请求日志</h1>
-              {health ? (
-                <Tooltip content={healthTitle}>
-                  <Chip
-                    size="sm"
-                    variant="soft"
-                    color={healthWarning ? "warning" : "success"}
-                    role={healthWarning ? "alert" : "status"}
-                  >
-                    <i className={`request-log-health-dot${healthWarning ? " is-warning" : ""}`} aria-hidden="true" />
-                    {health.active
-                      ? "日志记录中"
-                      : health.enabled
-                        ? "日志记录已停止，请重新开启记录并检查存储"
-                        : "日志记录未开启"}
-                    <span className="request-log-health-count">· 已处理 {health.entriesWritten.toLocaleString()} 条</span>
-                  </Chip>
-                </Tooltip>
-              ) : null}
-            </div>
-            <p className="request-log-description">查看经 Codey 本地路由转发的每次请求，以及耗时、Token 用量与路由诊断。</p>
-          </div>
-          <div className="request-log-header-actions">
-            {timeRange === "custom" ? (
-              <>
-                <Input
-                  type="datetime-local"
-                  aria-label="开始时间"
-                  title="开始时间"
-                  className="w-48"
-                  value={customFrom}
-                  onChange={(event) => {
-                    setCustomFrom(event.currentTarget.value);
-                    resetPagination();
-                  }}
-                />
-                <span className="request-log-range-separator" aria-hidden="true">至</span>
-                <Input
-                  type="datetime-local"
-                  aria-label="结束时间"
-                  title="结束时间"
-                  className="w-48"
-                  value={customTo}
-                  onChange={(event) => {
-                    setCustomTo(event.currentTarget.value);
-                    resetPagination();
-                  }}
-                />
-              </>
-            ) : null}
-            <Select
-              aria-label="请求日志时间范围"
-              className="w-36 shrink-0"
-              value={timeRange}
-              optionList={timeRangeOptions}
-              onChange={(value) => {
-                setTimeRange(String(value));
-                resetPagination();
-              }}
-            />
-            <Button
-              variant="outline"
-              loading={loading}
-              disabled={clearing}
-              onClick={() => {
-                setActionNotice(null);
-                resetPagination();
-                setRefreshRevision((value) => value + 1);
-              }}
-            >
-              {loading ? null : <IconRefresh aria-hidden="true" />}
-              刷新
-            </Button>
-            <Button
-              variant="destructive-light"
-              disabled={loading || clearing}
-              onClick={() => {
-                setActionNotice(null);
-                setClearConfirmationOpened(true);
-              }}
-            >
-              <IconTrash aria-hidden="true" />
-              删除请求日志
-            </Button>
-          </div>
-        </header>
-
-        {actionNotice ? (
-          <Alert status={actionNotice.tone === "success" ? "success" : "danger"}>
-            <Alert.Indicator />
-            <Alert.Content>
-              <Alert.Title>{actionNotice.tone === "success" ? "删除成功" : "删除失败"}</Alert.Title>
-              <Alert.Description>{actionNotice.text}</Alert.Description>
-            </Alert.Content>
-            <CloseButton aria-label="关闭提示" onPress={() => setActionNotice(null)} />
-          </Alert>
-        ) : null}
-        {statsError ? (
-          <Alert status="danger">
-            <Alert.Indicator />
-            <Alert.Content>
-              <Alert.Title>统计加载失败</Alert.Title>
-              <Alert.Description>{statsError}</Alert.Description>
-            </Alert.Content>
-          </Alert>
-        ) : null}
-
-        <section className={`request-log-summary${statsLoading && stats ? " is-stale" : ""}`} aria-label="范围概览" aria-busy={statsLoading}>
-          <Card>
-            <div className="request-log-stat">
-              <span className="request-log-stat-icon is-blue"><IconActivity aria-hidden="true" /></span>
-              <div className="request-log-stat-body">
-                <span className="request-log-stat-label">总请求数</span>
-                <strong className="request-log-stat-value" title={stats ? `${stats.total.toLocaleString()} 条` : undefined}>
-                  {stats ? formatStatNumber(stats.total) : "—"}
-                  {stats ? <small>条</small> : null}
-                </strong>
-                <StatDetail parts={[stats ? "所选时间范围与筛选条件内" : statPending]} />
-              </div>
-            </div>
-          </Card>
-          <Card>
-            <div className="request-log-stat">
-              <span className="request-log-stat-icon is-green"><IconCircleCheck aria-hidden="true" /></span>
-              <div className="request-log-stat-body">
-                <span className="request-log-stat-label">请求成功率</span>
-                <strong className={`request-log-stat-value ${stats ? successRateTone(stats.successRate) : ""}`}>
-                  {stats?.successRate != null ? `${stats.successRate.toFixed(1)}%` : "—"}
-                </strong>
-                <StatDetail
-                  title={stats ? `成功 ${stats.succeededCount.toLocaleString()} · 失败 ${stats.failedCount.toLocaleString()} · 其他 ${(stats.incompleteCount + stats.cancelledCount).toLocaleString()}` : undefined}
-                  parts={stats
-                    ? [
-                      `成功 ${formatStatNumber(stats.succeededCount)}`,
-                      `失败 ${formatStatNumber(stats.failedCount)}`,
-                      `其他 ${formatStatNumber(stats.incompleteCount + stats.cancelledCount)}`,
-                    ]
-                    : [statPending]}
-                />
-              </div>
-            </div>
-          </Card>
-          <Card>
-            <div className="request-log-stat">
-              <span className="request-log-stat-icon is-purple"><IconBolt aria-hidden="true" /></span>
-              <div className="request-log-stat-body">
-                <span className="request-log-stat-label">平均首字耗时 (TTFT)</span>
-                <strong className="request-log-stat-value">{stats ? formatDuration(stats.avgTtft) : "—"}</strong>
-                <StatDetail
-                  title={stats
-                    ? `平均总耗时 ${formatDuration(stats.avgDuration)} · 平均输出 ${formatTokensPerSecond(stats.avgOutputTokensPerSecond)}（合格请求的全部输出 Token（含思考）除以上游首包后的总响应时间）`
-                    : undefined}
-                  parts={stats
-                    ? [`总耗时 ${formatDuration(stats.avgDuration)}`, `输出 ${formatTokensPerSecond(stats.avgOutputTokensPerSecond)}`]
-                    : [statPending]}
-                />
-              </div>
-            </div>
-          </Card>
-          <Card>
-            <div className="request-log-stat">
-              <span className="request-log-stat-icon is-orange"><IconCoins aria-hidden="true" /></span>
-              <div className="request-log-stat-body">
-                <span className="request-log-stat-label">Token 消耗</span>
-                <strong className="request-log-stat-value" title={stats ? `${formatTokens(stats.totalTokensSum)} tokens` : undefined}>
-                  {stats ? formatStatNumber(stats.totalTokensSum) : "—"}
-                  {stats ? <small>tokens</small> : null}
-                </strong>
-                <StatDetail
-                  title={stats ? `输入 ${formatTokens(stats.inputTokensSum)} · 输出 ${formatTokens(stats.outputTokensSum)} · 总量已知 ${stats.totalTokensKnownCount.toLocaleString()} / ${stats.total.toLocaleString()} 条` : undefined}
-                  parts={stats
-                    ? [
-                      `输入 ${formatStatNumber(stats.inputTokensSum)}`,
-                      `输出 ${formatStatNumber(stats.outputTokensSum)}`,
-                    ]
-                    : [statPending]}
-                />
-              </div>
-            </div>
-          </Card>
-          <Card>
-            <div className="request-log-stat">
-              <span className="request-log-stat-icon is-cyan"><IconServerBolt aria-hidden="true" /></span>
-              <div className="request-log-stat-body">
-                <span className="request-log-stat-label">上游首字节</span>
-                <strong className="request-log-stat-value">{stats ? formatDuration(stats.avgUpstreamFirstByte) : "—"}</strong>
-                <StatDetail
-                  parts={stats
-                    ? [`路由准备 ${formatDuration(stats.avgRouterPreUpstream)}`, `响应头 ${formatDuration(stats.avgUpstreamHeader)}`]
-                    : [statPending]}
-                />
-              </div>
-            </div>
-          </Card>
-        </section>
-
-        {stats ? (
-          <Card className={statsLoading ? "request-log-stale" : undefined} aria-busy={statsLoading}>
-            <div className="request-log-card-head">
-              <Card.Header>
-                <Card.Title>趋势与分组统计</Card.Title>
-                <Card.Description>
-                  成功率包含失败、未完成和中断请求 · {new Date(stats.fromUnixMs).toLocaleString()} 至 {new Date(stats.toUnixMs).toLocaleString()}（不含结束时间）
-                  {stats.databaseBytes != null ? ` · 存储约 ${((stats.databaseBytes + (stats.walBytes ?? 0)) / 1_048_576).toFixed(1)} MiB` : ""}
-                </Card.Description>
-              </Card.Header>
-              <div className="request-log-card-actions">
-                {!overviewCollapsed ? (
-                  <Select
-                    aria-label="统计分组"
-                    className="w-44"
-                    optionList={groupByOptions}
-                    value={groupBy}
-                    onChange={(value) => setGroupBy(String(value))}
-                  />
-                ) : null}
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={toggleOverviewCollapsed}
-                  aria-expanded={!overviewCollapsed}
-                >
-                  {overviewCollapsed ? <IconChevronDown aria-hidden="true" /> : <IconChevronUp aria-hidden="true" />}
-                  {overviewCollapsed ? "展开统计" : "收起统计"}
-                </Button>
-              </div>
-            </div>
-
-            {!overviewCollapsed ? (
-              <Card.Content>
-                <div className="request-log-insights">
-                  <section className="request-log-insight">
-                    <div className="request-log-insight-head">
-                      <h3>{stats.bucketMs === 3_600_000 ? "每小时" : "每天"}趋势</h3>
-                      <span>UTC 划分，本地时间显示</span>
-                    </div>
-                    <div className="request-log-insight-scroll">
-                      <Table variant="secondary">
-                        <Table.ScrollContainer>
-                          <Table.Content aria-label={stats.bucketMs === 3_600_000 ? "每小时趋势" : "每天趋势"}>
-                            <Table.Header>
-                              <Table.Column id="time" isRowHeader>时间</Table.Column>
-                              <Table.Column id="requests" className="text-right">请求数</Table.Column>
-                              <Table.Column id="tokens" className="text-right">Token</Table.Column>
-                              <Table.Column id="duration" className="text-right">平均耗时</Table.Column>
-                              <Table.Column id="firstContent" className="text-right">首段内容</Table.Column>
-                            </Table.Header>
-                            <Table.Body
-                              items={stats.trend}
-                              renderEmptyState={() => (
-                                <span className="request-log-insight-empty">所选时间范围暂无趋势数据</span>
-                              )}
-                            >
-                              {(bucket) => (
-                                <Table.Row id={bucket.timestampUnixMs}>
-                                  <Table.Cell className="whitespace-nowrap tabular-nums">
-                                    {new Date(bucket.timestampUnixMs).toLocaleString(undefined, {
-                                      month: "2-digit",
-                                      day: "2-digit",
-                                      hour: "2-digit",
-                                      minute: "2-digit",
-                                    })}
-                                  </Table.Cell>
-                                  <Table.Cell className="text-right font-semibold tabular-nums">
-                                    {bucket.total.toLocaleString()}
-                                  </Table.Cell>
-                                  <Table.Cell className="text-right tabular-nums">
-                                    {formatTokens(bucket.totalTokensSum)}
-                                  </Table.Cell>
-                                  <Table.Cell className="text-right tabular-nums">
-                                    {formatDuration(bucket.avgDuration)}
-                                  </Table.Cell>
-                                  <Table.Cell className="text-right tabular-nums">
-                                    {formatDuration(bucket.avgDownstreamFirstContent)}
-                                  </Table.Cell>
-                                </Table.Row>
-                              )}
-                            </Table.Body>
-                          </Table.Content>
-                        </Table.ScrollContainer>
-                      </Table>
-                    </div>
-                  </section>
-
-                  <section className="request-log-insight">
-                    <div className="request-log-insight-head">
-                      <h3>{groupByLabels[groupBy] || "所选维度"}统计</h3>
-                      <span>{stats.groupsTruncated ? "最多展示 50 组" : `共 ${stats.groups.length} 组`}</span>
-                    </div>
-                    <div className="request-log-insight-scroll">
-                      <Table variant="secondary">
-                        <Table.ScrollContainer>
-                          <Table.Content aria-label={`${groupByLabels[groupBy] || "所选维度"}统计`}>
-                            <Table.Header>
-                              <Table.Column id="group" isRowHeader>分组</Table.Column>
-                              <Table.Column id="requests" className="text-right">请求数</Table.Column>
-                              <Table.Column id="tokens" className="text-right">Token</Table.Column>
-                              <Table.Column id="successRate" className="text-right">成功率</Table.Column>
-                            </Table.Header>
-                            <Table.Body
-                              items={stats.groups}
-                              renderEmptyState={() => (
-                                <span className="request-log-insight-empty">所选分组暂无数据</span>
-                              )}
-                            >
-                              {(group) => {
-                                const rate = group.successRate;
-                                const label = (groupBy === "provider"
-                                  ? providerOptions.find((option) => option.value === group.key)?.label
-                                  : groupBy === "official_account"
-                                    ? officialAccountLabels.get(group.key)
-                                    : undefined) || group.key || "未知";
-                                return (
-                                  <Table.Row id={group.key}>
-                                    <Table.Cell>
-                                      <span className="request-log-insight-label" title={label}>{label}</span>
-                                    </Table.Cell>
-                                    <Table.Cell className="text-right font-semibold tabular-nums">
-                                      {group.total.toLocaleString()}
-                                    </Table.Cell>
-                                    <Table.Cell className="text-right tabular-nums">
-                                      {formatTokens(group.totalTokensSum)}
-                                    </Table.Cell>
-                                    <Table.Cell className="text-right tabular-nums">
-                                      <span className={`request-log-rate ${successRateTone(rate)}`}>
-                                        {rate != null ? `${rate.toFixed(1)}%` : "—"}
-                                      </span>
-                                    </Table.Cell>
-                                  </Table.Row>
-                                );
-                              }}
-                            </Table.Body>
-                          </Table.Content>
-                        </Table.ScrollContainer>
-                      </Table>
-                    </div>
-                  </section>
-                </div>
-              </Card.Content>
-            ) : null}
-          </Card>
-        ) : null}
+        <RequestLogHeader
+          health={stats?.recordingHealth} range={timeRangeFilter} from={customFromFilter} to={customToFilter}
+          loading={loading} clearing={clearing} actionNotice={actionNotice} statsError={statsError}
+          onRefresh={onRefresh} onOpenClear={onOpenClear} onDismissNotice={onDismissNotice}
+        />
+        <RequestLogSummary stats={stats} statsLoading={statsLoading} />
+        <RequestLogStatsCard
+          stats={stats} statsLoading={statsLoading} groupBy={groupBy} setGroupBy={setGroupBy}
+          groupByOptions={groupByOptions} providerOptions={providerOptions} officialAccountLabels={officialAccountLabels}
+        />
 
         <Card className="request-log-records">
           <div className="request-log-card-head">
@@ -1921,16 +1938,7 @@ export function RequestLogDialog({
             <div className="request-log-records-body">
               <div className="request-log-toolbar">
                 <div className="request-log-search">
-                  <Select
-                    aria-label="搜索方式"
-                    className="w-36 shrink-0"
-                    value={searchMode}
-                    optionList={searchModeOptions}
-                    onChange={(value) => {
-                      setSearchMode(String(value));
-                      resetPagination();
-                    }}
-                  />
+                  {searchModeControl}
                   <Input
                     className="min-w-0 flex-1"
                     aria-label="搜索请求 ID、会话 ID、供应商、模型或上游"
@@ -1951,668 +1959,1060 @@ export function RequestLogDialog({
                     onChange={(event) => setSearchInput(event.currentTarget.value)}
                   />
                 </div>
-
-                <div className="request-log-status">
-                <Tabs
-                  selectedKey={status}
-                  onSelectionChange={(key) => {
-                    setStatus(String(key));
-                    resetPagination();
-                  }}
-                >
-                  <Tabs.ListContainer>
-                    <Tabs.List aria-label="按状态筛选请求日志">
-                      {statusSegmentOptions.map((option) => (
-                        <Tabs.Tab key={option.value} id={option.value}>
-                          <span className="request-log-tab-label">
-                            {option.tone ? <i className={`request-log-result-dot ${option.tone}`} aria-hidden="true" /> : null}
-                            {option.label}
-                          </span>
-                          <Tabs.Indicator />
-                        </Tabs.Tab>
-                      ))}
-                    </Tabs.List>
-                  </Tabs.ListContainer>
-                </Tabs>
-                </div>
+                <RequestLogStatusTabs filter={statusFilter} />
               </div>
-
-              <div className="request-log-facets">
-                <Select
-                  aria-label="按供应商筛选请求日志"
-                  className="w-40 shrink-0"
-                  filter
-                  optionList={providerOptions}
-                  value={provider}
-                  onChange={(value) => {
-                    setProvider(String(value ?? "all"));
-                    resetPagination();
-                  }}
-                />
-
-                {officialAccounts.length > 0 ? <Select
-                  aria-label="按官方账号筛选请求日志"
-                  className="w-44 shrink-0"
-                  filter
-                  optionList={officialAccountOptions}
-                  value={officialAccount}
-                  onChange={(value) => {
-                    setOfficialAccount(String(value ?? "all"));
-                    resetPagination();
-                  }}
-                /> : null}
-
-                <Select
-                  aria-label="按请求模型筛选请求日志"
-                  className="w-44 shrink-0"
-                  filter
-                  optionList={modelOptions}
-                  value={model}
-                  onOpenChange={(open) => {
-                    if (open) setModelsCatalogNeeded(true);
-                  }}
-                  onChange={(value) => {
-                    setModel(String(value ?? "all"));
-                    resetPagination();
-                  }}
-                />
-
-                <Select
-                  aria-label="按上游协议筛选请求日志"
-                  className="w-36 shrink-0"
-                  optionList={protocolOptions}
-                  value={protocol}
-                  onChange={(value) => {
-                    setProtocol(String(value ?? "all"));
-                    resetPagination();
-                  }}
-                />
-
-                <Select
-                  aria-label="按请求类型筛选请求日志"
-                  className="w-36 shrink-0"
-                  optionList={requestKindOptions}
-                  value={requestKind}
-                  onChange={(value) => {
-                    setRequestKind(String(value));
-                    resetPagination();
-                  }}
-                />
-
-              </div>
-
-              <div className="request-log-results">
-                {loading && result ? <div className="request-log-progress" role="progressbar" aria-label="正在刷新请求日志" /> : null}
-                {error ? (
-                  <div className="request-log-state">
-                    <Alert status="danger">
-                      <Alert.Indicator />
-                      <Alert.Content>
-                        <Alert.Title>请求日志加载失败</Alert.Title>
-                        <Alert.Description>{error}</Alert.Description>
-                      </Alert.Content>
-                      <Button size="sm" variant="outline" onClick={() => setRefreshRevision((value) => value + 1)}>
-                        重试
-                      </Button>
-                    </Alert>
-                  </div>
-                ) : result?.status === "unavailable" || result?.queryable === false ? (
-                  <div className="request-log-state">
-                    <span className="request-log-state-icon"><IconDatabaseOff aria-hidden="true" /></span>
-                    <strong>日志暂不可在线查看</strong>
-                    <p>{unavailableMessage(result?.reason)}</p>
-                  </div>
-                ) : !result && loading ? (
-                  <div className="request-log-state" role="status">
-                    <Spinner size="md" />
-                    <p>正在加载请求日志…</p>
-                  </div>
-                ) : result?.items.length === 0 ? (
-                  <div className="request-log-state">
-                    <span className="request-log-state-icon"><IconSearch aria-hidden="true" /></span>
-                    <strong>{hasFilters ? "没有匹配的请求日志" : "暂无请求日志"}</strong>
-                    <p>{hasFilters ? "调整搜索或筛选条件后重试。" : "新请求完成后会在这里显示。"}</p>
-                  </div>
-                ) : (
-            <Table
-              variant="secondary"
-              className={`request-log-stream ${loading && result ? "is-refreshing" : ""}`}
-              aria-busy={loading}
-              aria-label="请求日志记录，点击行查看详情"
-            >
-              <Table.ScrollContainer className="request-log-stream-scroll">
-                <Table.Content
-                  className="request-log-table"
-                  keyboardNavigationBehavior="tab"
-                >
-                  <Table.Header
-                    className="request-log-stream-header"
-                    columns={REQUEST_LOG_STREAM_COLUMNS}
-                  >
-                    {(column) => (
-                      <Table.Column
-                        id={column.id}
-                        className={`request-log-th request-log-th-${column.id}`}
-                        textValue={column.title}
-                        isRowHeader={column.id === "time"}
-                      >
-                        {column.title}
-                      </Table.Column>
-                    )}
-                  </Table.Header>
-                  <Table.Body className="request-log-stream-body" items={streamItems}>
-                    {({ item }) => (
-                      <RequestLogRow
-                        item={item}
-                        providerLabel={requestLogProviderLabel(item, catalog.profiles, providerIndex)}
-                        officialAccountLabel={officialAccountLabel}
-                        modelLabels={modelLabels}
-                        selected={
-                          selectedItem != null
-                          && selectedItem.requestId === item.requestId
-                          && selectedItem.timestampUnixMs === item.timestampUnixMs
-                        }
-                        onOpen={setSelectedItem}
-                        onCopyId={handleCopyId}
-                      />
-                    )}
-                  </Table.Body>
-                </Table.Content>
-              </Table.ScrollContainer>
-            </Table>
-                )}
-              </div>
-
+              <RequestLogFacets
+                provider={providerFilter} officialAccount={officialAccountFilter} model={modelFilter}
+                requestKind={requestKindFilter} protocol={protocolFilter} providerOptions={providerOptions}
+                officialAccountOptions={officialAccountOptions} modelOptions={modelOptions} setModelsCatalogNeeded={setModelsCatalogNeeded}
+              />
+              {results}
               {result?.queryable && result.status === "ok" ? (
-                <div className="request-log-pagination">
-                  <span className="request-log-pagination-summary">
-                    共 {totalCount.toLocaleString()} 条 · 当前显示 {firstVisible.toLocaleString()}–{lastVisible.toLocaleString()} 条 · 第 {page} / {totalPages} 页
-                  </span>
-                  <div className="request-log-pagination-controls">
-                    <Select
-                      aria-label="每页条数"
-                      className="w-28 shrink-0"
-                      disabled={loading}
-                      value={pageSize}
-                      optionList={pageSizeSelectOptions}
-                      onChange={(value) => {
-                        const newPageSize = Number(value);
-                        if (!Number.isFinite(newPageSize) || newPageSize === pageSize) return;
-                        setPageSize(newPageSize);
-                        resetPagination();
-                      }}
-                    />
-                    <Pagination size="sm" aria-label="请求日志分页" className="w-auto">
-                      <Pagination.Content>
-                        <Pagination.Item>
-                          <Pagination.Previous
-                            isDisabled={loading || page <= 1}
-                            aria-label="上一页"
-                            onPress={() => goToPage(page - 1)}
-                          >
-                            <Pagination.PreviousIcon />
-                          </Pagination.Previous>
-                        </Pagination.Item>
-                        {paginationItems(page, totalPages).map((entry, index) =>
-                          entry === "ellipsis" ? (
-                            <Pagination.Item key={`ellipsis-${index}`}>
-                              <Pagination.Ellipsis />
-                            </Pagination.Item>
-                          ) : (
-                            <Pagination.Item key={entry}>
-                              <Pagination.Link
-                                isActive={entry === page}
-                                isDisabled={loading}
-                                aria-label={`第 ${entry} 页`}
-                                onPress={() => goToPage(entry)}
-                              >
-                                {entry}
-                              </Pagination.Link>
-                            </Pagination.Item>
-                          ),
-                        )}
-                        <Pagination.Item>
-                          <Pagination.Next
-                            isDisabled={loading || page >= totalPages || !result?.hasMore}
-                            aria-label="下一页"
-                            onPress={() => goToPage(page + 1)}
-                          >
-                            <Pagination.NextIcon />
-                          </Pagination.Next>
-                        </Pagination.Item>
-                      </Pagination.Content>
-                    </Pagination>
-                    <form
-                      className="request-log-page-jump"
-                      aria-label="跳转页码"
-                      onSubmit={(event) => {
-                        event.preventDefault();
-                        if (validJumpPage) goToPage(jumpPage);
-                      }}
-                    >
-                      <span>前往</span>
-                      <Input
-                        aria-label="跳转到指定页"
-                        className="w-16"
-                        type="text"
-                        inputMode="numeric"
-                        pattern="[0-9]+"
-                        title={`请输入 1 到 ${totalPages} 之间的整数页码`}
-                        value={pageJumpInput}
-                        disabled={loading}
-                        aria-invalid={pageJumpInput !== "" && !validJumpPage}
-                        onChange={(event) => setPageJumpInput(event.target.value)}
-                      />
-                      <span>页</span>
-                      <Button type="submit" variant="outline" size="sm" disabled={loading || !validJumpPage}>
-                        跳转
-                      </Button>
-                    </form>
-                  </div>
-                </div>
+                <RequestLogPagination
+                  page={page} pageSize={pageSize} totalCount={totalCount} itemCount={result.items.length}
+                  hasMore={result.hasMore} loading={loading} filters={filters} setPage={setPage}
+                >
+                  {pageSizeControl}
+                </RequestLogPagination>
               ) : null}
             </div>
           </Card.Content>
         </Card>
       </div>
-
-      <Dialog
-        open={clearConfirmationOpened}
-        onOpenChange={(nextOpened) => {
-          if (!nextOpened && !clearing) setClearConfirmationOpened(false);
-        }}
-      >
-        {clearConfirmationOpened ? (
-          <DialogContent
-            className="w-[min(460px,calc(100vw-32px))]"
-            container={standalone ? document.body : container}
-            onEscapeKeyDown={(event) => {
-              if (clearing) event.preventDefault();
-            }}
-            onPointerDownOutside={(event) => {
-              if (clearing) event.preventDefault();
-            }}
-          >
-            <DialogHeader>
-              <DialogTitle>删除全部请求日志？</DialogTitle>
-              <DialogDescription>
-                这会删除全部历史请求日志，且不可恢复。正在进行的请求完成后仍可能产生新的日志。
-              </DialogDescription>
-            </DialogHeader>
-            <Alert status="danger" className="mt-4">
-              <Alert.Indicator />
-              <Alert.Content>
-                <Alert.Description>此操作只删除请求日志，不会关闭日志记录；后续请求仍会继续记录。</Alert.Description>
-              </Alert.Content>
-            </Alert>
-            <DialogFooter>
-              <Button
-                variant="outline"
-                disabled={clearing}
-                onClick={() => setClearConfirmationOpened(false)}
-              >
-                取消
-              </Button>
-              <Button
-                variant="destructive"
-                disabled={clearing}
-                aria-busy={clearing}
-                onClick={() => void clearRequestLogs()}
-              >
-                {clearing ? (
-                  <IconLoader2 className="animate-spin" aria-hidden="true" />
-                ) : (
-                  <IconTrash aria-hidden="true" />
-                )}
-                {clearing ? "正在删除…" : "确认删除全部日志"}
-              </Button>
-            </DialogFooter>
-          </DialogContent>
-        ) : null}
-      </Dialog>
-
-      <Drawer open={selectedItem != null} onOpenChange={(open) => { if (!open) setSelectedItem(null); }}>
-        {selectedItem ? (
-          <DrawerContent className="w-[640px]" container={standalone ? null : container}>
-            <DrawerHeader>
-              <div className="request-log-detail-title">
-                <DrawerTitle>请求详情</DrawerTitle>
-                {(() => {
-                  const pres = statusPresentation[selectedItem.status] ?? {
-                    label: selectedItem.status || "未知",
-                    color: "default" as const,
-                  };
-                  return (
-                    <Chip size="sm" variant={chipVariant(pres.color)} color={pres.color}>
-                      {pres.label}
-                    </Chip>
-                  );
-                })()}
-                {selectedItem.statusCode != null ? (
-                  <Chip size="sm" variant="secondary">HTTP {selectedItem.statusCode}</Chip>
-                ) : null}
-              </div>
-              <DrawerDescription className="request-log-detail-subtitle">
-                {formatTimestamp(selectedItem.timestampUnixMs)} · {selectedItem.requestId}
-              </DrawerDescription>
-            </DrawerHeader>
-
-            <DrawerBody>
-              <div className="request-log-detail">
-                <section className="request-log-panel" aria-label="耗时">
-                  <div className="request-log-panel-head">
-                    <h4 className="request-log-panel-title">端到端耗时分解</h4>
-                    <strong className="request-log-panel-figure">{formatDuration(selectedItem.totalDurationMs)}</strong>
-                  </div>
-                  <div className="request-log-rows">
-                    <div className="request-log-kv">
-                      <span>端到端首内容 (TTFT)</span>
-                      <strong className="is-accent">{formatDuration(selectedItem.downstreamFirstContentMs ?? selectedItem.ttftMs)}</strong>
-                    </div>
-                    {selectedItem.routerPreUpstreamMs != null ? (
-                      <div className="request-log-kv">
-                        <span>路由前置耗时</span>
-                        <strong>{formatDuration(selectedItem.routerPreUpstreamMs)}</strong>
-                      </div>
-                    ) : null}
-                    {selectedItem.upstreamFirstByteMs != null ? (
-                      <div className="request-log-kv">
-                        <span>上游首包耗时</span>
-                        <strong>{formatDuration(selectedItem.upstreamFirstByteMs)}</strong>
-                      </div>
-                    ) : null}
-                    {selectedItem.upstreamHeaderMs != null ? (
-                      <div className="request-log-kv">
-                        <span>上游响应头耗时</span>
-                        <strong>{formatDuration(selectedItem.upstreamHeaderMs)}</strong>
-                      </div>
-                    ) : null}
-                    {selectedItem.queueDelayMs > 0 ? (
-                      <div className="request-log-kv">
-                        <span>排队延迟</span>
-                        <strong className="is-warning">{formatDuration(selectedItem.queueDelayMs)}</strong>
-                      </div>
-                    ) : null}
-                    <div className="request-log-kv" title="全部输出 Token（含思考）除以上游首包后的响应时间；计时不完整或输出样本不足时未知">
-                      <span>输出速度</span>
-                      <strong>{formatTokensPerSecond(selectedItem.outputTokensPerSecond)}</strong>
-                    </div>
-                  </div>
-                </section>
-
-                <section className="request-log-panel" aria-label="Token 使用量">
-                  <h4 className="request-log-panel-title">Token 使用量</h4>
-                  {selectedItem.totalTokens == null ? (
-                    <p className="request-log-panel-note">
-                      {usageUnavailablePresentation(selectedItem.usageUnavailableReason).label}：
-                      {usageUnavailablePresentation(selectedItem.usageUnavailableReason).message}
-                    </p>
-                  ) : (
-                    <dl className="request-log-fields">
-                      <div>
-                        <dt>总 Token</dt>
-                        <dd className="is-large">{formatTokens(selectedItem.totalTokens)}</dd>
-                      </div>
-                      <div>
-                        <dt>缓存输入 Token</dt>
-                        <dd className="is-large">{formatTokens(selectedItem.cachedInputTokens)}</dd>
-                      </div>
-                      <div>
-                        <dt>输入 Token</dt>
-                        <dd className="is-mono">{formatTokens(selectedItem.inputTokens)}</dd>
-                      </div>
-                      <div>
-                        <dt>输出 Token</dt>
-                        <dd className="is-mono">{formatTokens(selectedItem.outputTokens)}</dd>
-                      </div>
-                      {selectedItem.reasoningOutputTokens != null ? (
-                        <div>
-                          <dt>思考输出 Token</dt>
-                          <dd className="is-mono">{formatTokens(selectedItem.reasoningOutputTokens)}</dd>
-                        </div>
-                      ) : null}
-                      {selectedItem.cacheCreationInputTokens != null ? (
-                        <div>
-                          <dt>缓存创建 Token</dt>
-                          <dd className="is-mono">{formatTokens(selectedItem.cacheCreationInputTokens)}</dd>
-                        </div>
-                      ) : null}
-                    </dl>
-                  )}
-                </section>
-
-                <section className="request-log-panel" aria-label="模型与路由">
-                  <h4 className="request-log-panel-title">模型与路由</h4>
-                  <dl className="request-log-fields">
-                    <div>
-                      <dt>供应商</dt>
-                      <dd>{requestLogProviderLabel(selectedItem, catalog.profiles, providerIndex)}</dd>
-                    </div>
-                    {selectedItem.officialAccountId ? (
-                      <div>
-                        <dt>官方账号</dt>
-                        <dd title={officialAccountLabel(selectedItem.officialAccountId)}>
-                          {officialAccountLabel(selectedItem.officialAccountId)}
-                        </dd>
-                      </div>
-                    ) : null}
-                    <div>
-                      <dt>请求模型</dt>
-                      <dd>{selectedItem.model || selectedItem.requestedModel || "—"}</dd>
-                    </div>
-                    <div>
-                      <dt>实际使用模型</dt>
-                      <dd>{selectedItem.upstreamResponseModel?.trim() || "上游未回报"}</dd>
-                    </div>
-                    {selectedItem.requestedModel.trim()
-                    && !modelIdsEqual(selectedItem.requestedModel, selectedItem.model || selectedItem.requestedModel) ? (
-                      <div>
-                        <dt>Codex 选择器</dt>
-                        <dd className="is-mono" title="Codex 请求 Codey 时选择的模型 ID，带线路前缀">
-                          {selectedItem.requestedModel}
-                        </dd>
-                      </div>
-                    ) : null}
-                    <div>
-                      <dt>计费档位（请求 / 实际）</dt>
-                      <dd>{selectedItem.requestedServiceTier || "未记录"} / {selectedItem.serviceTier || "未确认"}</dd>
-                    </div>
-                    <div>
-                      <dt>思考强度 / 预算</dt>
-                      <dd>{reasoningLabel(selectedItem)}</dd>
-                    </div>
-                    <div>
-                      <dt>上游传输方式</dt>
-                      <dd>
-                        <Chip
-                          size="sm"
-                          variant={chipVariant(protocolChipColor(selectedItem.upstreamTransport))}
-                          color={protocolChipColor(selectedItem.upstreamTransport)}
-                        >
-                          {selectedItem.upstreamTransport === "http_sse" ? "SSE" : (selectedItem.upstreamTransport || "—").toUpperCase()}
-                        </Chip>
-                      </dd>
-                    </div>
-                    <div>
-                      <dt>上游域名</dt>
-                      <dd className="is-mono" title={selectedItem.upstreamAuthority || undefined}>
-                        {selectedItem.upstreamAuthority || "—"}
-                      </dd>
-                    </div>
-                    {selectedItem.subagent ? (
-                      <div>
-                        <dt>子代理请求</dt>
-                        <dd>是</dd>
-                      </div>
-                    ) : null}
-                    {selectedItem.protocolBridge ? (
-                      <div>
-                        <dt>协议桥接</dt>
-                        <dd className="is-mono">{selectedItem.protocolBridge}</dd>
-                      </div>
-                    ) : null}
-                    {selectedItem.upstreamRequestId ? (
-                      <div className="is-wide">
-                        <dt>上游请求 ID</dt>
-                        <dd className="is-mono">{selectedItem.upstreamRequestId}</dd>
-                      </div>
-                    ) : null}
-                    {selectedItem.codexSessionId ? (
-                      <div className="is-wide">
-                        <dt>Codex 会话 ID</dt>
-                        <dd className="request-log-field-inline is-mono">
-                          {selectedItem.codexSessionIsParent ? (
-                            <Chip size="sm" variant="secondary">父会话</Chip>
-                          ) : null}
-                          <span className="truncate">{selectedItem.codexSessionId}</span>
-                          <Button
-                            size="xs"
-                            variant="link"
-                            onClick={() => handleCopyId(selectedItem.codexSessionId!, { kind: "session", label: selectedItem.codexSessionIsParent ? "父会话 ID" : "会话 ID" })}
-                          >
-                            复制
-                          </Button>
-                        </dd>
-                      </div>
-                    ) : null}
-                    {selectedItem.requestInputState || selectedItem.upstreamInputState ? (
-                      <div className="is-wide">
-                        <dt>请求体 input 形态（客户端 / 发往上游）</dt>
-                        <dd className="request-log-field-stack">
-                          <span className={isEmptyInputArray(selectedItem.requestInputState, selectedItem.requestInputItems) ? "is-danger" : undefined}>
-                            客户端：
-                            {requestShapeText(
-                              selectedItem.requestInputState,
-                              selectedItem.requestInputItems,
-                              selectedItem.requestHasPreviousResponseId,
-                            ) ?? "未记录"}
-                            {selectedItem.requestBytes != null ? ` · ${formatBytes(selectedItem.requestBytes)}` : ""}
-                          </span>
-                          <span className={isEmptyInputArray(selectedItem.upstreamInputState, selectedItem.upstreamInputItems) ? "is-danger" : undefined}>
-                            上游：
-                            {requestShapeText(
-                              selectedItem.upstreamInputState,
-                              selectedItem.upstreamInputItems,
-                              selectedItem.upstreamHasPreviousResponseId,
-                            ) ?? "未记录"}
-                            {selectedItem.upstreamBytes != null ? ` · ${formatBytes(selectedItem.upstreamBytes)}` : ""}
-                          </span>
-                        </dd>
-                      </div>
-                    ) : null}
-                  </dl>
-                </section>
-
-                <RequestLogRouteDiagnostics item={selectedItem} />
-
-                <section className="request-log-panel" aria-label="请求头与响应头">
-                  <h4 className="request-log-panel-title">请求头与响应头</h4>
-                  {([
-                    ["请求头（Codey 发往上游，敏感值已脱敏）", selectedItem.upstreamRequestHeaders, "上游请求头", "请求头内容"],
-                    ["响应头（上游返回，敏感值已脱敏）", selectedItem.upstreamResponseHeaders, "上游响应头", "响应头内容"],
-                  ] as const).map(([title, headers, copyLabel, copySubtext]) => (
-                    <div key={copyLabel} className="request-log-code">
-                      <div className="request-log-code-head">
-                        <span>{title}</span>
-                        {headers ? (
-                          <Button
-                            size="icon-sm"
-                            variant="ghost"
-                            aria-label={`复制${copyLabel}`}
-                            title={`复制${copyLabel}`}
-                            onClick={() => handleCopyId(headers, { label: copyLabel, subtext: copySubtext })}
-                          >
-                            <IconCopy aria-hidden="true" />
-                          </Button>
-                        ) : null}
-                      </div>
-                      {headers ? <pre>{headers}</pre> : <p className="request-log-panel-note">未记录</p>}
-                    </div>
-                  ))}
-                </section>
-
-                {(selectedItem.status !== "succeeded" || selectedItem.fallbackCount > 0 || selectedItem.upstreamErrorSummary || selectedItem.errorCode) ? (
-                  <section className="request-log-panel is-danger" aria-label="异常与诊断">
-                    <h4 className="request-log-panel-title">异常与诊断</h4>
-                    <div className="request-log-rows">
-                      {selectedItem.errorCode ? (
-                        <div className="request-log-kv">
-                          <span>错误码</span>
-                          <code>{selectedItem.errorCode}</code>
-                        </div>
-                      ) : null}
-                      {selectedItem.upstreamErrorSummary ? (
-                        <div className="request-log-code">
-                          <div className="request-log-code-head"><span>上游错误内容（已脱敏）</span></div>
-                          <pre>{selectedItem.upstreamErrorSummary}</pre>
-                        </div>
-                      ) : null}
-                      {(() => {
-                        const canc = cancellationPresentation(selectedItem);
-                        return canc ? (
-                          <p className="request-log-panel-note">
-                            <strong>中断原因 · {canc.label}：</strong>{canc.message}
-                          </p>
-                        ) : null;
-                      })()}
-                      {selectedItem.fallbackCount > 0 ? (
-                        <div className="request-log-kv">
-                          <span>回退与重试</span>
-                          <strong>
-                            {selectedItem.fallbackCount} 次
-                            {selectedItem.fallbackReason ? ` · ${fallbackReasonLabels[selectedItem.fallbackReason] ?? selectedItem.fallbackReason}` : ""}
-                          </strong>
-                        </div>
-                      ) : null}
-                    </div>
-                  </section>
-                ) : null}
-              </div>
-            </DrawerBody>
-
-            <DrawerFooter>
-              <Button variant="outline" onClick={() => setSelectedItem(null)}>
-                关闭
-              </Button>
-              <Button
-                variant="default"
-                onClick={() => handleCopyId(JSON.stringify(selectedItem, null, 2), { label: "完整日志 JSON" })}
-              >
-                <IconCopy aria-hidden="true" />
-                复制完整 JSON
-              </Button>
-            </DrawerFooter>
-          </DrawerContent>
-        ) : null}
-      </Drawer>
-
-      {copyToast ? (
-        <div
-          role="status"
-          aria-live="polite"
-          className="pointer-events-auto fixed bottom-6 right-6 z-[1000] flex max-w-[min(420px,calc(100vw-32px))] items-center gap-2.5 rounded-xl border border-[rgb(var(--codey-ink-rgb,0,0,0))]/10 bg-[var(--codey-surface,#fff)]/95 px-4 py-3 text-xs text-[var(--codey-text,#1d1d1f)] shadow-[0_12px_32px_rgba(0,0,0,0.14)] backdrop-blur-2xl transition-all duration-200"
-        >
-          <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-emerald-50 dark:bg-emerald-950 text-emerald-600 dark:text-emerald-400">
-            <IconCheck size={15} stroke={2.5} aria-hidden="true" />
-          </div>
-          <div className="min-w-0 flex-1">
-            <p className="m-0 font-medium text-[var(--codey-text,#1d1d1f)]">{copyToast.text}</p>
-            {copyToast.subtext ? (
-              <p className="m-0 mt-0.5 truncate font-mono text-[11px] text-[var(--codey-subtle,#8e8e93)]">
-                {copyToast.subtext}
-              </p>
-            ) : null}
-          </div>
-          <button
-            type="button"
-            className="ml-1 -mr-1 flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--codey-subtle,#8e8e93)] hover:bg-[rgb(var(--codey-ink-rgb,0,0,0))]/5 hover:text-[var(--codey-text,#1d1d1f)]"
-            onClick={() => setCopyToast(null)}
-            aria-label="关闭提示"
-          >
-            <IconX size={14} aria-hidden="true" />
-          </button>
-        </div>
-      ) : null}
+      <RequestLogClearDialog
+        clearConfirmationOpened={clearConfirmationOpened} clearing={clearing} setClearConfirmationOpened={setClearConfirmationOpened}
+        clearRequestLogs={clearRequestLogs} container={container} standalone={standalone}
+      />
+      <RequestLogDetailDrawer
+        selectedItem={selectedItem} setSelectedItem={setSelectedItem} profiles={catalog.profiles}
+        providerIndex={providerIndex} officialAccountLabel={officialAccountLabel}
+        handleCopyId={handleCopyId} container={container} standalone={standalone}
+      />
+      <RequestLogCopyToast store={copyToastStore} />
     </div>
   );
 }
+
+const RequestLogHeader = memo(function RequestLogHeader({
+  health, range, from, to, loading, clearing, actionNotice, statsError, onRefresh, onOpenClear, onDismissNotice,
+}: {
+  health: LogAnalytics["recordingHealth"];
+  range: LogFilterControl;
+  from: LogFilterControl;
+  to: LogFilterControl;
+  loading: boolean;
+  clearing: boolean;
+  actionNotice: ActionNotice | null;
+  statsError: string;
+  onRefresh: () => void;
+  onOpenClear: () => void;
+  onDismissNotice: () => void;
+}) {
+  const dropped = health ? health.droppedFull + health.droppedClosed + health.writeDropped : 0;
+  const healthWarning = health && (dropped > 0 || !health.active || health.sampleRatePerMillion < 1_000_000
+    || health.writeFailures > 0 || health.observerPanics > 0 || health.writerPanics > 0 || health.shutdownTimeouts > 0);
+  const healthTitle = health
+    ? `当前记录周期已处理 ${health.entriesWritten.toLocaleString()} 条 · 待写入 ${health.pendingEntries.toLocaleString()} 条 · 异步记录；异常退出可能丢失尚未落盘的日志。${
+      healthWarning
+        ? ` · 丢弃 ${dropped} 条 · 写入失败 ${health.writeFailures} 次 · 采样省略 ${health.sampledOut} 条 · 记录器异常 ${health.observerPanics + health.writerPanics + health.shutdownTimeouts} 次`
+        : ""
+    }${health.sampleRatePerMillion < 1_000_000 ? " · 已配置采样，统计不代表全部请求" : ""}`
+    : "";
+  return (
+    <>
+      <header className="request-log-header">
+        <div className="request-log-heading">
+          <div className="request-log-title-row">
+            <h1 className="request-log-title">请求日志</h1>
+            {health ? (
+              <Tooltip content={healthTitle}>
+                <Chip
+                  size="sm"
+                  variant="soft"
+                  color={healthWarning ? "warning" : "success"}
+                  role={healthWarning ? "alert" : "status"}
+                >
+                  <i className={`request-log-health-dot${healthWarning ? " is-warning" : ""}`} aria-hidden="true" />
+                  {health.active
+                    ? "日志记录中"
+                    : health.enabled
+                      ? "日志记录已停止，请重新开启记录并检查存储"
+                      : "日志记录未开启"}
+                  <span className="request-log-health-count">· 已处理 {health.entriesWritten.toLocaleString()} 条</span>
+                </Chip>
+              </Tooltip>
+            ) : null}
+          </div>
+          <p className="request-log-description">查看经 Codey 本地路由转发的每次请求，以及耗时、Token 用量与路由诊断。</p>
+        </div>
+        <div className="request-log-header-actions">
+          {range.value === "custom" ? (
+            <>
+              <Input
+                type="datetime-local"
+                aria-label="开始时间"
+                title="开始时间"
+                className="w-48"
+                value={from.value}
+                onChange={(event) => from.onChange(event.currentTarget.value)}
+              />
+              <span className="request-log-range-separator" aria-hidden="true">至</span>
+              <Input
+                type="datetime-local"
+                aria-label="结束时间"
+                title="结束时间"
+                className="w-48"
+                value={to.value}
+                onChange={(event) => to.onChange(event.currentTarget.value)}
+              />
+            </>
+          ) : null}
+          <Select
+            aria-label="请求日志时间范围"
+            className="w-36 shrink-0"
+            {...range}
+            optionList={timeRangeOptions}
+          />
+          <Button
+            variant="outline"
+            loading={loading}
+            disabled={clearing}
+            onClick={onRefresh}
+          >
+            {loading ? null : <IconRefresh aria-hidden="true" />}
+            刷新
+          </Button>
+          <Button
+            variant="destructive-light"
+            disabled={loading || clearing}
+            onClick={onOpenClear}
+          >
+            <IconTrash aria-hidden="true" />
+            删除请求日志
+          </Button>
+        </div>
+      </header>
+
+      {actionNotice ? (
+        <Alert status={actionNotice.tone === "success" ? "success" : "danger"}>
+          <Alert.Indicator />
+          <Alert.Content>
+            <Alert.Title>{actionNotice.tone === "success" ? "删除成功" : "删除失败"}</Alert.Title>
+            <Alert.Description>{actionNotice.text}</Alert.Description>
+          </Alert.Content>
+          <CloseButton aria-label="关闭提示" onPress={onDismissNotice} />
+        </Alert>
+      ) : null}
+      {statsError ? (
+        <Alert status="danger">
+          <Alert.Indicator />
+          <Alert.Content>
+            <Alert.Title>统计加载失败</Alert.Title>
+            <Alert.Description>{statsError}</Alert.Description>
+          </Alert.Content>
+        </Alert>
+      ) : null}
+    </>
+  );
+});
+
+function successRateTone(rate: number | null | undefined) {
+  return rate != null && rate >= 95 ? "is-good" : rate != null && rate >= 80 ? "is-warn" : "is-bad";
+}
+
+const RequestLogSummary = memo(function RequestLogSummary({ stats, statsLoading }: {
+  stats: LogAnalytics | null;
+  statsLoading: boolean;
+}) {
+  const statPending = statsLoading ? "正在统计所选范围…" : "暂无统计";
+  return (
+    <section className={`request-log-summary${statsLoading && stats ? " is-stale" : ""}`} aria-label="范围概览" aria-busy={statsLoading}>
+      <Card>
+        <div className="request-log-stat">
+          <span className="request-log-stat-icon is-blue"><IconActivity aria-hidden="true" /></span>
+          <div className="request-log-stat-body">
+            <span className="request-log-stat-label">总请求数</span>
+            <strong className="request-log-stat-value" title={stats ? `${stats.total.toLocaleString()} 条` : undefined}>
+              {stats ? formatStatNumber(stats.total) : "—"}
+              {stats ? <small>条</small> : null}
+            </strong>
+            <StatDetail parts={[stats ? "所选时间范围与筛选条件内" : statPending]} />
+          </div>
+        </div>
+      </Card>
+      <Card>
+        <div className="request-log-stat">
+          <span className="request-log-stat-icon is-green"><IconCircleCheck aria-hidden="true" /></span>
+          <div className="request-log-stat-body">
+            <span className="request-log-stat-label">请求成功率</span>
+            <strong className={`request-log-stat-value ${stats ? successRateTone(stats.successRate) : ""}`}>
+              {stats?.successRate != null ? `${stats.successRate.toFixed(1)}%` : "—"}
+            </strong>
+            <StatDetail
+              title={stats ? `成功 ${stats.succeededCount.toLocaleString()} · 失败 ${stats.failedCount.toLocaleString()} · 其他 ${(stats.incompleteCount + stats.cancelledCount).toLocaleString()}` : undefined}
+              parts={stats
+                ? [
+                  `成功 ${formatStatNumber(stats.succeededCount)}`,
+                  `失败 ${formatStatNumber(stats.failedCount)}`,
+                  `其他 ${formatStatNumber(stats.incompleteCount + stats.cancelledCount)}`,
+                ]
+                : [statPending]}
+            />
+          </div>
+        </div>
+      </Card>
+      <Card>
+        <div className="request-log-stat">
+          <span className="request-log-stat-icon is-purple"><IconBolt aria-hidden="true" /></span>
+          <div className="request-log-stat-body">
+            <span className="request-log-stat-label">平均首字耗时 (TTFT)</span>
+            <strong className="request-log-stat-value">{stats ? formatDuration(stats.avgTtft) : "—"}</strong>
+            <StatDetail
+              title={stats
+                ? `平均总耗时 ${formatDuration(stats.avgDuration)} · 平均输出 ${formatTokensPerSecond(stats.avgOutputTokensPerSecond)}（合格请求的全部输出 Token（含思考）除以上游首包后的总响应时间）`
+                : undefined}
+              parts={stats
+                ? [`总耗时 ${formatDuration(stats.avgDuration)}`, `输出 ${formatTokensPerSecond(stats.avgOutputTokensPerSecond)}`]
+                : [statPending]}
+            />
+          </div>
+        </div>
+      </Card>
+      <Card>
+        <div className="request-log-stat">
+          <span className="request-log-stat-icon is-orange"><IconCoins aria-hidden="true" /></span>
+          <div className="request-log-stat-body">
+            <span className="request-log-stat-label">Token 消耗</span>
+            <strong className="request-log-stat-value" title={stats ? `${formatTokens(stats.totalTokensSum)} tokens` : undefined}>
+              {stats ? formatStatNumber(stats.totalTokensSum) : "—"}
+              {stats ? <small>tokens</small> : null}
+            </strong>
+            <StatDetail
+              title={stats ? `输入 ${formatTokens(stats.inputTokensSum)} · 输出 ${formatTokens(stats.outputTokensSum)} · 总量已知 ${stats.totalTokensKnownCount.toLocaleString()} / ${stats.total.toLocaleString()} 条` : undefined}
+              parts={stats
+                ? [
+                  `输入 ${formatStatNumber(stats.inputTokensSum)}`,
+                  `输出 ${formatStatNumber(stats.outputTokensSum)}`,
+                ]
+                : [statPending]}
+            />
+          </div>
+        </div>
+      </Card>
+      <Card>
+        <div className="request-log-stat">
+          <span className="request-log-stat-icon is-cyan"><IconServerBolt aria-hidden="true" /></span>
+          <div className="request-log-stat-body">
+            <span className="request-log-stat-label">上游首字节</span>
+            <strong className="request-log-stat-value">{stats ? formatDuration(stats.avgUpstreamFirstByte) : "—"}</strong>
+            <StatDetail
+              parts={stats
+                ? [`路由准备 ${formatDuration(stats.avgRouterPreUpstream)}`, `响应头 ${formatDuration(stats.avgUpstreamHeader)}`]
+                : [statPending]}
+            />
+          </div>
+        </div>
+      </Card>
+    </section>
+  );
+});
+
+const RequestLogStatsCard = memo(function RequestLogStatsCard({
+  stats, statsLoading, groupBy, setGroupBy, groupByOptions, providerOptions, officialAccountLabels,
+}: {
+  stats: LogAnalytics | null;
+  statsLoading: boolean;
+  groupBy: string;
+  setGroupBy: (value: string) => void;
+  groupByOptions: LogOptions;
+  providerOptions: LogOptions;
+  officialAccountLabels: Map<string, string>;
+}) {
+  const [overviewCollapsed, setOverviewCollapsed] = useState(() => {
+    try {
+      const stored = window.sessionStorage.getItem("codey_request_logs_overview_collapsed");
+      return stored === null ? true : stored === "1";
+    } catch {
+      return true;
+    }
+  });
+
+  const toggleOverviewCollapsed = () => {
+    setOverviewCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.sessionStorage.setItem("codey_request_logs_overview_collapsed", next ? "1" : "0");
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+  if (!stats) return null;
+  return (
+    <Card className={statsLoading ? "request-log-stale" : undefined} aria-busy={statsLoading}>
+      <div className="request-log-card-head">
+        <Card.Header>
+          <Card.Title>趋势与分组统计</Card.Title>
+          <Card.Description>
+            成功率包含失败、未完成和中断请求 · {new Date(stats.fromUnixMs).toLocaleString()} 至 {new Date(stats.toUnixMs).toLocaleString()}（不含结束时间）
+            {stats.databaseBytes != null ? ` · 存储约 ${((stats.databaseBytes + (stats.walBytes ?? 0)) / 1_048_576).toFixed(1)} MiB` : ""}
+          </Card.Description>
+        </Card.Header>
+        <div className="request-log-card-actions">
+          {!overviewCollapsed ? (
+            <Select
+              aria-label="统计分组"
+              className="w-44"
+              optionList={groupByOptions}
+              value={groupBy}
+              onChange={(value) => setGroupBy(String(value))}
+            />
+          ) : null}
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={toggleOverviewCollapsed}
+            aria-expanded={!overviewCollapsed}
+          >
+            {overviewCollapsed ? <IconChevronDown aria-hidden="true" /> : <IconChevronUp aria-hidden="true" />}
+            {overviewCollapsed ? "展开统计" : "收起统计"}
+          </Button>
+        </div>
+      </div>
+
+      {!overviewCollapsed ? (
+        <Card.Content>
+          <div className="request-log-insights">
+            <section className="request-log-insight">
+              <div className="request-log-insight-head">
+                <h3>{stats.bucketMs === 3_600_000 ? "每小时" : "每天"}趋势</h3>
+                <span>UTC 划分，本地时间显示</span>
+              </div>
+              <div className="request-log-insight-scroll">
+                <Table variant="secondary">
+                  <Table.ScrollContainer>
+                    <Table.Content aria-label={stats.bucketMs === 3_600_000 ? "每小时趋势" : "每天趋势"}>
+                      <Table.Header>
+                        <Table.Column id="time" isRowHeader>时间</Table.Column>
+                        <Table.Column id="requests" className="text-right">请求数</Table.Column>
+                        <Table.Column id="tokens" className="text-right">Token</Table.Column>
+                        <Table.Column id="duration" className="text-right">平均耗时</Table.Column>
+                        <Table.Column id="firstContent" className="text-right">首段内容</Table.Column>
+                      </Table.Header>
+                      <Table.Body
+                        items={stats.trend}
+                        renderEmptyState={() => (
+                          <span className="request-log-insight-empty">所选时间范围暂无趋势数据</span>
+                        )}
+                      >
+                        {(bucket) => (
+                          <Table.Row id={bucket.timestampUnixMs}>
+                            <Table.Cell className="whitespace-nowrap tabular-nums">
+                              {new Date(bucket.timestampUnixMs).toLocaleString(undefined, {
+                                month: "2-digit",
+                                day: "2-digit",
+                                hour: "2-digit",
+                                minute: "2-digit",
+                              })}
+                            </Table.Cell>
+                            <Table.Cell className="text-right font-semibold tabular-nums">
+                              {bucket.total.toLocaleString()}
+                            </Table.Cell>
+                            <Table.Cell className="text-right tabular-nums">
+                              {formatTokens(bucket.totalTokensSum)}
+                            </Table.Cell>
+                            <Table.Cell className="text-right tabular-nums">
+                              {formatDuration(bucket.avgDuration)}
+                            </Table.Cell>
+                            <Table.Cell className="text-right tabular-nums">
+                              {formatDuration(bucket.avgDownstreamFirstContent)}
+                            </Table.Cell>
+                          </Table.Row>
+                        )}
+                      </Table.Body>
+                    </Table.Content>
+                  </Table.ScrollContainer>
+                </Table>
+              </div>
+            </section>
+
+            <section className="request-log-insight">
+              <div className="request-log-insight-head">
+                <h3>{groupByLabels[groupBy] || "所选维度"}统计</h3>
+                <span>{stats.groupsTruncated ? "最多展示 50 组" : `共 ${stats.groups.length} 组`}</span>
+              </div>
+              <div className="request-log-insight-scroll">
+                <Table variant="secondary">
+                  <Table.ScrollContainer>
+                    <Table.Content aria-label={`${groupByLabels[groupBy] || "所选维度"}统计`}>
+                      <Table.Header>
+                        <Table.Column id="group" isRowHeader>分组</Table.Column>
+                        <Table.Column id="requests" className="text-right">请求数</Table.Column>
+                        <Table.Column id="tokens" className="text-right">Token</Table.Column>
+                        <Table.Column id="successRate" className="text-right">成功率</Table.Column>
+                      </Table.Header>
+                      <Table.Body
+                        items={stats.groups}
+                        renderEmptyState={() => (
+                          <span className="request-log-insight-empty">所选分组暂无数据</span>
+                        )}
+                      >
+                        {(group) => {
+                          const rate = group.successRate;
+                          const label = (groupBy === "provider"
+                            ? providerOptions.find((option) => option.value === group.key)?.label
+                            : groupBy === "official_account"
+                              ? officialAccountLabels.get(group.key)
+                              : undefined) || group.key || "未知";
+                          return (
+                            <Table.Row id={group.key}>
+                              <Table.Cell>
+                                <span className="request-log-insight-label" title={label}>{label}</span>
+                              </Table.Cell>
+                              <Table.Cell className="text-right font-semibold tabular-nums">
+                                {group.total.toLocaleString()}
+                              </Table.Cell>
+                              <Table.Cell className="text-right tabular-nums">
+                                {formatTokens(group.totalTokensSum)}
+                              </Table.Cell>
+                              <Table.Cell className="text-right tabular-nums">
+                                <span className={`request-log-rate ${successRateTone(rate)}`}>
+                                  {rate != null ? `${rate.toFixed(1)}%` : "—"}
+                                </span>
+                              </Table.Cell>
+                            </Table.Row>
+                          );
+                        }}
+                      </Table.Body>
+                    </Table.Content>
+                  </Table.ScrollContainer>
+                </Table>
+              </div>
+            </section>
+          </div>
+        </Card.Content>
+      ) : null}
+    </Card>
+  );
+});
+
+const RequestLogStatusTabs = memo(function RequestLogStatusTabs({ filter }: {
+  filter: LogFilterControl;
+}) {
+  return (
+    <div className="request-log-status">
+      <Tabs
+        selectedKey={filter.value}
+        onSelectionChange={filter.onChange}
+      >
+        <Tabs.ListContainer>
+          <Tabs.List aria-label="按状态筛选请求日志">
+            {statusSegmentOptions.map((option) => (
+              <Tabs.Tab key={option.value} id={option.value}>
+                <span className="request-log-tab-label">
+                  {option.tone ? <i className={`request-log-result-dot ${option.tone}`} aria-hidden="true" /> : null}
+                  {option.label}
+                </span>
+                <Tabs.Indicator />
+              </Tabs.Tab>
+            ))}
+          </Tabs.List>
+        </Tabs.ListContainer>
+      </Tabs>
+    </div>
+  );
+});
+
+const RequestLogFacets = memo(function RequestLogFacets({
+  provider, model, officialAccount, protocol, requestKind, providerOptions, officialAccountOptions, modelOptions, setModelsCatalogNeeded,
+}: {
+  provider: LogFilterControl;
+  model: LogFilterControl;
+  officialAccount: LogFilterControl;
+  protocol: LogFilterControl;
+  requestKind: LogFilterControl;
+  providerOptions: LogOptions;
+  officialAccountOptions: LogOptions;
+  modelOptions: LogOptions;
+  setModelsCatalogNeeded: (needed: boolean) => void;
+}) {
+  return (
+    <div className="request-log-facets">
+      <Select
+        aria-label="按供应商筛选请求日志"
+        className="w-40 shrink-0"
+        filter
+        optionList={providerOptions}
+        {...provider}
+      />
+
+      {officialAccountOptions.length > 1 ? <Select
+        aria-label="按官方账号筛选请求日志"
+        className="w-44 shrink-0"
+        filter
+        optionList={officialAccountOptions}
+        {...officialAccount}
+      /> : null}
+
+      <Select
+        aria-label="按请求模型筛选请求日志"
+        className="w-44 shrink-0"
+        filter
+        optionList={modelOptions}
+        {...model}
+        onOpenChange={(open) => {
+          if (open) setModelsCatalogNeeded(true);
+        }}
+      />
+
+      <Select
+        aria-label="按上游协议筛选请求日志"
+        className="w-36 shrink-0"
+        optionList={protocolOptions}
+        {...protocol}
+      />
+
+      <Select
+        aria-label="按请求类型筛选请求日志"
+        className="w-36 shrink-0"
+        optionList={requestKindOptions}
+        {...requestKind}
+      />
+    </div>
+  );
+});
+
+const RequestLogPagination = memo(function RequestLogPagination({
+  page, pageSize, itemCount, totalCount, hasMore, loading, filters, setPage, children,
+}: {
+  page: number;
+  pageSize: number;
+  itemCount: number;
+  totalCount: number;
+  hasMore: boolean;
+  loading: boolean;
+  filters: object;
+  setPage: (page: number) => void;
+  children: React.ReactNode;
+}) {
+  const [pageJumpInput, setPageJumpInput] = useState(String(page));
+  useEffect(() => setPageJumpInput(String(page)), [page, pageSize, filters]);
+  const firstVisible = itemCount ? (page - 1) * pageSize + 1 : 0;
+  const lastVisible = itemCount ? firstVisible + itemCount - 1 : 0;
+  const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
+  const jumpPage = Number(pageJumpInput);
+  const validJumpPage = /^\d+$/.test(pageJumpInput) && Number.isSafeInteger(jumpPage)
+    && jumpPage >= 1 && jumpPage <= totalPages;
+  const goToPage = (nextPage: number) => {
+    if (loading || !Number.isSafeInteger(nextPage) || nextPage < 1 || nextPage > totalPages) return;
+    setPageJumpInput(String(nextPage));
+    setPage(nextPage);
+  };
+  return (
+    <div className="request-log-pagination">
+      <span className="request-log-pagination-summary">
+        共 {totalCount.toLocaleString()} 条 · 当前显示 {firstVisible.toLocaleString()}–{lastVisible.toLocaleString()} 条 · 第 {page} / {totalPages} 页
+      </span>
+      <div className="request-log-pagination-controls">
+        {children}
+        <Pagination size="sm" aria-label="请求日志分页" className="w-auto">
+          <Pagination.Content>
+            <Pagination.Item>
+              <Pagination.Previous
+                isDisabled={loading || page <= 1}
+                aria-label="上一页"
+                onPress={() => goToPage(page - 1)}
+              >
+                <Pagination.PreviousIcon />
+              </Pagination.Previous>
+            </Pagination.Item>
+            {paginationItems(page, totalPages).map((entry, index) =>
+              entry === "ellipsis" ? (
+                <Pagination.Item key={`ellipsis-${index}`}>
+                  <Pagination.Ellipsis />
+                </Pagination.Item>
+              ) : (
+                <Pagination.Item key={entry}>
+                  <Pagination.Link
+                    isActive={entry === page}
+                    isDisabled={loading}
+                    aria-label={`第 ${entry} 页`}
+                    onPress={() => goToPage(entry)}
+                  >
+                    {entry}
+                  </Pagination.Link>
+                </Pagination.Item>
+              ),
+            )}
+            <Pagination.Item>
+              <Pagination.Next
+                isDisabled={loading || page >= totalPages || !hasMore}
+                aria-label="下一页"
+                onPress={() => goToPage(page + 1)}
+              >
+                <Pagination.NextIcon />
+              </Pagination.Next>
+            </Pagination.Item>
+          </Pagination.Content>
+        </Pagination>
+        <form
+          className="request-log-page-jump"
+          aria-label="跳转页码"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (validJumpPage) goToPage(jumpPage);
+          }}
+        >
+          <span>前往</span>
+          <Input
+            aria-label="跳转到指定页"
+            className="w-16"
+            type="text"
+            inputMode="numeric"
+            pattern="[0-9]+"
+            title={`请输入 1 到 ${totalPages} 之间的整数页码`}
+            value={pageJumpInput}
+            disabled={loading}
+            aria-invalid={pageJumpInput !== "" && !validJumpPage}
+            onChange={(event) => setPageJumpInput(event.target.value)}
+          />
+          <span>页</span>
+          <Button type="submit" variant="outline" size="sm" disabled={loading || !validJumpPage}>
+            跳转
+          </Button>
+        </form>
+      </div>
+    </div>
+  );
+});
+
+const RequestLogClearDialog = memo(function RequestLogClearDialog({ clearConfirmationOpened, clearing, setClearConfirmationOpened, clearRequestLogs, container, standalone }: {
+  clearConfirmationOpened: boolean;
+  clearing: boolean;
+  setClearConfirmationOpened: (open: boolean) => void;
+  clearRequestLogs: () => Promise<void>;
+  container: HTMLElement | null;
+  standalone: boolean;
+}) {
+  return (
+    <Dialog
+      open={clearConfirmationOpened}
+      onOpenChange={(nextOpened) => {
+        if (!nextOpened && !clearing) setClearConfirmationOpened(false);
+      }}
+    >
+      {clearConfirmationOpened ? (
+        <DialogContent
+          className="w-[min(460px,calc(100vw-32px))]"
+          container={standalone ? document.body : container}
+          onEscapeKeyDown={(event) => {
+            if (clearing) event.preventDefault();
+          }}
+          onPointerDownOutside={(event) => {
+            if (clearing) event.preventDefault();
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>删除全部请求日志？</DialogTitle>
+            <DialogDescription>
+              这会删除全部历史请求日志，且不可恢复。正在进行的请求完成后仍可能产生新的日志。
+            </DialogDescription>
+          </DialogHeader>
+          <Alert status="danger" className="mt-4">
+            <Alert.Indicator />
+            <Alert.Content>
+              <Alert.Description>此操作只删除请求日志，不会关闭日志记录；后续请求仍会继续记录。</Alert.Description>
+            </Alert.Content>
+          </Alert>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              disabled={clearing}
+              onClick={() => setClearConfirmationOpened(false)}
+            >
+              取消
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={clearing}
+              aria-busy={clearing}
+              onClick={() => void clearRequestLogs()}
+            >
+              {clearing ? (
+                <IconLoader2 className="animate-spin" aria-hidden="true" />
+              ) : (
+                <IconTrash aria-hidden="true" />
+              )}
+              {clearing ? "正在删除…" : "确认删除全部日志"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      ) : null}
+    </Dialog>
+  );
+});
+
+const RequestLogDetailDrawer = memo(function RequestLogDetailDrawer({
+  selectedItem, setSelectedItem, container, standalone, profiles, providerIndex, officialAccountLabel, handleCopyId,
+}: {
+  selectedItem: RouteRequestLogItem | null;
+  setSelectedItem: (item: RouteRequestLogItem | null) => void;
+  container: HTMLElement | null;
+  standalone: boolean;
+  profiles: RequestLogCatalog["profiles"];
+  providerIndex: RequestLogProviderIndex;
+  officialAccountLabel: (id?: string | null) => string;
+  handleCopyId: CopyIdHandler;
+}) {
+  return (
+    <Drawer open={selectedItem != null} onOpenChange={(open) => { if (!open) setSelectedItem(null); }}>
+      {selectedItem ? (
+        <DrawerContent className="w-[640px]" container={standalone ? null : container}>
+          <DrawerHeader>
+            <div className="request-log-detail-title">
+              <DrawerTitle>请求详情</DrawerTitle>
+              {(() => {
+                const pres = statusPresentation[selectedItem.status] ?? {
+                  label: selectedItem.status || "未知",
+                  color: "default" as const,
+                };
+                return (
+                  <Chip size="sm" variant={chipVariant(pres.color)} color={pres.color}>
+                    {pres.label}
+                  </Chip>
+                );
+              })()}
+              {selectedItem.statusCode != null ? (
+                <Chip size="sm" variant="secondary">HTTP {selectedItem.statusCode}</Chip>
+              ) : null}
+            </div>
+            <DrawerDescription className="request-log-detail-subtitle">
+              {formatTimestamp(selectedItem.timestampUnixMs)} · {selectedItem.requestId}
+            </DrawerDescription>
+          </DrawerHeader>
+
+          <DrawerBody>
+            <div className="request-log-detail">
+              <section className="request-log-panel" aria-label="耗时">
+                <div className="request-log-panel-head">
+                  <h4 className="request-log-panel-title">端到端耗时分解</h4>
+                  <strong className="request-log-panel-figure">{formatDuration(selectedItem.totalDurationMs)}</strong>
+                </div>
+                <div className="request-log-rows">
+                  <div className="request-log-kv">
+                    <span>端到端首内容 (TTFT)</span>
+                    <strong className="is-accent">{formatDuration(selectedItem.downstreamFirstContentMs ?? selectedItem.ttftMs)}</strong>
+                  </div>
+                  {selectedItem.routerPreUpstreamMs != null ? (
+                    <div className="request-log-kv">
+                      <span>路由前置耗时</span>
+                      <strong>{formatDuration(selectedItem.routerPreUpstreamMs)}</strong>
+                    </div>
+                  ) : null}
+                  {selectedItem.upstreamFirstByteMs != null ? (
+                    <div className="request-log-kv">
+                      <span>上游首包耗时</span>
+                      <strong>{formatDuration(selectedItem.upstreamFirstByteMs)}</strong>
+                    </div>
+                  ) : null}
+                  {selectedItem.upstreamHeaderMs != null ? (
+                    <div className="request-log-kv">
+                      <span>上游响应头耗时</span>
+                      <strong>{formatDuration(selectedItem.upstreamHeaderMs)}</strong>
+                    </div>
+                  ) : null}
+                  {selectedItem.queueDelayMs > 0 ? (
+                    <div className="request-log-kv">
+                      <span>排队延迟</span>
+                      <strong className="is-warning">{formatDuration(selectedItem.queueDelayMs)}</strong>
+                    </div>
+                  ) : null}
+                  <div className="request-log-kv" title="全部输出 Token（含思考）除以上游首包后的响应时间；计时不完整或输出样本不足时未知">
+                    <span>输出速度</span>
+                    <strong>{formatTokensPerSecond(selectedItem.outputTokensPerSecond)}</strong>
+                  </div>
+                </div>
+              </section>
+
+              <section className="request-log-panel" aria-label="Token 使用量">
+                <h4 className="request-log-panel-title">Token 使用量</h4>
+                {selectedItem.totalTokens == null ? (
+                  <p className="request-log-panel-note">
+                    {usageUnavailablePresentation(selectedItem.usageUnavailableReason).label}：
+                    {usageUnavailablePresentation(selectedItem.usageUnavailableReason).message}
+                  </p>
+                ) : (
+                  <dl className="request-log-fields">
+                    <div>
+                      <dt>总 Token</dt>
+                      <dd className="is-large">{formatTokens(selectedItem.totalTokens)}</dd>
+                    </div>
+                    <div>
+                      <dt>缓存输入 Token</dt>
+                      <dd className="is-large">{formatTokens(selectedItem.cachedInputTokens)}</dd>
+                    </div>
+                    <div>
+                      <dt>输入 Token</dt>
+                      <dd className="is-mono">{formatTokens(selectedItem.inputTokens)}</dd>
+                    </div>
+                    <div>
+                      <dt>输出 Token</dt>
+                      <dd className="is-mono">{formatTokens(selectedItem.outputTokens)}</dd>
+                    </div>
+                    {selectedItem.reasoningOutputTokens != null ? (
+                      <div>
+                        <dt>思考输出 Token</dt>
+                        <dd className="is-mono">{formatTokens(selectedItem.reasoningOutputTokens)}</dd>
+                      </div>
+                    ) : null}
+                    {selectedItem.cacheCreationInputTokens != null ? (
+                      <div>
+                        <dt>缓存创建 Token</dt>
+                        <dd className="is-mono">{formatTokens(selectedItem.cacheCreationInputTokens)}</dd>
+                      </div>
+                    ) : null}
+                  </dl>
+                )}
+              </section>
+
+              <section className="request-log-panel" aria-label="模型与路由">
+                <h4 className="request-log-panel-title">模型与路由</h4>
+                <dl className="request-log-fields">
+                  <div>
+                    <dt>供应商</dt>
+                    <dd>{requestLogProviderLabel(selectedItem, profiles, providerIndex)}</dd>
+                  </div>
+                  {selectedItem.officialAccountId ? (
+                    <div>
+                      <dt>官方账号</dt>
+                      <dd title={officialAccountLabel(selectedItem.officialAccountId)}>
+                        {officialAccountLabel(selectedItem.officialAccountId)}
+                      </dd>
+                    </div>
+                  ) : null}
+                  <div>
+                    <dt>请求模型</dt>
+                    <dd>{selectedItem.model || selectedItem.requestedModel || "—"}</dd>
+                  </div>
+                  <div>
+                    <dt>实际使用模型</dt>
+                    <dd>{selectedItem.upstreamResponseModel?.trim() || "上游未回报"}</dd>
+                  </div>
+                  {selectedItem.requestedModel.trim()
+                  && !modelIdsEqual(selectedItem.requestedModel, selectedItem.model || selectedItem.requestedModel) ? (
+                    <div>
+                      <dt>Codex 选择器</dt>
+                      <dd className="is-mono" title="Codex 请求 Codey 时选择的模型 ID，带线路前缀">
+                        {selectedItem.requestedModel}
+                      </dd>
+                    </div>
+                  ) : null}
+                  <div>
+                    <dt>计费档位（请求 / 实际）</dt>
+                    <dd>{selectedItem.requestedServiceTier || "未记录"} / {selectedItem.serviceTier || "未确认"}</dd>
+                  </div>
+                  <div>
+                    <dt>思考强度 / 预算</dt>
+                    <dd>{reasoningLabel(selectedItem)}</dd>
+                  </div>
+                  <div>
+                    <dt>上游传输方式</dt>
+                    <dd>
+                      <Chip
+                        size="sm"
+                        variant={chipVariant(protocolChipColor(selectedItem.upstreamTransport))}
+                        color={protocolChipColor(selectedItem.upstreamTransport)}
+                      >
+                        {selectedItem.upstreamTransport === "http_sse" ? "SSE" : (selectedItem.upstreamTransport || "—").toUpperCase()}
+                      </Chip>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>上游域名</dt>
+                    <dd className="is-mono" title={selectedItem.upstreamAuthority || undefined}>
+                      {selectedItem.upstreamAuthority || "—"}
+                    </dd>
+                  </div>
+                  {selectedItem.subagent ? (
+                    <div>
+                      <dt>子代理请求</dt>
+                      <dd>是</dd>
+                    </div>
+                  ) : null}
+                  {selectedItem.protocolBridge ? (
+                    <div>
+                      <dt>协议桥接</dt>
+                      <dd className="is-mono">{selectedItem.protocolBridge}</dd>
+                    </div>
+                  ) : null}
+                  {selectedItem.upstreamRequestId ? (
+                    <div className="is-wide">
+                      <dt>上游请求 ID</dt>
+                      <dd className="is-mono">{selectedItem.upstreamRequestId}</dd>
+                    </div>
+                  ) : null}
+                  {selectedItem.codexSessionId ? (
+                    <div className="is-wide">
+                      <dt>Codex 会话 ID</dt>
+                      <dd className="request-log-field-inline is-mono">
+                        {selectedItem.codexSessionIsParent ? (
+                          <Chip size="sm" variant="secondary">父会话</Chip>
+                        ) : null}
+                        <span className="truncate">{selectedItem.codexSessionId}</span>
+                        <Button
+                          size="xs"
+                          variant="link"
+                          onClick={() => handleCopyId(selectedItem.codexSessionId!, { kind: "session", label: selectedItem.codexSessionIsParent ? "父会话 ID" : "会话 ID" })}
+                        >
+                          复制
+                        </Button>
+                      </dd>
+                    </div>
+                  ) : null}
+                  {selectedItem.requestInputState || selectedItem.upstreamInputState ? (
+                    <div className="is-wide">
+                      <dt>请求体 input 形态（客户端 / 发往上游）</dt>
+                      <dd className="request-log-field-stack">
+                        <span className={isEmptyInputArray(selectedItem.requestInputState, selectedItem.requestInputItems) ? "is-danger" : undefined}>
+                          客户端：
+                          {requestShapeText(
+                            selectedItem.requestInputState,
+                            selectedItem.requestInputItems,
+                            selectedItem.requestHasPreviousResponseId,
+                          ) ?? "未记录"}
+                          {selectedItem.requestBytes != null ? ` · ${formatBytes(selectedItem.requestBytes)}` : ""}
+                        </span>
+                        <span className={isEmptyInputArray(selectedItem.upstreamInputState, selectedItem.upstreamInputItems) ? "is-danger" : undefined}>
+                          上游：
+                          {requestShapeText(
+                            selectedItem.upstreamInputState,
+                            selectedItem.upstreamInputItems,
+                            selectedItem.upstreamHasPreviousResponseId,
+                          ) ?? "未记录"}
+                          {selectedItem.upstreamBytes != null ? ` · ${formatBytes(selectedItem.upstreamBytes)}` : ""}
+                        </span>
+                      </dd>
+                    </div>
+                  ) : null}
+                </dl>
+              </section>
+
+              <RequestLogRouteDiagnostics item={selectedItem} />
+
+              <section className="request-log-panel" aria-label="请求头与响应头">
+                <h4 className="request-log-panel-title">请求头与响应头</h4>
+                {([
+                  ["请求头（Codey 发往上游，敏感值已脱敏）", selectedItem.upstreamRequestHeaders, "上游请求头", "请求头内容"],
+                  ["响应头（上游返回，敏感值已脱敏）", selectedItem.upstreamResponseHeaders, "上游响应头", "响应头内容"],
+                ] as const).map(([title, headers, copyLabel, copySubtext]) => (
+                  <div key={copyLabel} className="request-log-code">
+                    <div className="request-log-code-head">
+                      <span>{title}</span>
+                      {headers ? (
+                        <Button
+                          size="icon-sm"
+                          variant="ghost"
+                          aria-label={`复制${copyLabel}`}
+                          title={`复制${copyLabel}`}
+                          onClick={() => handleCopyId(headers, { label: copyLabel, subtext: copySubtext })}
+                        >
+                          <IconCopy aria-hidden="true" />
+                        </Button>
+                      ) : null}
+                    </div>
+                    {headers ? <pre>{headers}</pre> : <p className="request-log-panel-note">未记录</p>}
+                  </div>
+                ))}
+              </section>
+
+              {(selectedItem.status !== "succeeded" || selectedItem.fallbackCount > 0 || selectedItem.upstreamErrorSummary || selectedItem.errorCode) ? (
+                <section className="request-log-panel is-danger" aria-label="异常与诊断">
+                  <h4 className="request-log-panel-title">异常与诊断</h4>
+                  <div className="request-log-rows">
+                    {selectedItem.errorCode ? (
+                      <div className="request-log-kv">
+                        <span>错误码</span>
+                        <code>{selectedItem.errorCode}</code>
+                      </div>
+                    ) : null}
+                    {selectedItem.upstreamErrorSummary ? (
+                      <div className="request-log-code">
+                        <div className="request-log-code-head"><span>上游错误内容（已脱敏）</span></div>
+                        <pre>{selectedItem.upstreamErrorSummary}</pre>
+                      </div>
+                    ) : null}
+                    {(() => {
+                      const canc = cancellationPresentation(selectedItem);
+                      return canc ? (
+                        <p className="request-log-panel-note">
+                          <strong>中断原因 · {canc.label}：</strong>{canc.message}
+                        </p>
+                      ) : null;
+                    })()}
+                    {selectedItem.fallbackCount > 0 ? (
+                      <div className="request-log-kv">
+                        <span>回退与重试</span>
+                        <strong>
+                          {selectedItem.fallbackCount} 次
+                          {selectedItem.fallbackReason ? ` · ${fallbackReasonLabels[selectedItem.fallbackReason] ?? selectedItem.fallbackReason}` : ""}
+                        </strong>
+                      </div>
+                    ) : null}
+                  </div>
+                </section>
+              ) : null}
+            </div>
+          </DrawerBody>
+
+          <DrawerFooter>
+            <Button variant="outline" onClick={() => setSelectedItem(null)}>
+              关闭
+            </Button>
+            <Button
+              variant="default"
+              onClick={() => handleCopyId(JSON.stringify(selectedItem, null, 2), { label: "完整日志 JSON" })}
+            >
+              <IconCopy aria-hidden="true" />
+              复制完整 JSON
+            </Button>
+          </DrawerFooter>
+        </DrawerContent>
+      ) : null}
+    </Drawer>
+  );
+});
+
+const RequestLogCopyToast = memo(function RequestLogCopyToast({ store }: {
+  store: ReturnType<typeof createCopyToastStore>;
+}) {
+  const copyToast = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+  if (!copyToast) return null;
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="pointer-events-auto fixed bottom-6 right-6 z-[1000] flex max-w-[min(420px,calc(100vw-32px))] items-center gap-2.5 rounded-xl border border-[rgb(var(--codey-ink-rgb,0,0,0))]/10 bg-[var(--codey-surface,#fff)]/95 px-4 py-3 text-xs text-[var(--codey-text,#1d1d1f)] shadow-[0_12px_32px_rgba(0,0,0,0.14)] backdrop-blur-2xl transition-all duration-200"
+    >
+      <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-emerald-50 dark:bg-emerald-950 text-emerald-600 dark:text-emerald-400">
+        <IconCheck size={15} stroke={2.5} aria-hidden="true" />
+      </div>
+      <div className="min-w-0 flex-1">
+        <p className="m-0 font-medium text-[var(--codey-text,#1d1d1f)]">{copyToast.text}</p>
+        {copyToast.subtext ? (
+          <p className="m-0 mt-0.5 truncate font-mono text-[11px] text-[var(--codey-subtle,#8e8e93)]">
+            {copyToast.subtext}
+          </p>
+        ) : null}
+      </div>
+      <button
+        type="button"
+        className="ml-1 -mr-1 flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md border-0 bg-transparent text-[var(--codey-subtle,#8e8e93)] hover:bg-[rgb(var(--codey-ink-rgb,0,0,0))]/5 hover:text-[var(--codey-text,#1d1d1f)]"
+        onClick={() => store.set(null)}
+        aria-label="关闭提示"
+      >
+        <IconX size={14} aria-hidden="true" />
+      </button>
+    </div>
+  );
+});

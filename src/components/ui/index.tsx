@@ -51,20 +51,27 @@ export interface TooltipProps {
   onOpenChange?: (open: boolean) => void;
   position?: TooltipContentProps["placement"];
 }
+function stopHoverHostClick(event: React.MouseEvent<HTMLElement>) {
+  if (event.target === event.currentTarget) event.stopPropagation();
+}
 export function Tooltip({ children, asChild = false, className, content, delay = 400, open, onOpenChange, position = "top" }: TooltipProps) {
   if (content == null || content === "") return children;
-  // 自带焦点行为的按钮可以直接作为触发器；普通元素需要 HeroUI 的触发器包裹以获得悬浮与焦点事件。
-  const trigger = children.type === Button
-    ? children
-    : asChild
-      ? <HeroTooltip.Trigger render={(props) => {
-          const child = children as React.ReactElement<React.HTMLAttributes<HTMLElement> & { ref?: React.Ref<HTMLElement> }>;
-          return React.cloneElement(child, mergeProps(props, child.props, {
-            className: cn(props.className, child.props.className, className),
-            ref: mergeRefs(props.ref, child.props.ref),
-          }));
-        }} />
-      : <HeroTooltip.Trigger className={cn("inline-flex max-w-full", className)}>{children}</HeroTooltip.Trigger>;
+  const isButton = children.type === Button || children.type === HeroButton;
+  const buttonProps = children.props as { disabled?: boolean; isDisabled?: boolean; loading?: boolean };
+  const enabledButton = isButton && !(buttonProps.disabled || buttonProps.isDisabled || buttonProps.loading);
+  const trigger = asChild && !isButton
+    ? <HeroTooltip.Trigger render={(props) => {
+        const child = children as React.ReactElement<React.HTMLAttributes<HTMLElement> & { ref?: React.Ref<HTMLElement> }>;
+        return React.cloneElement(child, mergeProps(props, child.props, {
+          className: cn(props.className, child.props.className, className),
+          ref: mergeRefs(props.ref, child.props.ref),
+        }));
+      }} />
+    : <HeroTooltip.Trigger
+        className={cn("inline-flex max-w-full", className)}
+        {...(enabledButton ? { role: "presentation", tabIndex: -1 } : {})}
+        onClick={isButton ? stopHoverHostClick : undefined}
+      >{children}</HeroTooltip.Trigger>;
   return (
     <HeroTooltip delay={delay} closeDelay={80} isOpen={open} onOpenChange={onOpenChange}>
       {trigger}
@@ -91,6 +98,7 @@ export interface ButtonProps extends Omit<HeroButtonProps, "variant" | "size" | 
   color?: ButtonColor;
   disabled?: boolean;
   loading?: boolean;
+  richTooltip?: React.ReactNode;
   size?: ButtonSize;
   title?: string;
   variant?: ButtonVariant;
@@ -122,14 +130,18 @@ const buttonSizing: Record<ButtonSize, { size: HeroButtonProps["size"]; iconOnly
   "icon-sm": { size: "sm", iconOnly: true, className: "size-[26px] min-w-[26px] md:size-[26px]" },
 };
 export function Button({
-  variant = "default", color, size = "default", type = "button", loading, disabled, className, children, title, ...props
+  variant = "default", color, size = "default", type = "button", loading, disabled, className, children, title, richTooltip, render, ...props
 }: ButtonProps) {
   const appearance = resolveButtonAppearance(variant, color);
   const sizing = buttonSizing[size];
+  const hasRichTooltip = richTooltip != null && richTooltip !== "";
+  const nativeTitle = hasRichTooltip ? undefined : title;
   const button = (
     <HeroButton
       {...props}
       type={type}
+      render={nativeTitle === undefined ? render : (buttonProps, state) =>
+        render ? render({ ...buttonProps, title: nativeTitle }, state) : <button {...buttonProps} title={nativeTitle} />}
       variant={appearance.variant}
       size={sizing.size}
       isIconOnly={sizing.iconOnly}
@@ -141,7 +153,12 @@ export function Button({
       {children}
     </HeroButton>
   );
-  return title ? <Tooltip content={title}>{button}</Tooltip> : button;
+  if (hasRichTooltip) return <Tooltip content={richTooltip}>{button}</Tooltip>;
+  return title ? (
+    <span className="inline-flex max-w-full" data-slot="tooltip-trigger" title={title} onClick={stopHoverHostClick}>
+      {button}
+    </span>
+  ) : button;
 }
 
 /* -------------------------------------------------------------------------------------------------

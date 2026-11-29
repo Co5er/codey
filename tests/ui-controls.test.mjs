@@ -4,16 +4,55 @@ import test from "node:test";
 import ts from "typescript";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { Button as HeroButton, Tooltip as HeroTooltip } from "@heroui/react";
 
 const root = new URL("../", import.meta.url);
 // HeroUI 只提供 ESM 入口：把控件层编译成 ESM，并把裸模块名解析为绝对路径后以 data: URL 载入。
 const compiled = ts.transpileModule(readFileSync(new URL("src/components/ui/index.tsx", root), "utf8"), {
   compilerOptions: { module: ts.ModuleKind.ESNext, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
 }).outputText.replace(/from "([^"./][^"]*)"/g, (_match, specifier) => `from "${import.meta.resolve(specifier)}"`);
-const { Badge, Button, Input, PasswordInput, NumberInput, Checkbox, Switch, TextArea, Label, Select } = await import(
+const { Badge, Button, Tooltip, Input, PasswordInput, NumberInput, Checkbox, Switch, TextArea, Label, Select } = await import(
   `data:text/javascript;base64,${Buffer.from(compiled).toString("base64")}`
 );
 const render = (component, props) => renderToStaticMarkup(React.createElement(component, props));
+
+test("a titled Button keeps the same native hover host and button across disabled and loading states", () => {
+  const props = { title: "请先停用", children: "卸载" };
+  for (const state of [{}, { disabled: true }, { loading: true }]) {
+    const host = Button({ ...props, ...state });
+    assert.equal(host.type, "span");
+    assert.equal(host.props.title, props.title);
+    assert.equal(host.props["data-slot"], "tooltip-trigger");
+    assert.equal(host.props.children.type, HeroButton);
+    assert.equal(host.key, null);
+    assert.equal(host.props.children.key, null);
+    const html = renderToStaticMarkup(host);
+    assert.match(html, /^<span\b[^>]* title="请先停用"[^>]*><button\b[^>]* title="请先停用"[^>]*>[\s\S]*卸载<\/button><\/span>$/);
+    assert.equal(/<button\b[^>]* disabled=""/.test(html), Boolean(state.disabled || state.loading));
+  }
+  assert.equal(Button({ children: "卸载" }).type, HeroButton);
+  const custom = render(Button, {
+    ...props, render: (nativeProps) => React.createElement("button", { ...nativeProps, "data-custom": true }),
+  });
+  assert.match(custom, /<button\b[^>]* title="请先停用"[^>]*data-custom="true"/);
+});
+
+test("rich Button tooltips keep a hoverable HeroUI trigger and suppress the native title", () => {
+  for (const richTooltip of ["富文本说明", React.createElement("strong", null, "请求详情"), 0]) {
+    for (const disabled of [false, true]) {
+      const tip = Button({ children: "操作", title: "原生说明", richTooltip, disabled });
+      assert.equal(tip.type, Tooltip);
+      assert.equal(tip.props.content, richTooltip);
+      const [trigger] = Tooltip(tip.props).props.children;
+      assert.equal(trigger.type, HeroTooltip.Trigger);
+      assert.equal(trigger.props.children.type, HeroButton);
+      const html = renderToStaticMarkup(tip);
+      assert.match(html, /data-slot="tooltip-trigger"[^>]*><button\b/);
+      assert.equal(/<button\b[^>]* disabled=""/.test(html), disabled);
+      assert.doesNotMatch(html, /\stitle=/);
+    }
+  }
+});
 
 test("HeroUI controls preserve native input values, labels and disabled states", () => {
   assert.match(render(Input, { value: 0, readOnly: true, "aria-label": "数量", error: true }), /value="0"/);

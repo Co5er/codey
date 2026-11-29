@@ -76,6 +76,23 @@ test("consecutive jumps without cached cursors still reload, and the first page 
   assert.equal(harness.state.result.items[0].requestId, "page-1");
 });
 
+test("revisiting the first page drops an obsolete next cursor when the result shrinks", async () => {
+  const nextCursor = { timestampUnixMs: 900, requestId: "first-page-last" };
+  let hasMore = true;
+  const harness = createListHarness(async ({ page }) => ({
+    items: [], nextCursor: hasMore && page === 1 ? nextCursor : null,
+  }));
+  await harness.render(1);
+  await harness.render(2);
+  assert.deepEqual(harness.state.calls[1].cursor, nextCursor);
+  hasMore = false;
+  await harness.render(1);
+  await harness.render(2);
+  assert.equal(harness.state.calls[3].cursorMode, false);
+  assert.equal(harness.state.calls[3].cursor, null);
+  assert.deepEqual(harness.state.cursors, {});
+});
+
 test("a superseded jump cannot overwrite the latest page or its cached cursor", async () => {
   let resolveOldPage;
   const harness = createListHarness(({ page }) => page === 419

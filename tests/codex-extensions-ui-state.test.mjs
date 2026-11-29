@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { autoStubModule, collectElements, createModuleGraph, textContent } from "./helpers/jsx-tree.mjs";
 import { loadTypeScriptModule } from "./helpers/load-typescript-module.mjs";
 const {
   draftChanged,
@@ -15,6 +16,143 @@ const {
 } = await loadTypeScriptModule(
   new URL("../src/features/codex-extensions/state.ts", import.meta.url),
 );
+
+function extensionList() {
+  return createModuleGraph(new URL("../src/features/codex-extensions/ExtensionList.tsx", import.meta.url), {
+    autoStub: true, stubs: { "../../components/ui": autoStubModule("ui") },
+  });
+}
+
+test("extension cards reuse date and check-time formatters across selection and check updates", t => {
+  const date = "2026-04-01T10:06:00Z";
+  const later = "2026-04-02T05:45:00Z";
+  const expectedDate = new Date(date).toLocaleDateString("zh-CN");
+  const timeOptions = { hour: "2-digit", minute: "2-digit" };
+  const expectedTimes = [date, later].map(value => new Date(value).toLocaleTimeString("zh-CN", timeOptions));
+  const dateCalls = t.mock.method(Date.prototype, "toLocaleDateString");
+  const timeCalls = t.mock.method(Date.prototype, "toLocaleTimeString");
+  const Formatter = Intl.DateTimeFormat;
+  const formatted = [];
+  const constructors = t.mock.method(Intl, "DateTimeFormat", function(locale, options) {
+    const formatter = new Formatter(locale, options);
+    return { format(value) { formatted.push(value); return formatter.format(value); } };
+  });
+  const graph = extensionList();
+  const entries = [{ id: "tool", name: "Tool", updatedAt: date }];
+  const render = (checkedAt, selected) => {
+    graph.restart();
+    return graph.exports.ExtensionList({
+      kind: "mcp", entries, busy: false, selected, onAction() {},
+      checks: { tool: { ok: true, checkedAt } },
+    });
+  };
+  const first = render(date, []);
+  assert.ok(textContent(first).includes(`更新：${expectedDate}`));
+  assert.ok(textContent(first).includes(expectedTimes[0]));
+  assert.ok(textContent(render(date, ["tool"])).includes(expectedTimes[0]));
+  const [checkButton] = collectElements(render(later, []), node => node.props["aria-controls"] === "check-panel-tool");
+  assert.ok(textContent(checkButton).includes(expectedTimes[1]));
+  assert.ok(checkButton.props.title.includes(expectedTimes[1]));
+  assert.equal(constructors.mock.callCount(), 2);
+  assert.deepEqual(formatted, [Date.parse(date), Date.parse(date), Date.parse(later)]);
+  assert.equal(dateCalls.mock.callCount(), 0);
+  assert.equal(timeCalls.mock.callCount(), 0);
+});
+
+test("extension card window follows scroll and resized cards, with all 24 short-list cards in order", t => {
+  const graph = extensionList();
+  const entries = Array.from({ length: 120 }, (_, i) => ({ id: `tool-${i}`, name: `Tool ${i}` }));
+  const render = (items = entries, selected = []) => {
+    graph.restart();
+    return graph.exports.ExtensionList({ kind: "mcp", entries: items, selected, busy: false, onAction() {} });
+  };
+  const cards = tree => collectElements(tree, node => node.type === "article");
+  const spacers = tree => collectElements(tree, node => node.props["aria-hidden"] && node.props.style?.height);
+  for (const length of [1, 24]) {
+    const tree = render(entries.slice(0, length));
+    assert.deepEqual(cards(tree).map(card => card.props.key), entries.slice(0, length).map(entry => entry.id));
+    assert.deepEqual(spacers(tree), []);
+    assert.equal(tree.props.style?.paddingTop, undefined);
+  }
+  assert.ok(cards(render(entries.slice(0, 25))).length < 25);
+  const scroller = Object.assign(new EventTarget(), {
+    clientTop: 0, clientHeight: 740, getBoundingClientRect: () => ({ top: 0 }),
+  });
+  let frame;
+  let resize;
+  let top = 0;
+  let cardHeight = 148;
+  let effect;
+  let effectDeps;
+  let disconnected = false;
+  const observed = new Set();
+  const globals = {
+    window: new EventTarget(), getComputedStyle: () => ({ overflowY: "auto" }),
+    requestAnimationFrame(fn) { assert.equal(frame, undefined); frame = fn; return 1; },
+    cancelAnimationFrame() { frame = undefined; },
+    ResizeObserver: class {
+      constructor(fn) { resize = fn; }
+      observe(node) { observed.add(node); }
+      unobserve(node) { observed.delete(node); }
+      disconnect() { disconnected = true; }
+    },
+  };
+  for (const [key, value] of Object.entries(globals)) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { value, configurable: true });
+    t.after(() => original ? Object.defineProperty(globalThis, key, original) : delete globalThis[key]);
+  }
+  graph.react.useLayoutEffect = (fn, deps) => { effect = fn; effectDeps = deps; };
+  let tree = render();
+  const list = {
+    parentElement: scroller, clientWidth: 800, getBoundingClientRect: () => ({ top }),
+    querySelectorAll: () => cards(tree).map(card => ({
+      dataset: { entryIndex: String(card.props["data-entry-index"]) },
+      getBoundingClientRect: () => ({ height: cardHeight }),
+    })),
+  };
+  tree.props.ref.current = list;
+  const cleanup = effect();
+  const flush = () => { const next = frame; frame = undefined; next(); tree = render(); };
+  tree = render();
+  assert.ok(observed.has(list) && observed.has(scroller));
+  assert.equal(cards(tree)[0].props.key, "tool-0");
+  assert.ok(cards(tree).length <= 20);
+  assert.deepEqual(spacers(tree), []);
+  assert.equal(tree.props.style.paddingTop, 0);
+  assert.equal(cards(tree)[0].props.style?.borderTop, undefined);
+  top = -60 * 148;
+  scroller.dispatchEvent(new Event("scroll"));
+  scroller.dispatchEvent(new Event("scroll"));
+  flush();
+  const visible = cards(tree);
+  assert.ok(visible.length <= 20);
+  assert.ok(visible.some(card => card.props.key === "tool-60"));
+  assert.ok(!visible.some(card => card.props.key === "tool-0"));
+  const first = visible[0].props["data-entry-index"];
+  assert.deepEqual(spacers(tree), []);
+  assert.equal(tree.props.style.paddingTop, first * 148);
+  assert.equal(tree.props.style.paddingBottom, (119 - visible.at(-1).props["data-entry-index"]) * 148);
+  assert.equal(visible[0].props.style.borderTop, "1px solid var(--codey-border-subtle)");
+  const measuredDeps = effectDeps;
+  tree = render(entries.slice(), [entries[first - 1].id]);
+  assert.deepEqual(cards(tree).map(card => card.props.key), visible.map(card => card.props.key));
+  assert.equal(tree.props.style.paddingTop, first * 148);
+  assert.ok(effectDeps.every((dep, i) => Object.is(dep, measuredDeps[i])), "keep the observer and measured heights");
+  assert.equal(cards(tree)[0].props.style.borderTop, "1px solid transparent");
+  cardHeight = 296;
+  resize();
+  flush();
+  assert.ok(cards(tree)[0].props["data-entry-index"] < visible[0].props["data-entry-index"]);
+  const reordered = entries.slice();
+  [reordered[60], reordered[61]] = [reordered[61], reordered[60]];
+  assert.equal(cards(render(reordered))[0].props.key, "tool-0", "changed order invalidates old offsets");
+  cleanup();
+  scroller.dispatchEvent(new Event("scroll"));
+  assert.ok(disconnected);
+  assert.equal(frame, undefined);
+});
+
 test("dirty draft includes identity changes and preserves unchanged close", () => {
   const draft = {
     kind: "mcp",

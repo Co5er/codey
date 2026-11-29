@@ -14,15 +14,46 @@ const catalog = (changes = {}) => ({
 const source = await readFile(new URL("../src/RequestLogDialog.tsx", import.meta.url), "utf8");
 const tree = ts.createSourceFile("RequestLogDialog.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const effects = [];
+let debounceEffect;
 const visit = (node) => {
   if (ts.isCallExpression(node) && node.expression.getText(tree) === "useEffect") {
     const text = node.getText(tree);
     if (text.includes("loadRequestLogModels") || text.includes('"query_route_request_log_stats"')) effects.push(text);
+    if (text.includes("searchInput.trim()")) debounceEffect = text;
   }
   ts.forEachChild(node, visit);
 };
 visit(tree);
 assert.equal(effects.length, 2);
+
+test("consecutive search edits commit only the last trimmed filter and reset pagination once", () => {
+  assert.ok(debounceEffect);
+  const run = new Function("useEffect", "window", "searchInput", "search", "setSearch", "resetPagination",
+    ts.transpileModule(debounceEffect, {}).outputText);
+  let search = "";
+  let resets = 0;
+  let cleanup;
+  const timers = new Map();
+  const clock = {
+    setTimeout(callback, ms) { assert.equal(ms, 300); timers.set(callback, callback); return callback; },
+    clearTimeout(id) { timers.delete(id); },
+  };
+  const edit = value => {
+    cleanup?.();
+    run(effect => { cleanup = effect(); }, clock, value, search, next => { search = next; }, () => resets++);
+  };
+  edit("a");
+  edit("ab");
+  edit(" abc ");
+  assert.equal(search, "");
+  assert.equal(resets, 0);
+  assert.equal(timers.size, 1);
+  [...timers.values()][0]();
+  assert.equal(search, "abc");
+  assert.equal(resets, 1);
+  edit("abc  ");
+  assert.equal(timers.size, 0);
+});
 
 test("model and statistics effects load all candidates with only one statistics request", async () => {
   const calls = [];

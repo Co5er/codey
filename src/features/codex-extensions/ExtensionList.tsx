@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   IconAlertCircle,
   IconBook2,
@@ -20,6 +20,125 @@ import { Badge, Button, Checkbox, Switch, Tooltip } from "../../components/ui";
 import type { McpEntry, SkillEntry, CheckResult } from "./types";
 import { canToggle } from "./state";
 
+type Entry = McpEntry | SkillEntry;
+type Checks = Record<string, CheckResult & { revision?: string }>;
+const emptyChecks: Checks = {};
+
+function cachedDateFormat(options: Intl.DateTimeFormatOptions) {
+  const formatter = new Intl.DateTimeFormat("zh-CN", options);
+  const cache = new Map<string, string>();
+  return (value?: string | null) => {
+    if (!value) return "";
+    let text = cache.get(value);
+    if (text === undefined) {
+      const timestamp = Date.parse(value);
+      text = Number.isFinite(timestamp) ? formatter.format(timestamp) : "Invalid Date";
+      if (cache.size >= 512) cache.delete(cache.keys().next().value!);
+    } else {
+      cache.delete(value);
+    }
+    cache.set(value, text);
+    return text;
+  };
+}
+
+const formatUpdateDate = cachedDateFormat({ year: "numeric", month: "numeric", day: "numeric" });
+const formatCheckTime = cachedDateFormat({ hour: "2-digit", minute: "2-digit" });
+const CARD_HEIGHT = 148;
+const CARD_OVERSCAN = 6;
+
+function cardAtOffset(offsets: number[], offset: number) {
+  let low = 0;
+  let high = offsets.length - 1;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (offsets[mid + 1] <= offset) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+function useExtensionWindow(entries: Entry[]) {
+  const listRef = useRef<HTMLDivElement>(null);
+  const observerRef = useRef<ResizeObserver | null>(null);
+  const [range, setRange] = useState<{
+    signature: string; start: number; end: number; before: number; after: number;
+  } | null>(null);
+  const count = entries.length;
+  const signature = useMemo(() => entries.length > 24 ? JSON.stringify(entries.map(entry => entry.id)) : null, [entries]);
+  const windowed = signature !== null;
+  const observeCard = useCallback((card: HTMLElement | null) => {
+    if (!card) return;
+    observerRef.current?.observe(card);
+    return () => observerRef.current?.unobserve(card);
+  }, []);
+
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (signature === null || !list) return;
+    let scroller = list.parentElement;
+    while (scroller && !["auto", "scroll", "overlay"].includes(getComputedStyle(scroller).overflowY)) {
+      scroller = scroller.parentElement;
+    }
+    const scrollTarget = scroller ?? window;
+    const heights = Array<number>(count).fill(CARD_HEIGHT);
+    const offsets = Array.from({ length: count + 1 }, (_, index) => index * CARD_HEIGHT);
+    let lastWidth = list.clientWidth;
+    let frame: number | null = null;
+    const measure = () => {
+      frame = null;
+      let changed = count;
+      if (lastWidth !== list.clientWidth) {
+        heights.fill(CARD_HEIGHT);
+        lastWidth = list.clientWidth;
+        changed = 0;
+      }
+      for (const card of list.querySelectorAll<HTMLElement>("article[data-entry-index]")) {
+        const index = Number(card.dataset.entryIndex);
+        const height = card.getBoundingClientRect().height;
+        if (height > 0 && heights[index] !== height) {
+          heights[index] = height;
+          changed = Math.min(changed, index);
+        }
+      }
+      for (let i = changed; i < heights.length; i++) offsets[i + 1] = offsets[i] + heights[i];
+      const top = (scroller ? scroller.getBoundingClientRect().top + scroller.clientTop : 0) - list.getBoundingClientRect().top;
+      const bottom = top + (scroller ? scroller.clientHeight : window.innerHeight);
+      const start = Math.max(0, cardAtOffset(offsets, top) - CARD_OVERSCAN);
+      const end = Math.min(count, cardAtOffset(offsets, bottom) + 1 + CARD_OVERSCAN);
+      const before = offsets[start];
+      const after = offsets[count] - offsets[end];
+      setRange(prev => prev?.signature === signature && prev.start === start && prev.end === end
+        && prev.before === before && prev.after === after ? prev : { signature, start, end, before, after });
+    };
+    const schedule = () => {
+      if (frame === null) frame = requestAnimationFrame(measure);
+    };
+    const observer = new ResizeObserver(schedule);
+    observerRef.current = observer;
+    observer.observe(list);
+    list.querySelectorAll("article[data-entry-index]").forEach(card => observer.observe(card));
+    if (scroller) observer.observe(scroller);
+    scrollTarget.addEventListener("scroll", schedule, { passive: true });
+    window.addEventListener("resize", schedule);
+    measure();
+    return () => {
+      observerRef.current = null;
+      observer.disconnect();
+      scrollTarget.removeEventListener("scroll", schedule);
+      window.removeEventListener("resize", schedule);
+      if (frame !== null) cancelAnimationFrame(frame);
+    };
+  }, [count, signature]);
+
+  const current = range?.signature === signature ? range : null;
+  const end = current?.end ?? (windowed ? 20 : count);
+  return {
+    listRef, windowed, observeCard, start: current?.start ?? 0, end,
+    before: current?.before ?? 0, after: current?.after ?? (count - end) * CARD_HEIGHT,
+  };
+}
+
 export function ExtensionList({
   kind,
   entries,
@@ -29,7 +148,7 @@ export function ExtensionList({
   onAction,
   selected = [],
   onSelect,
-  checks = {},
+  checks = emptyChecks,
   revision,
   filtered = false,
   onClearFilters,
@@ -42,12 +161,21 @@ export function ExtensionList({
   onAction: (action: string, entry: McpEntry | SkillEntry) => void;
   selected?: string[];
   onSelect?: (id: string) => void;
-  checks?: Record<string, CheckResult & { revision?: string }>;
+  checks?: Checks;
   revision?: string;
   filtered?: boolean;
   onClearFilters?: () => void;
 }) {
   const [expandedChecks, setExpandedChecks] = useState<Record<string, boolean>>({});
+  const { listRef, windowed, observeCard, start, end, before, after } = useExtensionWindow(entries);
+  const cards = useMemo(() => {
+    const visible = windowed ? entries.slice(start, end) : entries;
+    return visible.map(entry => ({
+      entry,
+      updateDate: formatUpdateDate(entry.updatedAt),
+      checkTime: formatCheckTime(checks[entry.id]?.checkedAt),
+    }));
+  }, [entries, checks, windowed, start, end]);
   const isMcp = kind === "mcp";
   const KindIcon = isMcp ? IconServer : IconBook2;
 
@@ -57,7 +185,7 @@ export function ExtensionList({
   const toggleCheckExpanded = (id: string, ok: boolean) => {
     setExpandedChecks((current) => ({
       ...current,
-      [id]: !isCheckExpanded(id, ok),
+      [id]: !(current[id] ?? !ok),
     }));
   };
 
@@ -93,10 +221,14 @@ export function ExtensionList({
 
   const hasSelectableRows = Boolean(onSelect) && entries.some(canToggle);
   const selectedIds = selected.length > 0 ? new Set(selected) : null;
+  const previousCard = entries[start - 1];
+  const hidePreviousDivider = previousCard && (selectedIds?.has(previousCard.id) || previousCard.configurationStatus === "invalid");
 
   return (
-    <div className="extension-feed extension-card-list">
-      {entries.map((entry) => {
+    <div ref={listRef} className="extension-feed extension-card-list"
+      style={windowed ? { paddingTop: before, paddingBottom: after } : undefined}
+    >
+      {cards.map(({ entry, updateDate, checkTime }, index) => {
         const isBuiltin = "ownership" in entry && entry.ownership === "builtin";
         const isEnabled = entry.enabled;
         const isKnown =
@@ -141,6 +273,11 @@ export function ExtensionList({
         return (
           <article
             key={entry.id}
+            ref={windowed ? observeCard : undefined}
+            data-entry-index={windowed ? start + index : undefined}
+            style={index === 0 && start > 0 ? {
+              borderTop: isSelected || isInvalid || hidePreviousDivider ? "1px solid transparent" : "1px solid var(--codey-border-subtle)",
+            } : undefined}
             aria-busy={working}
             className={`extension-feed-item extension-item-card${
               isSelected ? " is-selected" : ""
@@ -526,7 +663,7 @@ export function ExtensionList({
                       <>
                         <span className="text-muted/35" aria-hidden="true">·</span>
                         <span className="tabular-nums">
-                          更新：{new Date(entry.updatedAt).toLocaleDateString("zh-CN")}
+                          更新：{updateDate}
                         </span>
                       </>
                     )}
@@ -550,14 +687,7 @@ export function ExtensionList({
                           checkResult.revision !== revision
                             ? "上次检查已失效，点击查看详情"
                             : `${checkResult.ok ? "上次检查通过" : "上次检查失败"}${
-                                checkResult.checkedAt
-                                  ? ` · ${new Date(
-                                      checkResult.checkedAt,
-                                    ).toLocaleTimeString("zh-CN", {
-                                      hour: "2-digit",
-                                      minute: "2-digit",
-                                    })}`
-                                  : ""
+                                checkTime ? ` · ${checkTime}` : ""
                               }（点击${
                                 isCheckExpanded(entry.id, checkResult.ok)
                                   ? "收起"
@@ -572,13 +702,7 @@ export function ExtensionList({
                             : checkResult.ok
                               ? "检查通过"
                               : "检查失败"}
-                          {checkResult.checkedAt &&
-                            ` · ${new Date(
-                              checkResult.checkedAt,
-                            ).toLocaleTimeString("zh-CN", {
-                              hour: "2-digit",
-                              minute: "2-digit",
-                            })}`}
+                          {checkTime && ` · ${checkTime}`}
                         </span>
                         <IconChevronDown
                           size={12}
