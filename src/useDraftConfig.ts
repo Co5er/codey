@@ -5,18 +5,10 @@ import { configsHaveSameDraftValues, reconcileConfigDraft } from "./configDraft"
 
 function onlyLocalRouterToggleChanged(current: Config, persisted: Config) {
   if (current.localRouterEnabled === persisted.localRouterEnabled) return false;
-  const currentKeys = Object.keys(current) as Array<keyof Config>;
-  if (currentKeys.length === Object.keys(persisted).length
-    && currentKeys.every((key) => (
-      key === "localRouterEnabled" || key === "settingsRevision" || Object.is(current[key], persisted[key])
-    ))) {
-    return true;
-  }
-  return JSON.stringify({
+  return configsHaveSameDraftValues({
     ...current,
     localRouterEnabled: persisted.localRouterEnabled,
-    settingsRevision: 0,
-  }) === JSON.stringify({ ...persisted, settingsRevision: 0 });
+  }, persisted);
 }
 
 export function useDraftConfig() {

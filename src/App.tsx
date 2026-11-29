@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "@heroui/react";
 import {
   IconBrandGithub,
@@ -87,6 +87,35 @@ function localDateCacheKey(date: Date) {
   ].join("");
 }
 
+const FeedbackQrButton = memo(function FeedbackQrButton() {
+  const [qrOpen, setQrOpen] = useState(false);
+  const feedbackGroupQrUrl = qrOpen
+    ? `${FEEDBACK_GROUP_QR_BASE_URL}?date=${localDateCacheKey(new Date())}` : undefined;
+  return (
+    <div
+      className="config-header-feedback"
+      onPointerEnter={() => setQrOpen(true)}
+      onPointerLeave={(event) => setQrOpen(event.currentTarget.matches(":focus-within"))}
+      onFocus={() => setQrOpen(true)}
+      onBlur={(event) => setQrOpen(event.currentTarget.matches(":hover"))}
+    >
+      <Button
+        aria-describedby="codey-feedback-qr-description"
+        aria-label="问题反馈群，鼠标悬停或键盘聚焦查看二维码"
+        className="sidebar-footer-icon-btn"
+        size="icon-sm"
+        variant="ghost"
+      >
+        <IconMessageCircleQuestion size={15} aria-hidden="true" />
+      </Button>
+      <div className="feedback-qr-popover" role="tooltip">
+        {qrOpen ? <img src={feedbackGroupQrUrl} alt="问题反馈群二维码" width={160} height={160} /> : null}
+        <span id="codey-feedback-qr-description">扫码加入问题反馈群</span>
+      </div>
+    </div>
+  );
+});
+
 function thirdPartyRouteModelState(
   config: Config,
   route: Profile,
@@ -130,8 +159,6 @@ export function App({
   onAfterClose,
   onClose,
 }: AppProps) {
-  const feedbackGroupQrUrl =
-    `${FEEDBACK_GROUP_QR_BASE_URL}?date=${localDateCacheKey(new Date())}`;
   const {
     config,
     dirty,
@@ -1589,21 +1616,7 @@ export function App({
         <div className="sidebar-footer-right">
           {embedded && (
             <>
-              <div className="config-header-feedback">
-                <Button
-                  aria-describedby="codey-feedback-qr-description"
-                  aria-label="问题反馈群，鼠标悬停或键盘聚焦查看二维码"
-                  className="sidebar-footer-icon-btn"
-                  size="icon-sm"
-                  variant="ghost"
-                >
-                  <IconMessageCircleQuestion size={15} aria-hidden="true" />
-                </Button>
-                <div className="feedback-qr-popover" role="tooltip">
-                  <img src={feedbackGroupQrUrl} alt="问题反馈群二维码" />
-                  <span id="codey-feedback-qr-description">扫码加入问题反馈群</span>
-                </div>
-              </div>
+              <FeedbackQrButton />
               <Tooltip content="GitHub 仓库" position="top">
                 <Button
                   aria-label="打开 Codey GitHub 仓库"

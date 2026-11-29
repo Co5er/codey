@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { loadTypeScriptModule } from "./helpers/load-typescript-module.mjs";
+import { autoStubModule, collectElements, createModuleGraph, textContent } from "./helpers/jsx-tree.mjs";
+import { FakeElementCore } from "./helpers/fake-element.mjs";
+import { flushMicrotasks } from "./helpers/flush.mjs";
 
 const usage = await loadTypeScriptModule(new URL("../src/officialAccountWindowUsage.ts", import.meta.url));
 
@@ -126,4 +129,457 @@ test("金额与 token 的展示格式", () => {
   assert.match(title, /1 次请求的模型或档位没有已核对价格/);
   assert.match(title, /2 次请求未记录用量/);
   assert.match(title, /数字可能偏低/);
+});
+
+// 每个挂载实例有独立的 hook 槽。分别记录 setter 调用和实际值变化，区分卡片与面板更新。
+function panelHarness(t, accounts, options = {}) {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
+  globalThis.window = { setTimeout, clearTimeout, getSelection: () => null };
+  const requests = [], instances = [];
+  let current;
+  const slot = () => current.slots[current.cursor++] ??= {};
+  const react = {
+    memo: component => component,
+    useState(initial) {
+      const owner = current, cell = slot();
+      if (!cell.set) {
+        cell.value = typeof initial === "function" ? initial() : initial;
+        cell.calls = cell.changes = 0;
+        cell.set = update => {
+          owner.writes++;
+          cell.calls++;
+          const next = typeof update === "function" ? update(cell.value) : update;
+          if (!Object.is(next, cell.value)) { cell.changes++; owner.dirty = true; cell.value = next; }
+        };
+      }
+      return [cell.value, cell.set];
+    },
+    useRef(initial) { const cell = slot(); return cell.ref ??= { current: initial }; },
+    useMemo(create, deps) {
+      const cell = slot();
+      if (!cell.deps || deps.some((value, i) => !Object.is(value, cell.deps[i]))) {
+        cell.value = create(); cell.deps = deps;
+      }
+      return cell.value;
+    },
+    useCallback(callback, deps) { return react.useMemo(() => callback, deps); },
+    useEffect(effect, deps) {
+      const cell = slot();
+      if (cell.deps && deps.every((value, i) => Object.is(value, cell.deps[i]))) return;
+      cell.deps = deps;
+      current.effects.push(() => { cell.cleanup?.(); cell.cleanup = effect(); });
+    },
+  };
+  const ui = autoStubModule("ui");
+  const store = { accounts, refreshRoutes() {}, applyResult(result) { store.accounts = result.accounts ?? store.accounts; } };
+  const graph = createModuleGraph(new URL("../src/OfficialAccountsPanel.tsx", import.meta.url), { autoStub: true, stubs: {
+    react, "./components/ui": ui, "./useOfficialAccounts": { useOfficialAccounts: () => store },
+    "./useOfficialAccountLoginPoll": { useOfficialAccountLoginPoll() {} },
+    "./api": { invoke(command, args) {
+      const request = { command, args, ...Promise.withResolvers() };
+      requests.push(request);
+      return request.promise;
+    } },
+  } });
+  function mount(component, props) {
+    const instance = {
+      slots: [], effects: [], writes: 0, renders: 0, props,
+      render(next = this.props) {
+        this.props = next;
+        current = this; this.cursor = 0; this.dirty = false; this.renders++;
+        this.tree = component(next);
+        this.effects.splice(0).forEach(effect => effect());
+      },
+      flush() { if (this.dirty) this.render(); },
+      unmount() { this.slots.forEach(cell => { cell.cleanup?.(); cell.cleanup = undefined; }); },
+    };
+    instances.push(instance);
+    instance.render();
+    instance.flush();
+    return instance;
+  }
+  t.after(() => { instances.forEach(instance => instance.unmount()); delete globalThis.window; });
+  const props = { active: true, isBusy: false, officialAccountAvailable: true, popupContainer: null, onNotice() {}, ...options };
+  let panel = mount(graph.exports.OfficialAccountsPanel, props);
+  const find = predicate => collectElements(panel.tree, predicate);
+  const calls = command => requests.filter(request => request.command === command);
+  const button = label => find(node => node.type === ui.Button && textContent(node) === label)[0].props;
+  return {
+    get panel() { return panel; }, mount, find, ui, button, calls,
+    remount() { panel.unmount(); panel = mount(graph.exports.OfficialAccountsPanel, props); },
+    active(active) { props.active = active; panel.render(); panel.flush(); },
+    async settle() { await flushMicrotasks(); panel.flush(); },
+    usage() { return find(node => "windowUsages" in node.props)[0].props.windowUsages; },
+    official: () => calls("query_official_account_usage"),
+    windows: () => calls("query_route_request_log_quota_usage"),
+    refresh(index = 0) { find(node => node.props["aria-label"] === "刷新额度")[index].props.onClick(); },
+  };
+}
+
+test("all six account dialogs retain their payload for the 150ms exit and then unmount", async (t) => {
+  const h = panelHarness(t, [{ id: "one", isDefault: true, siwcStatus: "active" }, { id: "two" }], { active: false });
+  const dialogs = () => h.find(node => node.type === h.ui.Dialog);
+  const assertUnmounted = () => {
+    assert.equal(dialogs().length, 0);
+    assert.equal(h.find(node => node.type === h.ui.DialogContent).length, 0);
+  };
+  const checkClose = (title, checkPayload = () => {}) => {
+    assert.equal(dialogs().length, 1);
+    const [opened] = dialogs();
+    assert.equal(opened.props.open, true);
+    assert.equal(textContent(h.find(node => node.type === h.ui.DialogTitle)[0]), title);
+    checkPayload(opened);
+    opened.props.onOpenChange(false);
+    h.panel.flush();
+    const [exiting] = dialogs();
+    assert.equal(exiting.props.open, false);
+    assert.equal(textContent(exiting), textContent(opened));
+    checkPayload(exiting);
+    for (const button of collectElements(exiting, node => node.type === h.ui.Button)) {
+      assert.equal(button.props.disabled, true, textContent(button));
+    }
+    exiting.props.onOpenChange(false);
+    t.mock.timers.tick(149);
+    h.panel.flush();
+    assert.equal(dialogs().length, 1);
+    assert.equal(dialogs()[0].props.open, false);
+    t.mock.timers.tick(1);
+    h.panel.flush();
+    assertUnmounted();
+  };
+  const loginPayload = id => dialog => {
+    assert.equal(collectElements(dialog, node => node.type === "code")[0].props.children, `https://example.test/${id}`);
+    const [callback] = collectElements(dialog, node => "loginId" in node.props);
+    assert.equal(callback.props.loginId, id);
+    assert.equal(callback.props.disabled, !dialog.props.open);
+  };
+  assertUnmounted();
+  h.button("添加账号").onClick();
+  h.calls("start_official_account_login")[0].resolve({ loginId: "login", authUrl: "https://example.test/login", browserOpened: false });
+  await h.settle();
+  checkClose("添加官方账号", loginPayload("login"));
+  assert.equal(h.calls("cancel_official_account_login").length, 1);
+  const action = label => h.find(node => node.props["aria-label"] === label)[0].props;
+  action("启用官方直连").onClick();
+  h.calls("start_official_account_siwc")[0].resolve({ loginId: "siwc", authUrl: "https://example.test/siwc" });
+  await h.settle();
+  checkClose("启用官方直连", loginPayload("siwc"));
+  assert.equal(h.calls("cancel_official_account_siwc").length, 1);
+  h.button("手动输入").onClick(); h.panel.flush();
+  action("Refresh Token 或 OAuth JSON").onChange({ target: { value: "test draft" } }); h.panel.flush();
+  checkClose("手动添加官方账号", dialog => {
+    assert.equal(collectElements(dialog, node => node.type === h.ui.TextArea)[0].props.value, "test draft");
+  });
+  action("将 two 设为默认官方账号").onClick({ target: new FakeElementCore("li") }); h.panel.flush();
+  checkClose("切换默认官方账号为「two」？");
+  action("停用官方直连").onClick(); h.panel.flush();
+  checkClose("停用「one」的官方直连？");
+  action("移除官方账号 two").onClick({ stopPropagation() {} }); h.panel.flush();
+  checkClose("移除官方账号「two」？");
+});
+
+test("reopening an exiting dialog cancels unmount and only the new account can be confirmed", (t) => {
+  const h = panelHarness(t, [{ id: "one", isDefault: true }, { id: "two" }], { active: false });
+  const dialog = () => h.find(node => node.type === h.ui.Dialog)[0];
+  const openRemoval = id => {
+    h.find(node => node.props["aria-label"] === `移除官方账号 ${id}`)[0].props.onClick({ stopPropagation() {} });
+    h.panel.flush();
+  };
+  openRemoval("one");
+  dialog().props.onOpenChange(false);
+  h.panel.flush();
+  assert.equal(dialog().props.open, false);
+  t.mock.timers.tick(75);
+  openRemoval("two");
+  assert.equal(dialog().props.open, true);
+  assert.match(textContent(dialog()), /移除官方账号「two」/);
+  const writes = h.panel.writes;
+  t.mock.timers.tick(150);
+  assert.equal(h.panel.writes, writes);
+  h.panel.flush();
+  assert.equal(dialog().props.open, true);
+
+  h.button("移除账号").onClick();
+  h.panel.flush();
+  assert.equal(dialog().props.open, false);
+  h.button("移除账号").onClick();
+  dialog().props.onOpenChange(false);
+  assert.deepEqual(h.calls("remove_official_account").map(request => request.args), [{ accountId: "two" }]);
+  const exitingPanel = h.panel;
+  h.remount();
+  const writesAtUnmount = exitingPanel.writes;
+  t.mock.timers.tick(150);
+  assert.equal(exitingPanel.writes, writesAtUnmount);
+  assert.equal(dialog(), undefined);
+});
+
+test("switch tooltips update only their own cards and cancel timers across all input paths", (t) => {
+  const confirmations = [];
+  const h = panelHarness(t, [{ id: "default", isDefault: true }, { id: "invalid", invalid: true }, { id: "a" }, { id: "b" }],
+    { onRequestConfirmation: confirmation => {
+      assert.equal(open(a), false, "the card closes before requesting confirmation");
+      confirmations.push(confirmation);
+    } });
+  const list = h.find(node => node.type === "ul")[0];
+  const [defaultCard, invalidCard, ...wrapped] = list.props.children;
+  assert.deepEqual([defaultCard.type, invalidCard.type], ["li", "li"]);
+  const [a, b] = wrapped.map(node => h.mount(node.type, node.props));
+  const [first, second] = wrapped.map(node => node.props.children.props);
+  const self = new FakeElementCore("li", { attributes: { "data-slot": "tooltip-trigger" } });
+  const event = (target = self, pointerType = "mouse") => ({ target, currentTarget: self, pointerType });
+  const over = (card, target, type) => card.onPointerOverCapture(event(target, type));
+  const open = tip => { tip.flush(); return tip.tree.props.open; };
+  const panelWrites = h.panel.writes, panelRenders = h.panel.renders;
+  const tick = ms => t.mock.timers.tick(ms);
+  over(first, self, "touch"); tick(400);
+  assert.equal(a.writes, 0);
+  over(first); tick(250); over(first); tick(149);
+  assert.equal(open(a), false);
+  tick(1); assert.equal(open(a), true);
+  over(first); tick(400); assert.equal(a.writes, 1);
+  for (const child of [new FakeElementCore("button"), new FakeElementCore("a"), new FakeElementCore("input"),
+    new FakeElementCore("textarea"), new FakeElementCore("span", { attributes: { "data-slot": "tooltip-trigger" } })]) {
+    self.append(child);
+    over(first, child); assert.equal(open(a), false);
+    const writes = a.writes;
+    over(first, child); tick(400); assert.equal(a.writes, writes);
+    over(first); tick(400); assert.equal(open(a), true);
+  }
+  over(second); assert.equal(open(a), false);
+  first.onPointerLeave(); tick(400); assert.equal(open(b), true);
+  second.onPointerLeave(); assert.equal(open(b), false);
+  over(first); tick(200); over(second); tick(200); assert.equal(open(a), false);
+  second.onPointerLeave(); tick(400); assert.equal(open(b), false);
+  first.onFocusCapture(event()); assert.equal(open(a), true);
+  first.onBlurCapture({ ...event(), relatedTarget: self.children[0] }); assert.equal(open(a), true);
+  first.onFocusCapture(event(self.children[0])); assert.equal(open(a), false);
+  first.onFocusCapture(event());
+  first.onBlurCapture({ ...event(), relatedTarget: null }); assert.equal(open(a), false);
+  for (const key of [null, "Enter", " "]) {
+    first.onFocusCapture(event()); assert.equal(open(a), true);
+    if (key === null) first.onClick(event());
+    else {
+      let prevented = false;
+      first.onKeyDown({ ...event(), key, preventDefault() { prevented = true; } });
+      assert.equal(prevented, true);
+    }
+    assert.equal(open(a), false);
+  }
+  assert.equal(confirmations.length, 3);
+  h.panel.flush();
+  assert.equal(h.panel.writes, panelWrites);
+  assert.equal(h.panel.renders, panelRenders);
+
+  for (const [prop, value] of [["isBusy", true], ["active", false]]) {
+    first.onFocusCapture(event()); assert.equal(open(a), true);
+    h.panel.render({ ...h.panel.props, [prop]: value });
+    const wrapper = () => h.find(node => node.type === wrapped[0].type && node.props.accountId === "a")[0];
+    a.render(wrapper().props);
+    assert.equal(open(a), false);
+    const writes = a.writes;
+    over(first); first.onFocusCapture(event()); tick(400); assert.equal(a.writes, writes);
+    h.panel.render({ ...h.panel.props, [prop]: !value });
+    a.render(wrapper().props); assert.equal(open(a), false);
+  }
+  over(first); a.unmount(); const writes = a.writes;
+  tick(400); over(first); tick(400); assert.equal(a.writes, writes);
+});
+
+const snapshot = (shift = 0) => ({
+  status: "ok",
+  primary: { windowMinutes: 300, usedPercent: 5, resetsAt: NOW / 1000 + 7200 + shift },
+  secondary: { windowMinutes: 10080, usedPercent: 20, resetsAt: NOW / 1000 + 86400 + shift },
+});
+const localResult = tokens => ({ queryable: true, groups: [group({ totalTokens: tokens })] });
+
+test("window updates batch by account, query in parallel after discovery and reuse fresh results", async (t) => {
+  const h = panelHarness(t, [{ id: "a" }, { id: "b" }]);
+  const state = h.panel.slots.find(cell => cell.value === h.usage());
+  h.official()[0].resolve(snapshot()); await h.settle();
+  assert.deepEqual(h.usage(), { "a|300": { status: "loading" }, "a|10080": { status: "loading" } });
+  assert.equal(state.calls, 1);
+  assert.equal(h.windows().length, 1);
+  assert.deepEqual(h.windows()[0].args, { officialAccountId: "a", fromUnixMs: NOW - 3 * 3_600_000, toUnixMs: NOW });
+  h.windows()[0].resolve(localResult(1)); await h.settle();
+  assert.equal(state.calls, 1);
+  assert.equal(h.usage()["a|300"].status, "loading");
+  h.windows()[1].resolve(localResult(2)); await h.settle();
+  assert.equal(state.calls, 2);
+  assert.equal(h.usage()["a|300"].summary.tokens, 1);
+  assert.equal(h.usage()["a|10080"].summary.tokens, 2);
+
+  t.mock.timers.tick(200); await h.settle();
+  h.official()[1].resolve(snapshot()); await h.settle();
+  assert.deepEqual(h.windows().slice(2).map(call => call.args.officialAccountId), ["b", "b"]);
+  h.windows()[3].resolve(localResult(4)); await h.settle();
+  assert.equal(state.calls, 3);
+  h.windows()[2].resolve(localResult(3)); await h.settle();
+  assert.equal(state.calls, 4);
+  const settled = h.usage();
+  h.active(false); h.active(true);
+  h.official().at(-1).resolve(snapshot()); await h.settle();
+  assert.equal(h.windows().length, 4);
+  assert.equal(h.usage(), settled);
+
+  h.refresh(); assert.equal(h.official().at(-1).args.forceRefresh, true);
+  h.official().at(-1).resolve(snapshot()); await h.settle();
+  assert.equal(h.windows().length, 5);
+  assert.equal(h.usage(), settled, "refresh keeps the previous values while loading");
+  h.windows()[4].resolve(localResult(1)); await h.settle();
+  h.windows()[5].resolve(localResult(2)); await h.settle();
+  assert.equal(h.usage(), settled, "equal summaries preserve state identity even after a forced read");
+  assert.equal(state.changes, 4);
+  t.mock.timers.tick(200); await h.settle();
+  h.official().at(-1).resolve(snapshot()); await h.settle();
+  assert.equal(h.windows().length, 6, "refreshing a does not invalidate b");
+});
+
+test("reopening or remounting shares in-flight windows while a forced read supersedes them", async (t) => {
+  const h = panelHarness(t, [{ id: "a" }]);
+  h.official()[0].resolve(snapshot()); await h.settle();
+  h.active(false); h.active(true);
+  h.official()[1].resolve(snapshot()); await h.settle();
+  assert.equal(h.windows().length, 1);
+  h.windows()[0].resolve(localResult(10)); await h.settle();
+  assert.equal(h.windows().length, 2);
+  h.remount();
+  h.official().at(-1).resolve(snapshot()); await h.settle();
+  assert.equal(h.windows().length, 2);
+
+  h.refresh();
+  h.official().at(-1).resolve(snapshot()); await h.settle();
+  assert.equal(h.windows().length, 3);
+  h.windows()[2].resolve(localResult(30)); await h.settle();
+  h.windows()[3].resolve(localResult(40)); await h.settle();
+  const latest = h.usage();
+  assert.equal(latest["a|300"].summary.tokens, 30);
+  assert.equal(latest["a|10080"].summary.tokens, 40);
+  h.windows()[1].resolve(localResult(20)); await h.settle();
+  assert.equal(h.usage(), latest);
+  h.remount();
+  h.official().at(-1).resolve(snapshot()); await h.settle();
+  assert.equal(h.windows().length, 4);
+  assert.deepEqual(h.usage(), latest, "a late completion cannot repopulate the cache");
+});
+
+test("window cache keys follow reset boundaries and expire; account mutations invalidate fresh results", async (t) => {
+  const h = panelHarness(t, [{ id: "a" }]);
+  const reopen = async value => {
+    h.active(false); h.active(true);
+    h.official().at(-1).resolve(value); await h.settle();
+  };
+  const onlyPrimary = { ...snapshot(), secondary: null };
+  h.official()[0].resolve(onlyPrimary); await h.settle();
+  h.windows()[0].resolve(localResult(1)); await h.settle();
+  t.mock.timers.tick(14_999);
+  await reopen(onlyPrimary);
+  assert.equal(h.windows().length, 1);
+  t.mock.timers.tick(1);
+  await reopen(onlyPrimary);
+  assert.equal(h.windows().length, 2);
+  h.windows()[1].resolve(localResult(2)); await h.settle();
+  const shifted = { ...snapshot(60), secondary: null };
+  await reopen(shifted);
+  assert.equal(h.windows()[2].args.fromUnixMs - h.windows()[1].args.fromUnixMs, 60_000);
+  h.windows()[2].resolve(localResult(3)); await h.settle();
+  h.button("导入当前登录").onClick();
+  h.calls("import_current_codex_login")[0].resolve({ accountId: "a", accounts: [{ id: "a" }] });
+  await h.settle();
+  await reopen(shifted);
+  assert.equal(h.windows().length, 4);
+  h.windows()[3].resolve(localResult(4)); await h.settle();
+  h.find(node => node.props["aria-label"] === "移除官方账号 a")[0].props.onClick({ stopPropagation() {} });
+  h.panel.flush();
+  h.button("移除账号").onClick();
+  h.calls("remove_official_account")[0].resolve({ accounts: [] }); await h.settle();
+  assert.equal(h.find(node => node.type === "li").length, 0);
+  h.button("导入当前登录").onClick();
+  h.calls("import_current_codex_login")[1].resolve({ accountId: "new", accounts: [{ id: "a" }, { id: "new" }] });
+  await h.settle();
+  h.official().at(-1).resolve(shifted); await h.settle();
+  assert.equal(h.windows().length, 5, "a removed and reintroduced ID cannot reuse its old entry");
+});
+
+test("one non-SQLite response stops all remaining window IPC until reopen, force or TTL expiry", async (t) => {
+  const h = panelHarness(t, [{ id: "a" }, { id: "b" }, { id: "c" }]);
+  const unavailable = { queryable: false, groups: [] };
+  const finishSnapshot = async () => { h.official().at(-1).resolve(snapshot()); await h.settle(); };
+  const nextAccount = async () => { t.mock.timers.tick(200); await h.settle(); await finishSnapshot(); };
+  await finishSnapshot();
+  await nextAccount(); await nextAccount();
+  assert.equal(h.windows().length, 1, "all accounts share the still-pending SQLite probe");
+  h.windows()[0].resolve(unavailable); await h.settle();
+  assert.equal(h.windows().length, 1);
+  assert.equal(Object.keys(h.usage()).length, 6);
+  for (const state of Object.values(h.usage())) assert.deepEqual(state, {
+    status: "unavailable", message: "请求日志未使用 SQLite 记录，无法按窗口统计用量",
+  });
+  h.active(false); h.active(true); await finishSnapshot();
+  assert.equal(h.windows().length, 2);
+  h.windows()[1].resolve(unavailable); await h.settle();
+  h.refresh(); await finishSnapshot();
+  assert.equal(h.windows().length, 3);
+  h.windows()[2].resolve(unavailable); await h.settle();
+  await nextAccount();
+  assert.equal(h.windows().length, 3);
+  t.mock.timers.tick(15_000); await h.settle();
+  await finishSnapshot();
+  assert.equal(h.windows().length, 4);
+  h.windows()[3].resolve(localResult(12)); await h.settle();
+  h.windows()[4].resolve(localResult(34)); await h.settle();
+  assert.equal(h.usage()["c|10080"].summary.tokens, 34);
+});
+
+test("missing, future and expired ranges share a single update without querying SQLite", async (t) => {
+  const h = panelHarness(t, [{ id: "a" }]);
+  const state = h.panel.slots.find(cell => cell.value === h.usage());
+  const future = { windowMinutes: 30, usedPercent: 0, resetsAt: NOW / 1000 + 3600 };
+  const missing = { ...snapshot().primary, resetsAt: undefined };
+  const update = async value => { h.official().at(-1).resolve(value); await h.settle(); };
+  await update({ status: "ok", primary: missing, secondary: future });
+  assert.deepEqual(h.usage(), { "a|30": { status: "ok", summary: usage.emptyWindowUsage(), incomplete: false } });
+  h.refresh(); await update({ status: "ok", primary: missing, secondary: future });
+  assert.equal(state.changes, 1);
+  h.refresh(); await update({ status: "ok", primary: missing, secondary: { ...future, resetsAt: NOW / 1000 } });
+  assert.deepEqual(h.usage(), {});
+  assert.equal(state.changes, 2);
+  assert.equal(h.windows().length, 0);
+});
+
+for (const interrupted of ["official snapshot", "first SQLite window"]) {
+  test(`an account mutation replaces an interrupted ${interrupted} without leaving its card loading`, async (t) => {
+    const h = panelHarness(t, [{ id: "a" }]);
+    const value = { ...snapshot(), secondary: null };
+    const first = h.official()[0];
+    if (interrupted === "first SQLite window") { first.resolve(value); await h.settle(); }
+    const oldWindow = h.windows()[0];
+    h.button("导入当前登录").onClick();
+    h.calls("import_current_codex_login")[0].resolve({ accountId: "a", accounts: [{ id: "a", planType: "plus" }] });
+    await h.settle();
+    assert.equal(h.official().length, 2);
+    h.official()[1].resolve(value); await h.settle();
+    const freshWindow = h.windows().at(-1);
+    assert.ok(freshWindow && freshWindow !== oldWindow);
+    freshWindow.resolve(localResult(42)); await h.settle();
+    const latest = h.usage();
+    assert.equal(latest["a|300"].summary.tokens, 42);
+    if (oldWindow) oldWindow.resolve(localResult(1));
+    else first.resolve(snapshot(60));
+    await h.settle();
+    assert.equal(h.windows().at(-1), freshWindow);
+    assert.equal(h.usage(), latest);
+  });
+}
+
+test("the short-lived cache evicts old window starts even before TTL expiry", async (t) => {
+  const h = panelHarness(t, [{ id: "a" }]);
+  for (let index = 0; index <= 128; index++) {
+    h.official().at(-1).resolve({ ...snapshot(index), secondary: null }); await h.settle();
+    h.windows().at(-1).resolve(localResult(index)); await h.settle();
+    h.active(false); h.active(true);
+  }
+  assert.equal(h.windows().length, 129);
+  h.official().at(-1).resolve({ ...snapshot(), secondary: null }); await h.settle();
+  assert.equal(h.windows().length, 130);
+  assert.deepEqual(h.windows().at(-1).args, h.windows()[0].args);
 });

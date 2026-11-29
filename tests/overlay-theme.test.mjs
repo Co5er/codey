@@ -32,9 +32,9 @@ function fixture(systemDark = false) {
     },
   };
   const containers = [element(), element()];
-  const start = () => installOverlayTheme(containers, document);
+  const start = (options) => installOverlayTheme(containers, document, options);
   const mutate = (target, attributeName = "class", type = "attributes") => {
-    const options = observer.targets.get(target);
+    const options = observer?.targets.get(target);
     if (options && (type === "childList" ? options.childList : options.attributeFilter.includes(attributeName))) {
       observer.callback([{ target, type, attributeName }]);
     }
@@ -113,6 +113,63 @@ test("child updates that keep the same theme roots do not recompute the theme", 
   assert.equal(reads, afterStart);
   f.expectTheme("dark");
 });
+
+for (const mediaApi of ["modern", "legacy"]) {
+  test(`disconnected overlays do no theme work and reconnect to the current roots (${mediaApi} media listener)`, (t) => {
+    const f = fixture();
+    if (mediaApi === "legacy") {
+      delete f.preference.addEventListener;
+      delete f.preference.removeEventListener;
+      f.preference.addListener = callback => f.preference.listeners.add(callback);
+      f.preference.removeListener = callback => f.preference.listeners.delete(callback);
+    }
+    const roots = t.mock.method(f.document, "getElementById");
+    const styles = t.mock.method(f.document.defaultView, "getComputedStyle");
+    const reads = () => [roots.mock.callCount(), styles.mock.callCount()];
+    const theme = f.start({ connected: false });
+    f.mutate(f.document.body);
+    f.preference.change(true);
+    assert.deepEqual(reads(), [0, 0]);
+    assert.equal(f.preference.listeners.size, 0);
+    f.expectTheme(undefined);
+
+    theme.sync();
+    f.expectTheme("dark");
+    assert.equal(f.preference.listeners.size, 0);
+    f.preference.change(false);
+    theme.connect();
+    f.expectTheme("light");
+    const connected = reads();
+    theme.connect();
+    assert.deepEqual(reads(), connected);
+    assert.equal(f.observer().targets.size, 3);
+    assert.equal(f.preference.listeners.size, 1);
+    f.document.root.scheme = "dark";
+    f.mutate(f.document.root, "style");
+    f.expectTheme("dark");
+    f.document.root.scheme = "normal";
+    f.preference.change(false);
+    f.expectTheme("light");
+
+    theme.disconnect();
+    theme.disconnect();
+    const disconnected = reads();
+    assert.equal(f.observer().targets.size, 0);
+    assert.equal(f.preference.listeners.size, 0);
+    f.document.root = f.element();
+    f.document.root.scheme = "dark";
+    f.mutate(f.document.body, undefined, "childList");
+    f.mutate(f.document.root, "style");
+    f.preference.change(true);
+    assert.deepEqual(reads(), disconnected);
+    f.expectTheme("light");
+    theme.connect();
+    f.expectTheme("dark");
+    f.document.root.scheme = "light";
+    f.mutate(f.document.root, "style");
+    f.expectTheme("light");
+  });
+}
 
 test("reopening refreshes immediately and a replaced host root remains observed", () => {
   const f = fixture();

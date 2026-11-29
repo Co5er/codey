@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
 import { IconAlertCircle, IconBrandOpenai, IconClipboard, IconClock, IconCoin, IconDownload, IconFileText, IconFolderOpen, IconLogin2 as IconLogin, IconPlus, IconRefresh, IconSparkles, IconTrash } from "@tabler/icons-react";
 
 import { invoke } from "./api";
@@ -19,7 +19,7 @@ import {
   windowUsageKey,
   windowUsageTitle,
 } from "./officialAccountWindowUsage";
-import type { QuotaUsageResult, QuotaWindow, WindowUsageSummary } from "./officialAccountWindowUsage";
+import type { QuotaUsageResult, WindowUsageSummary } from "./officialAccountWindowUsage";
 import type { Confirmation, OfficialAccount, OfficialAccountsResult } from "./App.types";
 
 type AccountUsageSnapshot = {
@@ -48,9 +48,109 @@ type OfficialAccountCredentialExport = {
 // 账号较多时连续额度查询容易触发官方风控，逐条读取之间留出间隔。
 const USAGE_QUERY_STAGGER_MS = 200;
 const MANUAL_CREDENTIAL_MAX_BYTES = 64 * 1024;
+const WINDOW_USAGE_TTL_MS = 15_000;
+const WINDOW_USAGE_CACHE_LIMIT = 128;
+const LOADING_WINDOW = { status: "loading" } as const;
+const EMPTY_WINDOW = { status: "ok", summary: emptyWindowUsage(), incomplete: false } as const;
+const SQLITE_UNAVAILABLE = { status: "unavailable", message: "请求日志未使用 SQLite 记录，无法按窗口统计用量" } as const;
+
+type WindowRange = { fromUnixMs: number; toUnixMs: number };
+type WindowQueryPass = { sqlite?: boolean; unavailableUntil?: number; probe?: Promise<WindowUsageState> };
+type WindowUpdate = readonly [string, WindowUsageState | undefined];
+
+// 设置弹窗关闭后可以卸载整个面板。短期结果和在途查询按窗口起点跨挂载复用。
+const windowCache = new Map<string, { accountId: string; value: WindowUsageState; expires: number }>();
+const inFlightWindows = new Map<string, { accountId: string; promise: Promise<WindowUsageState> }>();
+
+function invalidateWindowUsage(accountId?: string) {
+  for (const entries of [windowCache, inFlightWindows]) {
+    for (const [key, entry] of entries) {
+      if (accountId === undefined || entry.accountId === accountId) entries.delete(key);
+    }
+  }
+}
+
+function cachedWindow(key: string, now: number) {
+  const hit = windowCache.get(key);
+  return hit && hit.expires > now ? hit.value : undefined;
+}
+
+function fetchWindow(accountId: string, key: string, range: WindowRange) {
+  const pending = inFlightWindows.get(key);
+  if (pending) return pending.promise;
+  const promise: Promise<WindowUsageState> = invoke<QuotaUsageResult>("query_route_request_log_quota_usage", {
+    officialAccountId: accountId, ...range,
+  }).then((result): WindowUsageState => result.queryable ? {
+    status: "ok",
+    summary: summarizeWindowUsage(result.groups, range.toUnixMs),
+    incomplete: recordingIncomplete(result.recordingHealth),
+  } : SQLITE_UNAVAILABLE).catch((error): WindowUsageState => ({
+    status: "unavailable", message: errorText(error),
+  })).then((value) => {
+    // 手动刷新或账号变更可以替换尚未完成的请求，旧结果不能写回缓存。
+    if (inFlightWindows.get(key)?.promise === promise) {
+      inFlightWindows.delete(key);
+      if (value.status === "ok") {
+        windowCache.delete(key);
+        windowCache.set(key, { accountId, value, expires: Date.now() + WINDOW_USAGE_TTL_MS });
+        if (windowCache.size > WINDOW_USAGE_CACHE_LIMIT) windowCache.delete(windowCache.keys().next().value!);
+      }
+    }
+    return value;
+  });
+  inFlightWindows.set(key, { accountId, promise });
+  return promise;
+}
+
+async function queryWindow(pass: WindowQueryPass, accountId: string, key: string, range: WindowRange, isCancelled: () => boolean) {
+  // 首个实际查询同时探测 SQLite。其余窗口只在探测期间等待，确认可用后可并行。
+  while (pass.probe) await pass.probe;
+  if (isCancelled()) return;
+  const now = Date.now();
+  if ((pass.unavailableUntil ?? 0) > now) return SQLITE_UNAVAILABLE;
+  const cached = cachedWindow(key, now);
+  if (cached) return cached;
+  const request = fetchWindow(accountId, key, range);
+  if (!pass.sqlite) pass.probe = request;
+  const result = await request;
+  if (pass.probe === request) pass.probe = undefined;
+  if (!isCancelled()) {
+    if (result === SQLITE_UNAVAILABLE) {
+      pass.sqlite = false;
+      pass.unavailableUntil = Date.now() + WINDOW_USAGE_TTL_MS;
+    } else if (result.status === "ok" && (pass.unavailableUntil ?? 0) <= Date.now()) {
+      pass.sqlite = true;
+    }
+  }
+  return result;
+}
+
+function sameWindowUsage(left: WindowUsageState | undefined, right: WindowUsageState | undefined) {
+  if (left === right) return true;
+  if (left?.status === "unavailable" && right?.status === "unavailable") return left.message === right.message;
+  return left?.status === "ok" && right?.status === "ok" && left.incomplete === right.incomplete
+    && left.summary.calls === right.summary.calls && left.summary.tokens === right.summary.tokens
+    && left.summary.costUsd === right.summary.costUsd && left.summary.unpricedCalls === right.summary.unpricedCalls
+    && left.summary.missingUsageCalls === right.summary.missingUsageCalls;
+}
+
+function applyWindowUpdates(current: Record<string, WindowUsageState>, updates: Iterable<WindowUpdate>) {
+  let next = current;
+  for (const [key, value] of updates) {
+    const previous = next[key];
+    // 后台重读时保留上次成功值。
+    if ((value === LOADING_WINDOW && previous?.status === "ok") || sameWindowUsage(previous, value)) continue;
+    if (next === current) next = { ...current };
+    if (value) next[key] = value;
+    else delete next[key];
+  }
+  return next;
+}
 
 function normalizePlan(plan?: string) {
   const value = plan?.trim().toLowerCase() || "";
+  // 只有带价格的 Pro 别名需要去除分隔符。
+  if (!value.includes("0")) return value;
   const compact = value.replace(/[\s_$-]/g, "");
   if (compact === "pro100") return "prolite";
   if (compact === "pro200") return "pro";
@@ -173,6 +273,10 @@ function invalidUsageSnapshot(account: OfficialAccount): AccountUsageSnapshot {
     reason: "official_account_invalid",
     message: account.invalidReason || "账号已失效，不再查询额度；重新添加该账号即可恢复",
   };
+}
+
+function usageListKey(accounts: OfficialAccount[] | null) {
+  return accounts?.map((account) => `${account.id}:${account.invalid ? 1 : 0}`).join("\n") ?? "";
 }
 
 // 官方额度附带的主动重置次数；接口没有返回时不显示。
@@ -303,6 +407,71 @@ function UsageLine({
   );
 }
 
+type SwitchTipAction = "hover" | "focus" | "close";
+
+function createSwitchTipController() {
+  const cards = new Map<string, (action: SwitchTipAction) => void>();
+  let current: string | null = null;
+  function clear(accountId = current) {
+    if (accountId === null || current !== accountId) return;
+    current = null;
+    cards.get(accountId)?.("close");
+  }
+  return {
+    clear,
+    show(accountId: string, action: "hover" | "focus") {
+      if (current !== accountId) clear();
+      const card = cards.get(accountId);
+      if (!card) return;
+      current = accountId;
+      card(action);
+    },
+    register(accountId: string, card: (action: SwitchTipAction) => void) {
+      cards.set(accountId, card);
+      return () => {
+        clear(accountId);
+        cards.delete(accountId);
+      };
+    },
+  };
+}
+
+type SwitchTipController = ReturnType<typeof createSwitchTipController>;
+
+function SwitchAccountTooltip({ accountId, active, controller, children }: {
+  accountId: string; active: boolean; controller: SwitchTipController; children: ReactElement;
+}) {
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!active) return;
+    let timer: number | undefined;
+    let showing = false;
+    const show = () => {
+      timer = undefined;
+      showing = true;
+      setOpen(true);
+    };
+    return controller.register(accountId, (action) => {
+      if (action === "hover") {
+        if (!showing && timer === undefined) timer = window.setTimeout(show, 400);
+        return;
+      }
+      if (timer !== undefined) window.clearTimeout(timer);
+      timer = undefined;
+      const next = action === "focus";
+      if (showing !== next) {
+        showing = next;
+        setOpen(next);
+      }
+    });
+  }, [accountId, active, controller]);
+  return (
+    <Tooltip asChild content="点击切换为默认账号" open={active && open} onOpenChange={(next) => { if (!next) controller.clear(accountId); }}>
+      {children}
+    </Tooltip>
+  );
+}
+
 export type OfficialAccountsPanelProps = {
   officialAccountAvailable: boolean;
   isBusy: boolean;
@@ -315,6 +484,21 @@ export type OfficialAccountsPanelProps = {
   onNotice: (notice: { tone: "success" | "info" | "error"; text: string }) => void;
   onRequestConfirmation?: (confirmation: Confirmation) => void;
 };
+
+// 关闭时保留最后的内容，让 HeroUI 的遮罩完成 100ms 退出动画。
+function useLazyDialogValue<T>(value: T | null) {
+  const [retained, setRetained] = useState(value);
+  useEffect(() => {
+    if (value === retained) return;
+    if (value !== null) {
+      setRetained(value);
+      return;
+    }
+    const timer = setTimeout(() => setRetained(null), 150);
+    return () => clearTimeout(timer);
+  }, [value, retained]);
+  return value ?? retained;
+}
 
 function OfficialAccountsPanelComponent({
   officialAccountAvailable,
@@ -334,7 +518,7 @@ function OfficialAccountsPanelComponent({
   const [pending, setPending] = useState<string | null>(null);
   const [confirmAccount, setConfirmAccount] = useState<OfficialAccount | null>(null);
   const [usages, setUsages] = useState<Record<string, AccountUsageSnapshot | null>>({});
-  const [usagePending, setUsagePending] = useState<Record<string, number>>({});
+  const [usagePending, setUsagePending] = useState<Record<string, symbol>>({});
   const [windowUsages, setWindowUsages] = useState<Record<string, WindowUsageState>>({});
   const [login, setLogin] = useState<LoginStart | null>(null);
   const [loginError, setLoginError] = useState("");
@@ -350,8 +534,16 @@ function OfficialAccountsPanelComponent({
   const [siwcCopied, setSiwcCopied] = useState(false);
   const [confirmSiwcAccount, setConfirmSiwcAccount] = useState<OfficialAccount | null>(null);
   const [confirmDefaultAccount, setConfirmDefaultAccount] = useState<OfficialAccount | null>(null);
-  const [switchTipTarget, setSwitchTipTarget] = useState<string | null>(null);
-  const [switchTipOpen, setSwitchTipOpen] = useState<string | null>(null);
+  const loginDialog = useLazyDialogValue(login);
+  const siwcDialog = useLazyDialogValue(siwcLogin);
+  const manualDialog = useLazyDialogValue(useMemo(() => manualOpen ? {
+    input: manualInput, error: manualError, fileName: manualFileName, reading: manualFileReading,
+  } : null, [manualOpen, manualInput, manualError, manualFileName, manualFileReading]));
+  const defaultAccountDialog = useLazyDialogValue(confirmDefaultAccount);
+  const disableSiwcDialog = useLazyDialogValue(confirmSiwcAccount);
+  const removeAccountDialog = useLazyDialogValue(confirmAccount);
+  const switchTipRef = useRef<SwitchTipController | null>(null);
+  const switchTipController = switchTipRef.current ??= createSwitchTipController();
   const loginRef = useRef<LoginStart | null>(null);
   loginRef.current = login;
   const siwcLoginRef = useRef<(LoginStart & { accountId: string }) | null>(null);
@@ -361,71 +553,83 @@ function OfficialAccountsPanelComponent({
 
   const accountsRef = useRef<OfficialAccount[]>([]);
   accountsRef.current = accounts ?? [];
+  const windowPass = useRef<WindowQueryPass | null>(null);
+  const usageRequestsRef = useRef<Map<string, symbol> | null>(null);
+  const usageRequests = usageRequestsRef.current ??= new Map<string, symbol>();
+
+  function applyAccountMutation(result: OfficialAccountsResult, accountId = result.accountId) {
+    invalidateWindowUsage(accountId);
+    const affected = new Set(accountId === undefined ? usageRequests.keys() : [accountId]);
+    const previous = accountsRef.current;
+    const next = result.accounts ?? previous;
+    const oldDefault = previous.find((account) => account.isDefault);
+    if (accountId && oldDefault && oldDefault.id !== accountId && next.some((account) => account.isDefault && account.id !== oldDefault.id)) {
+      invalidateWindowUsage(oldDefault.id);
+      affected.add(oldDefault.id);
+    }
+    applyResult(result);
+    // 列表变化会由 effect 重启整轮；其余情况下只补回被变更打断的读取。
+    const samePass = active && usageListKey(previous) === usageListKey(next);
+    for (const id of affected) {
+      if (usageRequests.delete(id) && samePass && next.some((account) => account.id === id && !account.invalid)) {
+        if (windowPass.current?.probe) windowPass.current = null;
+        void refreshUsage(id, false);
+      }
+    }
+  }
 
   // 额度窗口确定后，只读本地请求日志统计该账号窗口内的用量，不访问官方接口。
   const loadWindowUsage = useCallback(async (
     accountId: string,
     snapshot: AccountUsageSnapshot,
+    pass: WindowQueryPass,
     isCancelled: () => boolean,
   ) => {
     const now = Date.now();
-    const windows = [snapshot.primary, snapshot.secondary].filter(
-      (window): window is QuotaWindow => Boolean(window),
-    );
-    const setWindowUsage = (key: string, state: WindowUsageState | null) => {
-      setWindowUsages((current) => {
-        const next = { ...current };
-        if (state) next[key] = state;
-        else delete next[key];
-        return next;
-      });
-    };
-    await Promise.all(windows.map(async (window) => {
+    const initial = new Map<string, WindowUsageState | undefined>();
+    const queries: { key: string; cacheKey: string; range: WindowRange }[] = [];
+    for (const window of [snapshot.primary, snapshot.secondary]) {
+      if (!window) continue;
       const key = windowUsageKey(accountId, window.windowMinutes);
       const range = quotaWindowRange(window, now);
-      if (range === null) {
-        setWindowUsage(key, null);
-        return;
+      if (!range || range === "empty") {
+        initial.set(key, range === "empty" ? EMPTY_WINDOW : undefined);
+      } else if ((pass.unavailableUntil ?? 0) > now) {
+        initial.set(key, SQLITE_UNAVAILABLE);
+      } else {
+        const cacheKey = `${key}|${range.fromUnixMs}`;
+        const cached = cachedWindow(cacheKey, now);
+        initial.set(key, cached ?? LOADING_WINDOW);
+        if (!cached) queries.push({ key, cacheKey, range });
       }
-      if (range === "empty") {
-        setWindowUsage(key, { status: "ok", summary: emptyWindowUsage(), incomplete: false });
-        return;
-      }
-      // 重新统计期间保留上次结果，避免数字闪烁。
-      setWindowUsages((current) =>
-        current[key]?.status === "ok" ? current : { ...current, [key]: { status: "loading" } });
-      try {
-        const result = await invoke<QuotaUsageResult>("query_route_request_log_quota_usage", {
-          officialAccountId: accountId,
-          ...range,
-        });
-        if (isCancelled()) return;
-        setWindowUsage(key, result.queryable
-          ? {
-              status: "ok",
-              summary: summarizeWindowUsage(result.groups, now),
-              incomplete: recordingIncomplete(result.recordingHealth),
-            }
-          : { status: "unavailable", message: "请求日志未使用 SQLite 记录，无法按窗口统计用量" });
-      } catch (error) {
-        if (isCancelled()) return;
-        setWindowUsage(key, { status: "unavailable", message: errorText(error) });
-      }
-    }));
+    }
+    if (initial.size) setWindowUsages((current) => applyWindowUpdates(current, initial));
+    if (!queries.length) return;
+    const results = await Promise.all(queries.map(async ({ key, cacheKey, range }): Promise<WindowUpdate> =>
+      [key, await queryWindow(pass, accountId, cacheKey, range, isCancelled)]));
+    if (!isCancelled()) setWindowUsages((current) => applyWindowUpdates(current, results));
   }, []);
 
   const refreshUsage = useCallback(async (accountId: string, force: boolean, isCancelled: () => boolean = () => false) => {
     if (isCancelled()) return;
-    setUsagePending((current) => ({ ...current, [accountId]: (current[accountId] ?? 0) + 1 }));
-    setUsages((current) => ({ ...current, [accountId]: current[accountId] ?? null }));
+    if (force) {
+      invalidateWindowUsage(accountId);
+      windowPass.current = null;
+    }
+    const pass = windowPass.current ??= {};
+    const request = Symbol();
+    usageRequests.set(accountId, request);
+    const superseded = () => isCancelled() || usageRequests.get(accountId) !== request;
+    let windows: Promise<void> | undefined;
+    setUsagePending((current) => ({ ...current, [accountId]: request }));
+    setUsages((current) => Object.prototype.hasOwnProperty.call(current, accountId) ? current : { ...current, [accountId]: null });
     try {
       const snapshot = await invoke<AccountUsageSnapshot>("query_official_account_usage", {
         accountId,
         forceRefresh: force,
       });
-      if (isCancelled()) return;
+      if (superseded()) return;
       setUsages((current) => ({ ...current, [accountId]: snapshot }));
-      if (snapshot.status === "ok") void loadWindowUsage(accountId, snapshot, isCancelled);
       // 后端确认账号失效后重算线路：卡片随即标红、隐藏切换默认入口，失效
       // 账号的线路同时从列表里移除。只在状态发生变化时重算一次，已标记失效的
       // 账号再次返回失效原因不会重复触发。
@@ -434,26 +638,38 @@ function OfficialAccountsPanelComponent({
         snapshot.reason === "official_account_invalid" && !known?.invalid;
       const recovered = Boolean(known?.invalid) && snapshot.status === "ok";
       if (becameInvalid || recovered) {
+        invalidateWindowUsage(accountId);
         void refreshRoutes();
       }
+      if (snapshot.status === "ok") windows = loadWindowUsage(accountId, snapshot, pass, superseded);
     } catch (error) {
-      if (isCancelled()) return;
+      if (superseded()) return;
       setUsages((current) => ({ ...current, [accountId]: { status: "error", message: errorText(error) } }));
     } finally {
+      const release = () => {
+        if (usageRequests.get(accountId) === request) usageRequests.delete(accountId);
+      };
+      if (windows) void windows.finally(release);
+      else release();
       if (!isCancelled()) {
-        setUsagePending((current) => ({ ...current, [accountId]: Math.max(0, (current[accountId] ?? 0) - 1) }));
+        setUsagePending((current) => {
+          if (current[accountId] !== request) return current;
+          const next = { ...current };
+          delete next[accountId];
+          return next;
+        });
       }
     }
-  }, [refreshRoutes, loadWindowUsage]);
+  }, [refreshRoutes, loadWindowUsage, usageRequests]);
 
   // 官方额度和套餐只在「线路与模型」菜单打开期间获取：每次打开都按当前账号
   // 列表重取一遍（后端 60 秒缓存之外的请求会真的打到官方），菜单关闭后不再
   // 后台轮询，账号卡片里的套餐也只在打开菜单时更新。查询跟随账号 id 与失效
   // 状态，检测到失效后重读列表不会重启整轮查询。
-  const accountListKey =
-    accounts?.map((account) => `${account.id}:${account.invalid ? 1 : 0}`).join("\n") ?? "";
+  const accountListKey = useMemo(() => usageListKey(accounts), [accounts]);
   useEffect(() => {
     if (!active) return;
+    windowPass.current = null;
     const list = accountsRef.current;
     if (list.length === 0) return;
     let cancelled = false;
@@ -477,15 +693,16 @@ function OfficialAccountsPanelComponent({
     })();
     return () => {
       cancelled = true;
-      setUsagePending({});
+      usageRequests.clear();
+      setUsagePending((current) => (Object.keys(current).length === 0 ? current : {}));
     };
-  }, [active, accountListKey, refreshUsage]);
+  }, [active, accountListKey, refreshUsage, usageRequests]);
 
   useOfficialAccountLoginPoll({
     loginId: login?.loginId,
     command: "poll_official_account_login",
     onSuccess: (result) => {
-      applyResult(result);
+      applyAccountMutation(result);
       setLogin(null);
       onNotice({ tone: "success", text: result.warning ? `账号已添加；${result.warning}` : "官方账号已添加" });
     },
@@ -497,7 +714,7 @@ function OfficialAccountsPanelComponent({
     loginId: siwcLogin?.loginId,
     command: "poll_official_account_siwc",
     onSuccess: (result) => {
-      applyResult(result);
+      applyAccountMutation(result, siwcLogin?.accountId);
       setSiwcLogin(null);
       onNotice({
         tone: result.warning ? "info" : "success",
@@ -511,10 +728,10 @@ function OfficialAccountsPanelComponent({
 
   async function startSiwc(account: OfficialAccount) {
     setPending(`siwc:${account.id}`);
-    setSiwcError("");
-    setSiwcCopied(false);
     try {
       const result = await invoke<LoginStart>("start_official_account_siwc", { accountId: account.id });
+      setSiwcError("");
+      setSiwcCopied(false);
       setSiwcLogin({ ...result, accountId: account.id });
     } catch (error) {
       onNotice({ tone: "error", text: errorText(error) });
@@ -525,14 +742,13 @@ function OfficialAccountsPanelComponent({
 
   async function closeSiwc() {
     const current = siwcLoginRef.current;
+    if (!current) return;
+    siwcLoginRef.current = null;
     setSiwcLogin(null);
-    setSiwcError("");
-    if (current) {
-      try {
-        await invoke("cancel_official_account_siwc", { loginId: current.loginId });
-      } catch {
-        // The session expires on its own; nothing to surface.
-      }
+    try {
+      await invoke("cancel_official_account_siwc", { loginId: current.loginId });
+    } catch {
+      // The session expires on its own; nothing to surface.
     }
   }
 
@@ -551,7 +767,7 @@ function OfficialAccountsPanelComponent({
     setPending(`siwc-remove:${account.id}`);
     try {
       const result = await invoke<OfficialAccountsResult>("remove_official_account_siwc", { accountId: account.id });
-      applyResult(result);
+      applyAccountMutation(result, account.id);
       onNotice({
         tone: result.warning ? "info" : "success",
         text: result.warning ? `已停用官方直连；${result.warning}` : "已停用官方直连，对话恢复默认通道",
@@ -580,10 +796,10 @@ function OfficialAccountsPanelComponent({
 
   async function startLogin() {
     setPending("login");
-    setLoginError("");
-    setCopied(false);
     try {
       const result = await invoke<LoginStart>("start_official_account_login");
+      setLoginError("");
+      setCopied(false);
       setLogin(result);
     } catch (error) {
       onNotice({ tone: "error", text: errorText(error) });
@@ -594,14 +810,13 @@ function OfficialAccountsPanelComponent({
 
   async function closeLogin() {
     const current = loginRef.current;
+    if (!current) return;
+    loginRef.current = null;
     setLogin(null);
-    setLoginError("");
-    if (current) {
-      try {
-        await invoke("cancel_official_account_login", { loginId: current.loginId });
-      } catch {
-        // The session expires on its own; nothing to surface.
-      }
+    try {
+      await invoke("cancel_official_account_login", { loginId: current.loginId });
+    } catch {
+      // The session expires on its own; nothing to surface.
     }
   }
 
@@ -631,7 +846,7 @@ function OfficialAccountsPanelComponent({
   }
 
   function closeManual() {
-    if (pending === "manual") return;
+    if (!manualOpen || pending === "manual") return;
     cancelManualFileRead();
     setManualOpen(false);
     setManualInput("");
@@ -666,8 +881,8 @@ function OfficialAccountsPanelComponent({
   }
 
   async function submitManual() {
+    if (!manualOpen || manualFileReading || pending === "manual") return;
     const credential = manualInput.trim();
-    if (manualFileReading) return;
     if (!credential) {
       setManualError("请粘贴 Refresh Token 或 OAuth JSON");
       return;
@@ -676,7 +891,7 @@ function OfficialAccountsPanelComponent({
     setManualError("");
     try {
       const result = await invoke<OfficialAccountsResult>("import_official_account_credential", { credential });
-      applyResult(result);
+      applyAccountMutation(result);
       cancelManualFileRead();
       setManualOpen(false);
       setManualInput("");
@@ -720,7 +935,7 @@ function OfficialAccountsPanelComponent({
     setPending("import");
     try {
       const result = await invoke<OfficialAccountsResult>("import_current_codex_login");
-      applyResult(result);
+      applyAccountMutation(result);
       onNotice({ tone: "success", text: "已导入当前 Codex 登录的官方账号" });
     } catch (error) {
       onNotice({ tone: "error", text: errorText(error) });
@@ -750,7 +965,7 @@ function OfficialAccountsPanelComponent({
     setPending(`default:${account.id}`);
     try {
       const result = await invoke<OfficialAccountsResult>("set_default_official_account", { accountId: account.id });
-      applyResult(result);
+      applyAccountMutation(result, account.id);
       onNotice({
         tone: result.warning ? "info" : "success",
         text: result.warning
@@ -782,7 +997,7 @@ function OfficialAccountsPanelComponent({
     setPending(`remove:${account.id}`);
     try {
       const result = await invoke<OfficialAccountsResult>("remove_official_account", { accountId: account.id });
-      applyResult(result);
+      applyAccountMutation(result, account.id);
       onNotice({ tone: result.warning ? "info" : "success", text: result.warning ? `账号已移除；${result.warning}` : "官方账号已移除" });
     } catch (error) {
       onNotice({ tone: "error", text: errorText(error) });
@@ -821,14 +1036,6 @@ function OfficialAccountsPanelComponent({
     const timer = window.setTimeout(() => setSiwcCopied(false), 2000);
     return () => window.clearTimeout(timer);
   }, [siwcCopied]);
-  useEffect(() => {
-    if (!active || disabled || !switchTipTarget) {
-      setSwitchTipOpen(null);
-      return;
-    }
-    const timer = window.setTimeout(() => setSwitchTipOpen(switchTipTarget), 400);
-    return () => window.clearTimeout(timer);
-  }, [active, disabled, switchTipTarget]);
 
   return (
     <div className="official-accounts-panel" aria-label="官方账号">
@@ -889,7 +1096,7 @@ function OfficialAccountsPanelComponent({
             const usageLoading = Boolean(usagePending[account.id]);
             const usageSnapshot = usages[account.id] ?? null;
             const siwcStatus = account.siwcStatus ?? "none";
-            const siwcBusy = pending === `siwc:${account.id}` || pending === `siwc-remove:${account.id}`;
+            const siwcBusy = pending !== null && (pending === `siwc:${account.id}` || pending === `siwc-remove:${account.id}`);
             // 后端标记失效或额度查询刚发现凭据被拒时，额度行换成失效交互。
             const usageInvalid =
               Boolean(account.invalid) ||
@@ -909,20 +1116,9 @@ function OfficialAccountsPanelComponent({
                 : siwcStatus === "invalid"
                   ? `${account.siwcInvalidReason || "官方直连授权已失效"}，点击重新授权`
                   : "尚未授权官方直连，点击单独授权；添加账号后仍可使用默认通道";
-            return (
-              <Tooltip
-                key={account.id}
-                asChild
-                content={switchable ? "点击切换为默认账号" : undefined}
-                open={active && !disabled && switchTipOpen === account.id}
-                onOpenChange={(open) => {
-                  if (!open) {
-                    setSwitchTipTarget((current) => current === account.id ? null : current);
-                    setSwitchTipOpen((current) => current === account.id ? null : current);
-                  }
-                }}
-              >
+            const card = (
               <li
+                key={account.id}
                 className={`official-account-item${account.isDefault ? " is-default" : ""}${account.invalid ? " is-invalid" : ""}${switchable ? " is-switchable" : ""}`}
                 {...(switchable
                   ? {
@@ -935,22 +1131,17 @@ function OfficialAccountsPanelComponent({
                         const nestedTrigger = target.closest("[data-slot='tooltip-trigger']");
                         const overControl = target.closest("button, a, input, textarea") ||
                           (nestedTrigger && nestedTrigger !== event.currentTarget);
-                        setSwitchTipTarget(overControl ? null : account.id);
-                        if (overControl) setSwitchTipOpen(null);
+                        if (overControl) switchTipController.clear();
+                        else switchTipController.show(account.id, "hover");
                       },
-                      onPointerLeave: () => {
-                        setSwitchTipTarget(null);
-                        setSwitchTipOpen(null);
-                      },
+                      onPointerLeave: () => switchTipController.clear(account.id),
                       onFocusCapture: (event: React.FocusEvent) => {
-                        const target = event.target === event.currentTarget ? account.id : null;
-                        setSwitchTipTarget(target);
-                        setSwitchTipOpen(target);
+                        if (event.target === event.currentTarget) switchTipController.show(account.id, "focus");
+                        else switchTipController.clear();
                       },
                       onBlurCapture: (event: React.FocusEvent) => {
                         if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-                          setSwitchTipTarget(null);
-                          setSwitchTipOpen(null);
+                          switchTipController.clear(account.id);
                         }
                       },
                       onClick: (event: React.MouseEvent) => {
@@ -958,16 +1149,14 @@ function OfficialAccountsPanelComponent({
                         if ((event.target as HTMLElement).closest("button, a, input, textarea")) return;
                         // 拖选文本时的点击不弹确认窗。
                         if (window.getSelection()?.toString()) return;
-                        setSwitchTipTarget(null);
-                        setSwitchTipOpen(null);
+                        switchTipController.clear(account.id);
                         askSetDefault(account);
                       },
                       onKeyDown: (event: React.KeyboardEvent) => {
                         if (event.target !== event.currentTarget) return;
                         if (event.key === "Enter" || event.key === " ") {
                           event.preventDefault();
-                          setSwitchTipTarget(null);
-                          setSwitchTipOpen(null);
+                          switchTipController.clear(account.id);
                           askSetDefault(account);
                         }
                       },
@@ -1130,249 +1319,267 @@ function OfficialAccountsPanelComponent({
                   </Button>
                 </div>
               </li>
-              </Tooltip>
             );
+            return switchable ? (
+              <SwitchAccountTooltip key={account.id} accountId={account.id} active={active && !disabled} controller={switchTipController}>
+                {card}
+              </SwitchAccountTooltip>
+            ) : card;
           })}
         </ul>
       )}
 
-      <Dialog open={login !== null} onOpenChange={(open) => { if (!open) void closeLogin(); }}>
-        <DialogContent className="official-login-dialog" container={popupContainer}>
-          <DialogHeader>
-            <DialogTitle>添加官方账号</DialogTitle>
-            <DialogDescription>
-              {login?.browserOpened === false
-                ? "未能自动打开浏览器，请复制下方链接手动打开并完成 ChatGPT 登录。"
-                : "已在系统浏览器打开 ChatGPT 登录页，完成登录后会自动回到这里。"}
-            </DialogDescription>
-          </DialogHeader>
-          <div className="official-login-body">
-            <code className="official-login-url" title={login?.authUrl}>{login?.authUrl}</code>
-            {loginError
-              ? <small className="official-accounts-error" role="alert">{loginError}</small>
-              : <small className="official-login-waiting">等待浏览器完成登录…（10 分钟内有效）</small>}
-          </div>
-          {login ? <OfficialLoginCallback
-            key={login.loginId}
-            loginId={login.loginId}
-            command="submit_official_account_login_callback"
-            disabled={Boolean(loginError)}
-            warning={login.callbackWarning}
-          /> : null}
-          <DialogFooter>
-            <Button variant="outline" size="sm" onClick={() => void copyAuthUrl()}>
-              {copied ? "已复制" : "复制登录链接"}
-            </Button>
-            {loginError ? (
-              <Button size="sm" onClick={() => void startLogin()}>重新开始</Button>
-            ) : (
-              <Button variant="secondary" size="sm" onClick={() => void closeLogin()}>取消</Button>
-            )}
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      <Dialog open={siwcLogin !== null} onOpenChange={(open) => { if (!open) void closeSiwc(); }}>
-        <DialogContent className="official-login-dialog" container={popupContainer}>
-          <DialogHeader>
-            <DialogTitle>启用官方直连</DialogTitle>
-            <DialogDescription>
-              {siwcLogin?.browserOpened === false
-                ? "未能自动打开浏览器，请复制下方链接手动打开并完成授权。"
-                : "已在系统浏览器打开授权页。授权后将通过 OpenAI 官方通道调用你的 ChatGPT 订阅，完成后会自动回到这里。"}
-            </DialogDescription>
-          </DialogHeader>
-          <div className="official-login-body">
-            <code className="official-login-url" title={siwcLogin?.authUrl}>{siwcLogin?.authUrl}</code>
-            {siwcError
-              ? <small className="official-accounts-error" role="alert">{siwcError}</small>
-              : <small className="official-login-waiting">等待浏览器完成授权…（10 分钟内有效）</small>}
-          </div>
-          {siwcLogin ? <OfficialLoginCallback
-            key={siwcLogin.loginId}
-            loginId={siwcLogin.loginId}
-            command="submit_official_account_siwc_callback"
-            disabled={Boolean(siwcError)}
-            warning={siwcLogin.callbackWarning}
-          /> : null}
-          <DialogFooter>
-            <Button variant="outline" size="sm" onClick={() => void copySiwcUrl()}>
-              {siwcCopied ? "已复制" : "复制授权链接"}
-            </Button>
-            {siwcError ? (
-              <Button size="sm" onClick={() => {
-                const account = accountsRef.current.find((item) => item.id === siwcLogin?.accountId);
-                setSiwcLogin(null);
-                if (account) void startSiwc(account);
-              }}>重新开始</Button>
-            ) : (
-              <Button variant="secondary" size="sm" onClick={() => void closeSiwc()}>取消</Button>
-            )}
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      <Dialog open={manualOpen} onOpenChange={(open) => { if (!open) closeManual(); }}>
-        <DialogContent
-          className="sm:w-[520px]"
-          container={popupContainer}
-          onEscapeKeyDown={(event) => { if (pending === "manual") event.preventDefault(); }}
-          onPointerDownOutside={(event) => { if (pending === "manual") event.preventDefault(); }}
-        >
-          <DialogHeader>
-            <DialogTitle>手动添加官方账号</DialogTitle>
-            <DialogDescription>
-              粘贴 Refresh Token 或 OAuth JSON，也可以选择其他 Codey 导出的账号文件。只含 Refresh Token 时会向官方换取登录；已含 access token 的 JSON 直接保存，不会轮换来源令牌。
-            </DialogDescription>
-          </DialogHeader>
-          <div className="official-login-body">
-            <div className="official-manual-file-row">
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={pending === "manual" || manualFileReading}
-                loading={manualFileReading}
-                onClick={() => manualFileInputRef.current?.click()}
-              >
-                <IconFolderOpen size={14} aria-hidden="true" />
-                {manualFileReading ? "正在读取" : "选择账号文件"}
+      {loginDialog !== null ? (
+        <Dialog open={login !== null} onOpenChange={(open) => { if (!open && login) void closeLogin(); }}>
+          <DialogContent className="official-login-dialog" container={popupContainer}>
+            <DialogHeader>
+              <DialogTitle>添加官方账号</DialogTitle>
+              <DialogDescription>
+                {loginDialog.browserOpened === false
+                  ? "未能自动打开浏览器，请复制下方链接手动打开并完成 ChatGPT 登录。"
+                  : "已在系统浏览器打开 ChatGPT 登录页，完成登录后会自动回到这里。"}
+              </DialogDescription>
+            </DialogHeader>
+            <div className="official-login-body">
+              <code className="official-login-url" title={loginDialog.authUrl}>{loginDialog.authUrl}</code>
+              {loginError
+                ? <small className="official-accounts-error" role="alert">{loginError}</small>
+                : <small className="official-login-waiting">等待浏览器完成登录…（10 分钟内有效）</small>}
+            </div>
+            <OfficialLoginCallback
+              key={loginDialog.loginId}
+              loginId={loginDialog.loginId}
+              command="submit_official_account_login_callback"
+              disabled={!login || Boolean(loginError)}
+              warning={loginDialog.callbackWarning}
+            />
+            <DialogFooter>
+              <Button variant="outline" size="sm" disabled={!login} onClick={() => void copyAuthUrl()}>
+                {copied ? "已复制" : "复制登录链接"}
               </Button>
-              <span className="official-manual-file-help">
-                仅支持 .json，最多 64 KiB
-              </span>
-              <input
-                ref={manualFileInputRef}
-                type="file"
-                accept=".json,application/json"
-                className="sr-only"
-                aria-label="选择 Codey 导出的账号文件"
-                disabled={pending === "manual" || manualFileReading}
+              {loginError ? (
+                <Button size="sm" disabled={!login || pending === "login"} onClick={() => { if (login) void startLogin(); }}>重新开始</Button>
+              ) : (
+                <Button variant="secondary" size="sm" disabled={!login} onClick={() => void closeLogin()}>取消</Button>
+              )}
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      ) : null}
+
+      {siwcDialog !== null ? (
+        <Dialog open={siwcLogin !== null} onOpenChange={(open) => { if (!open && siwcLogin) void closeSiwc(); }}>
+          <DialogContent className="official-login-dialog" container={popupContainer}>
+            <DialogHeader>
+              <DialogTitle>启用官方直连</DialogTitle>
+              <DialogDescription>
+                {siwcDialog.browserOpened === false
+                  ? "未能自动打开浏览器，请复制下方链接手动打开并完成授权。"
+                  : "已在系统浏览器打开授权页。授权后将通过 OpenAI 官方通道调用你的 ChatGPT 订阅，完成后会自动回到这里。"}
+              </DialogDescription>
+            </DialogHeader>
+            <div className="official-login-body">
+              <code className="official-login-url" title={siwcDialog.authUrl}>{siwcDialog.authUrl}</code>
+              {siwcError
+                ? <small className="official-accounts-error" role="alert">{siwcError}</small>
+                : <small className="official-login-waiting">等待浏览器完成授权…（10 分钟内有效）</small>}
+            </div>
+            <OfficialLoginCallback
+              key={siwcDialog.loginId}
+              loginId={siwcDialog.loginId}
+              command="submit_official_account_siwc_callback"
+              disabled={!siwcLogin || Boolean(siwcError)}
+              warning={siwcDialog.callbackWarning}
+            />
+            <DialogFooter>
+              <Button variant="outline" size="sm" disabled={!siwcLogin} onClick={() => void copySiwcUrl()}>
+                {siwcCopied ? "已复制" : "复制授权链接"}
+              </Button>
+              {siwcError ? (
+                <Button size="sm" disabled={!siwcLogin} onClick={() => {
+                  if (!siwcLogin) return;
+                  const account = accountsRef.current.find((item) => item.id === siwcLogin.accountId);
+                  setSiwcLogin(null);
+                  if (account) void startSiwc(account);
+                }}>重新开始</Button>
+              ) : (
+                <Button variant="secondary" size="sm" disabled={!siwcLogin} onClick={() => void closeSiwc()}>取消</Button>
+              )}
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      ) : null}
+
+      {manualDialog !== null ? (
+        <Dialog open={manualOpen} onOpenChange={(open) => { if (!open) closeManual(); }}>
+          <DialogContent
+            className="sm:w-[520px]"
+            container={popupContainer}
+            onEscapeKeyDown={(event) => { if (pending === "manual") event.preventDefault(); }}
+            onPointerDownOutside={(event) => { if (pending === "manual") event.preventDefault(); }}
+          >
+            <DialogHeader>
+              <DialogTitle>手动添加官方账号</DialogTitle>
+              <DialogDescription>
+                粘贴 Refresh Token 或 OAuth JSON，也可以选择其他 Codey 导出的账号文件。只含 Refresh Token 时会向官方换取登录；已含 access token 的 JSON 直接保存，不会轮换来源令牌。
+              </DialogDescription>
+            </DialogHeader>
+            <div className="official-login-body">
+              <div className="official-manual-file-row">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={!manualOpen || pending === "manual" || manualFileReading}
+                  loading={manualDialog.reading}
+                  onClick={() => manualFileInputRef.current?.click()}
+                >
+                  <IconFolderOpen size={14} aria-hidden="true" />
+                  {manualDialog.reading ? "正在读取" : "选择账号文件"}
+                </Button>
+                <span className="official-manual-file-help">
+                  仅支持 .json，最多 64 KiB
+                </span>
+                <input
+                  ref={manualFileInputRef}
+                  type="file"
+                  accept=".json,application/json"
+                  className="sr-only"
+                  aria-label="选择 Codey 导出的账号文件"
+                  disabled={!manualOpen || pending === "manual" || manualFileReading}
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    event.target.value = "";
+                    if (manualOpen && file) void readManualFile(file);
+                  }}
+                />
+              </div>
+              <TextArea
+                aria-label="Refresh Token 或 OAuth JSON"
+                aria-invalid={Boolean(manualDialog.error)}
+                error={Boolean(manualDialog.error)}
+                autoFocus
+                autoComplete="off"
+                className="min-h-[148px] resize-y font-mono text-xs leading-relaxed"
+                disabled={!manualOpen || pending === "manual"}
+                placeholder="Refresh Token 或 OAuth JSON"
+                spellCheck={false}
+                value={manualDialog.input}
                 onChange={(event) => {
-                  const file = event.target.files?.[0];
-                  event.target.value = "";
-                  if (file) void readManualFile(file);
+                  if (!manualOpen) return;
+                  if (manualFileReading) cancelManualFileRead();
+                  setManualFileName("");
+                  setManualInput(event.target.value);
+                  if (manualError) setManualError("");
                 }}
               />
+              {manualDialog.fileName ? (
+                <small className="official-manual-file-loaded">
+                  已载入 {manualDialog.fileName}，请检查内容后添加
+                </small>
+              ) : null}
+              {manualDialog.error ? <small className="official-accounts-error" role="alert">{manualDialog.error}</small> : null}
             </div>
-            <TextArea
-              aria-label="Refresh Token 或 OAuth JSON"
-              aria-invalid={Boolean(manualError)}
-              error={Boolean(manualError)}
-              autoFocus
-              autoComplete="off"
-              className="min-h-[148px] resize-y font-mono text-xs leading-relaxed"
-              disabled={pending === "manual"}
-              placeholder="Refresh Token 或 OAuth JSON"
-              spellCheck={false}
-              value={manualInput}
-              onChange={(event) => {
-                if (manualFileReading) cancelManualFileRead();
-                setManualFileName("");
-                setManualInput(event.target.value);
-                if (manualError) setManualError("");
-              }}
-            />
-            {manualFileName ? (
-              <small className="official-manual-file-loaded">
-                已载入 {manualFileName}，请检查内容后添加
-              </small>
-            ) : null}
-            {manualError ? <small className="official-accounts-error" role="alert">{manualError}</small> : null}
-          </div>
-          <DialogFooter>
-            <Button variant="outline" size="sm" disabled={pending === "manual"} onClick={closeManual}>取消</Button>
-            <Button size="sm" disabled={disabled || manualFileReading || manualInput.trim() === ""} loading={pending === "manual"} onClick={() => void submitManual()}>
-              添加
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+            <DialogFooter>
+              <Button variant="outline" size="sm" disabled={!manualOpen || pending === "manual"} onClick={closeManual}>取消</Button>
+              <Button size="sm" disabled={!manualOpen || disabled || manualFileReading || manualInput.trim() === ""} loading={pending === "manual"} onClick={() => void submitManual()}>
+                添加
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      ) : null}
 
-      <Dialog open={confirmDefaultAccount !== null} onOpenChange={(open) => { if (!open) setConfirmDefaultAccount(null); }}>
-        <DialogContent className="confirmation-dialog" container={popupContainer}>
-          <DialogHeader>
-            <DialogTitle>
-              {confirmDefaultAccount ? `切换默认官方账号为「${accountLabel(confirmDefaultAccount)}」？` : "切换默认官方账号？"}
-            </DialogTitle>
-            <DialogDescription>
-              默认账号决定 Codex 的登录身份；本地路由会即时切换，其余登录态在重启后完全生效。
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setConfirmDefaultAccount(null)}>取消</Button>
-            <Button
-              disabled={disabled}
-              loading={confirmDefaultAccount ? pending === `default:${confirmDefaultAccount.id}` : false}
-              onClick={() => {
-                const target = confirmDefaultAccount;
-                setConfirmDefaultAccount(null);
-                if (target) void setDefault(target);
-              }}
-            >
-              设为默认
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {defaultAccountDialog !== null ? (
+        <Dialog open={confirmDefaultAccount !== null} onOpenChange={(open) => { if (!open && confirmDefaultAccount) setConfirmDefaultAccount(null); }}>
+          <DialogContent className="confirmation-dialog" container={popupContainer}>
+            <DialogHeader>
+              <DialogTitle>
+                {`切换默认官方账号为「${accountLabel(defaultAccountDialog)}」？`}
+              </DialogTitle>
+              <DialogDescription>
+                默认账号决定 Codex 的登录身份；本地路由会即时切换，其余登录态在重启后完全生效。
+              </DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <Button variant="outline" disabled={!confirmDefaultAccount} onClick={() => setConfirmDefaultAccount(null)}>取消</Button>
+              <Button
+                disabled={!confirmDefaultAccount || disabled}
+                loading={pending === `default:${defaultAccountDialog.id}`}
+                onClick={() => {
+                  if (!confirmDefaultAccount) return;
+                  setConfirmDefaultAccount(null);
+                  void setDefault(confirmDefaultAccount);
+                }}
+              >
+                设为默认
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      ) : null}
 
-      <Dialog open={confirmSiwcAccount !== null} onOpenChange={(open) => { if (!open) setConfirmSiwcAccount(null); }}>
-        <DialogContent className="confirmation-dialog" container={popupContainer}>
-          <DialogHeader>
-            <DialogTitle>
-              {confirmSiwcAccount ? `停用「${accountLabel(confirmSiwcAccount)}」的官方直连？` : "停用官方直连？"}
-            </DialogTitle>
-            <DialogDescription>
-              将撤销授权并恢复默认通道；账号的额度查询与登录不受影响。
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setConfirmSiwcAccount(null)}>取消</Button>
-            <Button
-              variant="destructive"
-              disabled={disabled}
-              loading={confirmSiwcAccount ? pending === `siwc-remove:${confirmSiwcAccount.id}` : false}
-              onClick={() => {
-                const target = confirmSiwcAccount;
-                setConfirmSiwcAccount(null);
-                if (target) void executeRemoveSiwc(target);
-              }}
-            >
-              停用直连
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {disableSiwcDialog !== null ? (
+        <Dialog open={confirmSiwcAccount !== null} onOpenChange={(open) => { if (!open && confirmSiwcAccount) setConfirmSiwcAccount(null); }}>
+          <DialogContent className="confirmation-dialog" container={popupContainer}>
+            <DialogHeader>
+              <DialogTitle>
+                {`停用「${accountLabel(disableSiwcDialog)}」的官方直连？`}
+              </DialogTitle>
+              <DialogDescription>
+                将撤销授权并恢复默认通道；账号的额度查询与登录不受影响。
+              </DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <Button variant="outline" disabled={!confirmSiwcAccount} onClick={() => setConfirmSiwcAccount(null)}>取消</Button>
+              <Button
+                variant="destructive"
+                disabled={!confirmSiwcAccount || disabled}
+                loading={pending === `siwc-remove:${disableSiwcDialog.id}`}
+                onClick={() => {
+                  if (!confirmSiwcAccount) return;
+                  setConfirmSiwcAccount(null);
+                  void executeRemoveSiwc(confirmSiwcAccount);
+                }}
+              >
+                停用直连
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      ) : null}
 
-      <Dialog open={confirmAccount !== null} onOpenChange={(open) => { if (!open) setConfirmAccount(null); }}>
-        <DialogContent className="confirmation-dialog" container={popupContainer}>
-          <DialogHeader>
-            <DialogTitle>
-              {confirmAccount ? `移除官方账号「${accountLabel(confirmAccount)}」？` : "移除官方账号？"}
-            </DialogTitle>
-            <DialogDescription>
-              {confirmAccount?.isDefault
-                ? "它是当前默认账号，移除后 Codex 将退出该账号登录。"
-                : "确定要移除该官方账号吗？移除后将无法继续使用该账号。"}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setConfirmAccount(null)}>取消</Button>
-            <Button
-              variant="destructive"
-              disabled={disabled}
-              loading={confirmAccount ? pending === `remove:${confirmAccount.id}` : false}
-              onClick={() => {
-                const target = confirmAccount;
-                setConfirmAccount(null);
-                if (target) void executeRemove(target);
-              }}
-            >
-              <IconTrash aria-hidden="true" />
-              移除账号
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {removeAccountDialog !== null ? (
+        <Dialog open={confirmAccount !== null} onOpenChange={(open) => { if (!open && confirmAccount) setConfirmAccount(null); }}>
+          <DialogContent className="confirmation-dialog" container={popupContainer}>
+            <DialogHeader>
+              <DialogTitle>
+                {`移除官方账号「${accountLabel(removeAccountDialog)}」？`}
+              </DialogTitle>
+              <DialogDescription>
+                {removeAccountDialog.isDefault
+                  ? "它是当前默认账号，移除后 Codex 将退出该账号登录。"
+                  : "确定要移除该官方账号吗？移除后将无法继续使用该账号。"}
+              </DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <Button variant="outline" disabled={!confirmAccount} onClick={() => setConfirmAccount(null)}>取消</Button>
+              <Button
+                variant="destructive"
+                disabled={!confirmAccount || disabled}
+                loading={pending === `remove:${removeAccountDialog.id}`}
+                onClick={() => {
+                  if (!confirmAccount) return;
+                  setConfirmAccount(null);
+                  void executeRemove(confirmAccount);
+                }}
+              >
+                <IconTrash aria-hidden="true" />
+                移除账号
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      ) : null}
     </div>
   );
 }

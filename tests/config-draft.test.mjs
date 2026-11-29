@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { loadTypeScriptModule } from "./helpers/load-typescript-module.mjs";
+import { createModuleGraph } from "./helpers/jsx-tree.mjs";
 
 const { configsHaveSameDraftValues, reconcileConfigDraft } = await loadTypeScriptModule(new URL("../src/configDraft.ts", import.meta.url));
 
@@ -70,4 +71,43 @@ test("saved revision changes do not make an acknowledged submitted draft dirty",
   const result = reconcileConfigDraft(submitted, submitted, incoming);
   assert.equal(result.dirty, false);
   assert.equal(result.config.settingsRevision, 2);
+});
+
+test("router-only draft detection compares all values structurally without serialization", (t) => {
+  const graph = createModuleGraph(new URL("../src/useDraftConfig.ts", import.meta.url));
+  graph.react.useRef = initial => graph.react.useState(() => ({ current: initial }))[0];
+  const render = () => { graph.restart(); return graph.exports.useDraftConfig(); };
+  const base = { ...baseline(), localRouterEnabled: true, modelContextByProvider: { local: { b: 2, a: 1 } } };
+  const reordered = {
+    modelContextByProvider: { local: { a: 1, b: 2 } },
+    ...structuredClone(baseline()),
+    routeRequestLog: { batchSize: 20, enabled: false },
+    localRouterEnabled: false,
+    settingsRevision: 7,
+  };
+  render().setPersistedConfig(base);
+  const stringify = t.mock.method(JSON, "stringify");
+  for (const [draft, onlyToggle, dirty] of [
+    [base, false, false],
+    [{ ...reordered, localRouterEnabled: true }, false, false],
+    [{ ...base, localRouterEnabled: false }, true, true],
+    [reordered, true, true],
+    [{ ...reordered, streamMaxRetries: 4 }, false, true],
+    [{ ...reordered, modelContextByProvider: { local: { a: 2, b: 1 } } }, false, true],
+    [{ ...reordered, profiles: reordered.profiles.toReversed() }, false, true],
+    [{ ...reordered, modelAliasHistory: {} }, false, true],
+    [Object.fromEntries(Object.entries(reordered).filter(([key]) => key !== "routeRequestLog")), false, true],
+  ]) {
+    render().editConfig(draft);
+    const current = render();
+    assert.equal(current.dirty, dirty);
+    assert.equal(current.isOnlyNativeRouterToggle(draft), onlyToggle);
+    assert.equal(current.pendingNativeRouterToggle, onlyToggle);
+    assert.equal(current.canSyncCurrentProvider, !dirty || onlyToggle);
+  }
+  render().setPersistedConfig(reordered);
+  render().editConfig(base);
+  assert.equal(render().isOnlyNativeRouterToggle(base), true);
+  assert.equal(render().pendingNativeRouterToggle, false);
+  assert.equal(stringify.mock.callCount(), 0);
 });

@@ -145,7 +145,7 @@ if (!window.__codeySettingsOverlay) {
   modalContainer.style.position = "fixed";
   modalContainer.style.width = "100%";
   shadow.append(rootElement, modalContainer);
-  const theme = installOverlayTheme([rootElement, modalContainer]);
+  const theme = installOverlayTheme([rootElement, modalContainer], document, { connected: false });
 
   let hideTimer: number | undefined;
   let visible = false;
@@ -156,6 +156,7 @@ if (!window.__codeySettingsOverlay) {
     window.clearTimeout(hideTimer);
     hideTimer = undefined;
     if (visible) return;
+    theme.disconnect?.();
     host.style.display = "none";
     host.setAttribute("aria-hidden", "true");
     host.remove();
@@ -164,7 +165,7 @@ if (!window.__codeySettingsOverlay) {
   const render = (nextVisible: boolean) => {
     mounted = true;
     reactRoot.render(
-      <UiProvider container={modalContainer} appearanceRoot={host}>
+      <UiProvider container={modalContainer} appearanceRoot={host} active={nextVisible}>
         <App
           embedded
           modalContainer={modalContainer}
@@ -179,6 +180,7 @@ if (!window.__codeySettingsOverlay) {
   const close = () => {
     if (!visible) return;
     visible = false;
+    theme.disconnect?.();
     render(false);
     window.clearTimeout(hideTimer);
     hideTimer = window.setTimeout(hide, 450);
@@ -203,7 +205,8 @@ if (!window.__codeySettingsOverlay) {
     window.clearTimeout(hideTimer);
     hideTimer = undefined;
     getOverlayMountTarget().appendChild(host);
-    theme.sync();
+    if (theme.connect) theme.connect();
+    else theme.sync();
     host.style.display = "block";
     host.setAttribute("aria-hidden", "false");
     render(true);

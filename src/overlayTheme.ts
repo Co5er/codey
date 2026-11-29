@@ -33,9 +33,9 @@ export function readHostTheme(ownerDocument = document): Theme {
   return view.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
-export function installOverlayTheme(containers: HTMLElement[], ownerDocument = document) {
+export function installOverlayTheme(containers: HTMLElement[], ownerDocument = document, { connected = true } = {}) {
   const view = ownerDocument.defaultView!;
-  const preference = view.matchMedia("(prefers-color-scheme: dark)");
+  let preference: MediaQueryList | null = null;
   const sync = () => {
     const theme = readHostTheme(ownerDocument);
     for (const container of containers) {
@@ -66,6 +66,7 @@ export function installOverlayTheme(containers: HTMLElement[], ownerDocument = d
     return true;
   };
   const observer = new view.MutationObserver((records) => {
+    if (!preference) return;
     const structureChanged = records.some((record) => record.type === "childList");
     const attributesChanged = records.some((record) => record.type === "attributes");
     if (!structureChanged) {
@@ -75,16 +76,24 @@ export function installOverlayTheme(containers: HTMLElement[], ownerDocument = d
     const rootsChanged = observeRoots();
     if (rootsChanged || attributesChanged) sync();
   });
-  observeRoots();
-  preference.addEventListener("change", sync);
-  // 首次渲染前同步，隐藏期间保留监听，避免重新打开时短暂出现旧主题。
-  sync();
+  function connect() {
+    if (preference) return;
+    preference = view.matchMedia("(prefers-color-scheme: dark)");
+    observeRoots();
+    if (preference.addEventListener) preference.addEventListener("change", sync);
+    else preference.addListener(sync);
+    sync();
+  }
 
-  return {
-    sync,
-    dispose() {
-      observer.disconnect();
-      preference.removeEventListener("change", sync);
-    },
-  };
+  function disconnect() {
+    if (!preference) return;
+    observer.disconnect();
+    observedRoots = [];
+    if (preference.removeEventListener) preference.removeEventListener("change", sync);
+    else preference.removeListener(sync);
+    preference = null;
+  }
+
+  if (connected) connect();
+  return { sync, connect, disconnect, dispose: disconnect };
 }

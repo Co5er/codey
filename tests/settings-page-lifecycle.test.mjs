@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { DEFAULT_EXIT_DURATION, ToastQueue } from "@heroui/react/toast";
 import ts from "typescript";
+import { FakeElementCore } from "./helpers/fake-element.mjs";
+import { autoStubModule, collectElements, createModuleGraph } from "./helpers/jsx-tree.mjs";
 
 const source = await readFile(new URL("../src/SettingsLayout.tsx", import.meta.url), "utf8");
 const compiled = ts.transpileModule(source, {
@@ -216,4 +219,168 @@ test("sidebar keyboard navigation follows grouped menu order", () => {
   assert.equal(focused, "settings-menu-skills");
   assert.equal(isActive("skills"), true);
   assert.equal(harness.page("skills").active, true);
+});
+
+test("passive settings preload, open, close and final hide own the theme connection", (t) => {
+  class Element extends FakeElementCore {
+    attachShadow() { return new Element("shadow"); }
+  }
+  let host, tree, hideTimer;
+  const events = [];
+  const document = { body: new Element("body"), createElement(tag) { const node = new Element(tag); host ??= node; return node; } };
+  const window = {
+    clearTimeout() {},
+    setTimeout(callback, ms) { assert.equal(ms, 450); events.push("timer"); hideTimer = callback; return 1; },
+    dispatchEvent() {},
+  };
+  Object.assign(globalThis, { document, window });
+  t.after(() => { delete globalThis.document; delete globalThis.window; });
+  createModuleGraph(new URL("../src/overlay.tsx", import.meta.url), { autoStub: true, stubs: {
+    "./UiProvider": autoStubModule(), "./App": autoStubModule(), "./api": autoStubModule(),
+    "./useRuntimeStatus": { SETTINGS_OPENED_EVENT: "opened" }, "./shadowStyles": { shadowStyleSheet: () => ({}) },
+    "./overlayTheme": { installOverlayTheme(targets, owner, options) {
+      assert.deepEqual(targets.map(node => node.id), ["codey-overlay-root", "codey-overlay-modal-container"]);
+      assert.equal(owner, document);
+      assert.deepEqual(options, { connected: false });
+      events.push("install");
+      return {
+        connect() { events.push(`connect:${host.style.display}`); },
+        disconnect() { events.push("disconnect"); },
+      };
+    } },
+    "react-dom/client": { createRoot: () => ({ render(next) { tree = next; events.push(`render:${next.props.active}`); } }) },
+  } });
+  const overlay = window.__codeySettingsOverlay;
+  assert.deepEqual(events, ["install"]);
+  assert.equal(host.isConnected, false);
+  overlay.open();
+  assert.deepEqual(events.splice(0), ["install", "connect:none", "render:true"]);
+  assert.equal(tree.props.appearanceRoot, host);
+  assert.equal(host.style.display, "block");
+  overlay.close();
+  assert.deepEqual(events.splice(0), ["disconnect", "render:false", "timer"]);
+  assert.equal(host.isConnected, true);
+  const staleHide = hideTimer;
+  overlay.open();
+  staleHide();
+  assert.deepEqual(events.splice(0), ["connect:block", "render:true"]);
+  assert.equal(host.isConnected, true);
+  overlay.close();
+  hideTimer();
+  assert.deepEqual(events, ["disconnect", "render:false", "timer", "disconnect"]);
+  assert.equal(host.isConnected, false);
+});
+
+function uiProviderHarness(toast) {
+  const hero = autoStubModule("hero");
+  const graph = createModuleGraph(new URL("../src/UiProvider.tsx", import.meta.url), { autoStub: true, stubs: {
+    "@heroui/react": { ToastProvider: hero.ToastProvider, I18nProvider: hero.I18nProvider, toast },
+    "./AppearanceProvider": autoStubModule(), "./components/ui": autoStubModule(),
+  } });
+  let previous, cleanup;
+  graph.react.useEffect = (effect, deps) => {
+    if (previous && deps.length === previous.length && deps.every((value, i) => Object.is(value, previous[i]))) return;
+    previous = deps;
+    cleanup?.();
+    cleanup = effect();
+  };
+  const render = (active) => {
+    graph.restart();
+    const tree = graph.exports.UiProvider({ children: "settings content", active });
+    assert.ok(collectElements(tree).some(node => node.props.children?.[0] === "settings content"));
+    return collectElements(tree, node => node.type === hero.ToastProvider).length;
+  };
+  return { render, unmount: () => cleanup?.() };
+}
+
+test("UiProvider keeps its children and unmounts the toast portal while inactive", () => {
+  let clears = 0;
+  const { render } = uiProviderHarness({ clear() { clears++; } });
+  assert.equal(render(), 1);
+  assert.equal(clears, 0);
+  assert.equal(render(false), 0);
+  assert.equal(clears, 1);
+  assert.equal(render(true), 1);
+  assert.equal(clears, 1);
+});
+
+test("UiProvider drains late toasts while inactive and unsubscribes on reopen and unmount", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  globalThis.window = {};
+  const toast = new ToastQueue();
+  t.after(() => { toast.destroy(); delete globalThis.window; });
+  const clear = t.mock.method(toast, "clear");
+  const queue = toast.getQueue();
+  const subscribe = queue.subscribe.bind(queue);
+  const releases = [];
+  t.mock.method(queue, "subscribe", listener => {
+    const release = t.mock.fn(subscribe(listener));
+    releases.push(release);
+    return release;
+  });
+
+  const { render, unmount } = uiProviderHarness(toast);
+  render(true);
+  toast.add({ title: "already visible" });
+  assert.equal(render(false), 0);
+  assert.equal(clear.mock.callCount(), 1);
+  t.mock.timers.tick(DEFAULT_EXIT_DURATION);
+  assert.equal(queue.visibleToasts.length, 0);
+
+  await Promise.resolve().then(() => toast.add({ title: "late completion" }));
+  assert.equal(clear.mock.callCount(), 2);
+  t.mock.timers.tick(DEFAULT_EXIT_DURATION);
+  assert.equal(queue.visibleToasts.length, 0);
+  assert.equal(render(true), 1);
+  assert.equal(releases[0].mock.callCount(), 1);
+  toast.add({ title: "new active notice" });
+  assert.equal(queue.visibleToasts.length, 1);
+  assert.equal(clear.mock.callCount(), 2);
+
+  render(false);
+  unmount();
+  assert.equal(releases.length, 2);
+  assert.equal(releases[1].mock.callCount(), 1);
+});
+
+test("the memoized feedback button mounts its dated QR image only for hover or focus", async () => {
+  const url = new URL("../src/App.tsx", import.meta.url);
+  const source = await readFile(url, "utf8");
+  assert.match(source, /<FeedbackQrButton\s*\/>/);
+  // 保留实际 App 模块和 JSX，只替换其外部依赖，单独驱动 memo 组件的状态。
+  const parsed = ts.createSourceFile("App.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const stubs = Object.fromEntries(parsed.statements.filter(ts.isImportDeclaration)
+    .map(statement => statement.moduleSpecifier.text).filter(name => name.startsWith("."))
+    .map(name => [name, autoStubModule(name)]));
+  let button;
+  stubs.react = {
+    memo(component) { if (component.name === "FeedbackQrButton") button = component; return component; },
+    useState: initial => graph.react.useState(initial),
+  };
+  const graph = createModuleGraph(url, { stubs, autoStub: true });
+  const render = (open) => {
+    graph.restart();
+    const tree = button();
+    assert.equal(tree.props.className, "config-header-feedback");
+    const [trigger, popover] = tree.props.children;
+    assert.equal(trigger.props["aria-describedby"], "codey-feedback-qr-description");
+    assert.equal(popover.props.className, "feedback-qr-popover");
+    assert.ok(collectElements(popover, node => node.props.id === trigger.props["aria-describedby"]).length);
+    const images = collectElements(popover, node => node.type === "img");
+    assert.equal(images.length, open ? 1 : 0);
+    if (open) {
+      assert.equal(images[0].props.alt, "问题反馈群二维码");
+      assert.deepEqual([images[0].props.width, images[0].props.height], [160, 160]);
+      assert.match(images[0].props.src, /\/qr\.png\?date=\d{8}$/);
+    }
+    return tree.props;
+  };
+  const event = selector => ({ currentTarget: { matches: query => query === selector } });
+  render(false).onPointerEnter();
+  render(true).onPointerLeave(event(""));
+  render(false).onFocus();
+  render(true).onPointerLeave(event(":focus-within"));
+  render(true).onBlur(event(":hover"));
+  render(true).onBlur(event(""));
+  render(false);
 });
