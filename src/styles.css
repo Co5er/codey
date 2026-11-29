@@ -77,10 +77,14 @@
 }
 
 :root[data-codey-font="custom"],
-:root[data-codey-font="custom"] *,
-:host([data-codey-font="custom"]),
-:host([data-codey-font="custom"]) * {
-  font-family: var(--codey-ui-font) !important;
+:host([data-codey-font="custom"]) {
+  font-family: var(--codey-ui-font);
+  --font-sans: var(--codey-ui-font);
+}
+
+:root[data-codey-font="custom"] :where(button, input, select, textarea, optgroup),
+:host([data-codey-font="custom"]) :where(button, input, select, textarea, optgroup) {
+  font-family: inherit;
 }
 
 /* CSS zoom 不会缩小 vw/vh 或 React Aria 的物理视口值，弹层须换算为局部坐标。 */

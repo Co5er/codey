@@ -1,99 +1,10 @@
-/*
- * 独立请求日志页（/codey/request-logs）专用精简样式表：
- * 只导入 RequestLogDialog 及其弹层/表单控件实际渲染的 HeroUI 组件样式，
- * 避免与设置控制台共用全量组件样式。
- */
-@layer theme, base, components, utilities;
-
 @import "tailwindcss" source(none);
-@import "./tailwind-animate.css";
-
-@import "@heroui/styles/base/base.css" layer(base);
-@import "@heroui/styles/base/scrollbar.css" layer(base);
-
-/* 共享基元 */
-@import "@heroui/styles/components/close-button.css" layer(components);
-@import "@heroui/styles/components/description.css" layer(components);
-@import "@heroui/styles/components/label.css" layer(components);
-
-/* 导航 */
-@import "@heroui/styles/components/pagination.css" layer(components);
-@import "@heroui/styles/components/tabs.css" layer(components);
-@import "@heroui/styles/components/scroll-shadow.css" layer(components);
-
-/* 按钮 */
-@import "@heroui/styles/components/button.css" layer(components);
-
-/* 集合 */
-@import "@heroui/styles/components/list-box-item.css" layer(components);
-@import "@heroui/styles/components/list-box-section.css" layer(components);
-@import "@heroui/styles/components/list-box.css" layer(components);
-
-/* 数据展示 */
-@import "@heroui/styles/components/chip.css" layer(components);
-@import "@heroui/styles/components/table.css" layer(components);
-
-/* 反馈 */
-@import "@heroui/styles/components/alert.css" layer(components);
-@import "@heroui/styles/components/spinner.css" layer(components);
-@import "@heroui/styles/components/toast.css" layer(components);
-
-/* 表单 */
-@import "@heroui/styles/components/input.css" layer(components);
-@import "@heroui/styles/components/input-group.css" layer(components);
-
-/* 布局 */
-@import "@heroui/styles/components/card.css" layer(components);
-@import "@heroui/styles/components/header.css" layer(components);
-
-/* 弹层 */
-@import "@heroui/styles/components/drawer.css" layer(components);
-@import "@heroui/styles/components/modal.css" layer(components);
-@import "@heroui/styles/components/popover.css" layer(components);
-@import "@heroui/styles/components/tooltip.css" layer(components);
-
-/* 选择器 */
-@import "@heroui/styles/components/combo-box.css" layer(components);
-@import "@heroui/styles/components/select.css" layer(components);
-
-@import "@heroui/styles/themes/default" layer(theme);
-@import "@heroui/styles/utilities";
-@import "@heroui/styles/variants";
-
 @custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
-
 @source "./request-logs-entry.tsx";
 @source "./RequestLogDialog.tsx";
 @source "./RequestLogRouteDiagnostics.tsx";
-@source "./UiProvider.tsx";
-@source "./components/ui/index.tsx";
-@source "../node_modules/@heroui/react/dist/utils";
-@source "../node_modules/@heroui/react/dist/hooks";
-@source "../node_modules/@heroui/react/dist/components/alert";
-@source "../node_modules/@heroui/react/dist/components/button";
-@source "../node_modules/@heroui/react/dist/components/card";
-@source "../node_modules/@heroui/react/dist/components/chip";
-@source "../node_modules/@heroui/react/dist/components/close-button";
-@source "../node_modules/@heroui/react/dist/components/combo-box";
-@source "../node_modules/@heroui/react/dist/components/description";
-@source "../node_modules/@heroui/react/dist/components/drawer";
-@source "../node_modules/@heroui/react/dist/components/header";
-@source "../node_modules/@heroui/react/dist/components/input";
-@source "../node_modules/@heroui/react/dist/components/input-group";
-@source "../node_modules/@heroui/react/dist/components/label";
-@source "../node_modules/@heroui/react/dist/components/list-box";
-@source "../node_modules/@heroui/react/dist/components/list-box-item";
-@source "../node_modules/@heroui/react/dist/components/list-box-section";
-@source "../node_modules/@heroui/react/dist/components/modal";
-@source "../node_modules/@heroui/react/dist/components/pagination";
-@source "../node_modules/@heroui/react/dist/components/popover";
-@source "../node_modules/@heroui/react/dist/components/scroll-shadow";
-@source "../node_modules/@heroui/react/dist/components/select";
-@source "../node_modules/@heroui/react/dist/components/spinner";
-@source "../node_modules/@heroui/react/dist/components/table";
-@source "../node_modules/@heroui/react/dist/components/tabs";
-@source "../node_modules/@heroui/react/dist/components/toast";
-@source "../node_modules/@heroui/react/dist/components/tooltip";
+/* container 和 filter 是 TSX 属性名，两者都未用作日志页的 CSS 类。 */
+@source not inline("container filter");
 
 @layer theme {
   :root,
@@ -158,4 +69,204 @@
     --focus: #5b8ce2;
     --overlay-shadow: 0 14px 36px -6px rgba(0, 0, 0, 0.48), 0 3px 10px rgba(0, 0, 0, 0.28), 0 0 0 1px rgba(255, 255, 255, 0.08);
   }
+}
+
+:root {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+  --codey-text: #1d1d1f;
+  --codey-text-soft: #424245;
+  --codey-muted: #6e6e73;
+  --codey-subtle: #86868b;
+
+  --codey-surface: #ffffff;
+  --codey-surface-muted: #fbfbfd;
+  --codey-surface-sunken: #f4f5f8;
+  --codey-surface-elevated: #ffffff;
+  --codey-ink-rgb: 29, 29, 31;
+
+  --codey-border: #e4e5ea;
+  --codey-border-subtle: #eeeff2;
+  --codey-border-strong: #d4d5da;
+  --codey-hover: rgba(29, 29, 31, 0.035);
+  --codey-press: rgba(29, 29, 31, 0.07);
+  --codey-nav-active: rgba(0, 122, 255, 0.1);
+
+  --codey-blue: #0a72ef;
+  --codey-blue-hover: #2b85ff;
+  --codey-blue-soft: rgba(0, 122, 255, 0.1);
+  --codey-blue-border: rgba(0, 122, 255, 0.28);
+
+  --codey-green: #1e9e4a;
+  --codey-green-soft: rgba(52, 199, 89, 0.14);
+  --codey-green-border: rgba(52, 199, 89, 0.34);
+
+  --codey-red: #e8343a;
+  --codey-red-soft: rgba(255, 59, 48, 0.1);
+  --codey-red-border: rgba(255, 59, 48, 0.3);
+
+  --codey-amber: #d26e00;
+  --codey-amber-soft: rgba(255, 149, 0, 0.13);
+  --codey-amber-border: rgba(255, 149, 0, 0.34);
+
+  --codey-purple: #9f4fd8;
+  --codey-purple-soft: rgba(175, 82, 222, 0.11);
+  --codey-purple-border: rgba(175, 82, 222, 0.3);
+
+  --codey-sidebar: #f6f7f9;
+  --codey-canvas: #ffffff;
+  --codey-card: #ffffff;
+  --codey-panel: #f4f5f8;
+  --codey-card-shadow: none;
+  --codey-popover-shadow: 0 12px 32px -8px rgba(0, 0, 0, 0.16), 0 2px 6px rgba(0, 0, 0, 0.05), 0 0 0 0.5px rgba(0, 0, 0, 0.1);
+
+  --codey-font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  --codey-pill: 980px;
+  --codey-row-hover: rgba(29, 29, 31, 0.035);
+}
+[data-theme="dark"] {
+  --codey-text: #f5f5f7;
+  --codey-text-soft: #dcdce1;
+  --codey-muted: #aeaeb4;
+  --codey-subtle: #8e8e94;
+
+  --codey-surface: #25252a;
+  --codey-surface-muted: #28282d;
+  --codey-surface-sunken: #34343a;
+  --codey-surface-elevated: #34343a;
+
+  --codey-sidebar: #1e1e22;
+  --codey-canvas: #25252a;
+  --codey-card: #25252a;
+  --codey-panel: #2d2d32;
+  --codey-card-shadow: none;
+  --codey-popover-shadow: 0 16px 40px -8px rgba(0, 0, 0, 0.6), 0 3px 10px rgba(0, 0, 0, 0.3), 0 0 0 0.5px rgba(255, 255, 255, 0.14);
+  --codey-ink-rgb: 245, 245, 247;
+
+  --codey-border: #404046;
+  --codey-border-subtle: #36363c;
+  --codey-border-strong: #505057;
+  --codey-hover: rgba(245, 245, 247, 0.06);
+  --codey-press: rgba(245, 245, 247, 0.1);
+  --codey-nav-active: rgba(64, 160, 255, 0.2);
+  --codey-row-hover: rgba(245, 245, 247, 0.05);
+
+  --codey-blue: #40a0ff;
+  --codey-blue-hover: #5cb0ff;
+  --codey-blue-soft: rgba(64, 160, 255, 0.16);
+  --codey-blue-border: rgba(64, 160, 255, 0.36);
+
+  --codey-green: #32d74b;
+  --codey-green-soft: rgba(50, 215, 75, 0.15);
+  --codey-green-border: rgba(50, 215, 75, 0.34);
+
+  --codey-red: #ff6b63;
+  --codey-red-soft: rgba(255, 107, 99, 0.15);
+  --codey-red-border: rgba(255, 107, 99, 0.34);
+
+  --codey-amber: #ffb73d;
+  --codey-amber-soft: rgba(255, 183, 61, 0.15);
+  --codey-amber-border: rgba(255, 183, 61, 0.34);
+
+  --codey-purple: #da8fff;
+  --codey-purple-soft: rgba(218, 143, 255, 0.13);
+  --codey-purple-border: rgba(218, 143, 255, 0.3);
+}
+:root[data-codey-appearance] {
+  zoom: var(--codey-ui-scale, 1);
+  --codey-viewport-height: calc(100dvh / var(--codey-ui-scale, 1));
+  --codey-viewport-width: calc(100vw / var(--codey-ui-scale, 1));
+}
+:root[data-codey-font="custom"] { font-family: var(--codey-ui-font); --font-sans: var(--codey-ui-font); }
+:root[data-codey-font="custom"] :where(button, input, select, optgroup, textarea) { font-family: inherit; }
+body, #root { height: var(--codey-viewport-height, 100dvh); }
+body { background: var(--surface-tertiary); color: var(--foreground); -webkit-font-smoothing: antialiased; }
+.text-muted { color: var(--muted); }
+
+@layer components {
+  .log-card {
+    display: flex; flex-direction: column; gap: 12px; padding: 16px;
+    border-radius: 12px; background: var(--surface); box-shadow: 0 1px 4px #0001;
+  }
+  .log-card > .min-h-0 { display: flex; flex: 1; flex-direction: column; }
+  .log-heading, .log-modal-header h2 { font-size: 16px; font-weight: 650; }
+  .log-description { color: var(--muted); font-size: 12px; line-height: 1.5; }
+  .log-input, .log-select, .log-combo input {
+    min-width: 0; min-height: 32px; padding: 4px 9px; border: 1px solid var(--codey-border);
+    border-radius: 7px; background: var(--surface); color: var(--foreground); font-size: 13px;
+  }
+  .log-input { display: inline-flex; align-items: center; gap: 6px; }
+  .log-input input { width: 100%; min-width: 0; outline: none; }
+  .log-input button { min-height: 22px; padding-block: 0; line-height: 1; }
+  .log-input:focus-within, .log-combo input:focus, :where(button, select, [tabindex]):focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 1px;
+  }
+  .log-input:has([aria-invalid="true"]) { border-color: var(--danger); }
+  .log-select { appearance: auto; }
+  .log-combo, .log-tooltip-host { position: relative; }
+  .log-combo input { width: 100%; }
+  .log-options, .log-tooltip {
+    position: absolute; z-index: 30; border: 1px solid var(--codey-border); border-radius: 8px;
+    background: var(--surface); color: var(--foreground); box-shadow: 0 4px 18px #0002;
+  }
+  .log-options { inset: calc(100% + 4px) 0 auto; padding: 4px; max-height: 16rem; overflow-y: auto; }
+  .log-options li { padding: 5px 8px; cursor: pointer; overflow-wrap: anywhere; }
+  .log-options [data-active="true"], .log-options li:hover { background: var(--surface-tertiary); }
+  .log-options [aria-selected="true"] { font-weight: 650; }
+  .log-tooltip-host, .log-button-host { display: inline-flex; max-width: 100%; }
+  .log-tooltip { top: calc(100% + 5px); left: 0; width: max-content; max-width: min(22rem, 65vw); padding: 8px 10px; font-size: 12px; }
+  .log-button, .log-close, .log-tabs button, .log-pages button {
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+    min-height: 28px; padding: 4px 10px; border-radius: 8px; cursor: pointer; font-weight: 500;
+  }
+  .log-button { border: 1px solid transparent; background: var(--surface-tertiary); }
+  .log-button[data-variant="outline"] { background: var(--surface); border-color: var(--codey-border); }
+  .log-button[data-variant="default"] { background: var(--accent); color: white; }
+  .log-button[data-variant="destructive"] { background: var(--danger); color: white; }
+  .log-button[data-variant="destructive-light"] { background: color-mix(in srgb, var(--danger) 10%, transparent); color: var(--danger); }
+  .log-button[data-variant="ghost"], .log-button[data-variant="link"] { background: transparent; }
+  .log-button[data-variant="link"] { color: var(--accent); }
+  .log-button[data-size^="icon"], .log-close { padding: 3px; min-width: 26px; }
+  .log-button svg { width: 16px; height: 16px; flex: none; }
+  :where(.log-close, .log-button, .log-pages button, .log-tabs button):hover:not(:disabled) { box-shadow: inset 0 0 0 30px rgba(var(--codey-ink-rgb), 0.06); }
+  button:disabled, select:disabled, .log-input:has(:disabled) { opacity: .5; cursor: default; }
+  .log-tabs, .log-pages { display: flex; align-items: center; gap: 2px; }
+  .log-tabs { background: var(--surface-tertiary); border-radius: 9px; padding: 2px; }
+  .log-tabs [aria-selected="true"], .log-pages [aria-current] { background: var(--surface); box-shadow: 0 1px 4px #0002; color: var(--accent); }
+  .log-alert, .log-chip { --tone: var(--muted); color: var(--tone); background: color-mix(in srgb, var(--tone) 12%, transparent); }
+  [data-tone="success"] { --tone: var(--success); }
+  [data-tone="danger"] { --tone: var(--danger); }
+  [data-tone="warning"] { --tone: var(--warning); }
+  [data-tone="accent"] { --tone: var(--accent); }
+  .log-alert { display: flex; align-items: center; gap: 8px; padding: 10px; border-radius: 8px; }
+  .log-alert-content { flex: 1; }
+  .log-alert-indicator { border-radius: 50%; width: 8px; height: 8px; background: currentColor; }
+  .log-chip { display: inline-flex; align-items: center; padding: 2px 6px; border-radius: 20px; font-size: 11px; line-height: 1.4; white-space: nowrap; }
+  .log-table-scroll { overflow-x: auto; }
+  .log-table { width: 100%; font-size: 12px; }
+  .log-table :where(th, td) { padding: 6px 8px; border-bottom: 1px solid var(--codey-border-subtle); text-align: start; }
+  .log-table thead { background: var(--surface-tertiary); }
+  .log-table tbody th { font-weight: 400; }
+  .log-backdrop[open] {
+    position: fixed; inset: 0; margin: 0; display: grid; place-items: center;
+    width: 100%; height: 100%; max-width: none; max-height: none; border: 0;
+    background: transparent; color: var(--foreground); font-size: 13px;
+  }
+  .log-backdrop::backdrop { background: #0006; }
+  .log-modal {
+    position: relative; display: flex; flex-direction: column; gap: 16px; padding: 20px;
+    border-radius: 12px; max-width: 100%; max-height: 100%; overflow: auto; background: var(--surface); box-shadow: 0 10px 40px #0003;
+  }
+  .log-modal-close { position: absolute; top: 10px; right: 10px; font-size: 19px; }
+  .log-modal-header { padding-right: 28px; }
+  .log-modal-footer { display: flex; gap: 8px; justify-content: flex-end; }
+  .log-backdrop[data-drawer] { justify-items: end; }
+  .log-backdrop[data-drawer] .log-modal { height: 100%; border-radius: 12px 0 0 12px; }
+  .log-drawer-body { flex: 1; min-height: 0; overflow-y: auto; }
+  .log-spinner { width: 1em; height: 1em; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; }
+  @media (prefers-reduced-motion: no-preference) {
+    .log-spinner { animation: log-spin .7s linear infinite; }
+    .log-backdrop[data-drawer] .log-modal { animation: log-slide .15s ease-out; }
+  }
+  @keyframes log-spin { to { transform: rotate(1turn); } }
+  @keyframes log-slide { from { transform: translateX(100%); } }
 }

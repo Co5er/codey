@@ -4,7 +4,7 @@ import ReactDOM from "react-dom/client";
 import { enableShadowDOM } from "react-stately/private/flags/flags";
 import { UiProvider } from "./UiProvider";
 import utilityStyles from "./tailwind.css?inline";
-import { shadowStyleSheet } from "./shadowStyles";
+import { createShadowStyleRegistry, shadowStyleSheet } from "./shadowStyles";
 import { App } from "./App";
 import coreStyles from "./styles.css?inline";
 import operationsStyles from "./styles.operations.css?inline";
@@ -117,18 +117,16 @@ if (!window.__codeySettingsOverlay) {
   host.setAttribute("aria-hidden", "true");
   const shadow = host.attachShadow({ mode: "open" });
   const stylesStartedAt = now();
-  shadow.adoptedStyleSheets = [
-    shadowStyleSheet(
-      utilityStyles,
-      coreStyles,
-      operationsStyles,
-      modelStyles,
-      featureStyles,
-      diagnosticStyles,
-      usageAnalysisStyles,
-      responsiveStyles,
-    ),
-  ];
+  const baseSheets = [coreStyles, operationsStyles];
+  const sectionSheets = {
+    models: modelStyles, features: featureStyles, diagnostics: diagnosticStyles, usageAnalysis: usageAnalysisStyles,
+  };
+  const registry = typeof createShadowStyleRegistry === "function"
+    ? createShadowStyleRegistry(shadow, { utilityCss: utilityStyles, baseSheets, sectionSheets, responsiveCss: responsiveStyles })
+    : undefined;
+  if (!registry) {
+    shadow.adoptedStyleSheets = [shadowStyleSheet(utilityStyles, ...baseSheets, ...Object.values(sectionSheets), responsiveStyles)];
+  }
   const stylesInstalledAt = now();
   // HeroUI 的主题变量声明在 :root / [data-theme] 上，ShadowRoot 内没有 :root，
   // 因此在两个挂载容器上显式声明主题；react-aria 也需要开启 Shadow DOM 感知。
@@ -172,6 +170,7 @@ if (!window.__codeySettingsOverlay) {
           modalVisible={nextVisible}
           onAfterClose={hide}
           onClose={close}
+          onEnsureStyleSection={registry?.ensureSection}
         />
         <CommitTiming timing={nextVisible ? currentOpen : null} />
       </UiProvider>,

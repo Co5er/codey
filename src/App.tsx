@@ -1,4 +1,4 @@
-import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { memo, startTransition, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { toast } from "@heroui/react";
 import {
   IconBrandGithub,
@@ -66,6 +66,7 @@ import type {
   Profile,
 } from "./App.types";
 import { Button, Tooltip } from "./components/ui";
+import type { StyleSection } from "./shadowStyles";
 
 const Check = IconCheck;
 const extensionRequest: ExtensionTransport = request => invoke("codex_extensions", { request });
@@ -152,13 +153,28 @@ function ConfigApplyErrorToastHost(props: {
   return <ConfigApplyErrorToast {...props} ready={ready} />;
 }
 
+function useRetainedDialog(open: boolean) {
+  const [retained, setRetained] = useState(open);
+  useEffect(() => {
+    if (open === retained) return;
+    if (open) {
+      setRetained(true);
+      return;
+    }
+    const timer = window.setTimeout(() => setRetained(false), 150);
+    return () => window.clearTimeout(timer);
+  }, [open, retained]);
+  return open || retained;
+}
+
 export function App({
   embedded = false,
   modalContainer,
   modalVisible = true,
   onAfterClose,
   onClose,
-}: AppProps) {
+  onEnsureStyleSection,
+}: AppProps & { onEnsureStyleSection?: (section: StyleSection) => void }) {
   const {
     config,
     dirty,
@@ -257,6 +273,22 @@ export function App({
   }, [restartStatusError, setNotice]);
 
   const provider = providerStatus?.provider;
+  const [panelReady, setPanelReady] = useState(!embedded);
+  const canShowPanel = Boolean(config && provider && overlayActive);
+  useEffect(() => {
+    if (panelReady || !canShowPanel) return;
+    // 给已提交的外壳一次绘制机会，再挂载概览里的控件。重新打开时保留现有状态。
+    let timer: number | undefined;
+    const schedulePanel = () => {
+      timer = window.setTimeout(() => startTransition(() => setPanelReady(true)), 0);
+    };
+    const frame = typeof requestAnimationFrame === "function" ? requestAnimationFrame(schedulePanel) : undefined;
+    if (frame === undefined) schedulePanel();
+    return () => {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      window.clearTimeout(timer);
+    };
+  }, [canShowPanel, panelReady]);
   const isBusy = busy !== null;
   const configLoaded = config !== null;
   const setSubagentOptimization = useCallback((enabled: boolean) => {
@@ -349,6 +381,8 @@ export function App({
     applyConfigResult: (result) => applyCommandResult(result, adoptRouteConfig),
     setNotice: handleModelSelectionNotice,
   });
+  const mountModelPicker = useRetainedDialog(modelPickerVisible);
+  const mountSystemSettings = useRetainedDialog(systemSettingsOpen);
   const {
     automaticallyChecking,
     updateResult,
@@ -1299,6 +1333,7 @@ export function App({
           traceLogWriteProtectionActive: result.traceLogWriteProtectionActive,
         }));
         const incomplete = result.status === "partial" || result.errors.length > 0;
+        onEnsureStyleSection?.("diagnostics");
         replaceCleanupToast(() => toast(`${title}：${incomplete ? "部分项目未完成" : "分析并清理完成"}`, {
           description: <DiagnosticCleanupNotice result={result} target={target} />,
           variant: incomplete ? "warning" : "success",
@@ -1410,9 +1445,32 @@ export function App({
   const handleModelPickerOpenChange = useStableEvent((open: boolean) => {
     if (!isBusy || open) setModelPickerVisible(open);
   });
-  if (!config || !provider) {
+  const brand = (
+    <div className="sidebar-brand">
+      <CodeyBrandMark />
+      <div className="sidebar-brand-text">
+        <h1>Codey</h1>
+        <span>控制台</span>
+      </div>
+    </div>
+  );
+  const closeButton = embedded && (
+    <Button
+      key="settings-close"
+      aria-label="关闭配置"
+      className="settings-close-button"
+      disabled={isBusy}
+      onClick={handleCloseSettings}
+      size="icon"
+      variant="ghost"
+    >
+      <X size={16} aria-hidden="true" />
+    </Button>
+  );
+  if (!config || !provider || !panelReady) {
+    const LoadingShell = embedded ? "div" : "main";
     const loadingContent = (
-      <main className={`app-shell loading-shell${loadFailed ? " is-error" : ""}`}>
+      <LoadingShell className={`app-shell loading-shell${loadFailed ? " is-error" : ""}`}>
         <div className="loading-card">
           <div className="loading-mark">
             <GitBranch size={18} />
@@ -1444,17 +1502,25 @@ export function App({
           container={popupContainer}
           controller={confirmationController}
         />
-      </main>
+      </LoadingShell>
     );
     return embedded ? (
       <SettingsModalShell
         afterClose={onAfterClose}
         container={modalContainer}
         onCancel={handleCloseSettings}
-        title="Codey 配置"
+        header={null}
         visible={modalVisible}
       >
-        {loadingContent}
+        <main className="app-shell embedded">
+          {closeButton}
+          <div className="settings-layout">
+            <div className="settings-sidebar" aria-hidden="true">
+              <div className="settings-sidebar-header">{brand}</div>
+            </div>
+            {loadingContent}
+          </div>
+        </main>
       </SettingsModalShell>
     ) : (
       loadingContent
@@ -1491,16 +1557,6 @@ export function App({
       : status.running
         ? "running"
         : "stopped";
-
-  const brand = (
-    <div className="sidebar-brand">
-      <CodeyBrandMark />
-      <div className="sidebar-brand-text">
-        <h1>Codey</h1>
-        <span>控制台</span>
-      </div>
-    </div>
-  );
 
   const saving = busy === "save";
   const saveButtonText = saving ? "保存中" : dirty ? "保存更改" : "已保存";
@@ -1646,6 +1702,14 @@ export function App({
     </>
   );
 
+  // SettingsLayout 只调用已访问页的渲染函数，子组件第一次渲染前即已具备对应样式。
+  function styled(section: StyleSection, children: ReactNode) {
+    onEnsureStyleSection?.(section);
+    return children;
+  }
+  if (usageAnalysisOpen) onEnsureStyleSection?.("usageAnalysis");
+  if (mountModelPicker) onEnsureStyleSection?.("models");
+
   const appContent = (
     <main className={`app-shell${embedded ? " embedded" : ""}`}>
       <a
@@ -1664,18 +1728,7 @@ export function App({
         {usageAnalysisOpen ? "跳至用量分析" : "跳至设置内容"}
       </a>
 
-      {embedded && (
-        <Button
-          aria-label="关闭配置"
-          className="settings-close-button"
-          disabled={isBusy}
-          onClick={handleCloseSettings}
-          size="icon"
-          variant="ghost"
-        >
-          <X size={16} aria-hidden="true" />
-        </Button>
-      )}
+      {closeButton}
 
       {usageAnalysisOpen && (
         <>
@@ -1732,7 +1785,7 @@ export function App({
               </div>
             </>
           ),
-          models: (active) => (
+          models: (active) => styled("models",
             <ModelSection
               active={active}
               config={config}
@@ -1764,7 +1817,7 @@ export function App({
               onRequestConfirmation={setConfirmation}
             />
           ),
-          prompt: (active) => (
+          prompt: (active) => styled("features",
             <PromptOptimizationCard
               active={active}
               config={config}
@@ -1774,7 +1827,7 @@ export function App({
               onNotice={setNotice}
             />
           ),
-          subagents: (active) => (
+          subagents: (active) => styled("features",
             <SubagentPolicyCard
               active={active}
               config={config}
@@ -1784,13 +1837,13 @@ export function App({
               onSubagentOptimizationChange={handleSubagentOptimizationChange}
             />
           ),
-          plugins: (active) => (
+          plugins: (active) => styled("features",
             <CodeyPluginsSection active={active} container={popupContainer} />
           ),
-          mcp: (active) => (
+          mcp: (active) => styled("features",
             <CodexExtensionsPage kind="mcp" active={active} request={extensionRequest} container={popupContainer} />
           ),
-          skills: (active) => (
+          skills: (active) => styled("features",
             <CodexExtensionsPage kind="skill" active={active} request={extensionRequest} container={popupContainer} />
           ),
         }}
@@ -1804,7 +1857,7 @@ export function App({
         onRetry={handleRetryConfigApply}
       />
 
-      <ModelPickerDialog
+      {mountModelPicker && <ModelPickerDialog
         open={modelPickerVisible}
         routeConfigReadOnly={config?.localRouterEnabled === false}
         officialOnly={officialOnly}
@@ -1836,14 +1889,14 @@ export function App({
         onDeleteThirdPartyModel={deleteDraftThirdPartyModel}
         onAutoReviewSupportedChange={setDraftAutoReviewSupported}
         onSave={saveModelSelection}
-      />
+      />}
 
       <ConfirmationDialogHost
         container={popupContainer}
         controller={confirmationController}
       />
 
-      <SystemSettingsDialog
+      {mountSystemSettings && <SystemSettingsDialog
         open={systemSettingsOpen}
         onOpenChange={setSystemSettingsOpen}
         container={popupContainer}
@@ -1856,7 +1909,7 @@ export function App({
         configRepairNotice={configRepairNotice}
         codeyUpdatePolicy={config.codeyUpdatePolicy}
         onCodeyUpdatePolicyChange={handleChangeUpdatePolicy}
-      />
+      />}
     </main>
   );
   return embedded ? (

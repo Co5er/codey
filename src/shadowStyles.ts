@@ -9,12 +9,41 @@ function propertyDefaults(sheet: CSSStyleSheet): string {
     .join("\n");
 }
 
-// 构造一次样式表并直接由 ShadowRoot 采用：与先解析再塞 <style> 相比，
-// 数百 KB 的 CSS 只解析一遍。
-export function shadowStyleSheet(utilityCss: string, ...sheets: string[]): CSSStyleSheet {
+function parseSheet(css: string): CSSStyleSheet {
   const sheet = new CSSStyleSheet();
-  sheet.replaceSync([utilityCss.replace(/:root\b/g, ":host"), ...sheets].join("\n"));
-  const defaults = propertyDefaults(sheet);
-  if (defaults) sheet.insertRule(`@layer properties {${defaults}}`, sheet.cssRules.length);
+  sheet.replaceSync(css);
   return sheet;
+}
+
+export function shadowStyleSheet(utilityCss: string, ...sheets: string[]): CSSStyleSheet {
+  const utility = utilityCss.replace(/:root\b/g, ":host");
+  const sheet = parseSheet(utility);
+  const defaults = propertyDefaults(sheet);
+  const rule = defaults && `@layer properties {${defaults}}`;
+  if (sheets.length) sheet.replaceSync([utility, ...sheets, rule].join("\n"));
+  else if (rule) sheet.insertRule(rule, sheet.cssRules.length);
+  return sheet;
+}
+
+export type StyleSection = "models" | "features" | "diagnostics" | "usageAnalysis";
+
+export function createShadowStyleRegistry(shadow: ShadowRoot, options: {
+  utilityCss: string;
+  baseSheets: string[];
+  sectionSheets: Record<StyleSection, string>;
+  responsiveCss: string;
+}) {
+  const base = [shadowStyleSheet(options.utilityCss), parseSheet(options.baseSheets.join("\n"))];
+  const responsive = parseSheet(options.responsiveCss);
+  const order = Object.keys(options.sectionSheets) as StyleSection[];
+  const installed = new Map<StyleSection, CSSStyleSheet>();
+  shadow.adoptedStyleSheets = [...base, responsive];
+  return {
+    ensureSection(name: StyleSection) {
+      if (installed.has(name)) return;
+      installed.set(name, parseSheet(options.sectionSheets[name]));
+      // 保持原有层叠顺序，窄屏覆盖始终排在所有已访问页面之后。
+      shadow.adoptedStyleSheets = [...base, ...order.flatMap(key => installed.get(key) ?? []), responsive];
+    },
+  };
 }

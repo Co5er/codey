@@ -1,7 +1,8 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::io::Read;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -48,24 +49,67 @@ const MINIMUM_VERIFICATION_BUDGET: Duration =
     VERIFY_RESERVED.saturating_add(INJECTION_FINISH_MARGIN);
 const SESSION_TOOLS_INJECT_TIMEOUT: Duration = Duration::from_secs(8);
 const MCP_RELOAD_EVALUATE_TIMEOUT: Duration = Duration::from_secs(20);
-const CODEY_BRIDGE_SCRIPT: &str = include_str!("../../dist-overlay/inject/codey-bridge.js");
-const MODEL_WHITELIST_INJECT_SCRIPT: &str =
-    include_str!("../../dist-overlay/inject/model-whitelist-inject.js");
-const RENDERER_INJECT_SCRIPT: &str = include_str!("../../dist-overlay/inject/renderer-inject.js");
-const CODEY_SESSION_TOOLS_SCRIPT: &str = include_str!("../../dist-overlay/inject/codey-inject.js");
-const PET_CONTROL_SHIELD_SCRIPT: &str =
-    include_str!("../../dist-overlay/inject/pet-control-shield.js");
-const SECURITY_WARNING_SHIELD_SCRIPT: &str =
-    include_str!("../../dist-overlay/inject/security-warning-shield.js");
-const QUOTA_NOTICE_DISMISS_SCRIPT: &str =
-    include_str!("../../dist-overlay/inject/quota-notice-dismiss.js");
-const QUOTA_UNLOCK_SCRIPT: &str = include_str!("../../dist-overlay/inject/quota-unlock.js");
-const SETTINGS_OVERLAY_SCRIPT: &str = include_str!("../../dist-overlay/codey-overlay.js");
-const PLUGIN_MARKETPLACE_FIX_SCRIPT: &str =
-    include_str!("../../dist-overlay/inject/plugin-marketplace-fix.js");
-const PROMPT_OPTIMIZE_SCRIPT: &str = include_str!("../../dist-overlay/inject/prompt-optimize.js");
-const CONVERSATION_STATS_SCRIPT: &str =
-    include_str!("../../dist-overlay/inject/conversation-stats-inject.js");
+pub(crate) fn decompress_embedded_asset(name: &str, gzip: &[u8]) -> Result<String> {
+    // gzipSync emits one member without optional headers. zip's production
+    // DEFLATE reader accepts the same payload and verifies its CRC32.
+    anyhow::ensure!(
+        gzip.len() >= 18 && gzip.starts_with(&[0x1f, 0x8b, 8, 0]),
+        "invalid embedded gzip header: {name}"
+    );
+    let (member, trailer) = gzip.split_at(gzip.len() - 8);
+    let deflate = &member[10..];
+    let raw_size = u32::from_le_bytes(trailer[4..].try_into().unwrap());
+    let mut header = [0_u8; 30];
+    header[..4].copy_from_slice(b"PK\x03\x04");
+    header[4] = 20; // ZIP version 2.0
+    header[8] = 8; // DEFLATE
+    header[14..18].copy_from_slice(&trailer[..4]);
+    let compressed_size = u32::try_from(deflate.len()).context("embedded DEFLATE size")?;
+    header[18..22].copy_from_slice(&compressed_size.to_le_bytes());
+    header[22..26].copy_from_slice(&raw_size.to_le_bytes());
+    let mut stream = header.as_slice().chain(deflate);
+    let mut entry = zip::read::read_zipfile_from_stream(&mut stream)?
+        .with_context(|| format!("missing embedded script: {name}"))?;
+    let mut script = String::new();
+    entry
+        .read_to_string(&mut script)
+        .with_context(|| format!("invalid embedded script: {name}"))?;
+    anyhow::ensure!(script.len() == raw_size as usize, "invalid size: {name}");
+    Ok(script)
+}
+
+macro_rules! embedded_script {
+    ($path:literal) => {
+        LazyLock::new(|| {
+            decompress_embedded_asset($path, include_bytes!($path))
+                .expect(concat!("invalid embedded script: ", $path))
+        })
+    };
+}
+
+static CODEY_BRIDGE_SCRIPT: LazyLock<String> =
+    embedded_script!("../../dist-overlay/inject/codey-bridge.js.gz");
+static MODEL_WHITELIST_INJECT_SCRIPT: LazyLock<String> =
+    embedded_script!("../../dist-overlay/inject/model-whitelist-inject.js.gz");
+static RENDERER_INJECT_SCRIPT: LazyLock<String> =
+    embedded_script!("../../dist-overlay/inject/renderer-inject.js.gz");
+const CODEY_SESSION_TOOLS_SCRIPT_GZ: &[u8] =
+    include_bytes!("../../dist-overlay/inject/codey-inject.js.gz");
+static PET_CONTROL_SHIELD_SCRIPT: LazyLock<String> =
+    embedded_script!("../../dist-overlay/inject/pet-control-shield.js.gz");
+static SECURITY_WARNING_SHIELD_SCRIPT: LazyLock<String> =
+    embedded_script!("../../dist-overlay/inject/security-warning-shield.js.gz");
+static QUOTA_NOTICE_DISMISS_SCRIPT: LazyLock<String> =
+    embedded_script!("../../dist-overlay/inject/quota-notice-dismiss.js.gz");
+static QUOTA_UNLOCK_SCRIPT: LazyLock<String> =
+    embedded_script!("../../dist-overlay/inject/quota-unlock.js.gz");
+const SETTINGS_OVERLAY_SCRIPT_GZ: &[u8] = include_bytes!("../../dist-overlay/codey-overlay.js.gz");
+static PLUGIN_MARKETPLACE_FIX_SCRIPT: LazyLock<String> =
+    embedded_script!("../../dist-overlay/inject/plugin-marketplace-fix.js.gz");
+static PROMPT_OPTIMIZE_SCRIPT: LazyLock<String> =
+    embedded_script!("../../dist-overlay/inject/prompt-optimize.js.gz");
+static CONVERSATION_STATS_SCRIPT: LazyLock<String> =
+    embedded_script!("../../dist-overlay/inject/conversation-stats-inject.js.gz");
 const MAX_INJECTION_ERROR_CHARS: usize = 500;
 // 面向用户的是归类后的摘要；完整错误链只进诊断与错误日志，单独给一个更大预算。
 const MAX_INJECTION_DETAIL_CHARS: usize = 2000;
@@ -344,7 +388,7 @@ fn build_builtin_injection_scripts(
         (
             "bridge-helpers",
             "桥接辅助",
-            CODEY_BRIDGE_SCRIPT,
+            CODEY_BRIDGE_SCRIPT.as_str(),
             r#"typeof window.__codexSessionDeleteBridge === "function"
               && typeof window.__codeyCall === "function"
               ? "桥接函数可调用" : """#
@@ -355,7 +399,7 @@ fn build_builtin_injection_scripts(
         (
             "model-whitelist",
             "模型白名单",
-            MODEL_WHITELIST_INJECT_SCRIPT,
+            MODEL_WHITELIST_INJECT_SCRIPT.as_str(),
             r#"(() => {
               const patch = window.__codeyModelWhitelistPatch;
               if (!patch || typeof patch.snapshot !== "function") return "";
@@ -370,7 +414,7 @@ fn build_builtin_injection_scripts(
         (
             "pet-control-shield",
             "宠物控制精简",
-            PET_CONTROL_SHIELD_SCRIPT,
+            PET_CONTROL_SHIELD_SCRIPT.as_str(),
             format!(
                 r#"window.__codeyPetControlShield?.enabled === {slim_codex_pet}
                   && typeof window.__codeyPetControlShield?.block === "function"
@@ -391,7 +435,7 @@ fn build_builtin_injection_scripts(
         (
             "security-warning-shield",
             "安全提示控制",
-            SECURITY_WARNING_SHIELD_SCRIPT,
+            SECURITY_WARNING_SHIELD_SCRIPT.as_str(),
             format!(
                 r#"window.__codeySecurityWarningShieldInstalled === true
                   && window.__codeySecurityWarningShield?.enabled === {hide_full_access_warning}
@@ -413,7 +457,7 @@ fn build_builtin_injection_scripts(
         (
             "quota-notice-dismiss",
             "额度提示关闭",
-            QUOTA_NOTICE_DISMISS_SCRIPT,
+            QUOTA_NOTICE_DISMISS_SCRIPT.as_str(),
             r#"window.__codeyQuotaNoticeDismissInstalled === true
               && typeof window.__codeyQuotaNoticeDismiss?.scan === "function"
               && typeof window.__codeyQuotaNoticeDismiss?.dismiss === "function"
@@ -435,7 +479,7 @@ fn build_builtin_injection_scripts(
         (
             "renderer-controls",
             "渲染器控制",
-            RENDERER_INJECT_SCRIPT,
+            RENDERER_INJECT_SCRIPT.as_str(),
             r#"(() => {
               if (window.__codeyRendererCoreLoaded !== true
                 || typeof window.__codeyRendererScan !== "function"
@@ -448,7 +492,7 @@ fn build_builtin_injection_scripts(
         (
             "conversation-stats",
             "会话状态条",
-            CONVERSATION_STATS_SCRIPT,
+            CONVERSATION_STATS_SCRIPT.as_str(),
             r#"window.__codeyConversationStats?.installed === true
               ? "会话状态条已就绪" : """#
                 .to_string(),
@@ -457,7 +501,7 @@ fn build_builtin_injection_scripts(
         (
             "plugin-marketplace-compatibility",
             "插件市场兼容",
-            PLUGIN_MARKETPLACE_FIX_SCRIPT,
+            PLUGIN_MARKETPLACE_FIX_SCRIPT.as_str(),
             r#"window.__codeyPluginMarketplaceFixInstalled === true
               && typeof window.__codeyEnsurePluginBridge === "function"
               && window.electronBridge?.sendMessageFromView?.__codeyPatched === true
@@ -468,7 +512,7 @@ fn build_builtin_injection_scripts(
         (
             "prompt-optimize",
             "提示词优化",
-            PROMPT_OPTIMIZE_SCRIPT,
+            PROMPT_OPTIMIZE_SCRIPT.as_str(),
             r#"(() => {
               const optimizer = window.__codeyPromptOptimize;
               if (!optimizer || typeof optimizer.snapshot !== "function") return "";
@@ -486,7 +530,7 @@ fn build_builtin_injection_scripts(
         builtin_scripts.push((
             "quota-unlock",
             "额度状态兼容",
-            QUOTA_UNLOCK_SCRIPT,
+            QUOTA_UNLOCK_SCRIPT.as_str(),
             r#"(() => {
               const helper = window.__codeyQuotaUnlock;
               const status = helper?.status?.();
@@ -501,19 +545,8 @@ fn build_builtin_injection_scripts(
             Feature,
         ));
     }
-    let mut core_bundle = String::with_capacity(
-        CODEY_BRIDGE_SCRIPT.len()
-            + MODEL_WHITELIST_INJECT_SCRIPT.len()
-            + RENDERER_INJECT_SCRIPT.len()
-            + PET_CONTROL_SHIELD_SCRIPT.len()
-            + SECURITY_WARNING_SHIELD_SCRIPT.len()
-            + QUOTA_NOTICE_DISMISS_SCRIPT.len()
-            + QUOTA_UNLOCK_SCRIPT.len()
-            + PLUGIN_MARKETPLACE_FIX_SCRIPT.len()
-            + PROMPT_OPTIMIZE_SCRIPT.len()
-            + CONVERSATION_STATS_SCRIPT.len()
-            + 4096,
-    );
+    let script_bytes: usize = builtin_scripts.iter().map(|entry| entry.2.len()).sum();
+    let mut core_bundle = String::with_capacity(script_bytes + 4096);
     let mut descriptors = Vec::with_capacity(builtin_scripts.len());
     for (id, name, script, probe, visibility) in builtin_scripts {
         // V8 assigns one source URL per evaluation, including all guarded built-ins.
@@ -2140,13 +2173,22 @@ fn with_lazy_loaders(handler: BridgeHandler, websocket_url: Arc<str>) -> BridgeH
 
 fn prepared_settings_overlay_load_script() -> Arc<str> {
     SETTINGS_OVERLAY_LOAD_SCRIPT
-        .get_or_init(|| Arc::from(settings_overlay_load_script(SETTINGS_OVERLAY_SCRIPT)))
+        .get_or_init(|| {
+            let raw = decompress_embedded_asset("codey-overlay.js.gz", SETTINGS_OVERLAY_SCRIPT_GZ)
+                .expect("invalid embedded settings overlay");
+            Arc::from(settings_overlay_load_script(&raw))
+        })
         .clone()
 }
 
 fn prepared_session_tools_load_script() -> Arc<str> {
     SESSION_TOOLS_LOAD_SCRIPT
-        .get_or_init(|| Arc::from(session_tools_load_script(CODEY_SESSION_TOOLS_SCRIPT)))
+        .get_or_init(|| {
+            let raw =
+                decompress_embedded_asset("codey-inject.js.gz", CODEY_SESSION_TOOLS_SCRIPT_GZ)
+                    .expect("invalid embedded session tools");
+            Arc::from(session_tools_load_script(&raw))
+        })
         .clone()
 }
 
@@ -2413,6 +2455,67 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_embedded_scripts_round_trip_to_their_built_javascript() {
+        let dist = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../dist-overlay");
+        let overlay =
+            decompress_embedded_asset("codey-overlay.js.gz", SETTINGS_OVERLAY_SCRIPT_GZ).unwrap();
+        let session_tools =
+            decompress_embedded_asset("codey-inject.js.gz", CODEY_SESSION_TOOLS_SCRIPT_GZ).unwrap();
+        let scripts: [(&str, &str); 12] = [
+            ("codey-overlay.js", &overlay),
+            ("inject/codey-bridge.js", &CODEY_BRIDGE_SCRIPT),
+            (
+                "inject/model-whitelist-inject.js",
+                &MODEL_WHITELIST_INJECT_SCRIPT,
+            ),
+            ("inject/renderer-inject.js", &RENDERER_INJECT_SCRIPT),
+            ("inject/codey-inject.js", &session_tools),
+            ("inject/pet-control-shield.js", &PET_CONTROL_SHIELD_SCRIPT),
+            (
+                "inject/security-warning-shield.js",
+                &SECURITY_WARNING_SHIELD_SCRIPT,
+            ),
+            (
+                "inject/quota-notice-dismiss.js",
+                &QUOTA_NOTICE_DISMISS_SCRIPT,
+            ),
+            ("inject/quota-unlock.js", &QUOTA_UNLOCK_SCRIPT),
+            (
+                "inject/plugin-marketplace-fix.js",
+                &PLUGIN_MARKETPLACE_FIX_SCRIPT,
+            ),
+            ("inject/prompt-optimize.js", &PROMPT_OPTIMIZE_SCRIPT),
+            (
+                "inject/conversation-stats-inject.js",
+                &CONVERSATION_STATS_SCRIPT,
+            ),
+        ];
+        for (name, script) in scripts {
+            let raw = std::fs::read(dist.join(name)).unwrap();
+            assert!(script.as_bytes() == raw, "{name}");
+        }
+        assert!(overlay.contains("codey-overlay-root"));
+    }
+
+    #[test]
+    fn corrupt_embedded_gzip_returns_an_error() {
+        let gzip = include_bytes!("../../dist-overlay/inject/quota-notice-dismiss.js.gz");
+        assert!(decompress_embedded_asset("truncated header", &gzip[..9]).is_err());
+
+        let mut invalid_block = gzip.to_vec();
+        invalid_block[10] |= 0b110; // Reserved DEFLATE block type.
+        assert!(decompress_embedded_asset("invalid block", &invalid_block).is_err());
+
+        let mut wrong_crc = gzip.to_vec();
+        wrong_crc[gzip.len() - 8] ^= 1;
+        assert!(decompress_embedded_asset("wrong CRC32", &wrong_crc).is_err());
+
+        let mut wrong_size = gzip.to_vec();
+        wrong_size[gzip.len() - 4] ^= 1;
+        assert!(decompress_embedded_asset("wrong size", &wrong_size).is_err());
+    }
 
     #[test]
     fn prefetch_handoff_leaves_time_for_injection() {
@@ -3609,7 +3712,9 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
         assert!(core.contains("__codeyLazyLoader"));
         assert!(!core.contains("codey-settings-overlay-host"));
         assert!(!core.contains("hardDeletedMessageKeys"));
-        assert!(core.len() < SETTINGS_OVERLAY_SCRIPT.len());
+        let overlay =
+            decompress_embedded_asset("codey-overlay.js.gz", SETTINGS_OVERLAY_SCRIPT_GZ).unwrap();
+        assert!(core.len() < overlay.len());
         assert!(core.contains("插件市场兼容 injection failed"));
         assert!(core.contains("window.__codeyInjectionStatus"));
         assert!(prepared.scripts[1].contains("window.userScriptRan = true;"));

@@ -1,8 +1,7 @@
 import { useEffect, useState } from "react";
 import ReactDOM from "react-dom/client";
-import { UiProvider } from "./UiProvider";
+import { AppearanceProvider } from "./AppearanceProvider";
 import utilityStyles from "./tailwind-request-logs.css?inline";
-import coreStyles from "./styles.css?inline";
 import requestLogStyles from "./styles.request-log.css?inline";
 import { invoke } from "./api";
 import { errorText } from "./appUtils";
@@ -102,13 +101,12 @@ document.title = "Codey 请求日志";
 const style = document.createElement("style");
 style.textContent = [
   utilityStyles,
-  coreStyles,
   requestLogStyles,
 ].join("\n");
 document.head.appendChild(style);
 const root = document.getElementById("root") ?? document.body.appendChild(document.createElement("div"));
 ReactDOM.createRoot(root).render(
-  <UiProvider>
+  <AppearanceProvider>
     <RequestLogPage />
-  </UiProvider>,
+  </AppearanceProvider>,
 );

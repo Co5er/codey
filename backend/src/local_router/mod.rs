@@ -38,6 +38,7 @@ use tokio_tungstenite::tungstenite::{
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, accept_hdr_async_with_config};
 use uuid::Uuid;
 
+use crate::cdp::decompress_embedded_asset;
 use crate::config::{
     CodeyConfig, ProviderProfile, RouteRequestLogBackend, UPSTREAM_PROTOCOL_ANTHROPIC_MESSAGES,
     UPSTREAM_PROTOCOL_OPENAI_CHAT_COMPLETIONS, UPSTREAM_PROTOCOL_OPENAI_RESPONSES,
@@ -163,7 +164,12 @@ const RESPONSES_WEBSOCKET_PATHS: [&str; 2] = ["/v1/responses", "/responses"];
 const REQUEST_LOG_PAGE_PATH: &str = "/codey/request-logs";
 const REQUEST_LOG_SCRIPT_PATH: &str = "/codey/request-logs.js";
 const REQUEST_LOG_ICON_PATH: &str = "/codey/request-logs-icon.png";
-const REQUEST_LOG_SCRIPT: &str = include_str!("../../../dist-overlay/codey-request-logs.js");
+const REQUEST_LOG_SCRIPT_GZ: &[u8] =
+    include_bytes!("../../../dist-overlay/codey-request-logs.js.gz");
+static REQUEST_LOG_SCRIPT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    decompress_embedded_asset("codey-request-logs.js", REQUEST_LOG_SCRIPT_GZ)
+        .expect("invalid embedded request log script")
+});
 const REQUEST_LOG_ICON: &[u8] = include_bytes!("../../icons/favicon.png");
 const REQUEST_LOG_PAGE: &str = r#"<!doctype html>
 <html lang="zh-CN">
@@ -295,6 +301,19 @@ mod stability_tests;
 #[cfg(test)]
 #[path = "../local_router_tail_tests.rs"]
 mod tail_tests;
+
+#[cfg(test)]
+#[test]
+fn request_log_script_round_trips_to_the_served_javascript() {
+    let raw = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../dist-overlay/codey-request-logs.js"
+    ))
+    .unwrap();
+    assert!(REQUEST_LOG_SCRIPT_GZ.len() < raw.len() / 2);
+    assert_eq!(REQUEST_LOG_SCRIPT.as_bytes(), raw);
+    assert!(REQUEST_LOG_SCRIPT.ends_with("//# sourceURL=codey/codey-request-logs.js\n"));
+}
 
 #[cfg(test)]
 mod tests;

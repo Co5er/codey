@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import test from "node:test";
 
 import { flushMicrotasks } from "./helpers/flush.mjs";
 import vm from "node:vm";
+import { createModuleGraph, autoStubModule, collectElements } from "./helpers/jsx-tree.mjs";
+import { FakeElementCore } from "./helpers/fake-element.mjs";
+import { loadTypeScriptModule } from "./helpers/load-typescript-module.mjs";
 
 const cdpSource = readFileSync(
   new URL("../backend/src/cdp.rs", import.meta.url),
@@ -16,6 +19,76 @@ assert.ok(loaderMatch, "lazy settings overlay loader script must be discoverable
 const loaderScript = loaderMatch[1];
 
 const flushPromises = flushMicrotasks;
+
+test("overlay parses only requested sheets, preserving responsive priority and utility defaults", async t => {
+  const parsed = [], scanned = [];
+  class Supports { cssRules = [{ cssText: "* { --tw-test: 0; }" }]; }
+  class Layer { name = "properties"; cssRules = [new Supports()]; }
+  class Sheet {
+    replaceSync(css) { parsed.push(css); this.css = css; }
+    get cssRules() { scanned.push(this.css); return [new Layer()]; }
+    insertRule(css) { this.defaults = css; }
+  }
+  Object.assign(globalThis, { CSSStyleSheet: Sheet, CSSLayerBlockRule: Layer, CSSSupportsRule: Supports });
+  t.after(() => { delete globalThis.CSSStyleSheet; delete globalThis.CSSLayerBlockRule; delete globalThis.CSSSupportsRule; });
+  const { createShadowStyleRegistry, shadowStyleSheet } = await loadTypeScriptModule(new URL("../src/shadowStyles.ts", import.meta.url));
+  const shadow = {};
+  const registry = createShadowStyleRegistry(shadow, { utilityCss: ":root{}", baseSheets: ["core", "ops"],
+    sectionSheets: { models: "models", features: "features", diagnostics: "diagnostics", usageAnalysis: "usage" },
+    responsiveCss: "responsive" });
+  assert.deepEqual(parsed, [":host{}", "core\nops", "responsive"]);
+  const original = [...shadow.adoptedStyleSheets];
+  assert.match(original[0].defaults, /@layer properties.*--tw-test/);
+  for (const name of ["usageAnalysis", "features", "models", "diagnostics", "models", "features"]) registry.ensureSection(name);
+  assert.deepEqual(parsed.slice(3), ["usage", "features", "models", "diagnostics"]);
+  assert.deepEqual(shadow.adoptedStyleSheets.map(sheet => sheet.css), [":host{}", "core\nops", "models", "features", "diagnostics", "usage", "responsive"]);
+  assert.equal(shadow.adoptedStyleSheets[0], original[0]);
+  assert.equal(shadow.adoptedStyleSheets.at(-1), original.at(-1));
+  assert.match(shadowStyleSheet(":root{}", "other").css, /^:host\{\}\nother\n@layer properties/);
+  assert.deepEqual([...new Set(scanned)], [":host{}"]);
+});
+
+test("overlay startup gives App the same lazy section registry it installed", t => {
+  class Element extends FakeElementCore { attachShadow() { return new Element("shadow"); } }
+  const app = autoStubModule("app");
+  let tree, options;
+  const ensureSection = () => {};
+  globalThis.window = { clearTimeout() {} };
+  globalThis.document = { body: new Element("body"), createElement: tag => new Element(tag) };
+  t.after(() => { delete globalThis.window; delete globalThis.document; });
+  const css = Object.fromEntries(["tailwind", "styles", ...["operations", "models", "features", "diagnostics", "usage-analysis", "responsive"]
+    .map(name => "styles." + name)].map(name => ["./" + name + ".css?inline", name]));
+  createModuleGraph(new URL("../src/overlay.tsx", import.meta.url), { autoStub: true, stubs: {
+    ...css, "./App": app, "./UiProvider": autoStubModule(), "./api": autoStubModule(), "./useRuntimeStatus": autoStubModule(),
+    "./shadowStyles": { createShadowStyleRegistry(shadow, opts) { options = opts; return { ensureSection }; } },
+    "./overlayTheme": { installOverlayTheme: () => ({ sync() {} }) },
+    "react-dom/client": { createRoot: () => ({ render(value) { tree = value; } }) },
+  } });
+  assert.deepEqual(options.baseSheets, ["styles", "styles.operations"]);
+  assert.equal(options.utilityCss, "tailwind");
+  assert.equal(options.responsiveCss, "styles.responsive");
+  assert.deepEqual(options.sectionSheets, { models: "styles.models", features: "styles.features",
+    diagnostics: "styles.diagnostics", usageAnalysis: "styles.usage-analysis" });
+  assert.equal(tree, undefined);
+  window.__codeySettingsOverlay.open();
+  assert.equal(collectElements(tree, node => node.type === app.App)[0].props.onEnsureStyleSection, ensureSection);
+});
+
+test("Rust embeds the gzip forms and builds costly settings/session scripts only on demand", () => {
+  const router = readFileSync(new URL("../backend/src/local_router/mod.rs", import.meta.url), "utf8");
+  assert.doesNotMatch(cdpSource + router, /include_str!\("[^"]*dist-overlay/);
+  const production = cdpSource.split("mod tests {")[0];
+  const embeds = [...production.matchAll(/(?:embedded_script|include_bytes)!\("\.\.\/\.\.\/dist-overlay\/([^"]+\.js\.gz)"\)/g)];
+  const expected = readdirSync(new URL("../public/", import.meta.url)).filter(name => name.endsWith(".js"))
+    .map(name => "inject/" + name + ".gz").concat("codey-overlay.js.gz");
+  assert.equal(embeds.length, 12);
+  assert.deepEqual(embeds.map(match => match[1]).sort(), expected.sort());
+  assert.doesNotMatch(production, /static (?:SETTINGS_OVERLAY_SCRIPT|CODEY_SESSION_TOOLS_SCRIPT): LazyLock/);
+  assert.match(router, /include_bytes!\("\.\.\/\.\.\/\.\.\/dist-overlay\/codey-request-logs\.js\.gz"\)/);
+  assert.match(router, /LazyLock::new\(\|\|\s*\{\s*decompress_embedded_asset/);
+  const core = cdpSource.slice(cdpSource.indexOf("fn build_builtin_injection_scripts("), cdpSource.indexOf("fn append_guarded_script("));
+  assert.doesNotMatch(core, /\b(?:SETTINGS_OVERLAY_SCRIPT|CODEY_SESSION_TOOLS_SCRIPT)(?:_GZ)?\b/);
+});
 
 test("settings overlay loads once on first click and opens the real controller", async () => {
   let bridgeCalls = 0;

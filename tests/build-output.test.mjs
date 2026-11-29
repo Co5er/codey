@@ -1,9 +1,19 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { before, describe } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { writeBuildOutputs } from "../scripts/build-output.mjs";
+import { newestOverlayInputTime } from "../scripts/build-overlay.mjs";
+import { Cdp } from "../scripts/bench-renderer.mjs";
+import { Script } from "node:vm";
+import { build } from "vite";
 
 test("build outputs preserve unchanged assets and remove obsolete files and directories", (t) => {
   const directory = mkdtempSync(join(tmpdir(), "codey-build-output-"));
@@ -46,3 +56,421 @@ test("build outputs replace symlinks without writing outside the output director
   assert.equal(readFileSync(join(directory, "codey-overlay.js"), "utf8"), "overlay");
   assert.equal(readFileSync(join(directory, "inject/outside.js"), "utf8"), "inject");
 });
+
+const root = fileURLToPath(new URL("../", import.meta.url));
+const dist = join(root, "dist-overlay");
+const inject = readdirSync(join(root, "public")).filter(name => name.endsWith(".js")).map(name => "inject/" + name);
+const scripts = ["codey-overlay.js", "codey-request-logs.js", ...inject];
+const outputNames = scripts.flatMap(name => [name, name + ".gz"]);
+const chrome = [
+  process.env.CHROME_BIN,
+  process.env.ProgramFiles && join(process.env.ProgramFiles, "Google/Chrome/Application/chrome.exe"),
+  process.env["ProgramFiles(x86)"] && join(process.env["ProgramFiles(x86)"], "Microsoft/Edge/Application/msedge.exe"),
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome", "/usr/bin/chromium",
+].find(path => path && existsSync(path));
+
+function outputsAreCurrent(directory, names, newestInput) {
+  return names.every(name => {
+    const output = statSync(join(directory, name), { throwIfNoEntry: false });
+    return output?.isFile() && output.mtimeMs >= newestInput;
+  });
+}
+
+test("asset freshness checks nested inputs and each raw and compressed output", t => {
+  const directory = mkdtempSync(join(tmpdir(), "codey-build-freshness-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const inputs = ["src/nested/app.ts", "public/inject.js", "scripts/build-overlay.mjs", "scripts/build-output.mjs",
+    "vite.overlay.config.ts", "package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "patches/nested/library.patch",
+    "tsconfig.json", "backend/icons/Codey.ico", "backend/icons/favicon.png"];
+  writeBuildOutputs(directory, new Map(inputs.map(name => [name, "input"])));
+  const outputs = ["app.js", "app.js.gz"];
+  const built = join(directory, "dist-overlay");
+  writeBuildOutputs(built, new Map(outputs.map(name => [name, "output"])));
+  const timestamp = Math.ceil(newestOverlayInputTime(directory) / 1000) + 1;
+  for (const name of outputs) utimesSync(join(built, name), timestamp, timestamp);
+  const current = () => outputsAreCurrent(built, outputs, newestOverlayInputTime(directory));
+  for (const name of inputs) utimesSync(join(directory, name), timestamp, timestamp);
+  assert.ok(current(), "equal mtimes are current");
+  for (const name of inputs) {
+    const input = join(directory, name);
+    utimesSync(input, timestamp + 1, timestamp + 1);
+    assert.ok(!current(), name + " is newer");
+    utimesSync(input, timestamp, timestamp);
+  }
+  rmSync(join(directory, "pnpm-workspace.yaml"));
+  assert.ok(current(), "missing optional inputs are skipped");
+  utimesSync(join(built, outputs[1]), timestamp - 1, timestamp - 1);
+  assert.ok(!current(), "only gzip is stale");
+  utimesSync(join(built, outputs[1]), timestamp, timestamp);
+  rmSync(join(built, outputs[0]));
+  assert.ok(!current(), "raw output is missing");
+});
+
+describe("embedded production assets", () => {
+  before(() => {
+    if (!outputsAreCurrent(dist, outputNames, newestOverlayInputTime(root))) {
+      execFileSync(process.execPath, ["scripts/build-overlay.mjs"], { cwd: root, windowsHide: true });
+    }
+  });
+
+  test("every embedded gzip is deterministic, valid JavaScript and byte-identical after inflation", () => {
+    assert.equal(inject.length, 11);
+    let embedded = 0;
+    for (const name of scripts) {
+      const raw = readFileSync(join(dist, name));
+      const gzip = readFileSync(join(dist, name + ".gz"));
+      assert.deepEqual(gunzipSync(gzip), raw, name);
+      assert.deepEqual(gzip, gzipSync(raw, { level: 9 }), name);
+      assert.doesNotThrow(() => new Script(raw.toString("utf8")), name);
+      embedded += gzip.length;
+    }
+    // HEAD 8751d94a0 embedded these 13 scripts uncompressed.
+    assert.ok(2_712_764 - embedded >= 1.7 * 1024 ** 2, `embedded ${embedded} bytes`);
+  });
+
+  test("standalone request logs contain no component-library runtime and fit both budgets", () => {
+    const raw = readFileSync(join(dist, "codey-request-logs.js"));
+    const gzip = readFileSync(join(dist, "codey-request-logs.js.gz"));
+    assert.doesNotMatch(raw.toString("utf8"), /@heroui\/|@react-aria\/|react-aria|react-stately|\.settings-modal-shell/);
+    // RFC v2 estimated <=220 KB raw / <=65 KB gzip. React 19 + ReactDOM 19 alone use ~194 KB / ~60.5 KB,
+    // plus ~46 KB / ~10 KB of CSS. Replacing React is outside P1-6. Against HEAD 8751d94a0 these bounds
+    // keep HeroUI / React Aria from returning while allowing for minor zlib version differences.
+    const rawBudget = Math.floor(923_753 * 0.40);
+    const gzipBudget = Math.floor(240_029 * 0.45);
+    assert.ok(raw.length <= rawBudget, `standalone request logs: ${raw.length} / ${rawBudget} bytes raw`);
+    assert.ok(gzip.length <= gzipBudget, `standalone request logs: ${gzip.length} / ${gzipBudget} bytes gzip`);
+  });
+
+  test("production ReactDOM controls and settings first paint in headless Chrome", { skip: !chrome && "Chrome not installed" }, async t => {
+    const directory = mkdtempSync(join(tmpdir(), "codey-log-browser-"));
+    const browser = await openTestBrowser(directory, t);
+    // The same development fixture feeds both the standalone bridge and the settings overlay.
+    const mock = await build({
+      root, configFile: false, logLevel: "silent", define: { "import.meta.env.DEV": "true" },
+      build: { write: false, lib: { entry: join(root, "src/dev/mockApi.ts"), name: "Preview", formats: ["iife"] } },
+    });
+    writeFileSync(join(directory, "fixture.js"), [mock].flat()[0].output[0].code);
+    const url = pathToFileURL(join(directory, "logs.html"));
+    const script = pathToFileURL(join(dist, "codey-request-logs.js"));
+    writeFileSync(fileURLToPath(url), `<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,">
+      <div id="root"></div><script src="fixture.js"></script><script>(${installMockLogServer})()</script>
+      <script src="${script.href}"></script>`);
+    await browser.send("Page.enable");
+    await browser.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+    await browser.send("Runtime.enable");
+    const errors = [];
+    browser.onEvent = (event, params) => {
+      if (event === "Runtime.exceptionThrown") errors.push(params.exceptionDetails.exception?.description ?? params.exceptionDetails.text);
+      if (event === "Runtime.consoleAPICalled" && params.type === "error") errors.push(params.args.map(arg => arg.value ?? arg.description).join(" "));
+    };
+    await navigate(browser, url.href + "#smoke%20token");
+    const outcome = await evaluate(browser, exerciseLogPage);
+    assert.equal(outcome, "ok");
+    await browser.send("DOM.enable");
+    await browser.send("CSS.enable");
+    const { root: documentNode } = await browser.send("DOM.getDocument");
+    for (const selector of [".log-button:enabled", ".log-close:enabled", ".log-tabs button[aria-selected=false]"]) {
+      const { nodeId } = await browser.send("DOM.querySelector", { nodeId: documentNode.nodeId, selector });
+      assert.ok(nodeId, selector);
+      await browser.send("CSS.forcePseudoState", { nodeId, forcedPseudoClasses: ["hover"] });
+      const { computedStyle } = await browser.send("CSS.getComputedStyleForNode", { nodeId });
+      const shadow = computedStyle.find(property => property.name === "box-shadow")?.value;
+      assert.ok(shadow && shadow !== "none", selector + " hover shadow");
+    }
+    await browser.send("CSS.disable");
+    await browser.send("DOM.disable");
+    await sampleOverlayFrames(directory, browser, t);
+    assert.deepEqual(errors, []);
+  });
+});
+
+async function openTestBrowser(directory, t) {
+  const profile = join(directory, "profile");
+  const child = spawn(chrome, ["--headless", "--no-first-run", "--disable-extensions", "--disable-background-mode", "--disable-background-networking",
+    "--disable-component-update", "--remote-debugging-port=0", "--window-size=1280,860",
+    "--user-data-dir=" + profile, "about:blank"], { windowsHide: true, stdio: "ignore" });
+  const exited = once(child, "exit");
+  let connection;
+  t.after(async () => {
+    try { await connection?.send("Browser.close", {}, 2000); } catch { /* Chrome may close the socket before replying. */ }
+    connection?.close();
+    if (connection) await Promise.race([exited, delay(2000, undefined, { ref: false })]);
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited;
+    await rm(directory, { recursive: true, force: true, maxRetries: 12, retryDelay: 150 });
+  });
+  const portFile = join(profile, "DevToolsActivePort");
+  const signal = AbortSignal.timeout(20_000);
+  let port, tab;
+  while (!tab) {
+    // On Windows, the elevated launcher can exit with code 0 before de-elevated Chrome writes DevToolsActivePort.
+    const launcherDeElevated = process.platform === "win32" && child.exitCode === 0 && child.signalCode === null;
+    if ((child.exitCode !== null || child.signalCode !== null) && !launcherDeElevated) {
+      throw new Error("Chrome exited before DevTools was ready: " + (child.signalCode ?? child.exitCode));
+    }
+    await delay(50, undefined, { signal });
+    if (!existsSync(portFile)) continue;
+    port = Number(readFileSync(portFile, "utf8").split("\n")[0]);
+    if (!port) continue;
+    const response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal });
+    tab = (await response.json()).find(target => target.type === "page" && target.url === "about:blank");
+  }
+  connection = await Cdp.connect(tab.webSocketDebuggerUrl, port, signal);
+  return connection;
+}
+
+async function navigate(browser, url) {
+  const loaded = Promise.withResolvers();
+  const previous = browser.onEvent;
+  browser.onEvent = (event, params) => {
+    previous?.(event, params);
+    if (event === "Page.loadEventFired") loaded.resolve();
+  };
+  try {
+    await browser.send("Page.navigate", { url });
+    await Promise.race([loaded.promise, delay(15000, undefined, { ref: false }).then(() => { throw Error("test page did not load"); })]);
+  } finally { browser.onEvent = previous; }
+}
+
+async function evaluate(browser, run) {
+  const response = await browser.send("Runtime.evaluate", {
+    expression: "(" + run + ")()", awaitPromise: true, returnByValue: true,
+  }, 30_000);
+  assert.ok(!response.exceptionDetails, response.exceptionDetails?.exception?.description ?? response.exceptionDetails?.text);
+  return response.result.value;
+}
+
+function installMockLogServer() {
+  const mock = window.__codeyInvokeApi;
+  window.logRequests = [];
+  window.fetch = async (url, options) => {
+    const prefix = "/codey/api/";
+    if (!url.startsWith(prefix) || options.headers["x-codey-router-token"] !== "smoke token") throw Error("unexpected route or token");
+    const command = url.slice(prefix.length), args = JSON.parse(options.body);
+    window.logRequests.push({ command, args });
+    if (command === "clear_route_request_logs") await new Promise(resolve => { window.finishClear = resolve; });
+    return Response.json(await mock(command, args));
+  };
+  localStorage.setItem("codey-console-appearance-v1", JSON.stringify({ font: "yahei", fontSize: 16 }));
+}
+
+async function sampleOverlayFrames(directory, browser, t) {
+  const source = readFileSync(join(root, "backend/src/cdp.rs"), "utf8");
+  const loader = source.match(/fn lazy_settings_overlay_loader_script\(\) -> &'static str \{\s*r#"(.*?)"#\s*\}/s)[1];
+  const url = pathToFileURL(join(directory, "settings.html"));
+  const overlay = pathToFileURL(join(dist, "codey-overlay.js")).href;
+  writeFileSync(fileURLToPath(url), `<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,">
+    <button id="codey-settings-button" onclick="window.__codeySettingsOverlay.toggle()">设置</button>
+    <script src="fixture.js"></script><script>const mock = window.__codeyInvokeApi;
+    window.__codexSessionDeleteBridge = async (path, args) => {
+      if (path === "/api/load_codey_config" && window.configGate) await window.configGate;
+      if (path !== "/internal/codey/settings-overlay/load") return mock(path.slice(5), args);
+      delete window.__codeySettingsOverlay;
+      await new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.onload = resolve; script.onerror = reject; script.src = ${JSON.stringify(overlay)};
+        document.head.append(script);
+      });
+      return { status: "ok" };
+    };</script><script>${loader}</script>`);
+  const samples = [];
+  for (const i of [0, 1, 2, 3, 4, "focus"]) {
+    await navigate(browser, url.href + "?sample=" + i);
+    const sample = await evaluate(browser, async () => {
+      const sampleId = new URLSearchParams(location.search).get("sample");
+      let releaseConfig;
+      if (sampleId === "focus") window.configGate = new Promise(resolve => { releaseConfig = resolve; });
+      document.getElementById("codey-settings-button").click();
+      const deadline = performance.now() + 8000;
+      const waitFor = async (predicate, description) => {
+        while (!predicate()) {
+          if (performance.now() > deadline) throw Error("settings did not show " + description);
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+      };
+      await waitFor(() => window.__codeyOverlayTimings?.firstOpen?.firstFrameAt, "first frame");
+      const root = document.getElementById("codey-settings-overlay-host").shadowRoot;
+      if (!root.querySelector('.settings-modal-shell .settings-sidebar')) throw Error("first frame has no sidebar");
+      const timing = window.__codeyOverlayTimings.firstOpen;
+      if (releaseConfig) {
+        const shell = root.querySelector("main.app-shell.embedded");
+        const close = shell?.querySelector(".settings-close-button");
+        if (!close || !shell.querySelector(".loading-shell")) throw Error("missing loading shell or close button");
+        close.focus();
+        releaseConfig();
+        await waitFor(() => root.querySelector(".overview-config .feature-grid"), "focus transition");
+        if (root.querySelector("main.app-shell.embedded") !== shell || root.activeElement !== close)
+          throw Error("settings close button lost focus when the panel became ready");
+        return null;
+      }
+      await waitFor(() => root.querySelector(".overview-config .feature-grid"), "overview");
+      const overview = root.querySelector(".overview-config .feature-grid");
+      const base = [...root.adoptedStyleSheets];
+      if (base.length !== 3 || getComputedStyle(overview).display !== "grid") throw Error("overview base styles");
+      if (getComputedStyle(root.querySelector(".overview-config .subagent-role-help")).cursor !== "help")
+        throw Error("overview role help styles");
+
+      const pages = [
+        ["提示词优化", ".prompt-optimization-body", "maxWidth", "100%"],
+        ["子代理优化", ".subagent-policy-body", "rowGap", "14px"],
+        ["Codey 插件", ".plugin-import-panel", "borderTopStyle", "dashed"],
+        ["MCP 管理", ".extension-workspace-bar", "flexDirection", "column"],
+        ["Skill 管理", ".extension-workspace-bar", "flexDirection", "column"],
+      ];
+      const visit = async (title, selector) => {
+        const link = [...root.querySelectorAll(".settings-nav-item")].find(el => el.textContent === title);
+        link.click();
+        const visible = ".settings-page:not([hidden]) " + selector;
+        await waitFor(() => link.getAttribute("aria-current") === "page" && root.querySelector(visible), title);
+        return root.querySelector(visible);
+      };
+      const index = Number(sampleId);
+      const [title, selector, property, value] = pages[index];
+      if (getComputedStyle(await visit(title, selector))[property] !== value) throw Error(title + " first-visit styles");
+      const section = root.adoptedStyleSheets[2];
+      await visit("基础功能", ".feature-grid");
+      await visit(title, selector);
+      const [nextTitle, nextSelector] = pages[(index + 1) % pages.length];
+      await visit(nextTitle, nextSelector);
+      const sheets = root.adoptedStyleSheets;
+      if (sheets.length !== 4 || sheets[0] !== base[0] || sheets[1] !== base[1] ||
+          sheets[2] !== section || sheets[3] !== base[2] || section === base[2])
+        throw Error("duplicate section or misplaced responsive overrides");
+      return Object.fromEntries(["scriptLoadMs", "stylesInstallMs", "openToCommitMs", "commitToFrameMs", "clickToFrameMs"]
+        .map(field => [field, timing[field]]));
+    });
+    if (sample) samples.push(sample);
+  }
+  assert.equal(samples.length, 5);
+  for (const sample of samples) assert.ok(Object.values(sample).every(ms => Number.isFinite(ms) && ms >= 0));
+  const p50 = Object.fromEntries(Object.keys(samples[0]).map(field =>
+    [field, samples.map(s => s[field]).sort((a, b) => a - b)[2]]));
+  t.diagnostic(JSON.stringify({ scenario: "headless Chrome, fixture bridge, fresh document", samples: samples.length, p50 }));
+}
+
+async function exerciseLogPage() {
+  const find = selector => document.querySelector(selector);
+  const button = text => [...document.querySelectorAll("button")].find(el => el.textContent.trim() === text);
+  const label = text => find('[aria-label="' + text + '"]');
+  const check = (value, message) => { if (!value) throw Error(message); };
+  const wait = async (read, message) => {
+    const end = performance.now() + 4500;
+    while (!read()) {
+      if (performance.now() > end) throw Error(message);
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    return read();
+  };
+  const key = (el, key) => el.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+  const type = (el, text) => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(el, text);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  const row = () => find("tr[data-row-index]");
+  const dialog = () => find('dialog[open]');
+  const pointerDown = el => el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
+  const queried = (name, field, value) => window.logRequests.some(r => r.command === name && (!field || r.args[field] === value));
+  await wait(row, "log rows");
+  check(location.hash === "" && sessionStorage.getItem("codey-request-log-token") === "smoke token", "hash token");
+  check(getComputedStyle(find("h1")).fontFamily.includes("Microsoft YaHei") && Number(getComputedStyle(document.documentElement).zoom) > 1, "appearance");
+  const page = document.documentElement;
+  const initialTheme = page.dataset.theme;
+  for (const [theme, green, success, accent] of [["light", "#1e9e4a", "#1e8259", "#2f64c8"], ["dark", "#32d74b", "#46b283", "#5b8ce2"]]) {
+    page.dataset.theme = theme;
+    const style = getComputedStyle(page);
+    for (const [name, expected] of [["--codey-green", green], ["--success", success], ["--accent", accent]]) {
+      check(style.getPropertyValue(name).trim().toLowerCase() === expected, theme + " " + name);
+    }
+  }
+  page.dataset.theme = initialTheme;
+
+  const next = label("下一页");
+  check(label("上一页").disabled && !next.disabled, "initial pagination");
+  next.click();
+  await wait(() => queried("query_route_request_logs", "page", 2) && !label("上一页").disabled, "next page");
+  label("上一页").click();
+  await wait(() => label("第 1 页")?.getAttribute("aria-current") === "page" && !next.disabled, "previous page");
+  const trigger = row();
+  trigger.focus(); key(trigger, "Enter");
+  const drawer = await wait(dialog, "row opens detail drawer");
+  check(drawer.contains(document.activeElement) && drawer.getAttribute("aria-modal") === "true", "initial drawer focus");
+  check(document.getElementById(drawer.getAttribute("aria-labelledby")).textContent === "请求详情", "drawer label");
+  key(document.activeElement, "Escape");
+  await wait(() => !dialog() && document.activeElement === trigger, "restore row focus");
+
+  button("展开统计").click();
+  const rowHeader = await wait(() => find(".log-table tbody th[scope=row]"), "trend and group rows");
+  check(getComputedStyle(rowHeader).fontWeight === "400", "insight row header weight");
+  check(document.querySelectorAll(".log-table").length === 2, "both insight tables");
+  const tabs = [...document.querySelectorAll('[role="tab"]')];
+  tabs[0].focus();
+  for (const [action, i] of [["ArrowRight", 1], ["End", tabs.length - 1], ["ArrowLeft", tabs.length - 2], ["Home", 0]]) {
+    key(document.activeElement, action);
+    await wait(() => document.activeElement === tabs[i] && tabs[i].getAttribute("aria-selected") === "true", "tab " + action);
+  }
+
+  const model = label("按请求模型筛选请求日志");
+  check(!queried("query_route_request_log_models"), "model catalog remains cold");
+  model.focus();
+  const listbox = await wait(() => find('[role="listbox"]'), "model listbox on focus: " + model.outerHTML);
+  await wait(() => queried("query_route_request_log_models"), "model catalog requested");
+  check(!pointerDown(listbox), "listbox padding keeps focus");
+  type(model, "no-such-model-smoke");
+  const empty = await wait(() => listbox.querySelector('[role="presentation"]'), "empty model list");
+  check(!pointerDown(empty) && document.activeElement === model, "empty option keeps focus");
+  type(model, "CLAUDE");
+  await wait(() => find('[role="option"]')?.textContent.toLowerCase().includes("claude"), "case-insensitive options");
+  key(model, "ArrowDown"); key(model, "ArrowUp"); key(model, "Enter");
+  await wait(() => model.getAttribute("aria-expanded") === "false" && model.value.toLowerCase().includes("claude"), "model selection");
+  model.click();
+  await wait(() => find('[role="listbox"]'), "reopen model options");
+  key(model, "Escape");
+  await wait(() => !find('[role="listbox"]'), "escape dismisses options");
+  const provider = label("按供应商筛选请求日志");
+  provider.focus();
+  await wait(() => provider.getAttribute("aria-expanded") === "true", "provider open");
+  pointerDown(document.body);
+  await wait(() => provider.getAttribute("aria-expanded") === "false", "outside closes options");
+  const protocol = label("按上游协议筛选请求日志");
+  protocol.value = "http"; protocol.dispatchEvent(new Event("change", { bubbles: true }));
+  await wait(() => queried("query_route_request_logs", "protocol", "http"), "native select");
+
+  const search = find('input[aria-label^="搜索请求 ID"]');
+  const field = search.closest(".log-input");
+  const emptyHeight = field.getBoundingClientRect().height;
+  type(search, "no-matches-smoke");
+  await wait(() => queried("query_route_request_logs", "search", "no-matches-smoke") && find(".request-log-insight-empty"), "debounced search and empty table");
+  check(field.getBoundingClientRect().height === emptyHeight, "clear button preserves input height");
+  label("清空搜索").click();
+  await wait(() => search.value === "", "clear search");
+  const health = find(".log-tooltip-host");
+  health.focus();
+  await wait(() => find('[role="tooltip"]'), "keyboard tooltip");
+  key(health, "Escape");
+  await wait(() => !find('[role="tooltip"]'), "tooltip escape");
+  health.blur();
+  health.dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
+  check(!find('[role="tooltip"]'), "hover delayed");
+  await wait(() => find('[role="tooltip"]'), "hover tooltip");
+  health.dispatchEvent(new PointerEvent("pointerout", { bubbles: true, relatedTarget: document.body }));
+  await wait(() => !find('[role="tooltip"]'), "tooltip leave");
+
+  const clear = button("删除请求日志");
+  await wait(() => !clear.disabled, "clear enabled");
+  clear.focus(); clear.click();
+  let modal = await wait(dialog, "clear dialog");
+  check(document.getElementById(modal.getAttribute("aria-describedby"))?.textContent.includes("不可恢复"), "dialog description");
+  key(document.activeElement, "Escape");
+  await wait(() => !dialog() && document.activeElement === clear, "escape restores focus");
+  clear.click(); modal = await wait(dialog, "reopen clear dialog");
+  pointerDown(modal);
+  await wait(() => !dialog(), "dialog backdrop dismisses");
+  clear.click(); modal = await wait(dialog, "reopen clear dialog again");
+  button("确认删除全部日志").click();
+  await wait(() => window.finishClear && button("正在删除…")?.disabled, "clear pending");
+  check(!pointerDown(modal) && !key(document.activeElement, "Escape") && dialog() === modal, "preventDefault while clearing");
+  window.finishClear();
+  await wait(() => !dialog() && document.body.textContent.includes("删除成功")
+    && find(".request-log-pagination-summary")?.textContent.startsWith("共 0 条"), "mock deletion completed");
+  return "ok";
+}
