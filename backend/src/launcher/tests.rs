@@ -656,7 +656,8 @@ fn native_subagent_runtime_recovers_deleted_route_aliases_when_catalog_read_fail
     };
     assert!(crate::commands::native_subagent_model_state(&config, home.path()).is_err());
 
-    let native = reconciled_native_subagent_runtime_config(&config, home.path());
+    let (native, reconciled) = reconciled_native_subagent_runtime_config(&config, home.path());
+    assert!(reconciled.is_none());
 
     assert_eq!(native.subagent_model, "Vendor/Model");
     assert!(
@@ -746,7 +747,8 @@ fn native_subagent_runtime_preserves_expanded_raw_models_across_saved_restarts()
     for requested in ["native/Vendor/Model", "Deleted/Vendor/Model"] {
         config.subagent_model = requested.into();
         config.subagent_roles = crate::config::uniform_subagent_roles(requested, "high");
-        let native = reconciled_native_subagent_runtime_config(&config, home.path());
+        let (native, reconciled) = reconciled_native_subagent_runtime_config(&config, home.path());
+        assert!(reconciled.unwrap().matches(&native));
 
         assert_eq!(native.subagent_model, "Vendor/Model", "{requested}");
         assert!(
@@ -757,7 +759,7 @@ fn native_subagent_runtime_preserves_expanded_raw_models_across_saved_restarts()
         );
         store.save(&native).unwrap();
         let saved = store.load().unwrap();
-        let restarted = reconciled_native_subagent_runtime_config(&saved, home.path());
+        let (restarted, _) = reconciled_native_subagent_runtime_config(&saved, home.path());
         assert_eq!(restarted.subagent_model, "Vendor/Model", "{requested}");
         assert!(
             restarted
@@ -811,7 +813,8 @@ experimental_bearer_token = "secret"
         ..CodeyConfig::default()
     };
 
-    let native = reconciled_native_subagent_runtime_config(&config, home.path());
+    let (native, reconciled) = reconciled_native_subagent_runtime_config(&config, home.path());
+    assert!(reconciled.unwrap().matches(&native));
 
     assert_eq!(native.subagent_model, "model-a");
     assert_eq!(native.subagent_reasoning_effort, "low");

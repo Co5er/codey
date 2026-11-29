@@ -1,6 +1,73 @@
 //! 不启动 Codex、不访问外网，使用临时配置测量启动早期的状态初始化。
 use super::*;
 
+const PREPARATIONS_PER_SAMPLE: usize = 256;
+
+fn report_preparation_latency(case: &str, first: Duration, mut warm_batches: [Duration; 20]) {
+    warm_batches.sort_unstable();
+    let ms_per_call =
+        |elapsed: Duration| elapsed.as_secs_f64() * 1000.0 / PREPARATIONS_PER_SAMPLE as f64;
+    println!(
+        "BENCH {}",
+        json!({
+            "case": case, "first_sample_ms": first.as_secs_f64() * 1000.0,
+            "warm_p50_ms": ms_per_call(warm_batches[9]), "warm_p95_ms": ms_per_call(warm_batches[18]),
+            "warm_samples": warm_batches.len(), "calls_per_sample": PREPARATIONS_PER_SAMPLE,
+        })
+    );
+}
+
+#[tokio::test]
+#[ignore = "opt-in local launch planning for an imported third-party route"]
+async fn startup_local_model_plan_latency() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = ConfigStore::new(directory.path().join("config.json"));
+    let mut profile = ProviderProfile::new("Relay");
+    profile.base_url = "https://unused.invalid/v1".into();
+    store
+        .save(&CodeyConfig {
+            local_router_enabled: true,
+            active_profile_id: profile.id.clone(),
+            profiles: vec![profile],
+            ..CodeyConfig::default()
+        })
+        .unwrap();
+    let state = Arc::new(AppState::with_store(store));
+    let started = std::time::Instant::now();
+    let (_, plan) = models::prepare_provider_models_for_launch_local(&state, true).await;
+    let first = started.elapsed();
+    assert!(plan.is_some());
+    let mut batches = [Duration::ZERO; 20];
+    for elapsed in &mut batches {
+        let started = std::time::Instant::now();
+        for _ in 0..PREPARATIONS_PER_SAMPLE {
+            std::hint::black_box(
+                models::prepare_provider_models_for_launch_local(&state, true).await,
+            );
+        }
+        *elapsed = started.elapsed();
+    }
+    report_preparation_latency("prepare_provider_models_for_launch_local", first, batches);
+}
+
+#[test]
+#[ignore = "opt-in first assembly and warm builtin injection cache measurement"]
+fn startup_injection_script_assembly_latency() {
+    let prepare = || std::hint::black_box(cdp::prepare_injection_scripts(true, false, false, &[]));
+    let started = std::time::Instant::now();
+    drop(prepare());
+    let first = started.elapsed();
+    let mut batches = [Duration::ZERO; 20];
+    for elapsed in &mut batches {
+        let started = std::time::Instant::now();
+        for _ in 0..PREPARATIONS_PER_SAMPLE {
+            drop(prepare());
+        }
+        *elapsed = started.elapsed();
+    }
+    report_preparation_latency("prepare_injection_scripts", first, batches);
+}
+
 #[test]
 #[ignore = "opt-in isolated startup state benchmark"]
 fn startup_state_latency() {

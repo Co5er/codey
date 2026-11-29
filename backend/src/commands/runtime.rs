@@ -15,12 +15,13 @@ use super::webhooks::{
 use super::{
     AppState, RestartInProgressGuard, ScheduledRestart, current_update_platform,
     make_bridge_handler, prepare_routes_for_current_launch, runtime_requires_restart,
-    sync_provider_models_for_launch,
 };
 use crate::codex_config::codex_home;
+use crate::config::CodeyConfig;
 use crate::error_log;
 use crate::launcher::{
-    CodexExit, CodeyRuntime, prepare_persistent_router_resume_shim, restore_previous_runtime_state,
+    CodexExit, CodeyRuntime, StartupReconciledSubagents, prepare_persistent_router_resume_shim,
+    restore_previous_runtime_state,
 };
 
 const CODEX_APP_VERSION_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -434,6 +435,38 @@ fn ensure_launch_intent(state: &AppState, recovery_intent: Option<u64>) -> Resul
     Ok(())
 }
 
+async fn persist_reconciled_startup_subagents(
+    state: &Arc<AppState>,
+    config: &CodeyConfig,
+    reconciled: Option<StartupReconciledSubagents>,
+) -> CodeyConfig {
+    let Some(reconciled) = reconciled.filter(|defaults| !defaults.matches(config)) else {
+        return config.clone();
+    };
+    let _write = state.config_write_lock.lock().await;
+    if *state.config.read().await != *config {
+        // confirm_launch 必须收到这次启动的配置，不能把并发保存的新设置标为已生效。
+        return config.clone();
+    }
+    let mut next = config.clone();
+    reconciled.apply_to(&mut next);
+    next = next.normalize();
+    if next == *config {
+        return next;
+    }
+    next.settings_revision = config.settings_revision.saturating_add(1);
+    match super::save_config_to_store(state, next).await {
+        Ok(saved) => {
+            *state.config.write().await = saved.clone();
+            saved
+        }
+        Err(error) => {
+            eprintln!("保存启动时协调的子代理模型失败，沿用已保存的设置：{error}");
+            config.clone()
+        }
+    }
+}
+
 async fn launch_codey_inner_locked_for_intent(
     state: &Arc<AppState>,
     recovery_intent: Option<u64>,
@@ -485,7 +518,9 @@ async fn launch_codey_inner_locked_for_intent(
     let model_sync_started = std::time::Instant::now();
     let imported_default_route = super::ensure_default_route_imported(state).await;
     let default_route_import_ms = model_sync_started.elapsed().as_millis() as u64;
-    let config = sync_provider_models_for_launch(state, imported_default_route).await;
+    let (config, deferred_model_sync) =
+        super::models::prepare_provider_models_for_launch_local(state, imported_default_route)
+            .await;
     let model_sync_ms = model_sync_started.elapsed().as_millis() as u64;
     let _ = codey_runtime_core::diagnostic_log::append_diagnostic_log(
         "launcher.prelaunch_timings",
@@ -496,6 +531,7 @@ async fn launch_codey_inner_locked_for_intent(
             "modelSyncMs": model_sync_ms,
             "defaultRouteImportMs": default_route_import_ms,
             "modelCatalogSyncMs": model_sync_ms - default_route_import_ms,
+            "deferredModelSyncScheduled": deferred_model_sync.is_some(),
             "totalMs": launch_started.elapsed().as_millis() as u64,
         }),
     );
@@ -530,7 +566,7 @@ async fn launch_codey_inner_locked_for_intent(
         }
     }
     let handler = make_bridge_handler(state);
-    let (runtime, codex_exit) = match CodeyRuntime::start(
+    let (runtime, codex_exit, reconciled_subagents) = match CodeyRuntime::start_for_launch(
         &config,
         handler,
         &state.trace_log_write_protection_active,
@@ -573,7 +609,15 @@ async fn launch_codey_inner_locked_for_intent(
         runtime_generation,
     ));
     *state.startup_error.write().await = None;
+    let config = persist_reconciled_startup_subagents(state, &config, reconciled_subagents).await;
     super::config_apply::confirm_launch(state, &config).await;
+    if let Some(plan) = deferred_model_sync {
+        super::models::spawn_deferred_startup_model_sync(
+            Arc::clone(state),
+            runtime_generation,
+            plan,
+        );
+    }
     Ok(json!({"status":"running"}))
 }
 
@@ -857,7 +901,95 @@ mod tests {
         runtime_feature_status_value, runtime_start_failure_context,
     };
     use crate::commands::{AppShutdownReason, AppState};
-    use crate::config::{CodeyConfig, ProviderProfile};
+    use crate::config::{CodeyConfig, ConfigStore, ProviderProfile, uniform_subagent_roles};
+    use crate::launcher::StartupReconciledSubagents;
+
+    #[tokio::test]
+    async fn startup_persists_only_reconciled_subagent_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(dir.path().join("config.json"));
+        let config = store
+            .persist(CodeyConfig {
+                subagent_optimization: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let state = Arc::new(AppState::with_store(store));
+        let mut expected = config.clone();
+        expected.subagent_model = "new-default".into();
+        expected.subagent_reasoning_effort = "low".into();
+        expected.subagent_roles = uniform_subagent_roles("new-default", "low");
+        expected
+            .subagent_roles
+            .get_mut("codey_worker")
+            .unwrap()
+            .model = "worker".into();
+        let mut launch_only = expected.clone();
+        launch_only.subagent_optimization = false;
+        let persisted = super::persist_reconciled_startup_subagents(
+            &state,
+            &config,
+            Some(StartupReconciledSubagents::from_config(&launch_only)),
+        )
+        .await;
+        let mut expected = expected.normalize();
+        expected.settings_revision = config.settings_revision.saturating_add(1);
+        assert_eq!(persisted, expected);
+        assert!(persisted.subagent_optimization);
+        assert_eq!(*state.config.read().await, persisted);
+        assert_eq!(state.store.load().unwrap(), persisted);
+    }
+
+    #[tokio::test]
+    async fn unchanged_or_unavailable_startup_defaults_skip_all_locks_and_writes() {
+        use futures_util::FutureExt;
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::with_store(ConfigStore::new(
+            dir.path().join("config.json"),
+        )));
+        let config = state.config.read().await.clone();
+        let _write = state.config_write_lock.lock().await;
+        let _config = state.config.write().await;
+        for snapshot in [None, Some(StartupReconciledSubagents::from_config(&config))] {
+            assert_eq!(
+                super::persist_reconciled_startup_subagents(&state, &config, snapshot)
+                    .now_or_never()
+                    .unwrap(),
+                config
+            );
+        }
+        assert!(!state.store.path().exists());
+    }
+
+    #[tokio::test]
+    async fn startup_defaults_do_not_overwrite_or_confirm_a_concurrent_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::with_store(ConfigStore::new(
+            dir.path().join("config.json"),
+        )));
+        let launched = state.config.read().await.clone();
+        let latest = state
+            .store
+            .persist(CodeyConfig {
+                user_scripts: vec!["concurrent edit".into()],
+                ..launched.clone()
+            })
+            .unwrap();
+        *state.config.write().await = latest.clone();
+        let drifted = CodeyConfig {
+            subagent_model: "changed".into(),
+            ..launched.clone()
+        };
+        let confirmed = super::persist_reconciled_startup_subagents(
+            &state,
+            &launched,
+            Some(StartupReconciledSubagents::from_config(&drifted)),
+        )
+        .await;
+        assert_eq!(confirmed, launched);
+        assert_eq!(*state.config.read().await, latest);
+        assert_eq!(state.store.load().unwrap(), latest);
+    }
 
     #[test]
     fn remote_compaction_status_separates_saved_and_running_capabilities() {

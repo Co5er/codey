@@ -1,4 +1,6 @@
 use super::*;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 pub(crate) fn add_subagent_hot_reload_to_response(
     mut response: Value,
@@ -593,6 +595,192 @@ async fn plugin_transport_models_are_local_without_credentials_or_network() {
     );
 }
 
+pub(crate) struct DeferredStartupModelSync {
+    provider_id: String,
+    profile: ProviderProfile,
+}
+
+pub(crate) async fn prepare_provider_models_for_launch_local(
+    state: &Arc<AppState>,
+    allow_third_party_sync: bool,
+) -> (CodeyConfig, Option<DeferredStartupModelSync>) {
+    let config = state.config.read().await.clone();
+    let plan = if config.local_router_enabled
+        && allow_third_party_sync
+        && let Some(provider_id) = config.current_provider_id()
+        && let Some(profile) = config.active_profile()
+        && !profile.official_account
+    {
+        Some(DeferredStartupModelSync {
+            provider_id: provider_id.to_owned(),
+            profile,
+        })
+    } else {
+        None
+    };
+    (config, plan)
+}
+
+pub(crate) fn spawn_deferred_startup_model_sync(
+    state: Arc<AppState>,
+    runtime_generation: u64,
+    sync_plan: DeferredStartupModelSync,
+) {
+    tokio::spawn(run_deferred_startup_model_sync(
+        state,
+        runtime_generation,
+        sync_plan,
+    ));
+}
+
+async fn run_deferred_startup_model_sync(
+    state: Arc<AppState>,
+    runtime_generation: u64,
+    sync_plan: DeferredStartupModelSync,
+) {
+    run_deferred_startup_model_sync_with(
+        state,
+        runtime_generation,
+        sync_plan,
+        STARTUP_PROVIDER_MODEL_SYNC_TIMEOUT,
+        fetch_provider_model_catalog,
+    )
+    .await;
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DeferredStartupModelSyncOutcome {
+    StaleRuntime,
+    TargetChanged,
+    TimedOut,
+    FetchFailed,
+    Empty,
+    Unchanged,
+    SaveFailed,
+    Committed,
+}
+
+async fn run_deferred_startup_model_sync_with<F, Fut>(
+    state: Arc<AppState>,
+    runtime_generation: u64,
+    sync_plan: DeferredStartupModelSync,
+    timeout: Duration,
+    fetch: F,
+) -> DeferredStartupModelSyncOutcome
+where
+    F: FnOnce(ProviderProfile) -> Fut,
+    Fut: Future<Output = anyhow::Result<provider_models::ProviderModelCatalog>>,
+{
+    use DeferredStartupModelSyncOutcome as Outcome;
+
+    let started = Instant::now();
+    let stale_runtime = || {
+        state.is_shutting_down()
+            || state.runtime_generation.load(Ordering::Acquire) != runtime_generation
+    };
+    let mut fetched_model_count = 0;
+    let mut delivery_queued = false;
+    let mut restart_required = false;
+    let outcome = async {
+        if stale_runtime() {
+            return Outcome::StaleRuntime;
+        }
+        let catalog = match tokio::time::timeout(timeout, fetch(sync_plan.profile.clone())).await {
+            Ok(Ok(catalog)) if !catalog.models.is_empty() => catalog,
+            Ok(Ok(_)) => {
+                eprintln!("启动时上游返回空模型列表，沿用已保存的模型支持配置");
+                return Outcome::Empty;
+            }
+            Ok(Err(_)) => {
+                // 上游错误可能包含请求地址或凭据，只记录失败类别。
+                eprintln!("启动时同步上游模型失败，沿用已保存的模型支持配置");
+                return Outcome::FetchFailed;
+            }
+            Err(_) => {
+                eprintln!("启动时同步上游模型超时，沿用已保存的模型支持配置");
+                return Outcome::TimedOut;
+            }
+        };
+        fetched_model_count = catalog.models.len();
+
+        let provider_guard = state.provider_model_sync_lock.lock().await;
+        if stale_runtime() {
+            return Outcome::StaleRuntime;
+        }
+        let config_guard = state.config_write_lock.lock().await;
+        let latest = state.config.read().await.clone();
+        if stale_runtime() {
+            return Outcome::StaleRuntime;
+        }
+        if !latest.local_router_enabled
+            || latest.current_provider_id() != Some(sync_plan.provider_id.as_str())
+            || !latest.active_profile().is_some_and(|active| {
+                !active.official_account
+                    && active.id == sync_plan.profile.id
+                    && active.normalized_base_url() == sync_plan.profile.normalized_base_url()
+            })
+        {
+            return Outcome::TargetChanged;
+        }
+        let mut next =
+            config_with_current_provider_model_sync(&latest, catalog.models, true, codex_home());
+        next.upstream_speed_tiers_by_provider
+            .insert(sync_plan.provider_id, catalog.speed_tiers);
+        next = next.normalize();
+        if next == latest {
+            return Outcome::Unchanged;
+        }
+        if stale_runtime() {
+            return Outcome::StaleRuntime;
+        }
+        next.settings_revision = latest.settings_revision.saturating_add(1);
+        let committed = commit_startup_model_sync(&state, latest.clone(), next, true).await;
+        if committed == latest {
+            return Outcome::SaveFailed;
+        }
+        if stale_runtime() {
+            // 若重启恰好在提交前读取了旧配置，交给后台应用队列在重启完成后兜底送达，
+            // 同时避免与重启方的目录准备并发改写同一个目录文件。
+            super::super::config_apply::enqueue(&state, true);
+            delivery_queued = true;
+            drop(config_guard);
+            drop(provider_guard);
+            restart_required = runtime_config_requires_restart(&state, &committed).await;
+            return Outcome::Committed;
+        }
+        drop(config_guard);
+        let reconciled = reconcile_current_subagent_defaults(&state, None)
+            .await
+            .map(|(reconciled, _)| reconciled)
+            .unwrap_or_else(|_| {
+                eprintln!("启动时刷新第三方线路模型目录失败，沿用当前设置");
+                committed
+            });
+        // 目录刷新完成后在 config_write_lock 下入队，由统一应用队列负责等待重启、
+        // 串行送达模型与子代理热更新，并记录应用状态与失败恢复。
+        let config_guard = state.config_write_lock.lock().await;
+        super::super::config_apply::enqueue(&state, true);
+        delivery_queued = true;
+        drop(config_guard);
+        drop(provider_guard);
+        restart_required = runtime_config_requires_restart(&state, &reconciled).await;
+        Outcome::Committed
+    }
+    .await;
+    let _ = codey_runtime_core::diagnostic_log::append_diagnostic_log(
+        "launcher.deferred_model_sync",
+        json!({
+            "outcome": outcome,
+            "elapsedMs": started.elapsed().as_millis() as u64,
+            "fetchedModelCount": fetched_model_count,
+            "deliveryQueued": delivery_queued,
+            "restartRequired": restart_required,
+        }),
+    );
+    outcome
+}
+
 pub(crate) async fn sync_provider_models_for_launch(
     state: &Arc<AppState>,
     allow_third_party_sync: bool,
@@ -749,4 +937,417 @@ pub(crate) async fn commit_startup_model_sync(
     };
     *state.config.write().await = next.clone();
     next
+}
+
+#[cfg(test)]
+mod deferred_startup_tests {
+    use super::*;
+    use crate::config::ConfigStore;
+    use futures_util::FutureExt;
+    use tokio::sync::oneshot;
+
+    const GENERATION: u64 = 3;
+
+    fn state_with_route() -> (tempfile::TempDir, Arc<AppState>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(dir.path().join("config.json"));
+        let mut profile = ProviderProfile::new("Relay");
+        profile.id = "relay".into();
+        profile.base_url = "https://relay.invalid/v1".into();
+        let config = CodeyConfig {
+            local_router_enabled: true,
+            settings_revision: 7,
+            active_profile_id: profile.id.clone(),
+            selected_models_by_provider: BTreeMap::from([("relay".into(), vec!["demo".into()])]),
+            profiles: vec![profile],
+            ..CodeyConfig::default()
+        };
+        store.save(&config).unwrap();
+        let state = Arc::new(AppState::with_store(store));
+        state
+            .runtime_generation
+            .store(GENERATION, Ordering::Release);
+        (dir, state)
+    }
+
+    fn catalog() -> provider_models::ProviderModelCatalog {
+        provider_models::ProviderModelCatalog::from_official_models(&[
+            json!({"slug": "demo", "additional_speed_tiers": ["fast"]}),
+            json!({"slug": "new-model"}),
+        ])
+    }
+
+    async fn pending_fetch(
+        state: &Arc<AppState>,
+    ) -> (
+        oneshot::Sender<provider_models::ProviderModelCatalog>,
+        tokio::task::JoinHandle<DeferredStartupModelSyncOutcome>,
+    ) {
+        let (_, plan) = prepare_provider_models_for_launch_local(state, true).await;
+        let (started, waiting) = oneshot::channel();
+        let (send, receive) = oneshot::channel();
+        let task = tokio::spawn(run_deferred_startup_model_sync_with(
+            state.clone(),
+            GENERATION,
+            plan.unwrap(),
+            STARTUP_PROVIDER_MODEL_SYNC_TIMEOUT,
+            move |_| async move {
+                started.send(()).unwrap();
+                Ok(receive.await.unwrap())
+            },
+        ));
+        waiting.await.unwrap();
+        (send, task)
+    }
+
+    #[tokio::test]
+    async fn launch_model_plan_is_local_and_only_schedules_an_imported_third_party_route() {
+        let (_dir, state) = state_with_route();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut config = state.config.read().await.clone();
+        config.profiles[0].base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let _sync = state.provider_model_sync_lock.lock().await;
+        let _write = state.config_write_lock.lock().await;
+        for router in [false, true] {
+            for official in [false, true] {
+                config.local_router_enabled = router;
+                config.profiles[0].official_account = official;
+                *state.config.write().await = config.clone();
+                for allow in [false, true] {
+                    let (snapshot, plan) = prepare_provider_models_for_launch_local(&state, allow)
+                        .now_or_never()
+                        .expect("prelaunch must complete on its first poll");
+                    assert_eq!(snapshot, config);
+                    assert_eq!(plan.is_some(), router && allow && !official);
+                    if let Some(plan) = plan {
+                        assert_eq!(
+                            Some(plan.provider_id.as_str()),
+                            config.current_provider_id()
+                        );
+                        assert_eq!(Some(plan.profile), config.active_profile());
+                    }
+                }
+            }
+        }
+        config.profiles[0].official_account = false;
+        config.active_profile_id = "missing".into();
+        *state.config.write().await = config.clone();
+        assert!(
+            prepare_provider_models_for_launch_local(&state, true)
+                .await
+                .1
+                .is_none()
+        );
+        config.profiles.clear();
+        *state.config.write().await = config;
+        assert!(
+            prepare_provider_models_for_launch_local(&state, true)
+                .await
+                .1
+                .is_none()
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[tokio::test]
+    async fn delayed_fetch_commits_models_and_speed_tiers_once_over_the_latest_settings() {
+        // codex_home() 按进程缓存，真实的目录刷新必须与用户目录和并行测试隔离。
+        const TEST_HOME: &str = "CODEY_TEST_DEFERRED_MODEL_SYNC_HOME";
+        let Some(home) = std::env::var_os(TEST_HOME) else {
+            let home = tempfile::tempdir().unwrap();
+            let test_thread = std::thread::current();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test_thread.name().unwrap(), "--nocapture"])
+                .env(TEST_HOME, home.path())
+                .env("CODEX_HOME", home.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        assert_eq!(codex_home(), std::path::Path::new(&home));
+        model_catalog::write_test_runtime_catalog(
+            codex_home(),
+            json!({"models":[{
+                "slug":"gpt-6-astra", "display_name":"Astra", "base_instructions":"test",
+                "default_reasoning_level":"low", "supported_reasoning_levels":[{"effort":"low"}]
+            }]}),
+            true,
+        );
+        let (_dir, state) = state_with_route();
+        let original = state.config.read().await.clone();
+        let (send, task) = pending_fetch(&state).await;
+        {
+            let _sync = state.provider_model_sync_lock.try_lock().unwrap();
+            let _write = state.config_write_lock.try_lock().unwrap();
+            let (mut current, plan) = prepare_provider_models_for_launch_local(&state, true)
+                .now_or_never()
+                .unwrap();
+            assert!(plan.is_some());
+            assert_eq!(current, original);
+            current.settings_revision += 1;
+            current.user_scripts.push("local edit".into());
+            *state.config.write().await = state.store.persist(current).unwrap();
+        }
+        send.send(catalog()).unwrap();
+        assert_eq!(
+            task.await.unwrap(),
+            DeferredStartupModelSyncOutcome::Committed
+        );
+        let saved = state.store.load().unwrap();
+        assert_eq!(*state.config.read().await, saved);
+        assert_eq!(saved.settings_revision, 9);
+        assert_eq!(saved.user_scripts, ["local edit"]);
+        assert_eq!(
+            saved.upstream_models_by_provider["relay"],
+            ["demo", "new-model"]
+        );
+        assert_eq!(
+            saved.upstream_speed_tiers_by_provider["relay"],
+            catalog().speed_tiers
+        );
+        assert!(codex_home().join(model_catalog::relative_path()).is_file());
+        let settled = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let status = super::super::super::config_apply::status(&state);
+                if status["state"] != "pending" && !status.is_null() {
+                    return status;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("enqueued config apply should settle");
+        assert_eq!(settled["state"], "saved");
+
+        let before = std::fs::read(state.store.path()).unwrap();
+        let before_apply = super::super::super::config_apply::status(&state);
+        let (send, task) = pending_fetch(&state).await;
+        send.send(catalog()).unwrap();
+        assert_eq!(
+            task.await.unwrap(),
+            DeferredStartupModelSyncOutcome::Unchanged
+        );
+        assert_eq!(*state.config.read().await, saved);
+        assert_eq!(std::fs::read(state.store.path()).unwrap(), before);
+        assert_eq!(
+            super::super::super::config_apply::status(&state),
+            before_apply
+        );
+    }
+
+    #[tokio::test]
+    async fn deferred_sync_enqueues_delivery_for_in_progress_restart_and_normalizes_unchanged() {
+        const TEST_HOME: &str = "CODEY_TEST_DEFERRED_MODEL_SYNC_RESTART_HOME";
+        let Some(home) = std::env::var_os(TEST_HOME) else {
+            let home = tempfile::tempdir().unwrap();
+            let test_thread = std::thread::current();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test_thread.name().unwrap(), "--nocapture"])
+                .env(TEST_HOME, home.path())
+                .env("CODEX_HOME", home.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        };
+        assert_eq!(codex_home(), std::path::Path::new(&home));
+        model_catalog::write_test_runtime_catalog(
+            codex_home(),
+            json!({"models":[{
+                "slug":"gpt-6-astra", "display_name":"Astra", "base_instructions":"test",
+                "default_reasoning_level":"low", "supported_reasoning_levels":[{"effort":"low"}]
+            }]}),
+            true,
+        );
+
+        let (_dir, state) = state_with_route();
+        let mut normalized = state.config.read().await.clone();
+        normalized
+            .upstream_models_by_provider
+            .insert("relay".into(), vec!["demo".into(), "new-model".into()]);
+        normalized
+            .upstream_speed_tiers_by_provider
+            .insert("relay".into(), catalog().speed_tiers);
+        normalized = normalized.normalize();
+        subagent_policy::reconcile_for_current_provider(&mut normalized, codex_home(), false);
+        normalized = normalized.normalize();
+        let saved = state.store.persist(normalized).unwrap();
+        *state.config.write().await = saved.clone();
+        let before = std::fs::read(state.store.path()).unwrap();
+        // Return the same models with extra whitespace: normalizing before comparison
+        // avoids a spurious settings_revision bump or disk rewrite.
+        let (_, plan) = prepare_provider_models_for_launch_local(&state, true).await;
+        let outcome = run_deferred_startup_model_sync_with(
+            state.clone(),
+            GENERATION,
+            plan.unwrap(),
+            STARTUP_PROVIDER_MODEL_SYNC_TIMEOUT,
+            |_| async {
+                Ok(provider_models::ProviderModelCatalog {
+                    models: vec![" demo ".into(), "new-model".into()],
+                    speed_tiers: catalog().speed_tiers,
+                })
+            },
+        )
+        .await;
+        assert_eq!(outcome, DeferredStartupModelSyncOutcome::Unchanged);
+        assert_eq!(*state.config.read().await, saved);
+        assert_eq!(std::fs::read(state.store.path()).unwrap(), before);
+        assert!(super::super::super::config_apply::status(&state).is_null());
+
+        // When a restart starts while delivery is queued, config_apply waits for restart_settled
+        // without holding runtime_operation and delivers once restart finishes.
+        let (_dir, restart_state) = state_with_route();
+        restart_state
+            .restart_in_progress
+            .store(true, Ordering::Release);
+        let (_, plan) = prepare_provider_models_for_launch_local(&restart_state, true).await;
+        let outcome = run_deferred_startup_model_sync_with(
+            restart_state.clone(),
+            GENERATION,
+            plan.unwrap(),
+            STARTUP_PROVIDER_MODEL_SYNC_TIMEOUT,
+            |_| async { Ok(catalog()) },
+        )
+        .await;
+        assert_eq!(outcome, DeferredStartupModelSyncOutcome::Committed);
+        assert_eq!(
+            super::super::super::config_apply::status(&restart_state)["state"],
+            "pending"
+        );
+        restart_state
+            .restart_in_progress
+            .store(false, Ordering::Release);
+        restart_state.restart_settled.notify_waiters();
+        let settled = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let status = super::super::super::config_apply::status(&restart_state);
+                if status["state"] != "pending" {
+                    return status;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("queued delivery should settle after restart finishes");
+        assert_eq!(settled["state"], "saved");
+    }
+
+    #[tokio::test]
+    async fn obsolete_runtime_skips_fetch_and_discards_an_in_flight_response() {
+        for shutdown in [false, true] {
+            let (_dir, state) = state_with_route();
+            let before = state.config.read().await.clone();
+            let disk = std::fs::read(state.store.path()).unwrap();
+            let (send, task) = pending_fetch(&state).await;
+            if shutdown {
+                state.shutting_down.store(true, Ordering::Release);
+            } else {
+                state.runtime_generation.fetch_add(1, Ordering::AcqRel);
+            }
+            send.send(catalog()).unwrap();
+            assert_eq!(
+                task.await.unwrap(),
+                DeferredStartupModelSyncOutcome::StaleRuntime
+            );
+            let (_, plan) = prepare_provider_models_for_launch_local(&state, true).await;
+            assert_eq!(
+                run_deferred_startup_model_sync_with(
+                    state.clone(),
+                    GENERATION,
+                    plan.unwrap(),
+                    STARTUP_PROVIDER_MODEL_SYNC_TIMEOUT,
+                    |_| -> std::future::Pending<_> { panic!("stale fetch") }
+                )
+                .await,
+                DeferredStartupModelSyncOutcome::StaleRuntime
+            );
+            assert_eq!(*state.config.read().await, before);
+            assert_eq!(std::fs::read(state.store.path()).unwrap(), disk);
+        }
+    }
+
+    #[tokio::test]
+    async fn changed_route_profile_endpoint_or_router_mode_discards_the_response() {
+        let edits: [fn(&mut CodeyConfig); 5] = [
+            |c| {
+                let mut route = c.profiles[0].clone();
+                route.id = "other".into();
+                c.active_profile_id.clone_from(&route.id);
+                c.profiles.push(route);
+            },
+            |c| {
+                c.profiles[0].source_provider_id = Some("relay".into());
+                c.profiles[0].id = "replacement".into();
+                c.active_profile_id = "replacement".into();
+            },
+            |c| c.profiles[0].base_url = "https://changed.invalid/v1".into(),
+            |c| c.profiles[0].official_account = true,
+            |c| c.local_router_enabled = false,
+        ];
+        for edit in edits {
+            let (_dir, state) = state_with_route();
+            let (send, task) = pending_fetch(&state).await;
+            let mut latest = state.config.read().await.clone();
+            edit(&mut latest);
+            let latest = state.store.persist(latest).unwrap();
+            *state.config.write().await = latest.clone();
+            let disk = std::fs::read(state.store.path()).unwrap();
+            send.send(catalog()).unwrap();
+            assert_eq!(
+                task.await.unwrap(),
+                DeferredStartupModelSyncOutcome::TargetChanged
+            );
+            assert_eq!(*state.config.read().await, latest);
+            assert_eq!(std::fs::read(state.store.path()).unwrap(), disk);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeout_error_and_empty_fetch_preserve_saved_models() {
+        use DeferredStartupModelSyncOutcome::{Empty, FetchFailed, TimedOut};
+        let (_dir, state) = state_with_route();
+        let mut before = state.config.read().await.clone();
+        before
+            .upstream_models_by_provider
+            .insert("relay".into(), vec!["saved".into()]);
+        let before = state.store.persist(before).unwrap();
+        *state.config.write().await = before.clone();
+        let disk = std::fs::read(state.store.path()).unwrap();
+        for expected in [TimedOut, FetchFailed, Empty] {
+            let (_, plan) = prepare_provider_models_for_launch_local(&state, true).await;
+            let result = run_deferred_startup_model_sync_with(
+                state.clone(),
+                GENERATION,
+                plan.unwrap(),
+                STARTUP_PROVIDER_MODEL_SYNC_TIMEOUT,
+                |_| async {
+                    match expected {
+                        TimedOut => std::future::pending().await,
+                        FetchFailed => anyhow::bail!("mock upstream failure"),
+                        _ => Ok(Default::default()),
+                    }
+                },
+            )
+            .await;
+            assert_eq!(result, expected);
+            assert_eq!(*state.config.read().await, before);
+            assert_eq!(std::fs::read(state.store.path()).unwrap(), disk);
+        }
+    }
 }

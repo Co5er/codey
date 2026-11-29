@@ -304,7 +304,16 @@ impl RuntimeSubagentConfig {
             roles: config.subagent_roles.clone(),
         }
     }
+
+    pub(crate) fn apply_to(self, config: &mut CodeyConfig) {
+        config.subagent_model = self.model;
+        config.subagent_reasoning_effort = self.reasoning_effort;
+        config.subagent_roles = self.roles;
+    }
 }
+
+/// 可写回的启动选择只包含这三个字段，不含本次启动临时降级的开关。
+pub(crate) type StartupReconciledSubagents = RuntimeSubagentConfig;
 
 pub struct CodeyRuntime {
     pub codex_app_path: PathBuf,
@@ -602,10 +611,82 @@ async fn resolve_configured_codex_app_dir(config: &CodeyConfig) -> Result<PathBu
 struct StartupModelCatalog {
     use_official_catalog: bool,
     model_state: model_catalog::ModelSelectionState,
+    active_route_model_state: Option<model_catalog::ModelSelectionState>,
+}
+
+impl StartupModelCatalog {
+    fn prepare_subagents(
+        &self,
+        saved_config: &CodeyConfig,
+        runtime_config: &mut CodeyConfig,
+        home: &std::path::Path,
+    ) -> (CodeyConfig, Option<StartupReconciledSubagents>) {
+        // 先按与控制台一致的活动线路口径协调已保存配置，既作为启动后写回快照，
+        // 也作为启动器运行副本的输入起点，恢复旧流程的两阶段协调语义。
+        let reconciled = self.active_route_model_state.as_ref().map(|active_state| {
+            let mut persisted = saved_config.clone();
+            subagent_policy::reconcile_with_model_state(&mut persisted, Some(active_state));
+            persisted = persisted.normalize();
+            let defaults = StartupReconciledSubagents::from_config(&persisted);
+            defaults.clone().apply_to(runtime_config);
+            defaults
+        });
+        subagent_policy::reconcile_with_model_state(runtime_config, Some(&self.model_state));
+        let roles =
+            startup_router_subagent_runtime_config(runtime_config, self.use_official_catalog, home);
+        (roles, reconciled)
+    }
+}
+
+/// 路由模式下按活动线路口径读取只读模型选择状态，与 `current_model_state_in_context` 保持一致。
+fn active_route_selection_state_in_context(
+    config: &CodeyConfig,
+    home: &std::path::Path,
+    context: &model_catalog::CatalogContext<'_>,
+) -> Result<model_catalog::ModelSelectionState> {
+    let active_profile = config
+        .profiles
+        .iter()
+        .find(|profile| profile.enabled && profile.id == config.active_profile_id)
+        .or_else(|| config.profiles.iter().find(|profile| profile.enabled));
+    let Some(active_profile) = active_profile else {
+        return Ok(model_catalog::ModelSelectionState::default());
+    };
+    let provider_id = active_profile.provider_id();
+    let official = active_profile.official_account && config.official_route_usable(active_profile);
+    let selected_models = if official {
+        config
+            .selected_models_by_provider
+            .get(provider_id)
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        config.enabled_route_models(provider_id)
+    };
+    let requested_default_model = config.default_model_for_profile(active_profile);
+    let reasoning_efforts = config.model_reasoning_efforts_for_provider(provider_id);
+    model_catalog::selection_state_in_context(
+        home,
+        official,
+        config
+            .upstream_models_by_provider
+            .get(provider_id)
+            .map(Vec::as_slice),
+        &selected_models,
+        config
+            .manual_third_party_models_by_provider
+            .get(provider_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default(),
+        Some(&reasoning_efforts),
+        requested_default_model.as_deref(),
+        context,
+    )
 }
 
 struct PreparedProviderState {
     runtime_config: CodeyConfig,
+    reconciled_subagents: Option<StartupReconciledSubagents>,
     runtime_config_overrides: Vec<String>,
     context_budgets: model_catalog::RuntimeContextBudgets,
 }
@@ -803,6 +884,9 @@ async fn prepare_startup_model_catalog(
     let refresh_upstream_models =
         (!use_builtin_official_catalog).then_some(runtime_upstream_models);
     let current_provider_id = current_profile.provider_id();
+    let current_model_reasoning_efforts =
+        config.model_reasoning_efforts_for_provider(current_provider_id);
+    let active_route_config = config.clone();
     let upstream_models = current_profile
         .enabled
         .then(|| {
@@ -837,92 +921,104 @@ async fn prepare_startup_model_catalog(
         .enabled
         .then(|| config.default_model_for_profile(current_profile))
         .flatten();
-    let (refresh_result, cached_catalog_result, selection_result, has_official_context_default) =
-        tokio::task::spawn_blocking(move || {
-            let refresh = model_catalog::refresh_for_provider_with_contexts(
+    let (
+        refresh_result,
+        cached_catalog_result,
+        selection_result,
+        active_route_selection_result,
+        has_official_context_default,
+    ) = tokio::task::spawn_blocking(move || {
+        let refresh = model_catalog::refresh_for_provider_with_contexts(
+            &catalog_home,
+            refresh_official_provider,
+            refresh_upstream_models.as_deref(),
+            &runtime_selected_models,
+            model_catalog::CapabilityLists {
+                websocket_models: Some(&runtime_websocket_models),
+                native_web_search_models: Some(&runtime_native_web_search_models),
+                image_detail_original_models: Some(&runtime_image_detail_original_models),
+                remote_compaction_models: Some(&runtime_remote_compaction_models),
+            },
+            model_catalog::CatalogOverrides {
+                plugin_contexts: &runtime_plugin_model_contexts,
+                contexts: &runtime_model_contexts,
+                reasoning_efforts: &runtime_model_reasoning_efforts,
+                display_names: &runtime_display_names,
+                speed_tiers: Some(&runtime_speed_tiers),
+            },
+            &catalog_codex_app_path,
+        );
+        let catalog_context = model_catalog::CatalogContext::new(&catalog_codex_app_path);
+        let cached_catalog = if refresh.is_err() {
+            model_catalog::prepare_cached_catalog_for_current_capabilities(
                 &catalog_home,
-                refresh_official_provider,
-                refresh_upstream_models.as_deref(),
-                &runtime_selected_models,
-                model_catalog::CapabilityLists {
-                    websocket_models: Some(&runtime_websocket_models),
-                    native_web_search_models: Some(&runtime_native_web_search_models),
-                    image_detail_original_models: Some(&runtime_image_detail_original_models),
-                    remote_compaction_models: Some(&runtime_remote_compaction_models),
-                },
-                model_catalog::CatalogOverrides {
-                    plugin_contexts: &runtime_plugin_model_contexts,
-                    contexts: &runtime_model_contexts,
-                    reasoning_efforts: &runtime_model_reasoning_efforts,
-                    display_names: &runtime_display_names,
-                    speed_tiers: Some(&runtime_speed_tiers),
-                },
+                &runtime_native_web_search_models,
+                &runtime_image_detail_original_models,
+                &runtime_remote_compaction_models,
                 &catalog_codex_app_path,
-            );
-            let cached_catalog = if refresh.is_err() {
-                model_catalog::prepare_cached_catalog_for_current_capabilities(
-                    &catalog_home,
-                    &runtime_native_web_search_models,
-                    &runtime_image_detail_original_models,
-                    &runtime_remote_compaction_models,
-                    &catalog_codex_app_path,
-                )
-                .and_then(|available| {
-                    if available {
-                        model_catalog::resolve_native_speed_declarations(
-                            &catalog_home,
-                            &model_catalog::CatalogContext::new(&catalog_codex_app_path),
-                            &mut runtime_speed_tiers,
-                        );
-                        model_catalog::apply_catalog_overrides(
-                            &catalog_home,
-                            model_catalog::CatalogOverrides {
-                                plugin_contexts: &runtime_plugin_model_contexts,
-                                contexts: &runtime_model_contexts,
-                                reasoning_efforts: &runtime_model_reasoning_efforts,
-                                display_names: &runtime_display_names,
-                                speed_tiers: Some(&runtime_speed_tiers),
-                            },
-                        )?;
-                    }
-                    Ok(available)
-                })
-            } else {
-                Ok(false)
-            };
-            let selection = model_catalog::selection_state_with_manual_models(
-                &catalog_home,
-                official_provider,
-                upstream_models.as_deref(),
-                &selected_models,
-                &manual_models,
-                Some(&runtime_model_reasoning_efforts),
-                requested_default_model.as_deref(),
-                &catalog_codex_app_path,
-            );
-            let has_official_context_default = use_builtin_official_catalog
-                && model_catalog::catalog_has_official_context_default(&catalog_home);
-            (
-                refresh,
-                cached_catalog,
-                selection,
-                has_official_context_default,
             )
-        })
-        .await
-        .map_err(|error| {
-            let error = anyhow::Error::new(error).context("准备模型目录任务异常退出");
-            error_log::record_failure(
-                "patch_failed",
-                "prepare_model_catalog",
-                format!("{error:#}"),
-                serde_json::json!({
-                    "officialProvider": official_provider,
-                    "taskJoinFailed": true,
-                }),
-            );
-            error
-        })?;
+            .and_then(|available| {
+                if available {
+                    model_catalog::resolve_native_speed_declarations(
+                        &catalog_home,
+                        &catalog_context,
+                        &mut runtime_speed_tiers,
+                    );
+                    model_catalog::apply_catalog_overrides(
+                        &catalog_home,
+                        model_catalog::CatalogOverrides {
+                            plugin_contexts: &runtime_plugin_model_contexts,
+                            contexts: &runtime_model_contexts,
+                            reasoning_efforts: &runtime_model_reasoning_efforts,
+                            display_names: &runtime_display_names,
+                            speed_tiers: Some(&runtime_speed_tiers),
+                        },
+                    )?;
+                }
+                Ok(available)
+            })
+        } else {
+            Ok(false)
+        };
+        let selection = model_catalog::selection_state_in_context(
+            &catalog_home,
+            official_provider,
+            upstream_models.as_deref(),
+            &selected_models,
+            &manual_models,
+            Some(&current_model_reasoning_efforts),
+            requested_default_model.as_deref(),
+            &catalog_context,
+        );
+        let active_route_selection = active_route_selection_state_in_context(
+            &active_route_config,
+            &catalog_home,
+            &catalog_context,
+        );
+        let has_official_context_default = use_builtin_official_catalog
+            && model_catalog::catalog_has_official_context_default(&catalog_home);
+        (
+            refresh,
+            cached_catalog,
+            selection,
+            active_route_selection,
+            has_official_context_default,
+        )
+    })
+    .await
+    .map_err(|error| {
+        let error = anyhow::Error::new(error).context("准备模型目录任务异常退出");
+        error_log::record_failure(
+            "patch_failed",
+            "prepare_model_catalog",
+            format!("{error:#}"),
+            serde_json::json!({
+                "officialProvider": official_provider,
+                "taskJoinFailed": true,
+            }),
+        );
+        error
+    })?;
 
     let catalog_available = match cached_catalog_result {
         Ok(available) => available,
@@ -1012,9 +1108,17 @@ async fn prepare_startup_model_catalog(
             model_catalog::ModelSelectionState::default()
         }
     };
+    let active_route_model_state = match active_route_selection_result {
+        Ok(state) => Some(state),
+        Err(error) => {
+            eprintln!("启动时读取活动线路模型选择状态失败，沿用已保存的子代理设置：{error:#}");
+            None
+        }
+    };
     Ok(StartupModelCatalog {
         use_official_catalog,
         model_state,
+        active_route_model_state,
     })
 }
 
@@ -1025,14 +1129,12 @@ async fn prepare_codex_startup_state(
     local_router: &RuntimeRouterEndpoint,
     startup_catalog: StartupModelCatalog,
 ) -> Result<PreparedProviderState> {
-    let StartupModelCatalog {
-        use_official_catalog,
-        model_state,
-    } = startup_catalog;
+    let use_official_catalog = startup_catalog.use_official_catalog;
     let runtime_config_home = home.to_path_buf();
     let runtime_local_router = local_router.clone();
     let stream_max_retries = config.stream_max_retries;
-    let runtime_default_model = runtime_default_model(config, use_official_catalog, &model_state);
+    let runtime_default_model =
+        runtime_default_model(config, use_official_catalog, &startup_catalog.model_state);
     let runtime_model_contexts = config.runtime_enabled_model_contexts();
     let remote_compaction_models = config.runtime_remote_compaction_model_aliases();
     let fast_context_tools = config.fast_context_tools;
@@ -1040,16 +1142,15 @@ async fn prepare_codex_startup_state(
     let config_for_blocking = config.clone();
     let mut runtime_subagent_config = config.clone();
     runtime_subagent_config.active_profile_id = current_profile.id.clone();
-    subagent_policy::reconcile_with_model_state(&mut runtime_subagent_config, Some(&model_state));
     let runtime_config = tokio::task::spawn_blocking(move || {
         let required_catalog_models = crate::codex_config::runtime_required_catalog_models(
             &config_for_blocking,
             &runtime_config_home,
             use_official_catalog,
         );
-        let runtime_roles_config = startup_router_subagent_runtime_config(
+        let (runtime_roles_config, reconciled_subagents) = startup_catalog.prepare_subagents(
+            &config_for_blocking,
             &mut runtime_subagent_config,
-            use_official_catalog,
             &runtime_config_home,
         );
         let subagent_optimization = runtime_subagent_config.subagent_optimization;
@@ -1083,6 +1184,7 @@ async fn prepare_codex_startup_state(
         runtime_subagent_config.fast_context_tools = applied.fast_context_tools_active;
         Ok::<_, anyhow::Error>(PreparedProviderState {
             runtime_config: runtime_subagent_config,
+            reconciled_subagents,
             runtime_config_overrides: applied.runtime_config_overrides,
             context_budgets,
         })
@@ -1751,6 +1853,20 @@ struct StartupPatchState {
     debug_port: u16,
 }
 
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> AbortOnDrop<T> {
+    async fn join(mut self) -> Result<T, tokio::task::JoinError> {
+        (&mut self.0).await
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct SpawnedRenderer {
     app_dir: PathBuf,
     spawned: SpawnedCodex,
@@ -1785,7 +1901,8 @@ struct RuntimeWatcherInputs {
     crashpad_pending_stats: CrashpadPendingStatsHandle,
 }
 
-/// Accumulates per-stage durations for `CodeyRuntime::start` and writes one
+/// Accumulates per-stage durations for `CodeyRuntime::start_for_launch`
+/// (and its `CodeyRuntime::start` wrapper) and writes one
 /// `launcher.startup_timings` diagnostic record with the total.
 struct StartupStageTimings {
     started: Instant,
@@ -2010,14 +2127,17 @@ fn native_subagent_runtime_config(config: &CodeyConfig) -> CodeyConfig {
 fn reconciled_native_subagent_runtime_config(
     saved_config: &CodeyConfig,
     home: &std::path::Path,
-) -> CodeyConfig {
+) -> (CodeyConfig, Option<StartupReconciledSubagents>) {
     let mut runtime_config = native_subagent_runtime_config(saved_config);
     // Read selection state from the original selectors. The runtime copy has
     // already expanded them once, and its raw ids can also look like aliases.
-    if let Ok(model_state) = crate::commands::native_subagent_model_state(saved_config, home) {
-        subagent_policy::reconcile_with_model_state(&mut runtime_config, Some(&model_state));
-    }
-    runtime_config
+    let reconciled = crate::commands::native_subagent_model_state(saved_config, home)
+        .ok()
+        .map(|model_state| {
+            subagent_policy::reconcile_with_model_state(&mut runtime_config, Some(&model_state));
+            StartupReconciledSubagents::from_config(&runtime_config)
+        });
+    (runtime_config, reconciled)
 }
 
 async fn prepare_native_runtime_state(
@@ -2030,38 +2150,40 @@ async fn prepare_native_runtime_state(
     let scope_guard = config.scope_guard;
     let stream_max_retries = config.stream_max_retries;
     let native_subagent_config = config.clone();
-    let (mut runtime_config, applied) = tokio::task::spawn_blocking(move || {
-        let native_subagent_config = reconciled_native_subagent_runtime_config(
-            &native_subagent_config,
-            &runtime_config_home,
-        );
-        let applied = apply_runtime_router_config(
-            &runtime_config_home,
-            RuntimeRouterConfigOptions {
-                local_router: None,
-                remote_compaction_models: None,
-                use_official_catalog: false,
-                model_contexts: None,
-                required_catalog_models: &Default::default(),
-                default_model: None,
-                fast_context_tools,
-                subagent_optimization,
-                subagent_model: &native_subagent_config.subagent_model,
-                subagent_reasoning_effort: &native_subagent_config.subagent_reasoning_effort,
-                subagent_roles: Some(&native_subagent_config.subagent_roles),
-                scope_guard,
-                stream_max_retries,
-            },
-        )?;
-        Ok::<_, anyhow::Error>((native_subagent_config, applied))
-    })
-    .await
-    .map_err(|error| {
-        anyhow::Error::new(error).context("应用原生 Provider 运行配置任务异常退出")
-    })??;
+    let (mut runtime_config, reconciled_subagents, applied) =
+        tokio::task::spawn_blocking(move || {
+            let (native_subagent_config, reconciled) = reconciled_native_subagent_runtime_config(
+                &native_subagent_config,
+                &runtime_config_home,
+            );
+            let applied = apply_runtime_router_config(
+                &runtime_config_home,
+                RuntimeRouterConfigOptions {
+                    local_router: None,
+                    remote_compaction_models: None,
+                    use_official_catalog: false,
+                    model_contexts: None,
+                    required_catalog_models: &Default::default(),
+                    default_model: None,
+                    fast_context_tools,
+                    subagent_optimization,
+                    subagent_model: &native_subagent_config.subagent_model,
+                    subagent_reasoning_effort: &native_subagent_config.subagent_reasoning_effort,
+                    subagent_roles: Some(&native_subagent_config.subagent_roles),
+                    scope_guard,
+                    stream_max_retries,
+                },
+            )?;
+            Ok::<_, anyhow::Error>((native_subagent_config, reconciled, applied))
+        })
+        .await
+        .map_err(|error| {
+            anyhow::Error::new(error).context("应用原生 Provider 运行配置任务异常退出")
+        })??;
     runtime_config.fast_context_tools = applied.fast_context_tools_active;
     Ok(PreparedProviderState {
         runtime_config,
+        reconciled_subagents,
         runtime_config_overrides: applied.runtime_config_overrides,
         context_budgets: Default::default(),
     })
@@ -2480,6 +2602,7 @@ impl CodeyRuntime {
         statuses
     }
 
+    #[allow(dead_code, reason = "保留无需回写子代理选择的双返回值启动接口")]
     pub async fn start(
         config: &CodeyConfig,
         handler: codey_runtime_core::bridge::BridgeHandler,
@@ -2488,6 +2611,30 @@ impl CodeyRuntime {
         crashpad_pending_stats: CrashpadPendingStatsHandle,
         account_usage_cache: Arc<crate::account_usage::AccountUsageCaches>,
     ) -> Result<(Self, oneshot::Receiver<CodexExit>)> {
+        let (runtime, exit, _) = Self::start_for_launch(
+            config,
+            handler,
+            trace_log_write_protection_active,
+            trace_guard_state,
+            crashpad_pending_stats,
+            account_usage_cache,
+        )
+        .await?;
+        Ok((runtime, exit))
+    }
+
+    pub(crate) async fn start_for_launch(
+        config: &CodeyConfig,
+        handler: codey_runtime_core::bridge::BridgeHandler,
+        trace_log_write_protection_active: &AtomicBool,
+        trace_guard_state: Arc<trace_log_guard::TraceLogGuardState>,
+        crashpad_pending_stats: CrashpadPendingStatsHandle,
+        account_usage_cache: Arc<crate::account_usage::AccountUsageCaches>,
+    ) -> Result<(
+        Self,
+        oneshot::Receiver<CodexExit>,
+        Option<StartupReconciledSubagents>,
+    )> {
         let mut stage_timings = StartupStageTimings::default();
         if !crate::codex_config::runtime_router_platform_supported() {
             return Err(anyhow::anyhow!(
@@ -2497,16 +2644,16 @@ impl CodeyRuntime {
         let home = codex_home();
         repair_startup_reserved_providers(home).await;
         trace_log_write_protection_active.store(false, Ordering::Release);
-        let injection_scripts = cdp::prepare_injection_scripts(
-            config.local_router_enabled,
-            config.slim_codex_pet,
-            config.hide_full_access_warning,
-            &config.user_scripts,
-        );
         let startup_profile = config
             .local_router_enabled
             .then(|| resolve_startup_profile(config))
             .transpose()?;
+        let injection_scripts_task = AbortOnDrop(cdp::spawn_prepare_injection_scripts(
+            config.local_router_enabled,
+            config.slim_codex_pet,
+            config.hide_full_access_warning,
+            config.user_scripts.clone(),
+        ));
         stage_timings.mark("startupPreparationMs");
         // apply_runtime_router_config installs the live loopback table before
         // Codex starts, so saved codey_router tasks need no provider rewrite.
@@ -2566,6 +2713,7 @@ impl CodeyRuntime {
             };
         let PreparedProviderState {
             runtime_config,
+            reconciled_subagents,
             runtime_config_overrides,
             context_budgets,
         } = match prepared_provider_state {
@@ -2590,6 +2738,21 @@ impl CodeyRuntime {
                     &storage.app_dir,
                     config.local_router_enabled,
                     recovery::recoverable(error),
+                )
+                .await);
+            }
+        };
+        let injection_scripts = match injection_scripts_task.join().await {
+            Ok(scripts) => scripts,
+            Err(error) => {
+                stop_local_router_after_failed_start(local_router.as_ref()).await;
+                return Err(recovery::after_integration_failure(
+                    home,
+                    &storage.app_dir,
+                    config.local_router_enabled,
+                    recovery::recoverable(
+                        anyhow::Error::new(error).context("准备 Codex 注入脚本任务异常退出"),
+                    ),
                 )
                 .await);
             }
@@ -2705,6 +2868,7 @@ impl CodeyRuntime {
                 local_router,
             },
             codex_exit,
+            reconciled_subagents,
         ))
     }
 
@@ -3039,6 +3203,296 @@ fn model_context_explicit_official_budget_requires_generated_catalog() {
     assert!(should_install_codey_model_catalog(true, true, true));
     assert!(!should_install_codey_model_catalog(true, false, true));
     assert!(should_install_codey_model_catalog(false, true, false));
+}
+
+#[cfg(test)]
+mod startup_preparation_tests {
+    use super::*;
+
+    fn seed_startup_catalog(home: &std::path::Path, entry: serde_json::Value) -> PathBuf {
+        let app_path = home.join("test-codex");
+        let executable = if cfg!(windows) {
+            std::fs::create_dir(&app_path).unwrap();
+            codey_runtime_core::app_paths::build_codex_executable(&app_path)
+        } else {
+            app_path.clone()
+        };
+        std::fs::write(&executable, "test runtime").unwrap();
+        model_catalog::merge_account_runtime_models(home, &[entry], executable.to_str().unwrap())
+            .unwrap();
+        app_path
+    }
+
+    #[test]
+    fn captures_reconciled_defaults_before_router_fallback_only_with_model_state() {
+        let profile = ProviderProfile::new("Relay");
+        let saved = CodeyConfig {
+            local_router_enabled: true,
+            subagent_optimization: true,
+            active_profile_id: profile.id.clone(),
+            profiles: vec![profile],
+            subagent_model: "old-model".into(),
+            subagent_roles: crate::config::uniform_subagent_roles("old-model", "high"),
+            ..Default::default()
+        };
+        for available in [true, false] {
+            let home = tempfile::tempdir().unwrap();
+            let model_state = model_catalog::ModelSelectionState {
+                third_party_models: vec!["catalog-model".into()],
+                default_model: "catalog-model".into(),
+                ..Default::default()
+            };
+            // The model can be selected from the snapshot, but has no enabled route.
+            let catalog = StartupModelCatalog {
+                use_official_catalog: false,
+                active_route_model_state: available.then(|| model_state.clone()),
+                model_state,
+            };
+            let mut runtime = saved.clone();
+            let (roles, reconciled) = catalog.prepare_subagents(&saved, &mut runtime, home.path());
+            assert!(!runtime.subagent_optimization);
+            assert!(!roles.subagent_optimization);
+            assert_eq!(reconciled.is_some(), available);
+            if let Some(defaults) = reconciled {
+                let mut next = saved.clone();
+                defaults.apply_to(&mut next);
+                assert!(next.subagent_optimization);
+                assert_eq!(next.subagent_model, "catalog-model");
+                assert!(
+                    next.subagent_roles
+                        .values()
+                        .all(|role| role.model == "catalog-model")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn third_party_declared_ultra_effort_is_preserved_for_persisted_and_runtime_subagents() {
+        use crate::config::ModelReasoningEffort;
+        use std::collections::BTreeMap;
+
+        let home = tempfile::tempdir().unwrap();
+        let codex_app = seed_startup_catalog(
+            home.path(),
+            serde_json::json!({
+                "slug": "gpt-6-astra",
+                "display_name": "Astra",
+                "description": "Template",
+                "base_instructions": "Instructions",
+                "default_reasoning_level": "low",
+                "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}]
+            }),
+        );
+        let mut relay = ProviderProfile::new("Relay");
+        relay.id = "relay".into();
+        relay.base_url = "https://relay.invalid/v1".into();
+        relay.api_key = "test-key".into();
+        relay.api_key_configured = true;
+        relay.normalize();
+        let mut config = CodeyConfig {
+            local_router_enabled: true,
+            subagent_optimization: true,
+            active_profile_id: relay.id.clone(),
+            profiles: vec![relay],
+            default_model: "relay/demo".into(),
+            selected_models_by_provider: BTreeMap::from([("relay".into(), vec!["demo".into()])]),
+            upstream_models_by_provider: BTreeMap::from([("relay".into(), vec!["demo".into()])]),
+            model_reasoning_efforts_by_provider: BTreeMap::from([(
+                "relay".into(),
+                BTreeMap::from([(
+                    "demo".into(),
+                    vec![
+                        ModelReasoningEffort {
+                            level: "low".into(),
+                            value: "low".into(),
+                        },
+                        ModelReasoningEffort {
+                            level: "ultra".into(),
+                            value: "ultra".into(),
+                        },
+                    ],
+                )]),
+            )]),
+            subagent_model: "relay/demo".into(),
+            subagent_reasoning_effort: "ultra".into(),
+            subagent_roles: crate::config::uniform_subagent_roles("relay/demo", "ultra"),
+            ..Default::default()
+        }
+        .normalize();
+        config.subagent_roles.get_mut("codey_worker").unwrap().model = "relay/demo".into();
+        config
+            .subagent_roles
+            .get_mut("codey_worker")
+            .unwrap()
+            .reasoning_effort = "ultra".into();
+
+        let startup_profile = resolve_startup_profile(&config).unwrap();
+        let catalog =
+            prepare_startup_model_catalog(&config, &startup_profile, home.path(), &codex_app)
+                .await
+                .unwrap();
+        assert!(catalog.use_official_catalog);
+        let mut runtime = config.clone();
+        runtime.active_profile_id = startup_profile.id.clone();
+        let (roles, reconciled) = catalog.prepare_subagents(&config, &mut runtime, home.path());
+        let persisted_defaults = reconciled.expect("active route state should be available");
+
+        assert!(persisted_defaults.matches(&config));
+        assert_eq!(runtime.subagent_reasoning_effort, "ultra");
+        assert_eq!(
+            runtime.subagent_roles["codey_worker"].reasoning_effort,
+            "ultra"
+        );
+        assert_eq!(
+            roles.subagent_roles["codey_worker"].reasoning_effort,
+            "ultra"
+        );
+    }
+
+    #[tokio::test]
+    async fn mixed_routes_preserve_active_route_reconciliation_for_official_and_non_default_active()
+    {
+        use std::collections::BTreeMap;
+
+        let mut official = ProviderProfile::new("Official");
+        official.source_provider_id = Some("openai".into());
+        official.auth_mode = crate::config::AUTH_MODE_OFFICIAL_ACCOUNT.into();
+        official.normalize();
+        let mut relay = ProviderProfile::new("Relay");
+        relay.id = "relay".into();
+        relay.base_url = "https://relay.invalid/v1".into();
+        relay.api_key = "test-key".into();
+        relay.api_key_configured = true;
+        relay.normalize();
+        let mut config = CodeyConfig {
+            local_router_enabled: true,
+            subagent_optimization: true,
+            official_account_available_this_launch: true,
+            active_profile_id: official.id.clone(),
+            profiles: vec![official.clone(), relay.clone()],
+            // Default model is on the third-party route while active_profile_id is official.
+            default_model: "relay/demo".into(),
+            selected_models_by_provider: BTreeMap::from([
+                ("openai".into(), vec!["gpt-5.6-sol".into()]),
+                ("relay".into(), vec!["demo".into()]),
+            ]),
+            upstream_models_by_provider: BTreeMap::from([
+                ("openai".into(), vec!["gpt-5.6-sol".into()]),
+                ("relay".into(), vec!["demo".into()]),
+            ]),
+            subagent_reasoning_effort: "xhigh".into(),
+            subagent_roles: crate::config::uniform_subagent_roles("openai/gpt-5.6-sol", "xhigh"),
+            ..Default::default()
+        }
+        .normalize();
+        config.subagent_model = "missing-model".into();
+        config.subagent_roles.get_mut("default").unwrap().model = "missing-model".into();
+        config.subagent_roles.get_mut("codey_worker").unwrap().model = "openai/gpt-5.6-sol".into();
+        config
+            .subagent_roles
+            .get_mut("codey_worker")
+            .unwrap()
+            .reasoning_effort = "xhigh".into();
+
+        let startup_profile = resolve_startup_profile(&config).unwrap();
+        assert_eq!(startup_profile.id, "relay");
+        assert!(!config.uses_builtin_official_model_catalog());
+
+        // Unsupported efforts prefer the subagent default (low) when the model supports it.
+        for (supported, expected) in [(["low", "medium"], "low"), (["medium", "high"], "medium")] {
+            let home = tempfile::tempdir().unwrap();
+            let levels = supported.map(|effort| serde_json::json!({ "effort": effort }));
+            let codex_app = seed_startup_catalog(
+                home.path(),
+                serde_json::json!({
+                    "slug": "gpt-5.6-sol",
+                    "display_name": "Sol",
+                    "description": "Official",
+                    "base_instructions": "Instructions",
+                    "default_reasoning_level": "medium",
+                    "supported_reasoning_levels": levels
+                }),
+            );
+            let catalog =
+                prepare_startup_model_catalog(&config, &startup_profile, home.path(), &codex_app)
+                    .await
+                    .unwrap();
+            assert!(catalog.use_official_catalog);
+            let active = catalog.active_route_model_state.as_ref().unwrap();
+            assert_eq!(active.default_model, "gpt-5.6-sol");
+            let official_model = active
+                .official_models
+                .iter()
+                .find(|model| model.supported && model.slug == active.default_model)
+                .expect("active route should use the official catalog entry");
+            assert_eq!(official_model.supported_reasoning_efforts, supported);
+            assert_eq!(official_model.default_reasoning_effort, "medium");
+
+            let mut runtime = config.clone();
+            runtime.active_profile_id = startup_profile.id.clone();
+            let (_, reconciled) = catalog.prepare_subagents(&config, &mut runtime, home.path());
+            let mut persisted = config.clone();
+            reconciled
+                .expect("active route state should reconcile official route")
+                .apply_to(&mut persisted);
+
+            // Normalizing the persisted snapshot qualifies the fallback with its route.
+            assert_eq!(persisted.subagent_model, "openai/gpt-5.6-sol");
+            assert_eq!(persisted.subagent_reasoning_effort, expected);
+            let worker = &persisted.subagent_roles["codey_worker"];
+            assert_eq!(worker.model, "openai/gpt-5.6-sol");
+            assert_eq!(worker.reasoning_effort, expected);
+            assert_eq!(
+                runtime.subagent_roles["codey_worker"].reasoning_effort,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn native_startup_persists_only_a_successful_model_selection() {
+        let home = tempfile::tempdir().unwrap();
+        let saved = CodeyConfig {
+            local_router_enabled: false,
+            subagent_model: "deleted/model".into(),
+            model_alias_history: std::collections::BTreeMap::from([(
+                "deleted/model".into(),
+                "model".into(),
+            )]),
+            ..Default::default()
+        };
+        std::fs::write(home.path().join("config.toml"), "[broken").unwrap();
+        let (runtime, snapshot) = reconciled_native_subagent_runtime_config(&saved, home.path());
+        assert_eq!(runtime.subagent_model, "model");
+        assert!(snapshot.is_none());
+        std::fs::write(home.path().join("config.toml"), "").unwrap();
+        let (runtime, snapshot) = reconciled_native_subagent_runtime_config(&saved, home.path());
+        assert!(snapshot.unwrap().matches(&runtime));
+    }
+
+    #[test]
+    fn abort_on_drop_cancels_a_queued_blocking_task() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (started, waiting) = oneshot::channel();
+            let (release, gate) = std::sync::mpsc::channel();
+            let occupied = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                gate.recv().unwrap();
+            });
+            waiting.await.unwrap();
+            let (ran, result) = oneshot::channel();
+            let queued = AbortOnDrop(tokio::task::spawn_blocking(move || ran.send(())));
+            drop(queued);
+            release.send(()).unwrap();
+            occupied.await.unwrap();
+            assert!(result.await.is_err());
+        });
+    }
 }
 
 #[cfg(test)]

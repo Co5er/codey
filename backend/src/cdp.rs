@@ -143,6 +143,7 @@ impl InjectionRetrySource {
 }
 
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 struct InjectionScriptDescriptor {
     id: String,
     name: String,
@@ -186,6 +187,14 @@ pub struct PreparedInjectionScripts {
     descriptors: Arc<[InjectionScriptDescriptor]>,
     disable_pet: bool,
 }
+
+struct CachedBuiltinInjectionScripts {
+    // scripts[0] 和 descriptors 也是有用户脚本时复用的内置包及描述，无需保留第二份。
+    empty_user_scripts: PreparedInjectionScripts,
+}
+
+static BUILTIN_INJECTION_SCRIPTS: [OnceLock<CachedBuiltinInjectionScripts>; 8] =
+    [const { OnceLock::new() }; 8];
 
 pub struct InjectedTarget {
     websocket_url: Arc<str>,
@@ -265,6 +274,70 @@ pub fn prepare_injection_scripts(
     hide_full_access_warning: bool,
     user_scripts: &[String],
 ) -> PreparedInjectionScripts {
+    let index = (usize::from(local_router_enabled) << 2)
+        | (usize::from(slim_codex_pet) << 1)
+        | usize::from(hide_full_access_warning);
+    let cached = BUILTIN_INJECTION_SCRIPTS[index].get_or_init(|| {
+        build_builtin_injection_scripts(
+            local_router_enabled,
+            slim_codex_pet,
+            hide_full_access_warning,
+        )
+    });
+    let mut nonempty = user_scripts
+        .iter()
+        .filter(|script| !script.trim().is_empty())
+        .peekable();
+    if nonempty.peek().is_none() {
+        return cached.empty_user_scripts.clone();
+    }
+
+    let builtins = &cached.empty_user_scripts;
+    let mut scripts = Vec::with_capacity(1 + user_scripts.len());
+    scripts.push(builtins.scripts[0].clone());
+    let mut descriptors = Vec::with_capacity(builtins.descriptors.len() + user_scripts.len());
+    descriptors.extend_from_slice(&builtins.descriptors);
+    for (index, script) in nonempty.enumerate() {
+        let descriptor = InjectionScriptDescriptor {
+            id: format!("user-script-{}", index + 1),
+            name: format!("用户脚本 {}", index + 1),
+            source: "user",
+            visibility: InjectionScriptVisibility::Feature,
+            probe: None,
+        };
+        let mut guarded = String::with_capacity(script.len() + 512);
+        append_guarded_script(&mut guarded, &descriptor, script);
+        scripts.push(guarded);
+        descriptors.push(descriptor);
+    }
+    PreparedInjectionScripts {
+        scripts: Arc::from(scripts),
+        descriptors: Arc::from(descriptors),
+        disable_pet: slim_codex_pet,
+    }
+}
+
+pub fn spawn_prepare_injection_scripts(
+    local_router_enabled: bool,
+    slim_codex_pet: bool,
+    hide_full_access_warning: bool,
+    user_scripts: Vec<String>,
+) -> tokio::task::JoinHandle<PreparedInjectionScripts> {
+    tokio::task::spawn_blocking(move || {
+        prepare_injection_scripts(
+            local_router_enabled,
+            slim_codex_pet,
+            hide_full_access_warning,
+            &user_scripts,
+        )
+    })
+}
+
+fn build_builtin_injection_scripts(
+    local_router_enabled: bool,
+    slim_codex_pet: bool,
+    hide_full_access_warning: bool,
+) -> CachedBuiltinInjectionScripts {
     use InjectionScriptVisibility::{Feature, Internal};
 
     let mut builtin_scripts = vec![
@@ -441,7 +514,7 @@ pub fn prepare_injection_scripts(
             + CONVERSATION_STATS_SCRIPT.len()
             + 4096,
     );
-    let mut descriptors = Vec::with_capacity(builtin_scripts.len() + user_scripts.len());
+    let mut descriptors = Vec::with_capacity(builtin_scripts.len());
     for (id, name, script, probe, visibility) in builtin_scripts {
         // V8 assigns one source URL per evaluation, including all guarded built-ins.
         let script = script.trim_end();
@@ -468,30 +541,13 @@ pub fn prepare_injection_scripts(
         descriptors.push(descriptor);
     }
 
-    let mut scripts = Vec::with_capacity(1 + user_scripts.len());
     core_bundle.push_str("\n//# sourceURL=codey/inject/core-bundle.js");
-    scripts.push(core_bundle);
-    for (index, script) in user_scripts
-        .iter()
-        .filter(|script| !script.trim().is_empty())
-        .enumerate()
-    {
-        let descriptor = InjectionScriptDescriptor {
-            id: format!("user-script-{}", index + 1),
-            name: format!("用户脚本 {}", index + 1),
-            source: "user",
-            visibility: Feature,
-            probe: None,
-        };
-        let mut guarded = String::with_capacity(script.len() + 512);
-        append_guarded_script(&mut guarded, &descriptor, script);
-        scripts.push(guarded);
-        descriptors.push(descriptor);
-    }
-    PreparedInjectionScripts {
-        scripts: Arc::from(scripts),
-        descriptors: Arc::from(descriptors),
-        disable_pet: slim_codex_pet,
+    CachedBuiltinInjectionScripts {
+        empty_user_scripts: PreparedInjectionScripts {
+            scripts: Arc::new([core_bundle]),
+            descriptors: Arc::from(descriptors),
+            disable_pet: slim_codex_pet,
+        },
     }
 }
 
@@ -3459,6 +3515,66 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
         });
         let outcome = verify_model_whitelist_refresh_response(&deferred).unwrap();
         assert!(outcome.deferred);
+    }
+
+    #[test]
+    fn builtin_script_cache_matches_uncached_assembly_for_every_flag_combination() {
+        for router in [false, true] {
+            for pet in [false, true] {
+                for warning in [false, true] {
+                    let reference =
+                        build_builtin_injection_scripts(router, pet, warning).empty_user_scripts;
+                    let empty = prepare_injection_scripts(router, pet, warning, &[]);
+                    assert_eq!(empty.scripts, reference.scripts);
+                    assert_eq!(empty.descriptors, reference.descriptors);
+                    assert_eq!(empty.disable_pet, pet);
+                    let blank = prepare_injection_scripts(router, pet, warning, &[" \n\t".into()]);
+                    assert!(Arc::ptr_eq(&empty.scripts, &blank.scripts));
+                    assert!(Arc::ptr_eq(&empty.descriptors, &blank.descriptors));
+
+                    let inputs = ["", "  first() ", "\t", "second()"].map(str::to_owned);
+                    let custom = prepare_injection_scripts(router, pet, warning, &inputs);
+                    let mut expected_scripts = reference.scripts.to_vec();
+                    let mut expected_descriptors = reference.descriptors.to_vec();
+                    for (number, body) in [(1, "  first() "), (2, "second()")] {
+                        let descriptor = InjectionScriptDescriptor {
+                            id: format!("user-script-{number}"),
+                            name: format!("用户脚本 {number}"),
+                            source: "user",
+                            visibility: InjectionScriptVisibility::Feature,
+                            probe: None,
+                        };
+                        let mut script = String::new();
+                        append_guarded_script(&mut script, &descriptor, body);
+                        expected_scripts.push(script);
+                        expected_descriptors.push(descriptor);
+                    }
+                    assert_eq!(&*custom.scripts, &expected_scripts);
+                    assert_eq!(&*custom.descriptors, &expected_descriptors);
+                    assert_eq!(custom.disable_pet, pet);
+                    let other =
+                        prepare_injection_scripts(router, pet, warning, &["other()".into()]);
+                    assert_eq!(other.scripts.len(), 2);
+                    assert_eq!(other.scripts[0], reference.scripts[0]);
+                    assert!(!other.scripts[1].contains("first()"));
+                    assert!(other.scripts[1].contains("other()"));
+                    assert_eq!(empty.scripts.len(), 1);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn blocking_script_preparation_matches_the_synchronous_entry_point() {
+        for inputs in [Vec::new(), vec!["window.custom = true".into()]] {
+            let expected = prepare_injection_scripts(true, false, true, &inputs);
+            let actual = spawn_prepare_injection_scripts(true, false, true, inputs)
+                .await
+                .unwrap();
+            assert_eq!(actual.scripts, expected.scripts);
+            assert_eq!(actual.descriptors, expected.descriptors);
+            assert_eq!(actual.disable_pet, expected.disable_pet);
+        }
     }
 
     #[test]
