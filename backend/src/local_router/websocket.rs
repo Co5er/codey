@@ -8,6 +8,7 @@ const MAX_PENDING_WEBSOCKET_MESSAGES: usize = 8;
 #[derive(Debug)]
 pub(crate) struct BudgetedWebSocketMessage {
     pub(crate) message: WebSocketMessage,
+    pub(crate) body_bytes: usize,
     pub(crate) parsed_body: Option<serde_json::Result<Value>>,
     pub(crate) permit: Option<OwnedSemaphorePermit>,
 }
@@ -58,6 +59,7 @@ async fn parse_websocket_message(
             _ => None,
         };
         BudgetedWebSocketMessage {
+            body_bytes: message.len(),
             message,
             parsed_body,
             permit,
@@ -340,6 +342,7 @@ impl WebSocketResponsesDownstream {
                     )
                 {
                     return Ok(Some(BudgetedWebSocketMessage {
+                        body_bytes: message.len(),
                         message,
                         parsed_body: Some(Ok(body)),
                         permit: None,
@@ -362,9 +365,27 @@ impl WebSocketResponsesDownstream {
     pub(crate) async fn next_message(&mut self) -> Result<Option<BudgetedWebSocketMessage>> {
         self.write_steering_notifications().await?;
         if let Some(body) = self.steering.take_continuation() {
-            let message = WebSocketMessage::Text(serde_json::to_string(&body)?.into());
-            if let Some(message) = self.admit_message(message, false).await? {
-                return Ok(Some(message));
+            let body_bytes = bounded_json_bytes(&body, usize::MAX)?;
+            match acquire_request_body_budget(&self.request_body_budget, body_bytes) {
+                Ok(permit) => {
+                    return Ok(Some(BudgetedWebSocketMessage {
+                        // A local continuation has no wire text. Dispatch uses the admitted DOM and size.
+                        message: WebSocketMessage::Text(WebSocketText::default()),
+                        parsed_body: Some(Ok(body)),
+                        body_bytes,
+                        permit,
+                    }));
+                }
+                Err(error) if error.is::<RequestBodyBudgetUnavailable>() => {
+                    drop(body);
+                    self.reject_message(
+                        "router_memory_busy",
+                        "Codey 本地路由请求缓冲区已满，请稍后重试",
+                        false,
+                    )
+                    .await?;
+                }
+                Err(error) => return Err(error),
             }
             self.write_steering_notifications().await?;
         }
@@ -1115,7 +1136,9 @@ impl WebSocketResponsesDownstream {
                         .liveness
                         .record_activity(tokio::time::Instant::now().into_std());
                     read_idle_deadline = tokio::time::Instant::now() + UPSTREAM_READ_IDLE_TIMEOUT;
-                    if let Ok(fast) = serde_json::from_str::<WsDeltaFastFrame<'_>>(text.as_str())
+                    if memchr::memmem::find(text.as_bytes(), b".delta\"").is_some()
+                        && let Ok(fast) =
+                            serde_json::from_str::<WsDeltaFastFrame<'_>>(text.as_str())
                         && let Some(event_type) = fast.event_type.as_deref()
                         && is_ws_passthrough_delta_event(event_type)
                         && fast.response.is_none()
@@ -1162,20 +1185,7 @@ impl WebSocketResponsesDownstream {
                         continue;
                     }
                     let (single_event, events, raw_json_text) =
-                        match serde_json::from_str::<Value>(text.as_str()) {
-                            Ok(event) => (Some(event), Vec::new(), Some(text)),
-                            Err(json_error) => (
-                                None,
-                                parse_responses_websocket_sse_events(text.as_str()).with_context(
-                                    || {
-                                        format!(
-                                            "Responses WebSocket 上游响应既不是有效 JSON，也不是有效 SSE（JSON 错误：{json_error}）"
-                                        )
-                                    },
-                                )?,
-                                None,
-                            ),
-                        };
+                        parse_upstream_ws_frame(text).await?;
                     // SSE 包装可能在同一帧里携带多个事件，不能忽略后续执行迹象。
                     let only_event_in_frame = single_event.is_some() || events.len() == 1;
                     let mut raw_json_text = raw_json_text;
@@ -1416,6 +1426,37 @@ impl WebSocketResponsesDownstream {
             && responses_websocket_connection_is_reusable(event)
     }
 
+    async fn write_raw_delta(
+        &mut self,
+        text: &str,
+        fast: FallbackDeltaFrame<'_>,
+        probe: Option<&RouteRequestLogProbe>,
+    ) -> Result<()> {
+        begin_compaction_delivery();
+        if let Some(probe) = probe {
+            probe.observe_delta_event(&fast.event_type, Some(&fast.delta));
+        }
+        if let Some(sequence) = fast.sequence_number {
+            self.steering.observe_sequence(sequence);
+        }
+        let has_content =
+            responses_event_type_has_user_content(&fast.event_type) && !fast.delta.is_empty();
+        if let Some(id) = self
+            .stream_id
+            .as_deref()
+            .filter(|_| fast.stream_id.is_none())
+        {
+            self.write_text(append_stream_id_to_json_object(text, id)?)
+                .await?;
+        } else {
+            self.write_text(text).await?;
+        }
+        if has_content && let Some(probe) = probe {
+            probe.mark_first_downstream_content();
+        }
+        Ok(())
+    }
+
     pub(crate) async fn close(
         &mut self,
         frame: Option<tokio_tungstenite::tungstenite::protocol::CloseFrame>,
@@ -1451,6 +1492,28 @@ pub(crate) fn encode_responses_websocket_event(
     }
 }
 
+async fn parse_upstream_ws_frame(
+    text: WebSocketText,
+) -> Result<(Option<Value>, Vec<Value>, Option<WebSocketText>)> {
+    let large = text.len() >= REQUEST_JSON_OFFLOAD_BYTES;
+    let parse = move || match serde_json::from_str::<Value>(text.as_str()) {
+        Ok(event) => Ok((Some(event), Vec::new(), Some(text))),
+        Err(json_error) => {
+            let events = parse_responses_websocket_sse_events(text.as_str()).with_context(|| {
+                format!("Responses WebSocket 上游响应既不是有效 JSON，也不是有效 SSE（JSON 错误：{json_error}）")
+            })?;
+            Ok((None, events, None))
+        }
+    };
+    if large {
+        tokio::task::spawn_blocking(parse)
+            .await
+            .context("等待大型 Responses WebSocket 上游事件解析失败")?
+    } else {
+        parse()
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct WsDeltaFastFrame<'a> {
     #[serde(rename = "type", borrow)]
@@ -1476,18 +1539,6 @@ struct WsDeltaFastFrame<'a> {
     item: Option<&'a serde_json::value::RawValue>,
 }
 
-fn is_ws_passthrough_delta_event(event_type: &str) -> bool {
-    matches!(
-        event_type,
-        "response.output_text.delta"
-            | "response.refusal.delta"
-            | "response.reasoning_text.delta"
-            | "response.reasoning_summary_text.delta"
-            | "response.function_call_arguments.delta"
-            | "response.custom_tool_call_input.delta"
-    )
-}
-
 fn raw_delta_has_content(raw: &serde_json::value::RawValue) -> bool {
     let bytes = raw.get().trim().as_bytes();
     match bytes.first().copied() {
@@ -1498,6 +1549,60 @@ fn raw_delta_has_content(raw: &serde_json::value::RawValue) -> bool {
             .is_some_and(|inner| !inner.iter().all(u8::is_ascii_whitespace)),
         Some(_) => true,
     }
+}
+
+// SSE used to validate a complete Value. Unknown fields and non-string deltas retain
+// that path, including its JSON errors and steering/history observations.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FallbackDeltaFrame<'a> {
+    #[serde(rename = "type", borrow)]
+    event_type: Cow<'a, str>,
+    #[serde(borrow)]
+    delta: Cow<'a, str>,
+    #[serde(default, deserialize_with = "present_ws_field")]
+    stream_id: Option<String>,
+    #[serde(default, deserialize_with = "present_ws_field")]
+    sequence_number: Option<u64>,
+    #[serde(rename = "response_id", borrow)]
+    _response_id: Option<Cow<'a, str>>,
+    #[serde(rename = "item_id", borrow)]
+    _item_id: Option<Cow<'a, str>>,
+    #[serde(rename = "output_index")]
+    _output_index: Option<u64>,
+    #[serde(rename = "content_index")]
+    _content_index: Option<u64>,
+    #[serde(rename = "summary_index")]
+    _summary_index: Option<u64>,
+    #[serde(rename = "logprobs")]
+    _logprobs: Option<[(); 0]>,
+}
+
+fn present_ws_field<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(de).map(Some)
+}
+
+fn passthrough_ws_delta(text: &str, controls_sent: bool) -> Option<FallbackDeltaFrame<'_>> {
+    let prefix = &text.as_bytes()[..text.len().min(512)];
+    memchr::memmem::find(prefix, b".delta\"")?;
+    let frame: FallbackDeltaFrame<'_> = serde_json::from_str(text).ok()?;
+    (is_ws_passthrough_delta_event(&frame.event_type)
+        && !(controls_sent && frame.sequence_number.is_some()))
+    .then_some(frame)
+}
+
+fn is_ws_passthrough_delta_event(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "response.output_text.delta"
+            | "response.refusal.delta"
+            | "response.reasoning_text.delta"
+            | "response.reasoning_summary_text.delta"
+            | "response.function_call_arguments.delta"
+            | "response.custom_tool_call_input.delta"
+    )
 }
 
 fn append_stream_id_to_json_object(text: &str, stream_id: &str) -> Result<String> {
@@ -2079,6 +2184,24 @@ impl ResponsesDownstream for WebSocketResponsesDownstream {
     }
 }
 
+async fn forward_fallback_data(
+    downstream: &mut WebSocketResponsesDownstream,
+    data: &str,
+    retry_advice: Option<&ResponseRetryAdvice>,
+    response_fix: Option<&NativeResponseFix>,
+    probe: Option<&RouteRequestLogProbe>,
+    context: &'static str,
+) -> Result<bool> {
+    if response_fix.is_none()
+        && let Some(delta) = passthrough_ws_delta(data, downstream.steering.controls_sent)
+    {
+        downstream.write_raw_delta(data, delta, probe).await?;
+        return Ok(false);
+    }
+    let event = parse_responses_json_fallback(data.as_bytes()).context(context)?;
+    forward_fallback_event(downstream, event, retry_advice, response_fix, probe).await
+}
+
 /// HTTP 回退的每个事件都经过同一套归一化、修正、观测和写回；返回是否为终态事件。
 async fn forward_fallback_event(
     downstream: &mut WebSocketResponsesDownstream,
@@ -2152,14 +2275,13 @@ pub(crate) async fn proxy_native_response_to_websocket(
                     done = true;
                     break;
                 }
-                let event = serde_json::from_str::<Value>(&data)
-                    .context("Responses HTTP 上游 SSE data 不是有效 JSON")?;
-                terminal |= forward_fallback_event(
+                terminal |= forward_fallback_data(
                     downstream,
-                    event,
+                    &data,
                     retry_advice.as_ref(),
                     response_fix.as_ref(),
                     probe,
+                    "Responses HTTP 上游 SSE data 不是有效 JSON",
                 )
                 .await?;
                 if terminal {
@@ -2178,14 +2300,13 @@ pub(crate) async fn proxy_native_response_to_websocket(
             && let Some(data) = sse_frame_data(&buffer[cursor.consumed..])?
             && data.trim() != "[DONE]"
         {
-            let event = serde_json::from_str::<Value>(&data)
-                .context("Responses HTTP 上游 SSE 末尾 data 不是有效 JSON")?;
-            terminal |= forward_fallback_event(
+            terminal |= forward_fallback_data(
                 downstream,
-                event,
+                &data,
                 retry_advice.as_ref(),
                 response_fix.as_ref(),
                 probe,
+                "Responses HTTP 上游 SSE 末尾 data 不是有效 JSON",
             )
             .await?;
         }
@@ -2702,6 +2823,77 @@ mod http_fallback_history_tests {
 #[cfg(test)]
 mod encode_stream_id_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn steering_continuation_admits_the_owned_body_at_its_exact_wire_size() {
+        let (socket, _peer) = super::super::tests::local_websocket_pair().await;
+        let mut downstream = WebSocketResponsesDownstream::new(socket);
+        let budget = downstream.request_body_budget.clone();
+        let state = &mut downstream.steering;
+        state
+            .begin_request(
+                &mut json!({"model":"test","instructions":"line\n😀"}),
+                &budget,
+            )
+            .unwrap();
+        state.observe(&json!({"type":"response.created","response":{"id":"parent"}}));
+        let accepted = state.accept(
+            &json!({"type":"response.steer","previous_response_id":"parent","input":"more"}),
+            &budget,
+        );
+        assert_eq!(accepted["type"], "response.steer.accepted");
+        state.observe(&json!({"type":"response.completed","response":{"id":"parent","output":[]}}));
+        let before = budget.available_permits();
+        let message = downstream.next_message().await.unwrap().unwrap();
+        let body = message.body().unwrap();
+        assert_eq!(body["previous_response_id"], "parent");
+        assert_eq!(message.body_bytes, serde_json::to_vec(body).unwrap().len());
+        assert_eq!(message.message.len(), 0);
+        assert_eq!(
+            before - budget.available_permits(),
+            request_body_budget_permit_count(message.body_bytes).unwrap()
+        );
+        drop(message);
+        assert_eq!(budget.available_permits(), before);
+    }
+
+    #[tokio::test]
+    async fn fallback_delta_uses_original_json_and_large_terminal_uses_full_parser() {
+        let (socket, mut peer) = super::super::tests::local_websocket_pair().await;
+        let mut downstream = WebSocketResponsesDownstream::new(socket);
+        downstream.set_stream_id(Some("local".into()));
+        let raw =
+            r#"{ "type":"response.output_text.delta", "delta":"line\n", "sequence_number":8 }"#;
+        assert!(passthrough_ws_delta(raw, false).is_some());
+        assert!(passthrough_ws_delta(raw, true).is_none());
+        assert!(
+            !forward_fallback_data(&mut downstream, raw, None, None, None, "delta")
+                .await
+                .unwrap()
+        );
+        let sent = peer.next().await.unwrap().unwrap().into_text().unwrap();
+        assert_eq!(
+            sent.as_str(),
+            append_stream_id_to_json_object(raw, "local").unwrap()
+        );
+        let with_usage =
+            r#"{"type":"response.output_text.delta","delta":"x","usage":{"output_tokens":3}}"#;
+        assert!(passthrough_ws_delta(with_usage, false).is_none());
+        let end = json!({"type":"response.completed","response":{"output":[{"text":"z".repeat(REQUEST_JSON_OFFLOAD_BYTES)}]}}).to_string();
+        assert!(passthrough_ws_delta(&end, false).is_none());
+        let (single, multiple, original) =
+            parse_upstream_ws_frame(end.clone().into()).await.unwrap();
+        assert_eq!(single.unwrap()["type"], "response.completed");
+        assert!(multiple.is_empty());
+        assert_eq!(original.unwrap().as_str(), end);
+        let (single, multiple, original) =
+            parse_upstream_ws_frame(format!("data: {end}\n\n").into())
+                .await
+                .unwrap();
+        assert!(single.is_none() && original.is_none());
+        assert_eq!(multiple.len(), 1);
+        assert_eq!(multiple[0]["type"], "response.completed");
+    }
 
     #[test]
     fn websocket_request_serialization_straddles_the_offload_threshold() {

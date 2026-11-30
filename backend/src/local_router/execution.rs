@@ -89,6 +89,21 @@ pub(super) struct EncodedHttpRequest {
     pub(super) admission: Option<OwnedSemaphorePermit>,
 }
 
+/// The inbound compressed representation is usable only for the original, unmodified send.
+pub(super) struct HttpPayload<T> {
+    pub(super) plain: T,
+    pub(super) precompressed_zstd: Option<Bytes>,
+}
+
+impl<T> From<T> for HttpPayload<T> {
+    fn from(plain: T) -> Self {
+        Self {
+            plain,
+            precompressed_zstd: None,
+        }
+    }
+}
+
 pub(super) struct HttpResponseHead {
     pub(super) status: u16,
     pub(super) request_id: Option<String>,
@@ -171,11 +186,11 @@ impl HttpExecution<'_> {
 
     /// 只在明确的 400 reasoning 缺失或密文校验失败响应后构造修复请求。
     /// 无法取得工作集预算时保留原错误。
-    fn prepare_reasoning_retry(
+    async fn prepare_reasoning_retry(
         &self,
         error_body: &[u8],
-        encoded: Option<&[u8]>,
-        summaries: &[Option<String>],
+        encoded: Option<Bytes>,
+        summaries: Vec<Option<String>>,
         admission: &mut Option<OwnedSemaphorePermit>,
         probe: Option<&RouteRequestLogProbe>,
     ) -> Result<Option<(Bytes, RetryReason)>> {
@@ -201,24 +216,43 @@ impl HttpExecution<'_> {
         {
             return Ok(None);
         }
-        let mut body =
-            serde_json::from_slice::<Value>(encoded).context("解析 reasoning 回退请求失败")?;
-        let repaired = match reason {
-            RetryReason::EncryptedReasoning => strip_rejected_reasoning_items(&mut body),
-            _ => fill_missing_reasoning_text_with_chat_summaries(&mut body, summaries),
+        let large = encoded.len() >= REQUEST_JSON_OFFLOAD_BYTES;
+        let permit = admission.take();
+        let record_summary = probe.is_some();
+        let repair = move || {
+            let result = (|| -> Result<_> {
+                let mut body = serde_json::from_slice::<Value>(&encoded)
+                    .context("解析 reasoning 回退请求失败")?;
+                drop(encoded);
+                let repaired = match reason {
+                    RetryReason::EncryptedReasoning => strip_rejected_reasoning_items(&mut body),
+                    _ => fill_missing_reasoning_text_with_chat_summaries(&mut body, &summaries),
+                };
+                if !repaired {
+                    return Ok((None, None));
+                }
+                let bytes = serde_json::to_vec(&body)
+                    .context("序列化补齐 reasoning 明文的 Responses 请求失败")?;
+                let summary = record_summary.then(|| {
+                    RequestBodySummary::from_responses_body(&body, Some(bytes.len() as u64))
+                });
+                Ok((Some((Bytes::from(bytes), reason)), summary))
+            })();
+            (result, permit)
         };
-        if !repaired {
-            return Ok(None);
+        let (result, permit) = if large {
+            tokio::task::spawn_blocking(repair)
+                .await
+                .context("等待 reasoning 回退请求修复失败")?
+        } else {
+            repair()
+        };
+        *admission = permit;
+        let (retry, summary) = result?;
+        if let (Some(probe), Some(summary)) = (probe, summary) {
+            probe.record_upstream_body(summary);
         }
-        let encoded =
-            serde_json::to_vec(&body).context("序列化补齐 reasoning 明文的 Responses 请求失败")?;
-        if let Some(probe) = probe {
-            probe.record_upstream_body(RequestBodySummary::from_responses_body(
-                &body,
-                Some(encoded.len() as u64),
-            ));
-        }
-        Ok(Some((encoded.into(), reason)))
+        Ok(retry)
     }
 
     /// 执行阶段只负责发送和有限修复，不向成功正文写入任何协议事件。
@@ -228,13 +262,18 @@ impl HttpExecution<'_> {
         lifecycle: &mut LifecycleRequest,
         client: &reqwest::Client,
         headers: &mut HeaderMap,
-        request: EncodedHttpRequest,
-        summaries: &[Option<String>],
+        request: impl Into<HttpPayload<EncodedHttpRequest>>,
+        summaries: impl Into<Vec<Option<String>>>,
     ) -> Result<Option<ReceivedHttpResponse>> {
-        let EncodedHttpRequest {
-            body: mut encoded,
-            mut admission,
-        } = request;
+        let HttpPayload {
+            plain:
+                EncodedHttpRequest {
+                    body: mut encoded,
+                    mut admission,
+                },
+            mut precompressed_zstd,
+        } = request.into();
+        let mut summaries = summaries.into();
         let mut retryable_encoded = (self.reasoning_retry_allowed()
             || self.encrypted_reasoning_retry_allowed(&encoded))
         .then(|| encoded.clone());
@@ -259,7 +298,10 @@ impl HttpExecution<'_> {
                 client,
                 self.upstream_url,
                 headers,
-                encoded,
+                HttpPayload {
+                    plain: encoded,
+                    precompressed_zstd: precompressed_zstd.take(),
+                },
                 &mut || retain_compact_request_budget(&mut admission, retained_after_upload),
                 &mut attempts,
                 header_timeout,
@@ -311,13 +353,15 @@ impl HttpExecution<'_> {
             };
             if can_repair_reasoning
                 && attempts.can_retry(downstream.event_stream_started())
-                && let Some((retry, reason)) = self.prepare_reasoning_retry(
-                    &body,
-                    retryable_encoded.as_deref(),
-                    summaries,
-                    &mut admission,
-                    probe.as_ref(),
-                )?
+                && let Some((retry, reason)) = self
+                    .prepare_reasoning_retry(
+                        &body,
+                        retryable_encoded.take(),
+                        std::mem::take(&mut summaries),
+                        &mut admission,
+                        probe.as_ref(),
+                    )
+                    .await?
             {
                 // 预读期间可能发生取消或下游输出；发送许可在真正重发前再次检查。
                 if attempts.reserve_retry(reason, downstream.event_stream_started()) {

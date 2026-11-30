@@ -357,6 +357,20 @@ pub(crate) async fn compress_chatgpt_codex_turn(body: Bytes) -> Option<Bytes> {
         .flatten()
 }
 
+async fn codex_turn_wire_encoding(
+    url: &reqwest::Url,
+    payload: &Bytes,
+    precompressed_zstd: Option<Bytes>,
+) -> Option<Bytes> {
+    if !is_chatgpt_codex_turn(url) {
+        return None;
+    }
+    match precompressed_zstd {
+        Some(bytes) => Some(bytes),
+        None => compress_chatgpt_codex_turn(payload.clone()).await,
+    }
+}
+
 /// 生命周期只允许在尚未向下游写出响应时重发。与 reasoning 回退共享两次发送预算。
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn send_lifecycle_http<D, F>(
@@ -365,7 +379,7 @@ pub(super) async fn send_lifecycle_http<D, F>(
     client: &reqwest::Client,
     url: &str,
     headers: &mut HeaderMap,
-    body: Bytes,
+    body: impl Into<HttpPayload<Bytes>>,
     on_uploaded: &mut F,
     attempts: &mut AttemptBudget,
     timeout: Duration,
@@ -382,7 +396,11 @@ where
 {
     let url = reqwest::Url::parse(url)?;
     lifecycle.set_upstream_target(&url)?;
-    let mut retained_body = Some(body);
+    let HttpPayload {
+        plain,
+        mut precompressed_zstd,
+    } = body.into();
+    let mut retained_body = Some(plain);
     loop {
         let lifecycle_active = lifecycle.is_active();
         if lifecycle_active {
@@ -418,8 +436,8 @@ where
             .expect("plugin retry keeps the uploaded body")
             .clone();
         // 明文正文仍是重试、修复与日志的唯一来源；压缩只作用于这一次发送。
-        let compressed = if plugin.is_none() && is_chatgpt_codex_turn(&url) {
-            compress_chatgpt_codex_turn(payload.clone()).await
+        let compressed = if plugin.is_none() {
+            codex_turn_wire_encoding(&url, &payload, precompressed_zstd.take()).await
         } else {
             None
         };
@@ -774,6 +792,31 @@ impl<D: ResponsesDownstream + ?Sized> ResponsesDownstream for LifecycleDownstrea
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn codex_turn_reuses_original_frame_and_recompresses_repaired_plaintext() {
+        let url = reqwest::Url::parse("https://chatgpt.com/backend-api/codex/responses").unwrap();
+        let plain = Bytes::from_static(br#"{"input":"original"}"#);
+        let original = Bytes::from(zstd::bulk::compress(&plain, 1).unwrap());
+        let reused = codex_turn_wire_encoding(&url, &plain, Some(original.clone()))
+            .await
+            .unwrap();
+        assert_eq!(reused.as_ptr(), original.as_ptr());
+        let repaired = Bytes::from_static(br#"{"input":"repaired"}"#);
+        let fresh = codex_turn_wire_encoding(&url, &repaired, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            zstd::bulk::decompress(&fresh, repaired.len()).unwrap(),
+            repaired.as_ref()
+        );
+        let other = reqwest::Url::parse("https://api.example/v1/responses").unwrap();
+        assert!(
+            codex_turn_wire_encoding(&other, &plain, Some(original))
+                .await
+                .is_none()
+        );
+    }
 
     #[test]
     fn lifecycle_email_comes_only_from_official_route_metadata() {

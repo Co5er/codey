@@ -815,7 +815,7 @@ impl ResponsesDownstream for HttpResponsesDownstream {
         response: reqwest::Response,
         probe: Option<&RouteRequestLogProbe>,
     ) -> Result<()> {
-        write_proxy_response(&mut self.stream, response, probe, true).await
+        write_proxy_response_with_budget(&mut self.stream, response, probe, true, None).await
     }
 }
 
@@ -907,6 +907,30 @@ fn combine_json_array_bytes(
     } else {
         existing_bytes.saturating_add(added_bytes).saturating_sub(1)
     }
+}
+
+/// Count each field once. The pending history is always an array, including for a scalar input.
+fn history_request_bytes(
+    object: &serde_json::Map<String, Value>,
+    native: bool,
+) -> Result<(usize, Option<usize>)> {
+    let mut bytes = 2 + object.len().saturating_sub(1); // braces and commas
+    let mut input_bytes = Some(2); // missing input becomes []
+    for (key, value) in object {
+        bytes += bounded_json_bytes(key, MAX_REQUEST_BYTES.saturating_sub(bytes))? + 1;
+        let size = bounded_json_bytes(value, MAX_REQUEST_BYTES.saturating_sub(bytes))?;
+        bytes += size;
+        if key == "input" {
+            input_bytes = match value {
+                Value::Null => Some(2),
+                Value::Array(_) => Some(size),
+                Value::String(_) if native => Some(size + br#"[{"role":"user","content":}]"#.len()),
+                Value::String(_) | Value::Object(_) => Some(size + 2),
+                _ => None,
+            };
+        }
+    }
+    Ok((bytes, input_bytes))
 }
 
 const STREAMED_OUTPUT_ITEM_LIMIT: usize = 512;
@@ -1117,10 +1141,11 @@ impl AdaptedResponsesHistory {
         self.budget.resize(self.last_bytes)?;
         // Count without allocating a second encoded request. Reserve before
         // retaining history in pending state and (for adapted routes) expanding the body.
-        let request_bytes = bounded_json_bytes(body, MAX_REQUEST_BYTES)?;
         let Some(object) = body.as_object_mut() else {
+            bounded_json_bytes(body, MAX_REQUEST_BYTES)?;
             return Ok(false);
         };
+        let (request_bytes, input_bytes) = history_request_bytes(object, native)?;
         let previous_response_id = object
             .get("previous_response_id")
             .filter(|value| !value.is_null())
@@ -1162,14 +1187,30 @@ impl AdaptedResponsesHistory {
             self.last_bytes
                 .saturating_add(expanded_bytes.saturating_mul(2)),
         )?;
-        let input = match object.get("input") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(input)) => input.clone(),
-            Some(Value::String(input)) if native => vec![json!({"role":"user","content":input})],
-            Some(input @ (Value::String(_) | Value::Object(_))) => vec![input.clone()],
-            Some(_) => return Ok(false),
+        let Some(input_bytes) = input_bytes else {
+            return Ok(false);
         };
-        let input_bytes = bounded_json_bytes(&input, MAX_REQUEST_BYTES)?;
+        anyhow::ensure!(
+            input_bytes <= MAX_REQUEST_BYTES,
+            "会话历史超过上限，请先压缩上下文"
+        );
+        let expand = expand && previous_response_id.is_some();
+        // Take in place to preserve the original field position with preserve_order.
+        let input = match object.get_mut("input") {
+            Some(input) if expand => input.take(),
+            Some(input) => input.clone(),
+            None => Value::Null,
+        };
+        let input = match input {
+            Value::Null => Vec::new(),
+            Value::Array(items) => items,
+            Value::String(_) if native => {
+                let mut user = json!({"role":"user"});
+                user["content"] = input;
+                vec![user]
+            }
+            input => vec![input],
+        };
         self.requires_native_http = (previous.is_some() && previous_requires_http)
             || input.iter().any(native_item_requires_http);
         let prev_len = previous.map_or(0, Vec::len);
@@ -1188,7 +1229,7 @@ impl AdaptedResponsesHistory {
         } else {
             input_bytes
         };
-        if !expand || previous_response_id.is_none() {
+        if !expand {
             self.pending_input = Some(context);
             self.pending_input_bytes = pending_bytes;
             return Ok(false);
@@ -1373,6 +1414,39 @@ mod history_tests {
                 .unwrap_err();
             assert!(error.to_string().contains("会话历史已失效"));
             assert!(history.pending_input.is_none());
+        }
+    }
+
+    #[test]
+    fn history_request_and_normalized_input_size_match_serde_exactly() {
+        for native in [true, false] {
+            for input in [
+                None,
+                Some(Value::Null),
+                Some(json!(r#"a"\中"#)),
+                Some(json!({"id":"😀"})),
+                Some(json!([])),
+                Some(json!([{}, null, "line\n"])),
+                Some(json!(42)),
+            ] {
+                let mut body = json!({"model":"m","escaped\"key":["\t","😀"]});
+                if let Some(input) = &input {
+                    body["input"] = input.clone();
+                }
+                let (total, items) =
+                    history_request_bytes(body.as_object().unwrap(), native).unwrap();
+                assert_eq!(total, serde_json::to_vec(&body).unwrap().len());
+                let array = match input {
+                    None | Some(Value::Null) => Some(json!([])),
+                    Some(array @ Value::Array(_)) => Some(array),
+                    Some(text @ Value::String(_)) if native => {
+                        Some(json!([{"role":"user","content":text}]))
+                    }
+                    Some(item @ (Value::String(_) | Value::Object(_))) => Some(json!([item])),
+                    _ => None,
+                };
+                assert_eq!(items, array.map(|v| serde_json::to_vec(&v).unwrap().len()));
+            }
         }
     }
 

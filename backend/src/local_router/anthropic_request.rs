@@ -44,14 +44,14 @@ pub(crate) fn responses_to_anthropic_messages_request(
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("缺少 model 字段"))?
         .to_string();
-    let mut system_parts = Vec::new();
+    let mut system = String::new();
     let mut messages = Vec::new();
     let chat_messages = match chat.remove("messages") {
         Some(Value::Array(messages)) => messages,
         _ => Vec::new(),
     };
     for message in chat_messages {
-        append_anthropic_message_from_chat(&message, &mut system_parts, &mut messages)?;
+        append_anthropic_message_from_chat(message, &mut system, &mut messages)?;
     }
     if messages.is_empty() {
         anyhow::bail!("缺少可转换为 Anthropic Messages messages 的 input");
@@ -74,11 +74,8 @@ pub(crate) fn responses_to_anthropic_messages_request(
             Value::Bool(chat.get("stream").and_then(Value::as_bool).unwrap_or(false)),
         ),
     ]);
-    if !system_parts.is_empty() {
-        anthropic.insert(
-            "system".to_string(),
-            Value::String(system_parts.join("\n\n")),
-        );
+    if !system.is_empty() {
+        anthropic.insert("system".to_string(), Value::String(system));
     }
     copy_number_or_string_field(&chat, &mut anthropic, "temperature", "temperature");
     copy_number_or_string_field(&chat, &mut anthropic, "top_p", "top_p");
@@ -131,7 +128,7 @@ pub(crate) fn responses_to_anthropic_messages_request(
         .and_then(Value::as_bool)
         .unwrap_or(true);
     if let Some(tools) = chat.remove("tools") {
-        let converted_tools = chat_tools_to_anthropic_tools(&tools)?;
+        let converted_tools = chat_tools_to_anthropic_tools(tools)?;
         let mut tool_choice = chat
             .get("tool_choice")
             .map(chat_tool_choice_to_anthropic_tool_choice)
@@ -155,6 +152,7 @@ pub(crate) fn responses_to_anthropic_messages_request(
             anthropic.insert("tool_choice".to_string(), tool_choice);
         }
     }
+    drop(chat);
     mark_anthropic_prompt_cache(&mut anthropic);
     Ok(ConvertedResponsesRequest {
         body: Value::Object(anthropic),
@@ -171,10 +169,9 @@ pub(crate) fn mark_anthropic_prompt_cache(anthropic: &mut serde_json::Map<String
     let mark = || json!({"type":"ephemeral"});
     match anthropic.remove("system") {
         Some(Value::String(system)) if !system.is_empty() => {
-            anthropic.insert(
-                "system".into(),
-                json!([{"type":"text","text":system,"cache_control":mark()}]),
-            );
+            let mut block = json!({"type":"text","text":null,"cache_control":mark()});
+            block["text"] = system.into();
+            anthropic.insert("system".into(), Value::Array(vec![block]));
         }
         other => {
             if let Some(system) = other {
@@ -217,114 +214,125 @@ pub(crate) fn mark_anthropic_prompt_cache(anthropic: &mut serde_json::Map<String
     block.insert("cache_control".into(), mark());
 }
 
-pub(crate) fn append_anthropic_message_from_chat(
-    message: &Value,
-    system_parts: &mut Vec<String>,
+fn append_anthropic_message_from_chat(
+    mut message: Value,
+    system: &mut String,
     messages: &mut Vec<Value>,
 ) -> Result<()> {
-    let message = message
-        .as_object()
-        .ok_or_else(|| anyhow::anyhow!("归一化消息必须是对象"))?;
-    let role = message
-        .get("role")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow::anyhow!("归一化消息缺少 role"))?;
+    let message = message.as_object_mut().context("归一化消息必须是对象")?;
+    let role = message.remove("role").unwrap_or_default();
+    let role = role.as_str().context("归一化消息缺少 role")?;
+    let content = message.remove("content").unwrap_or_default();
     if role == "system" {
-        let text = message
-            .get("content")
-            .map(chat_message_content_text)
-            .unwrap_or_default();
-        if !text.is_empty() {
-            system_parts.push(text);
+        let text = match content {
+            Value::String(text) => text,
+            other => chat_message_content_text(&other),
+        };
+        if system.is_empty() {
+            *system = text;
+        } else if !text.is_empty() {
+            system.push_str("\n\n");
+            system.push_str(&text);
         }
         return Ok(());
     }
-    if role == "tool" {
+    let (role, blocks) = if role == "tool" {
         let call_id = message
             .get("tool_call_id")
             .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("tool 消息缺少 tool_call_id"))?;
-        let content = json_value_as_chat_string(message.get("content")).unwrap_or_default();
-        return push_anthropic_message(
-            messages,
-            "user",
-            vec![json!({
-                "type":"tool_result",
-                "tool_use_id":call_id,
-                "content":content,
-            })],
-        );
-    }
-    if !matches!(role, "user" | "assistant") {
-        anyhow::bail!("Anthropic Messages 不支持消息角色 {role}");
-    }
-    let mut blocks = message
-        .get("content")
-        .map(|content| chat_content_to_anthropic_blocks(content, role == "user"))
-        .transpose()?
-        .unwrap_or_default();
-    if let Some(tool_calls) = message.get("tool_calls") {
-        blocks.extend(chat_tool_calls_to_anthropic_blocks(tool_calls)?);
-    }
+            .filter(|id| !id.is_empty())
+            .context("tool 消息缺少 tool_call_id")?;
+        let mut block = json!({"type":"tool_result","tool_use_id":call_id,"content":null});
+        block["content"] = match content {
+            Value::String(_) => content,
+            other => json_value_as_chat_string(Some(&other))
+                .unwrap_or_default()
+                .into(),
+        };
+        ("user", vec![block])
+    } else {
+        if !matches!(role, "user" | "assistant") {
+            anyhow::bail!("Anthropic Messages 不支持消息角色 {role}");
+        }
+        let mut blocks = chat_content_to_anthropic_blocks(content, role == "user")?;
+        if let Some(tool_calls) = message.remove("tool_calls") {
+            let Value::Array(calls) = tool_calls else {
+                anyhow::bail!("tool_calls 必须是数组")
+            };
+            for mut call in calls {
+                let call = call.as_object_mut().context("tool_call 必须是对象")?;
+                let id = call.remove("id").unwrap_or_default();
+                let id = id
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .context("tool_call 缺少 id")?;
+                let function = call
+                    .get_mut("function")
+                    .and_then(Value::as_object_mut)
+                    .context("tool_call 缺少 function")?;
+                let arguments = function.remove("arguments");
+                let name = function
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .context("tool_call.function 缺少 name")?;
+                let mut block = json!({"type":"tool_use","id":id,"name":name});
+                block["input"] = parse_anthropic_tool_input(arguments)?;
+                blocks.push(block);
+            }
+        }
+        (role, blocks)
+    };
     if blocks.is_empty() {
         return Ok(());
     }
-    push_anthropic_message(messages, role, blocks)
-}
-
-pub(crate) fn push_anthropic_message(
-    messages: &mut Vec<Value>,
-    role: &str,
-    blocks: Vec<Value>,
-) -> Result<()> {
-    if let Some(last) = messages.last_mut().and_then(Value::as_object_mut)
+    if let Some(last) = messages.last_mut()
         && last.get("role").and_then(Value::as_str) == Some(role)
     {
-        let content = last
-            .get_mut("content")
+        last.get_mut("content")
             .and_then(Value::as_array_mut)
-            .ok_or_else(|| anyhow::anyhow!("Anthropic message.content 必须是数组"))?;
-        content.extend(blocks);
-        return Ok(());
+            .context("Anthropic message.content 必须是数组")?
+            .extend(blocks);
+    } else {
+        let mut message = json!({"role":role});
+        message["content"] = Value::Array(blocks);
+        messages.push(message);
     }
-    messages.push(json!({"role":role,"content":blocks}));
     Ok(())
 }
 
-pub(crate) fn chat_content_to_anthropic_blocks(
-    content: &Value,
-    allow_images: bool,
-) -> Result<Vec<Value>> {
+fn anthropic_text_block(text: Value) -> Value {
+    let mut block = json!({"type":"text"});
+    block["text"] = text;
+    block
+}
+
+fn chat_content_to_anthropic_blocks(content: Value, allow_images: bool) -> Result<Vec<Value>> {
     match content {
         Value::Null => Ok(Vec::new()),
-        Value::String(text) => Ok(if text.is_empty() {
-            Vec::new()
-        } else {
-            vec![json!({"type":"text","text":text})]
-        }),
+        Value::String(ref text) if text.is_empty() => Ok(Vec::new()),
+        Value::String(_) => Ok(vec![anthropic_text_block(content)]),
         Value::Array(parts) => {
-            let mut blocks = Vec::new();
-            for part in parts {
+            let mut blocks = Vec::with_capacity(parts.len());
+            for mut part in parts {
                 let part = part
-                    .as_object()
-                    .ok_or_else(|| anyhow::anyhow!("消息 content 条目必须是对象"))?;
+                    .as_object_mut()
+                    .context("消息 content 条目必须是对象")?;
                 match part.get("type").and_then(Value::as_str) {
                     Some("text") => {
                         let text = part
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .ok_or_else(|| anyhow::anyhow!("text content 缺少 text"))?;
-                        blocks.push(json!({"type":"text","text":text}));
+                            .remove("text")
+                            .filter(Value::is_string)
+                            .context("text content 缺少 text")?;
+                        blocks.push(anthropic_text_block(text));
                     }
                     Some("image_url") if allow_images => {
-                        let image_url = part
-                            .get("image_url")
-                            .ok_or_else(|| anyhow::anyhow!("image_url content 缺少 image_url"))?;
-                        blocks.push(json!({
-                            "type":"image",
-                            "source":chat_image_url_to_anthropic_source(image_url)?,
-                        }));
+                        let url = part
+                            .remove("image_url")
+                            .context("image_url content 缺少 image_url")?;
+                        let mut block = json!({"type":"image"});
+                        block["source"] = chat_image_url_to_anthropic_source(url)?;
+                        blocks.push(block);
                     }
                     Some("image_url") => anyhow::bail!("Anthropic Messages 只允许用户消息包含图片"),
                     Some(part_type) => {
@@ -339,19 +347,19 @@ pub(crate) fn chat_content_to_anthropic_blocks(
     }
 }
 
-pub(crate) fn chat_image_url_to_anthropic_source(image_url: &Value) -> Result<Value> {
-    let url = match image_url {
-        Value::String(url) => url.as_str(),
-        Value::Object(object) => object
-            .get("url")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow::anyhow!("image_url 缺少 url"))?,
+fn chat_image_url_to_anthropic_source(image_url: Value) -> Result<Value> {
+    let mut url = match image_url {
+        Value::String(url) => url,
+        Value::Object(mut object) => match object.remove("url") {
+            Some(Value::String(url)) => url,
+            _ => anyhow::bail!("image_url 缺少 url"),
+        },
         _ => anyhow::bail!("image_url 必须是字符串或对象"),
     };
     if let Some(data) = url.strip_prefix("data:") {
         let (media_type, data) = data
             .split_once(";base64,")
-            .ok_or_else(|| anyhow::anyhow!("Anthropic 图片 data URL 必须使用 base64"))?;
+            .context("Anthropic 图片 data URL 必须使用 base64")?;
         if !matches!(
             media_type,
             "image/jpeg" | "image/png" | "image/gif" | "image/webp"
@@ -361,54 +369,28 @@ pub(crate) fn chat_image_url_to_anthropic_source(image_url: &Value) -> Result<Va
         if data.is_empty() {
             anyhow::bail!("Anthropic 图片 data URL 缺少数据");
         }
-        return Ok(json!({"type":"base64","media_type":media_type,"data":data}));
+        let mut source = json!({"type":"base64","media_type":media_type});
+        url.drain(..url.len() - data.len());
+        source["data"] = url.into();
+        return Ok(source);
     }
-    let parsed = reqwest::Url::parse(url).context("图片 URL 格式无效")?;
+    let parsed = reqwest::Url::parse(&url).context("图片 URL 格式无效")?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         anyhow::bail!("Anthropic 图片 URL 必须是 HTTP(S) 或 base64 data URL");
     }
-    Ok(json!({"type":"url","url":url}))
+    let mut source = json!({"type":"url"});
+    source["url"] = url.into();
+    Ok(source)
 }
 
-pub(crate) fn chat_tool_calls_to_anthropic_blocks(tool_calls: &Value) -> Result<Vec<Value>> {
-    let tool_calls = tool_calls
-        .as_array()
-        .ok_or_else(|| anyhow::anyhow!("tool_calls 必须是数组"))?;
-    tool_calls
-        .iter()
-        .map(|tool_call| {
-            let tool_call = tool_call
-                .as_object()
-                .ok_or_else(|| anyhow::anyhow!("tool_call 必须是对象"))?;
-            let id = tool_call
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| anyhow::anyhow!("tool_call 缺少 id"))?;
-            let function = tool_call
-                .get("function")
-                .and_then(Value::as_object)
-                .ok_or_else(|| anyhow::anyhow!("tool_call 缺少 function"))?;
-            let name = function
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| anyhow::anyhow!("tool_call.function 缺少 name"))?;
-            let input = parse_anthropic_tool_input(function.get("arguments"))?;
-            Ok(json!({"type":"tool_use","id":id,"name":name,"input":input}))
-        })
-        .collect()
-}
-
-pub(crate) fn parse_anthropic_tool_input(arguments: Option<&Value>) -> Result<Value> {
+fn parse_anthropic_tool_input(arguments: Option<Value>) -> Result<Value> {
     let input = match arguments {
         None | Some(Value::Null) => json!({}),
-        Some(Value::Object(object)) => Value::Object(object.clone()),
         Some(Value::String(arguments)) if arguments.trim().is_empty() => json!({}),
         Some(Value::String(arguments)) => {
-            serde_json::from_str::<Value>(arguments).context("工具调用 arguments 不是有效 JSON")?
+            serde_json::from_str(&arguments).context("工具调用 arguments 不是有效 JSON")?
         }
-        Some(value) => value.clone(),
+        Some(value) => value,
     };
     if !input.is_object() {
         anyhow::bail!("Anthropic tool_use.input 必须是 JSON 对象");
@@ -416,43 +398,36 @@ pub(crate) fn parse_anthropic_tool_input(arguments: Option<&Value>) -> Result<Va
     Ok(input)
 }
 
-pub(crate) fn chat_tools_to_anthropic_tools(tools: &Value) -> Result<Value> {
-    let tools = tools
-        .as_array()
-        .ok_or_else(|| anyhow::anyhow!("tools 必须是数组"))?;
-    let mut converted = Vec::new();
-    for tool in tools {
-        let tool = tool
-            .as_object()
-            .ok_or_else(|| anyhow::anyhow!("tool 条目必须是对象"))?;
+fn chat_tools_to_anthropic_tools(tools: Value) -> Result<Value> {
+    let Value::Array(tools) = tools else {
+        anyhow::bail!("tools 必须是数组")
+    };
+    let mut converted = Vec::with_capacity(tools.len());
+    for mut tool in tools {
+        let tool = tool.as_object_mut().context("tool 条目必须是对象")?;
         if tool.get("type").and_then(Value::as_str) != Some("function") {
             anyhow::bail!("Anthropic Messages 只支持 Responses function 工具");
         }
         let function = tool
-            .get("function")
-            .and_then(Value::as_object)
-            .ok_or_else(|| anyhow::anyhow!("function tool 缺少 function"))?;
+            .get_mut("function")
+            .and_then(Value::as_object_mut)
+            .context("function tool 缺少 function")?;
         let name = function
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("function tool 缺少 name"))?;
+            .remove("name")
+            .filter(|value| value.as_str().is_some_and(|name| !name.is_empty()))
+            .context("function tool 缺少 name")?;
         let input_schema = function
-            .get("parameters")
-            .cloned()
+            .remove("parameters")
             .unwrap_or_else(|| json!({"type":"object","properties":{}}));
         if !input_schema.is_object() {
             anyhow::bail!("function tool.parameters 必须是 JSON Schema 对象");
         }
         let mut converted_tool = serde_json::Map::from_iter([
-            ("name".to_string(), Value::String(name.to_string())),
+            ("name".to_string(), name),
             ("input_schema".to_string(), input_schema),
         ]);
-        if let Some(description) = function.get("description").and_then(Value::as_str) {
-            converted_tool.insert(
-                "description".to_string(),
-                Value::String(description.to_string()),
-            );
+        if let Some(description) = function.remove("description").filter(Value::is_string) {
+            converted_tool.insert("description".to_string(), description);
         }
         converted.push(Value::Object(converted_tool));
     }
@@ -606,6 +581,79 @@ pub(crate) fn ensure_anthropic_context_1m_beta(headers: &mut HeaderMap) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anthropic_conversion_moves_long_content_and_keeps_tool_pairing_and_cache_markers() {
+        let long = " log".repeat(75_000);
+        let body = json!({"model":"claude-opus-4-6","instructions":"system","reasoning":{"effort":"xhigh"},
+            "parallel_tool_calls":false,"tool_choice":"required","stop":["end"],"user":" Alice ","top_k":3,
+            "tools":[{"type":"function","name":"read","parameters":{"type":"object"}}],
+            "input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,YQ=="}]},
+            {"type":"function_call","name":"read","call_id":"a","arguments":"{}"},
+            {"type":"function_call","name":"read","call_id":"b","arguments":"{}"},
+            {"type":"function_call_output","call_id":"a","output":long},
+            {"role":"developer","content":"keep going"},
+            {"type":"function_call_output","call_id":"b","output":"ok"}]});
+        let converted = responses_to_anthropic_messages_body(&body).unwrap();
+        assert_eq!(
+            converted["system"][0],
+            json!({"type":"text","text":"system\n\nkeep going","cache_control":{"type":"ephemeral"}})
+        );
+        assert_eq!(
+            converted["messages"][0]["content"][0]["source"],
+            json!({"type":"base64","media_type":"image/png","data":"YQ=="})
+        );
+        assert_eq!(converted["messages"][1]["content"][0]["id"], "a");
+        assert_eq!(converted["messages"][1]["content"][1]["id"], "b");
+        let results = &converted["messages"][2]["content"];
+        assert_eq!(results[0]["content"], long);
+        assert_eq!(
+            results[1],
+            json!({"type":"tool_result","tool_use_id":"b","content":"ok","cache_control":{"type":"ephemeral"}})
+        );
+        assert_eq!(
+            converted["tool_choice"],
+            json!({"type":"any","disable_parallel_tool_use":true})
+        );
+        assert_eq!(converted["metadata"]["user_id"], "Alice");
+        assert_eq!(converted["stop_sequences"], json!(["end"]));
+        assert_eq!(converted["thinking"]["type"], "adaptive");
+        assert_eq!(converted["output_config"]["effort"], "max");
+        assert_eq!(converted["top_k"], 3);
+        for (field, value, error) in [
+            (
+                "seed",
+                json!(1),
+                "Anthropic Messages 不支持 Responses 字段 seed",
+            ),
+            (
+                "text",
+                json!({"format":{"type":"json_object"}}),
+                "Anthropic Messages 暂不支持当前 Responses 结构化输出格式",
+            ),
+        ] {
+            let mut body = body.clone();
+            body[field] = value;
+            assert_eq!(
+                responses_to_anthropic_messages_body(&body)
+                    .unwrap_err()
+                    .to_string(),
+                error
+            );
+        }
+        // The long tool result keeps its allocation while being wrapped and appended.
+        let message = json!({"role":"tool","tool_call_id":"a","content":long});
+        let pointer = message["content"].as_str().unwrap().as_ptr();
+        let mut messages = vec![];
+        append_anthropic_message_from_chat(message, &mut String::new(), &mut messages).unwrap();
+        assert_eq!(
+            messages[0]["content"][0]["content"]
+                .as_str()
+                .unwrap()
+                .as_ptr(),
+            pointer
+        );
+    }
 
     #[test]
     fn anthropic_model_strips_only_the_bracket_context_marker() {

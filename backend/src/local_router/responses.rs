@@ -1,4 +1,443 @@
 use super::*;
+use crate::route_request_log::RequestInputState;
+use serde::de::{DeserializeSeed, SeqAccess};
+
+const INSPECT_NATIVE_HISTORY: &str = "inspect Responses history with Value";
+
+/// Only routing fields are retained. The full parser validates the rest of the body
+/// whenever the visitor encounters history that requires rewriting.
+#[derive(Default)]
+struct NativeChecks {
+    third_party: bool,
+    official: bool,
+    has_reasoning: bool,
+    reasoning_ids: Vec<String>,
+    reasoning_probe: Option<Value>,
+}
+
+impl NativeChecks {
+    fn rejects_reasoning_id(&mut self, id: &str) -> bool {
+        // The rejection set only exposes a body filter. Reuse one item and its ID buffer.
+        let body = self
+            .reasoning_probe
+            .get_or_insert_with(|| json!({"input":{"type":"reasoning"}}));
+        match &mut body["input"]["id"] {
+            Value::String(previous) => id.clone_into(previous),
+            slot => *slot = Value::String(id.to_owned()),
+        }
+        if strip_rejected_reasoning_items(body) {
+            self.reasoning_probe = None;
+            return true;
+        }
+        false
+    }
+
+    fn needs_dom(&mut self, resolved: &RouteSelection, route_changed: bool) -> bool {
+        let route = &resolved.route;
+        if route_changed
+            || resolved.protocol != UpstreamProtocol::OpenAiResponses
+            || route.uses_siwc()
+            || route.needs_xai_compat(&resolved.upstream_model)
+            || (route.official_account && self.official)
+            || (!route.official_account && self.third_party)
+            || (self.has_reasoning
+                && route.should_replay_reasoning_text(
+                    ProtocolBridge::NativeResponses,
+                    ResponsesRequestKind::Create,
+                    false,
+                ))
+        {
+            return true;
+        }
+        // Consult the live rejection set after route resolution, at the same point as history repair.
+        std::mem::take(&mut self.reasoning_ids)
+            .iter()
+            .any(|id| self.rejects_reasoning_id(id))
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct BorrowedJsonKey<'a>(#[serde(borrow)] Cow<'a, str>);
+
+#[derive(Default, PartialEq)]
+enum ToolPairingItem {
+    Assistant,
+    Output,
+    #[default]
+    Other,
+}
+
+struct NativeField<'a> {
+    state: RequestInputState,
+    items: u64,
+    text: Option<Cow<'a, str>>,
+    plain_schema: bool,
+    pairing: ToolPairingItem,
+}
+
+impl NativeField<'_> {
+    fn new(state: RequestInputState) -> Self {
+        Self {
+            state,
+            items: u64::from(matches!(
+                state,
+                RequestInputState::String | RequestInputState::Object
+            )),
+            text: None,
+            plain_schema: false,
+            pairing: ToolPairingItem::Other,
+        }
+    }
+}
+
+#[derive(Default)]
+struct NativeFieldVisitor<'a> {
+    depth: u8,
+    keep_text: bool,
+    check_arguments: bool,
+    checks: Option<&'a mut NativeChecks>,
+}
+
+impl<'de> DeserializeSeed<'de> for NativeFieldVisitor<'_> {
+    type Value = NativeField<'de>;
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        de: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        // Deeply nested extension fields use the regular Value parser and its depth limit.
+        if self.depth >= 24 {
+            return Err(serde::de::Error::custom("inspect nested field with Value"));
+        }
+        de.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for NativeFieldVisitor<'_> {
+    type Value = NativeField<'de>;
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+    fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+        Ok(NativeField::new(RequestInputState::Null))
+    }
+    fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+        Ok(NativeField::new(RequestInputState::Other))
+    }
+    fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+        Ok(NativeField::new(RequestInputState::Other))
+    }
+    fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+        Ok(NativeField::new(RequestInputState::Other))
+    }
+    fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+        Ok(NativeField::new(RequestInputState::Other))
+    }
+    fn visit_borrowed_str<E: serde::de::Error>(
+        self,
+        text: &'de str,
+    ) -> std::result::Result<Self::Value, E> {
+        if self.check_arguments && json_str_has_duplicate_object_keys(text) {
+            return Err(E::custom(INSPECT_NATIVE_HISTORY));
+        }
+        let mut field = NativeField::new(RequestInputState::String);
+        field.text = self.keep_text.then_some(Cow::Borrowed(text));
+        Ok(field)
+    }
+    fn visit_str<E: serde::de::Error>(self, text: &str) -> std::result::Result<Self::Value, E> {
+        if self.check_arguments && json_str_has_duplicate_object_keys(text) {
+            return Err(E::custom(INSPECT_NATIVE_HISTORY));
+        }
+        let mut field = NativeField::new(RequestInputState::String);
+        field.text = self.keep_text.then(|| Cow::Owned(text.into()));
+        Ok(field)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(
+        mut self,
+        mut seq: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut field = NativeField::new(RequestInputState::Array);
+        let (mut saw_output, mut gap) = (false, false);
+        while let Some(item) = seq.next_element_seed(NativeFieldVisitor {
+            depth: self.depth + 1,
+            checks: self.checks.as_deref_mut(),
+            ..Default::default()
+        })? {
+            field.items += 1;
+            match item.pairing {
+                ToolPairingItem::Assistant => {
+                    saw_output = false;
+                    gap = false;
+                }
+                ToolPairingItem::Output => {
+                    if let Some(checks) = &mut self.checks {
+                        checks.third_party |= gap;
+                    }
+                    saw_output = true;
+                }
+                ToolPairingItem::Other => gap |= saw_output,
+            }
+        }
+        Ok(field)
+    }
+    fn visit_map<A: MapAccess<'de>>(
+        mut self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut field = NativeField::new(RequestInputState::Object);
+        let (mut kind, mut role, mut id) = (None, None, None);
+        let mut complex_schema = false;
+        while let Some(BorrowedJsonKey(key)) = map.next_key()? {
+            if key.starts_with("$serde_json::private::") {
+                return Err(serde::de::Error::custom("use serde_json Value semantics"));
+            }
+            if self.checks.is_some() && key == "encrypted" {
+                return Err(serde::de::Error::custom(INSPECT_NATIVE_HISTORY));
+            }
+            let child = map.next_value_seed(NativeFieldVisitor {
+                depth: self.depth + 1,
+                keep_text: matches!(key.as_ref(), "type" | "role" | "id" | "name" | "namespace"),
+                check_arguments: self.checks.is_some() && key == "arguments",
+                checks: self.checks.as_deref_mut(),
+            })?;
+            if self.checks.is_some()
+                && matches!(
+                    (key.as_ref(), child.text.as_deref()),
+                    (
+                        "type",
+                        Some(
+                            "compaction"
+                                | "compaction_trigger"
+                                | "item_reference"
+                                | "agent_message"
+                        )
+                    ) | ("name" | "namespace", Some("collaboration"))
+                )
+            {
+                return Err(serde::de::Error::custom(INSPECT_NATIVE_HISTORY));
+            }
+            match key.as_ref() {
+                "type" => kind = child.text,
+                "role" => role = child.text,
+                "id" => id = child.text,
+                "parameters" | "input_schema" => {
+                    if let Some(checks) = &mut self.checks {
+                        checks.third_party |= !child.plain_schema;
+                    }
+                }
+                "anyOf" | "oneOf" | "allOf" | "enum" | "const" | "not" => complex_schema = true,
+                _ => {}
+            }
+            if matches!(key.as_ref(), "type" | "id")
+                && kind.as_deref() == Some("reasoning")
+                && let (Some(checks), Some(id)) = (&mut self.checks, id.as_deref())
+                && checks.rejects_reasoning_id(id)
+            {
+                return Err(serde::de::Error::custom(INSPECT_NATIVE_HISTORY));
+            }
+        }
+        let kind = kind.as_deref();
+        field.plain_schema = kind == Some("object") && !complex_schema;
+        if let Some(checks) = self.checks {
+            let prefix = match kind {
+                Some("reasoning") => Some("rs"),
+                Some("function_call") => Some("fc"),
+                Some("message") => Some("msg"),
+                _ => None,
+            };
+            checks.official |= prefix
+                .zip(id.as_deref())
+                .is_some_and(|(prefix, id)| !id.starts_with(prefix));
+            if kind == Some("reasoning") {
+                checks.has_reasoning = true;
+                if let Some(id) = id {
+                    checks.reasoning_ids.push(id.into_owned());
+                }
+            }
+        }
+        field.pairing = match kind {
+            Some(
+                "function_call" | "custom_tool_call" | "tool_search_call" | "web_search_call"
+                | "reasoning",
+            ) => ToolPairingItem::Assistant,
+            Some("message") | None if role.as_deref() == Some("assistant") => {
+                ToolPairingItem::Assistant
+            }
+            Some("function_call_output" | "custom_tool_call_output" | "tool_search_output") => {
+                ToolPairingItem::Output
+            }
+            _ if role.as_deref().map(str::trim) == Some("tool") => ToolPairingItem::Output,
+            _ => ToolPairingItem::Other,
+        };
+        Ok(field)
+    }
+}
+
+struct NativeMetadata {
+    fields: Value,
+    summary: RequestBodySummary,
+    checks: NativeChecks,
+}
+
+impl<'de> Deserialize<'de> for NativeMetadata {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        struct TopLevel;
+        impl<'de> Visitor<'de> for TopLevel {
+            type Value = NativeMetadata;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut fields = serde_json::Map::new();
+                let mut summary = RequestBodySummary::from_responses_body(&Value::Null, None);
+                let mut checks = NativeChecks::default();
+                while let Some(BorrowedJsonKey(key)) = map.next_key()? {
+                    if key.starts_with("$serde_json::private::") {
+                        return Err(serde::de::Error::custom("use serde_json Value semantics"));
+                    }
+                    match key.as_ref() {
+                        "model"
+                        | "stream"
+                        | "reasoning"
+                        | "reasoning_effort"
+                        | "thinking"
+                        | "thinking_budget_tokens"
+                        | "thinkingBudgetTokens"
+                        | "service_tier"
+                        | "previous_response_id"
+                        | "client_metadata"
+                        | "max_output_tokens"
+                        | "max_tokens" => {
+                            fields.insert(key.into_owned(), map.next_value()?);
+                        }
+                        name => {
+                            let field = map.next_value_seed(NativeFieldVisitor {
+                                checks: matches!(name, "input" | "tools").then_some(&mut checks),
+                                ..Default::default()
+                            })?;
+                            if name == "input" {
+                                summary.input_state = field.state;
+                                summary.input_items = field.items;
+                            }
+                            if name == PROMPT_CACHE_KEY_BODY_FIELD {
+                                fields.insert(key.into_owned(), Value::Null);
+                            }
+                        }
+                    }
+                }
+                summary.has_previous_response_id = fields
+                    .get("previous_response_id")
+                    .is_some_and(|value| !value.is_null());
+                Ok(NativeMetadata {
+                    fields: Value::Object(fields),
+                    summary,
+                    checks,
+                })
+            }
+        }
+        de.deserialize_map(TopLevel)
+    }
+}
+
+#[derive(Default)]
+struct HttpBodyMetadata {
+    projection: Option<(RequestBodySummary, NativeChecks)>,
+    precompressed_zstd: Option<Bytes>,
+}
+
+impl HttpBodyMetadata {
+    fn take_wire_zstd(&mut self, encoding: &RequestEncoding<'_>, original: bool) -> Option<Bytes> {
+        self.precompressed_zstd.take().filter(|_| {
+            original
+                && should_passthrough_native_responses(
+                    encoding.bridge,
+                    encoding.requested_model,
+                    encoding.upstream_model,
+                    encoding.body_mutated,
+                )
+        })
+    }
+}
+
+async fn inspect_responses_body(
+    bytes: Vec<u8>,
+    permit: Option<OwnedSemaphorePermit>,
+    project_native: bool,
+) -> Result<(
+    Vec<u8>,
+    serde_json::Result<Value>,
+    HttpBodyMetadata,
+    Option<OwnedSemaphorePermit>,
+)> {
+    let large = bytes.len() >= REQUEST_JSON_OFFLOAD_BYTES;
+    let inspect = move || {
+        if project_native
+            && let Ok(meta) = serde_json::from_slice::<NativeMetadata>(&bytes)
+            && !has_codey_synthetic_previous_response_id(&meta.fields)
+        {
+            let metadata = HttpBodyMetadata {
+                projection: Some((meta.summary, meta.checks)),
+                precompressed_zstd: None,
+            };
+            return (bytes, Ok(meta.fields), metadata, permit);
+        }
+        // Use the original parser for non-objects, syntax diagnostics and history-dependent work.
+        let body = serde_json::from_slice(&bytes);
+        (bytes, body, HttpBodyMetadata::default(), permit)
+    };
+    if large {
+        tokio::task::spawn_blocking(inspect)
+            .await
+            .context("等待大型 Responses JSON 解析任务失败")
+    } else {
+        Ok(inspect())
+    }
+}
+
+struct CompressedRequestBytes {
+    bytes: Vec<u8>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for CompressedRequestBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+async fn decode_http_responses_body(
+    request: &mut HttpRequest,
+    budget: &Arc<Semaphore>,
+) -> Result<(Vec<u8>, Option<Bytes>)> {
+    if responses_request_body_encoding(request)? != ResponsesRequestBodyEncoding::Zstd {
+        return Ok((decode_responses_request_body(request, budget).await?, None));
+    }
+    request
+        .headers
+        .retain(|(key, _)| !key.eq_ignore_ascii_case(CONTENT_ENCODING.as_str()));
+    let wire = std::mem::take(&mut request.body);
+    let mut permit = request._body_budget_permit.take();
+    let pool = Arc::clone(budget);
+    let (decoded, permit, compressed) = tokio::task::spawn_blocking(move || -> Result<_> {
+        // The decoder's existing working-set reservation covers its temporary wire copy.
+        grow_request_body_budget(&mut permit, &pool, wire.capacity())?;
+        let (decoded, permit) = decode_zstd_request_body(wire.clone(), &pool, permit)?;
+        let units = u32::try_from(wire.capacity().div_ceil(REQUEST_BODY_BUDGET_UNIT_BYTES))?;
+        let compressed = pool.try_acquire_many_owned(units).ok().map(|held| {
+            Bytes::from_owner(CompressedRequestBytes {
+                bytes: wire,
+                _permit: held,
+            })
+        });
+        Ok((decoded, permit, compressed))
+    })
+    .await
+    .context("等待 Responses zstd 请求体解压任务失败")??;
+    request._body_budget_permit = permit;
+    Ok((decoded, compressed))
+}
 
 impl RouterServer {
     pub(crate) async fn handle_connection(&self, mut stream: TcpStream) -> Result<()> {
@@ -550,7 +989,29 @@ impl RouterServer {
                 probe.mark_error(status, code);
             }
         };
-        let mut body = match serde_json::from_slice::<Value>(&request.body) {
+        let (wire, parsed, permit) = match parse_responses_request_body(
+            std::mem::take(&mut request.body),
+            request._body_budget_permit.take(),
+        )
+        .await
+        {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                mark_error(500, "request_parse_failed");
+                return write_error_response(
+                    &mut stream,
+                    500,
+                    "request_parse_failed",
+                    format!("Images 请求解析任务失败：{error:#}"),
+                    None,
+                )
+                .await;
+            }
+        };
+        request._body_budget_permit = permit;
+        let image_body_bytes = wire.len();
+        request.body = wire;
+        let mut body = match parsed {
             Ok(body) if body.is_object() => body,
             Ok(_) => {
                 mark_error(400, "invalid_request_body");
@@ -760,8 +1221,31 @@ impl RouterServer {
             }
         };
         let request_body = if body_mutated {
-            Bytes::from(serde_json::to_vec(&body).context("序列化 Images 上游请求失败")?)
+            drop(std::mem::take(&mut request.body));
+            let permit = request._body_budget_permit.take();
+            let encode = move || (serde_json::to_vec(&body), permit);
+            let (encoded, permit) = if image_body_bytes >= REQUEST_JSON_OFFLOAD_BYTES {
+                match tokio::task::spawn_blocking(encode).await {
+                    Ok(encoded) => encoded,
+                    Err(error) => {
+                        mark_error(500, "request_encoding_failed");
+                        return write_error_response(
+                            &mut stream,
+                            500,
+                            "request_encoding_failed",
+                            format!("Images 上游请求序列化任务失败：{error}"),
+                            Some(&route),
+                        )
+                        .await;
+                    }
+                }
+            } else {
+                encode()
+            };
+            request._body_budget_permit = permit;
+            Bytes::from(encoded.context("序列化 Images 上游请求失败")?)
         } else {
+            drop(body);
             Bytes::from(request.body)
         };
         let response_header_timeout = if stream_requested {
@@ -1151,6 +1635,7 @@ impl RouterServer {
             let BudgetedWebSocketMessage {
                 message,
                 parsed_body,
+                body_bytes,
                 permit: body_budget_permit,
             } = message;
             downstream.clear_stream_id();
@@ -1182,7 +1667,7 @@ impl RouterServer {
                             continue;
                         }
                     };
-                    let request_body_bytes = Some(text.len() as u64);
+                    let request_body_bytes = Some(body_bytes as u64);
                     drop(text);
                     let message_type = body.as_object_mut().and_then(|body| body.remove("type"));
                     if message_type.as_ref().and_then(Value::as_str) != Some("response.create") {
@@ -1390,7 +1875,7 @@ impl RouterServer {
         request_kind: ResponsesRequestKind,
     ) -> Result<()> {
         let wire_bytes = request.body.len();
-        let encoded_body = match decode_responses_request_body(
+        let (encoded_body, precompressed_zstd) = match decode_http_responses_body(
             &mut request,
             &self.request_body_budget,
         )
@@ -1476,9 +1961,21 @@ impl RouterServer {
             }
         };
         let mut downstream = HttpResponsesDownstream::new(stream);
-        let (encoded_body, parsed_body, body_budget_permit) =
-            match parse_responses_request_body(encoded_body, request._body_budget_permit.take())
-                .await
+        let project_native = request_kind == ResponsesRequestKind::Create
+            && self
+                .snapshot
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .routes
+                .values()
+                .any(|route| route.protocol == UpstreamProtocol::OpenAiResponses);
+        let (encoded_body, parsed_body, mut metadata, body_budget_permit) =
+            match inspect_responses_body(
+                encoded_body,
+                request._body_budget_permit.take(),
+                project_native,
+            )
+            .await
             {
                 Ok(parsed) => parsed,
                 Err(error) => {
@@ -1537,18 +2034,20 @@ impl RouterServer {
                 return Ok(());
             }
         };
-        self.proxy_parsed_responses(
+        metadata.precompressed_zstd = precompressed_zstd;
+        self.proxy_logged_responses(
             request,
             body,
             Some(encoded_body),
             None,
+            metadata,
             request_kind,
             &mut downstream,
         )
         .await
     }
 
-    pub(crate) async fn proxy_parsed_responses<D>(
+    pub(crate) fn proxy_parsed_responses<D>(
         &self,
         request: HttpRequest,
         body: Value,
@@ -1556,10 +2055,32 @@ impl RouterServer {
         request_body_bytes: Option<u64>,
         request_kind: ResponsesRequestKind,
         downstream: &mut D,
-    ) -> Result<()>
+    ) -> impl std::future::Future<Output = Result<()>>
     where
         D: ResponsesDownstream + ?Sized,
     {
+        self.proxy_logged_responses(
+            request,
+            body,
+            encoded_body,
+            request_body_bytes,
+            HttpBodyMetadata::default(),
+            request_kind,
+            downstream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn proxy_logged_responses<D: ResponsesDownstream + ?Sized>(
+        &self,
+        request: HttpRequest,
+        body: Value,
+        encoded_body: Option<Vec<u8>>,
+        request_body_bytes: Option<u64>,
+        metadata: HttpBodyMetadata,
+        request_kind: ResponsesRequestKind,
+        downstream: &mut D,
+    ) -> Result<()> {
         downstream.set_streaming_errors(
             request_kind == ResponsesRequestKind::Create
                 && !is_compaction_request(&body, request_kind)
@@ -1613,7 +2134,14 @@ impl RouterServer {
         });
         if probe.is_none() {
             return self
-                .proxy_with_compaction_budget(request, body, encoded_body, request_kind, downstream)
+                .dispatch_responses(
+                    request,
+                    body,
+                    encoded_body,
+                    metadata,
+                    request_kind,
+                    downstream,
+                )
                 .await;
         }
         if let Some(probe) = &probe {
@@ -1631,28 +2159,77 @@ impl RouterServer {
             );
             probe.set_subagent(request_is_subagent(&request));
             probe.set_requested_service_tier(body.get("service_tier").and_then(Value::as_str));
-            probe.record_request_body(RequestBodySummary::from_responses_body(
-                &body,
-                request_body_bytes.or_else(|| encoded_body.as_ref().map(|body| body.len() as u64)),
-            ));
+            let mut summary = metadata
+                .projection
+                .as_ref()
+                .map(|(summary, _)| *summary)
+                .unwrap_or_else(|| RequestBodySummary::from_responses_body(&body, None));
+            summary.bytes =
+                request_body_bytes.or_else(|| encoded_body.as_ref().map(|body| body.len() as u64));
+            probe.record_request_body(summary);
         }
         let _request_log_guard = RouteRequestLogGuard::new(probe.clone());
         let mut observed = ObservedResponsesDownstream::new(downstream, probe);
-        self.proxy_with_compaction_budget(request, body, encoded_body, request_kind, &mut observed)
+        self.dispatch_responses(
+            request,
+            body,
+            encoded_body,
+            metadata,
+            request_kind,
+            &mut observed,
+        )
+        .await
+    }
+
+    async fn dispatch_responses<D: ResponsesDownstream + ?Sized>(
+        &self,
+        request: HttpRequest,
+        body: Value,
+        encoded_body: Option<Vec<u8>>,
+        metadata: HttpBodyMetadata,
+        kind: ResponsesRequestKind,
+        downstream: &mut D,
+    ) -> Result<()> {
+        if is_compaction_request(&body, kind) {
+            drop(metadata);
+            return self
+                .proxy_with_compaction_budget(request, body, encoded_body, kind, downstream)
+                .await;
+        }
+        Box::pin(self.proxy_request_inner(request, body, encoded_body, metadata, kind, downstream))
             .await
     }
 
-    pub(crate) async fn proxy_parsed_responses_inner<D>(
+    pub(crate) fn proxy_parsed_responses_inner<D>(
+        &self,
+        request: HttpRequest,
+        body: Value,
+        encoded_body: Option<Vec<u8>>,
+        request_kind: ResponsesRequestKind,
+        downstream: &mut D,
+    ) -> impl std::future::Future<Output = Result<()>>
+    where
+        D: ResponsesDownstream + ?Sized,
+    {
+        self.proxy_request_inner(
+            request,
+            body,
+            encoded_body,
+            HttpBodyMetadata::default(),
+            request_kind,
+            downstream,
+        )
+    }
+
+    async fn proxy_request_inner<D: ResponsesDownstream + ?Sized>(
         &self,
         mut request: HttpRequest,
         mut body: Value,
         mut encoded_body: Option<Vec<u8>>,
+        mut metadata: HttpBodyMetadata,
         request_kind: ResponsesRequestKind,
         downstream: &mut D,
-    ) -> Result<()>
-    where
-        D: ResponsesDownstream + ?Sized,
-    {
+    ) -> Result<()> {
         let downstream_websocket = downstream.is_websocket();
         let compacting = is_compaction_request(&body, request_kind);
         if downstream_websocket {
@@ -1862,6 +2439,67 @@ impl RouterServer {
                 || (!binding.upstream_model.is_empty()
                     && binding.context_config != Some(resolved.route.context_config))
         });
+        if metadata
+            .projection
+            .as_mut()
+            .is_some_and(|(_, checks)| checks.needs_dom(&resolved, route_changed))
+        {
+            let Some(bytes) = encoded_body.take() else {
+                return write_incomplete_projected_body(downstream, &resolved.route).await;
+            };
+            let (bytes, full, permit) =
+                match parse_responses_request_body(bytes, request._body_budget_permit.take()).await
+                {
+                    Ok(parsed) => parsed,
+                    Err(error) => {
+                        return downstream
+                            .write_error(
+                                500,
+                                "request_parse_failed",
+                                format!("Responses 请求解析任务失败：{error:#}"),
+                                Some(&resolved.route),
+                            )
+                            .await;
+                    }
+                };
+            request._body_budget_permit = permit;
+            let mut full = match full {
+                Ok(body) => body,
+                Err(error) => {
+                    return downstream
+                        .write_error(
+                            400,
+                            "invalid_request_body",
+                            format!("Responses 请求体不是有效 JSON：{error}"),
+                            Some(&resolved.route),
+                        )
+                        .await;
+                }
+            };
+            // Route resolution may already have defaulted the model and stripped client metadata.
+            if body_mutated {
+                for key in ["model", "client_metadata"] {
+                    if let Some(value) = body.get_mut(key) {
+                        full[key] = value.take();
+                    }
+                }
+            }
+            body = full;
+            encoded_body = Some(bytes);
+            metadata.projection = None;
+        }
+        // Release the separately budgeted wire frame as soon as the destination is known.
+        if metadata.precompressed_zstd.is_some()
+            && (body_mutated
+                || model != resolved.upstream_model
+                || resolved.protocol != UpstreamProtocol::OpenAiResponses
+                || resolved.route.plugin_transport.is_some()
+                || !resolved.route.upstream_url.as_ref().is_ok_and(|url| {
+                    reqwest::Url::parse(url).is_ok_and(|url| is_chatgpt_codex_turn(&url))
+                }))
+        {
+            metadata.precompressed_zstd = None;
+        }
         let official_account_switch = route_changed
             && previous_binding.as_ref().is_some_and(|binding| {
                 binding.can_replay_official_history(
@@ -2641,12 +3279,27 @@ impl RouterServer {
                     .await;
             }
         };
-        let encoded = RequestEncoding {
+        let encoding = RequestEncoding {
             bridge,
             requested_model: &model,
             upstream_model: &resolved.upstream_model,
             body_mutated,
-        }.encode(&mut request, upstream_body, encoded_body.take(), downstream.request_log_probe()).await?;
+        };
+        if metadata.projection.is_some()
+            && (encoded_body.is_none() || bridge != ProtocolBridge::NativeResponses)
+        {
+            return write_incomplete_projected_body(downstream, &resolved.route).await;
+        }
+        let precompressed_zstd = metadata.take_wire_zstd(&encoding, encoded_body.is_some());
+        let projected_summary = metadata.projection.take().map(|(summary, _)| summary);
+        let encoded = encoding.encode(
+            &mut request, upstream_body, encoded_body.take(),
+            downstream.request_log_probe().filter(|_| projected_summary.is_none()),
+        ).await?;
+        if let (Some(mut summary), Some(probe)) = (projected_summary, downstream.request_log_probe()) {
+            summary.bytes = Some(encoded.body.len() as u64);
+            probe.record_upstream_body(summary);
+        }
         let execution = HttpExecution {
             server: self,
             resolved: &resolved,
@@ -2659,8 +3312,8 @@ impl RouterServer {
             upstream_stream_requested,
         };
         let Some(received) = execution.send(
-            downstream, &mut lifecycle, &upstream_client, &mut headers, encoded,
-            chat_reasoning_summaries.as_deref().unwrap_or(&[]),
+            downstream, &mut lifecycle, &upstream_client, &mut headers, HttpPayload { plain: encoded, precompressed_zstd },
+            chat_reasoning_summaries.unwrap_or_default(),
         ).await? else {
             return Ok(());
         };
@@ -2714,6 +3367,20 @@ impl RouterServer {
         }
         result
     }
+}
+
+async fn write_incomplete_projected_body<D: ResponsesDownstream + ?Sized>(
+    downstream: &mut D,
+    route: &RouteTarget,
+) -> Result<()> {
+    downstream
+        .write_error(
+            500,
+            "request_body_unavailable",
+            "无法从路由元数据重建完整的 Responses 请求体".into(),
+            Some(route),
+        )
+        .await
 }
 
 fn format_header_map(
@@ -2790,4 +3457,275 @@ where
             },
         }))
         .await
+}
+
+#[cfg(test)]
+mod native_metadata_tests {
+    use super::super::{lifecycle_tests::test_server, tests::router_config};
+    use super::*;
+
+    fn request(body: Vec<u8>) -> HttpRequest {
+        HttpRequest {
+            method: "POST".into(),
+            path: "/v1/responses".into(),
+            headers: vec![],
+            body,
+            _body_budget_permit: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn native_projection_matches_body_shape_and_raw_alias_metadata_rewrite() {
+        for input in [
+            None,
+            Some(Value::Null),
+            Some(json!(false)),
+            Some(json!("hello")),
+            Some(json!({})),
+            Some(
+                json!([{"role":"user","content":"x".repeat(REQUEST_JSON_OFFLOAD_BYTES)},{"type":"function_call_output","output":"log"}]),
+            ),
+        ] {
+            let mut full = json!({"model":"alias","stream":true,"reasoning":{"effort":"high"},"service_tier":"priority",
+                "client_metadata":{(ROUTE_METADATA_KEY):"route-a","keep":1},"instructions":"prefix",
+                "tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{}}}]});
+            if let Some(input) = input {
+                full["input"] = input;
+            }
+            let bytes = serde_json::to_vec(&full).unwrap();
+            let (wire, meta, projected, _) =
+                inspect_responses_body(bytes, None, true).await.unwrap();
+            let mut meta = meta.unwrap();
+            let (summary, checks) = projected.projection.unwrap();
+            assert_eq!(
+                summary,
+                RequestBodySummary::from_responses_body(&full, None)
+            );
+            assert!(!checks.third_party && !checks.official);
+            assert!(
+                ["tools", "input", "instructions"]
+                    .iter()
+                    .all(|name| meta.get(name).is_none())
+            );
+            let mut req = request(vec![]);
+            assert_eq!(
+                take_codey_route_metadata(&mut req, &mut meta, None).unwrap(),
+                (Some("route-a".into()), true)
+            );
+            take_codey_route_metadata(&mut req, &mut full, None).unwrap();
+            meta["model"] = "upstream".into();
+            full["model"] = "upstream".into();
+            assert_eq!(
+                rewrite_native_responses_encoded_body(&wire, &meta).unwrap(),
+                rewrite_native_responses_encoded_body(&wire, &full).unwrap()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn history_projection_stops_before_large_tail_and_preserves_dom_diagnostics() {
+        let tail = " log".repeat(200_000);
+        record_rejected_reasoning_item("rs_p2_early_abort");
+        for marker in [
+            r#""type":"compaction","content":"#,
+            r#""encrypted":"#,
+            r#""namespace":"collaboration","schema":"#,
+            r#""id":"rs_p2_early_abort","type":"reasoning","text":"#,
+            r#""type":"reasoning","id":"rs_p2_early_abort","text":"#,
+        ] {
+            let prefix = format!(r#"{{"model":"native","input":[{{{marker}"#);
+            let wire = format!(r#"{prefix}"{tail}"}}]}}"#).into_bytes();
+            let mut reader = Cursor::new(&wire);
+            let abort = serde_json::from_reader::<_, NativeMetadata>(&mut reader)
+                .err()
+                .unwrap();
+            assert!(abort.to_string().starts_with(INSPECT_NATIVE_HISTORY));
+            assert!(reader.position() <= prefix.len() as u64, "{marker}");
+
+            let expected = serde_json::from_slice::<Value>(&wire).unwrap();
+            let (mut wire, body, metadata, _) =
+                inspect_responses_body(wire, None, true).await.unwrap();
+            assert!(metadata.projection.is_none());
+            assert_eq!(body.unwrap(), expected);
+            wire.pop();
+            let expected_error = serde_json::from_slice::<Value>(&wire).unwrap_err();
+            let (_, body, _, _) = inspect_responses_body(wire, None, true).await.unwrap();
+            assert_eq!(body.unwrap_err().to_string(), expected_error.to_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn projected_body_without_original_bytes_returns_500_before_hydration_or_encoding() {
+        for protocol in [
+            UPSTREAM_PROTOCOL_OPENAI_RESPONSES,
+            UPSTREAM_PROTOCOL_ANTHROPIC_MESSAGES,
+        ] {
+            let (mut config, _, model) = router_config("http://127.0.0.1:9/v1".into());
+            config.profiles[0].upstream_protocol = protocol.into();
+            let server = test_server(&config);
+            let wire = serde_json::to_vec(&json!({"model":model,"input":"preserve me"})).unwrap();
+            let (_, body, metadata, _) = inspect_responses_body(wire, None, true).await.unwrap();
+            assert!(metadata.projection.is_some());
+            let body = body.unwrap();
+            assert!(body.get("input").is_none());
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (client, connection) = tokio::join!(
+                TcpStream::connect(listener.local_addr().unwrap()),
+                listener.accept()
+            );
+            let mut client = client.unwrap();
+            let mut response = String::new();
+            let send = async {
+                let (writer, _) = connection.unwrap();
+                server
+                    .proxy_request_inner(
+                        request(Vec::new()),
+                        body,
+                        None,
+                        metadata,
+                        ResponsesRequestKind::Create,
+                        &mut HttpResponsesDownstream::new(writer),
+                    )
+                    .await
+                    .unwrap();
+            };
+            let ((), read) = tokio::join!(send, client.read_to_string(&mut response));
+            read.unwrap();
+            assert!(response.starts_with("HTTP/1.1 500"), "{response}");
+            assert!(response.contains("request_body_unavailable"), "{response}");
+        }
+    }
+
+    #[tokio::test]
+    async fn native_inspection_preserves_invalid_json_and_non_object_diagnostics() {
+        for depth in [32, 140] {
+            let nested = format!(r#"{{"input":{}0{}}}"#, "[".repeat(depth), "]".repeat(depth));
+            let (_, body, meta, _) = inspect_responses_body(nested.as_bytes().into(), None, true)
+                .await
+                .unwrap();
+            assert!(meta.projection.is_none());
+            assert_eq!(
+                body.map_err(|e| e.to_string()),
+                serde_json::from_str::<Value>(&nested).map_err(|e| e.to_string())
+            );
+        }
+        for wire in [
+            br#"{"input":[1e999]}"#.as_slice(),
+            br#"{"input":[{"text":"\uD800"}]}"#,
+            br#"{"input":[}"#,
+            br#"{"input":1}!"#,
+            br#"{"$serde_json::private::RawValue":"bad"}"#,
+            b"null",
+            b"[]",
+        ] {
+            let (_, result, metadata, _) = inspect_responses_body(wire.into(), None, true)
+                .await
+                .unwrap();
+            assert!(metadata.projection.is_none());
+            assert_eq!(
+                result.map_err(|e| e.to_string()),
+                serde_json::from_slice::<Value>(wire).map_err(|e| e.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn native_route_switch_and_newly_rejected_reasoning_require_full_history() {
+        let (config, _, model) = router_config("http://127.0.0.1:9/v1".into());
+        let resolved = RouterSnapshot::from_config(&config)
+            .target_for_request(&model, None, None)
+            .unwrap();
+        let input = br#"{"input":[{"type":"reasoning","id":"rs_p2_native_projection","encrypted_content":"fixture"}]}"#;
+        let inspect = || {
+            serde_json::from_slice::<NativeMetadata>(input)
+                .unwrap()
+                .checks
+        };
+        assert!(!inspect().needs_dom(&resolved, false));
+        assert!(inspect().needs_dom(&resolved, true));
+        let mut pending = inspect();
+        record_rejected_reasoning_item("rs_p2_native_projection");
+        assert!(pending.needs_dom(&resolved, false));
+    }
+
+    #[tokio::test]
+    async fn native_projection_obeys_official_account_rejection_before_binding() {
+        let (config, provider, model) = router_config("http://127.0.0.1:9/v1".into());
+        let server = test_server(&config);
+        let missing = tempfile::tempdir().unwrap();
+        {
+            let mut snapshot = server.snapshot.write().unwrap();
+            let route = Arc::make_mut(
+                Arc::make_mut(&mut snapshot)
+                    .routes
+                    .get_mut(&provider)
+                    .unwrap(),
+            );
+            route.official_account = true;
+            route.official_auth = Some(OfficialRouteAuth {
+                account_id: "removed-fixture".into(),
+                email: None,
+                path: missing.path().join("auth.json"),
+                record_path: missing.path().join("removed.json"),
+                siwc_path: None,
+                accepts_incoming_authorization: false,
+            });
+        }
+        let mut req = request(
+            serde_json::to_vec(
+                &json!({"model":model,"input":"x".repeat(REQUEST_JSON_OFFLOAD_BYTES)}),
+            )
+            .unwrap(),
+        );
+        req.headers
+            .push(("thread-id".into(), "test-projection".into()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, connection) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        let mut client = client.unwrap();
+        let mut wire = String::new();
+        let (result, read) = tokio::join!(
+            server.proxy_responses(req, connection.unwrap().0, ResponsesRequestKind::Create),
+            client.read_to_string(&mut wire)
+        );
+        result.unwrap();
+        read.unwrap();
+        assert!(wire.starts_with("HTTP/1.1 401"), "{wire}");
+        assert!(wire.contains("official_account_unavailable"));
+        assert!(server.bindings.lock().unwrap().routes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn zstd_original_frame_has_its_own_permit_and_only_matches_unmodified_encoding() {
+        let text = br#"{"model":"native","input":"test"}"#;
+        let wire = zstd::bulk::compress(text, 1).unwrap();
+        let pool = Arc::new(Semaphore::new(10));
+        let mut req = request(wire.clone());
+        req.headers
+            .push(("Content-Encoding".into(), " ZsTd ".into()));
+        let (decoded, frame) = decode_http_responses_body(&mut req, &pool).await.unwrap();
+        assert_eq!(decoded, text);
+        assert_eq!(frame.as_deref(), Some(wire.as_slice()));
+        drop(req);
+        assert_eq!(pool.available_permits(), 9);
+        let mut meta = HttpBodyMetadata::default();
+        for (mutated, original) in [(true, true), (false, false), (false, true)] {
+            meta.precompressed_zstd = frame.clone();
+            let encoding = RequestEncoding {
+                bridge: ProtocolBridge::NativeResponses,
+                requested_model: "native",
+                upstream_model: "native",
+                body_mutated: mutated,
+            };
+            assert_eq!(
+                meta.take_wire_zstd(&encoding, original).is_some(),
+                !mutated && original
+            );
+        }
+        drop(frame);
+        assert_eq!(pool.available_permits(), 10);
+    }
 }

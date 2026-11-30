@@ -331,6 +331,79 @@ pub(crate) async fn write_proxy_response(
     probe: Option<&RouteRequestLogProbe>,
     validate_responses: bool,
 ) -> Result<()> {
+    write_proxy_response_with_budget(stream, response, probe, validate_responses, None).await
+}
+
+#[derive(Default)]
+struct ResponseFixBuffer {
+    bytes: Vec<u8>,
+    retained: RetainedMemoryBudget,
+    scoped_permit: Option<OwnedSemaphorePermit>,
+}
+
+impl AsRef<[u8]> for ResponseFixBuffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl ResponseFixBuffer {
+    fn append(&mut self, chunk: &[u8], pool: Option<&Arc<Semaphore>>) -> bool {
+        let size = self.bytes.len() + chunk.len();
+        if let Some(pool) = pool {
+            // An explicitly supplied response pool uses the same working-set units as
+            // RetainedMemoryBudget, independently of the smaller inbound request limit.
+            let required = size
+                .saturating_mul(REQUEST_MEMORY_BUDGET_MULTIPLIER)
+                .div_ceil(REQUEST_BODY_BUDGET_UNIT_BYTES);
+            let held = self
+                .scoped_permit
+                .as_ref()
+                .map_or(0, OwnedSemaphorePermit::num_permits);
+            if required > held {
+                let Ok(extra) = Arc::clone(pool).try_acquire_many_owned((required - held) as u32)
+                else {
+                    return false;
+                };
+                if let Some(permit) = &mut self.scoped_permit {
+                    permit.merge(extra);
+                } else {
+                    self.scoped_permit = Some(extra);
+                }
+            }
+        } else if self.retained.resize(size).is_err() {
+            return false;
+        }
+        self.bytes.extend_from_slice(chunk);
+        true
+    }
+
+    async fn rewrite(mut self, fix: NativeResponseFix) -> Result<Bytes> {
+        let large = self.bytes.len() >= REQUEST_JSON_OFFLOAD_BYTES;
+        let rewrite = move || {
+            if let Cow::Owned(bytes) = fix.rewrite_json_bytes(&self.bytes) {
+                self.bytes = bytes;
+            }
+            // Keep the original allocation for a no-op fix and the reservation until delivery.
+            Bytes::from_owner(self)
+        };
+        if large {
+            tokio::task::spawn_blocking(rewrite)
+                .await
+                .context("等待大型 Responses JSON 响应改写任务失败")
+        } else {
+            Ok(rewrite())
+        }
+    }
+}
+
+pub(crate) async fn write_proxy_response_with_budget(
+    stream: &mut TcpStream,
+    response: reqwest::Response,
+    probe: Option<&RouteRequestLogProbe>,
+    validate_responses: bool,
+    retained_budget: Option<&Arc<Semaphore>>,
+) -> Result<()> {
     let status = response.status().as_u16();
     let reason = reason_phrase(status);
     let original_content_type = response
@@ -393,7 +466,7 @@ pub(crate) async fn write_proxy_response(
     let mut buffered_json = response_fix
         .as_ref()
         .filter(|_| !upstream_is_sse)
-        .map(|_| Vec::new());
+        .map(|_| ResponseFixBuffer::default());
     let mut finished = false;
     loop {
         let next = read_prepared_upstream_chunk(&mut prepared, "读取上游响应失败", probe);
@@ -408,12 +481,35 @@ pub(crate) async fn write_proxy_response(
         if chunk.is_empty() {
             continue;
         }
-        if let Some(buffered) = buffered_json.as_mut() {
-            if buffered.len().saturating_add(chunk.len()) > MAX_UPSTREAM_RESPONSE_BYTES {
-                anyhow::bail!("上游响应超过上限");
+        if let Some(mut buffered) = buffered_json.take() {
+            // read_prepared_upstream_chunk enforces the cumulative limit even after degradation.
+            if buffered.append(&chunk, retained_budget) {
+                buffered_json = Some(buffered);
+                continue;
             }
-            buffered.extend_from_slice(&chunk);
-            continue;
+            if let Some(probe) = probe {
+                probe.mark_fallback("response_fix_budget_degraded");
+            }
+            record_router_failure_nonblocking(
+                "local_router_response_fix_budget_degraded",
+                "write_proxy_response",
+                "响应改写缓冲区预算已用尽，已切换为原始响应透传",
+                json!({
+                    "requestId": current_router_request_id(),
+                    "bufferedBytes": buffered.bytes.len(),
+                    "chunkBytes": chunk.len(),
+                }),
+            );
+            let prefix = Bytes::from_owner(buffered);
+            if !prefix.is_empty() {
+                write_chunked_frame(stream, &prefix, "写入上游响应块失败").await?;
+                if let Some(tap) = log_tap.as_mut() {
+                    tap.observe(&prefix);
+                }
+                if let Some(probe) = probe {
+                    probe.mark_first_downstream_content();
+                }
+            }
         }
         let output = match sse_rewriter.as_mut() {
             Some(rewriter) => {
@@ -450,14 +546,12 @@ pub(crate) async fn write_proxy_response(
         rewriter.ensure_terminal()?;
     }
     if let Some(buffered) = buffered_json {
-        let output = response_fix
-            .as_ref()
-            .expect("JSON rewrite is only armed with a response fix")
-            .rewrite_json_bytes(&buffered);
+        let fix = response_fix.expect("JSON rewrite is only armed with a response fix");
+        let output = buffered.rewrite(fix).await?;
         if !output.is_empty() {
             write_chunked_frame(stream, &output, "写入上游响应块失败").await?;
             if let Some(tap) = log_tap.as_mut() {
-                tap.observe(&Bytes::copy_from_slice(&output));
+                tap.observe(&output);
             }
             if let Some(probe) = probe {
                 probe.mark_first_downstream_content();
@@ -520,6 +614,10 @@ mod tests {
         stream.read_to_end(&mut wire).await.unwrap();
         upstream_server.await.unwrap();
         let result = proxy.await.unwrap();
+        (chunked_payload(&wire), result)
+    }
+
+    fn chunked_payload(wire: &[u8]) -> Vec<u8> {
         let header_end = wire
             .windows(4)
             .position(|bytes| bytes == b"\r\n\r\n")
@@ -545,7 +643,131 @@ mod tests {
             output.extend_from_slice(&wire[cursor..cursor + length]);
             cursor += length + 2;
         }
-        (output, result)
+        output
+    }
+
+    #[tokio::test]
+    async fn retained_json_fix_releases_permits_and_streams_original_on_exhaustion() {
+        // Both usage numbers straddle a chunk boundary so a lost or repeated tap write is visible.
+        let prefix = br#"{"usage":{"input_tokens":1"#;
+        let middle = format!(
+            r#"2,"padding":"{}","output_tokens":3"#,
+            "z".repeat(REQUEST_JSON_OFFLOAD_BYTES)
+        );
+        let suffix = br#"4},"output":[{"type":"function_call","arguments":"{\"n\":12.0}"}]}"#;
+        let original = [prefix.as_slice(), middle.as_bytes(), suffix.as_slice()].concat();
+        let fix = XaiResponseFix::default();
+        let expected = NativeResponseFix::from(fix.clone())
+            .rewrite_json_bytes(&original)
+            .into_owned();
+        assert_ne!(original, expected);
+        for (units, rewrite) in [
+            (1, false),
+            (
+                request_body_budget_permit_count(original.len()).unwrap(),
+                true,
+            ),
+        ] {
+            let pool = Arc::new(Semaphore::new(units));
+            let mut buffer = ResponseFixBuffer::default();
+            assert!(buffer.append(&original[..1], Some(&pool)));
+            assert_eq!(pool.available_permits(), units - 1);
+            assert_eq!(buffer.append(&original[1..], Some(&pool)), rewrite);
+            drop(buffer);
+            assert_eq!(pool.available_permits(), units);
+
+            let logs = tempfile::tempdir().unwrap();
+            let controller = RouteRequestLogController::with_root(logs.path().to_owned());
+            let config = crate::config::RouteRequestLogConfig {
+                enabled: true,
+                backend: RouteRequestLogBackend::Sqlite,
+                ..Default::default()
+            };
+            controller.reconfigure(&config).await.unwrap();
+            let request_id = format!("test-response-fix-{rewrite}");
+            let probe = controller
+                .begin(|producer| {
+                    producer.begin(RouteRequestLogStart {
+                        request_id: &request_id,
+                        started_at: Instant::now(),
+                        request_protocol: RequestProtocol::Http,
+                        request_kind: "responses",
+                        requested_model: "model",
+                        reasoning_effort: None,
+                        thinking_budget_tokens: None,
+                        codex_session_id: None,
+                        codex_session_is_parent: false,
+                    })
+                })
+                .unwrap();
+            let chunks = [prefix.to_vec(), middle.as_bytes().to_vec(), suffix.to_vec()];
+            let response = tokio_tungstenite::tungstenite::http::Response::builder()
+                .body(reqwest::Body::wrap_stream(futures_util::stream::iter(
+                    chunks.map(Ok::<_, std::io::Error>),
+                )))
+                .unwrap()
+                .into();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (reader, writer) = tokio::join!(
+                TcpStream::connect(listener.local_addr().unwrap()),
+                listener.accept()
+            );
+            let mut reader = reader.unwrap();
+            let (mut writer, _) = writer.unwrap();
+            let send = async {
+                let result = XAI_RESPONSE_FIX
+                    .scope(
+                        fix.clone(),
+                        write_proxy_response_with_budget(
+                            &mut writer,
+                            response,
+                            Some(&probe),
+                            true,
+                            Some(&pool),
+                        ),
+                    )
+                    .await;
+                drop(writer);
+                result.unwrap();
+            };
+            let mut wire = Vec::new();
+            let ((), received) = tokio::join!(
+                ROUTER_REQUEST_ID.scope(request_id, send),
+                reader.read_to_end(&mut wire)
+            );
+            received.unwrap();
+            assert!(wire.ends_with(b"\r\n0\r\n\r\n"));
+            assert_eq!(
+                chunked_payload(&wire),
+                if rewrite { &expected } else { &original }.as_slice()
+            );
+            probe.finish_success();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while controller.health().await.stats.accepted == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            controller.stop().await;
+            let page = crate::route_request_log::query_route_request_logs(
+                logs.path(),
+                config.backend,
+                RouteRequestLogQuery::default(),
+            )
+            .unwrap();
+            assert_eq!(page.items.len(), 1);
+            let entry = &page.items[0];
+            assert_eq!(entry.fallback_count, u32::from(!rewrite));
+            assert_eq!(
+                entry.fallback_reason.as_deref(),
+                (!rewrite).then_some("response_fix_budget_degraded")
+            );
+            assert_eq!(entry.input_tokens, Some(12));
+            assert_eq!(entry.output_tokens, Some(34));
+            assert_eq!(entry.usage_unavailable_reason, None);
+            assert_eq!(pool.available_permits(), units);
+        }
     }
 
     #[tokio::test]
