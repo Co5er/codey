@@ -417,6 +417,8 @@ impl SqliteSink {
         connection.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
+             PRAGMA cache_size = -1024;
+             PRAGMA journal_size_limit = 16777216;
              CREATE TABLE IF NOT EXISTS route_request_logs (
                 request_id TEXT PRIMARY KEY,
                 trace_id TEXT NOT NULL,
@@ -655,6 +657,11 @@ impl SqliteSink {
             // Retention is maintenance, not part of accepting the current
             // batch. A prune failure must not misreport committed rows as lost.
             let removed = prune_sqlite_logs(&self.connection, self.retention_ms);
+            if removed.is_ok() {
+                let _ = self
+                    .connection
+                    .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            }
             self.next_prune_at = Instant::now()
                 + match removed {
                     Ok(1_000) => Duration::from_secs(1),
@@ -665,8 +672,15 @@ impl SqliteSink {
     }
 
     pub(super) fn finish(&mut self) -> anyhow::Result<()> {
-        self.connection
-            .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
+        let busy = self
+            .connection
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                row.get::<_, i32>(0)
+            })?;
+        if busy != 0 {
+            self.connection
+                .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
+        }
         Ok(())
     }
 }
@@ -724,3 +738,38 @@ fn rename_if_exists(source: &Path, destination: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 #[path = "writer_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn sqlite_sink_limits_page_cache_and_truncates_the_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sink = SqliteSink::open(&dir.path().join("logs.sqlite"), 30).unwrap();
+    let pragma = |name: &str| {
+        sink.connection
+            .query_row(name, [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(pragma("PRAGMA cache_size"), -1024);
+    assert_eq!(pragma("PRAGMA journal_size_limit"), 16 << 20);
+    let wal = dir.path().join("logs.sqlite-wal");
+    sink.connection
+        .execute_batch("CREATE TABLE checkpoint_test (id INTEGER)")
+        .unwrap();
+    assert!(wal.metadata().unwrap().len() > 0);
+    sink.next_prune_at = Instant::now();
+    sink.prune_if_due();
+    assert_eq!(wal.metadata().unwrap().len(), 0);
+    let reader = Connection::open(dir.path().join("logs.sqlite")).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT * FROM checkpoint_test;")
+        .unwrap();
+    sink.connection
+        .execute_batch("INSERT INTO checkpoint_test VALUES (1)")
+        .unwrap();
+    sink.connection.busy_timeout(Duration::ZERO).unwrap();
+    sink.finish().unwrap();
+    assert!(wal.metadata().unwrap().len() > 0);
+    reader.execute_batch("COMMIT").unwrap();
+    sink.finish().unwrap();
+    assert_eq!(wal.metadata().unwrap().len(), 0);
+}

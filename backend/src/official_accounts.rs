@@ -15,7 +15,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -2928,9 +2928,38 @@ fn siwc_invalid_from_body(body: &[u8]) -> Option<SiwcInvalid> {
     })
 }
 
-static SIWC_REFRESH_LOCKS: std::sync::LazyLock<
-    Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+const MAX_ACCOUNT_REFRESH_LOCKS: usize = 128;
+
+#[derive(Default)]
+struct AccountRefreshLocks {
+    accounts: HashMap<String, Weak<tokio::sync::Mutex<()>>>,
+    overflow: Weak<tokio::sync::Mutex<()>>,
+}
+
+impl AccountRefreshLocks {
+    fn get(&mut self, account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        if let Some(lock) = self.accounts.get(account_id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        self.accounts.retain(|_, lock| lock.strong_count() > 0);
+        // Once full, serialize new accounts on one shared lock until its last
+        // caller leaves. A newly freed slot must never split an in-flight refresh.
+        // Never nest locks from the same registry. The official -> SIWC path uses separate registries.
+        if let Some(lock) = self.overflow.upgrade() {
+            return lock;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        if self.accounts.len() == MAX_ACCOUNT_REFRESH_LOCKS {
+            self.overflow = Arc::downgrade(&lock);
+        } else {
+            self.accounts
+                .insert(account_id.to_owned(), Arc::downgrade(&lock));
+        }
+        lock
+    }
+}
+
+static SIWC_REFRESH_LOCKS: LazyLock<Mutex<AccountRefreshLocks>> = LazyLock::new(Mutex::default);
 
 /// 同账号刷新串行化：refresh token 轮换后旧值作废，并发刷新会让先完成的
 /// 那份凭据立刻失效。
@@ -2938,9 +2967,7 @@ fn siwc_refresh_lock(account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
     SIWC_REFRESH_LOCKS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entry(account_id.to_string())
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone()
+        .get(account_id)
 }
 
 /// SIWC 凭据临期时刷新；账号移除、凭据缺失或仍有效时返回 Ok(false)。
@@ -3060,9 +3087,7 @@ pub(crate) fn notify_siwc_invalidated(account_id: &str) {
     }
 }
 
-static OFFICIAL_REFRESH_LOCKS: std::sync::LazyLock<
-    Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+static OFFICIAL_REFRESH_LOCKS: LazyLock<Mutex<AccountRefreshLocks>> = LazyLock::new(Mutex::default);
 
 /// 按账号串行化 OAuth refresh token 刷新，控制面与数据面共用同一把锁，
 /// 防止轮换后的旧 refresh token 被并发再次使用。
@@ -3070,9 +3095,7 @@ pub(crate) fn official_account_refresh_lock(account_id: &str) -> Arc<tokio::sync
     OFFICIAL_REFRESH_LOCKS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entry(account_id.to_string())
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone()
+        .get(account_id)
 }
 
 type OfficialInvalidatedListener = Arc<dyn Fn(String) + Send + Sync>;
@@ -3420,6 +3443,32 @@ async fn verify_siwc_signature(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn refresh_locks_share_live_guards_and_reclaim_idle_accounts() {
+        for lookup in [siwc_refresh_lock, official_account_refresh_lock] {
+            let first = lookup("refresh-lock-test");
+            let guard = first.clone().try_lock_owned().unwrap();
+            let second = std::thread::spawn(move || lookup("refresh-lock-test"))
+                .join()
+                .unwrap();
+            assert!(Arc::ptr_eq(&first, &second));
+            assert!(second.try_lock().is_err());
+            let weak = Arc::downgrade(&first);
+            drop((first, second, guard));
+            assert!(weak.upgrade().is_none());
+        }
+        let mut registry = AccountRefreshLocks::default();
+        let live: Vec<_> = (0..MAX_ACCOUNT_REFRESH_LOCKS)
+            .map(|i| registry.get(&i.to_string()))
+            .collect();
+        let overflow = registry.get("extra");
+        drop(live);
+        assert!(Arc::ptr_eq(&overflow, &registry.get("extra")));
+        assert!(registry.accounts.is_empty());
+        drop(overflow);
+        let _fresh = registry.get("new");
+        assert_eq!(registry.accounts.len(), 1);
+    }
     #[test]
     fn plugin_email_binding_is_unique_and_never_uses_default() {
         let dir = TempDir::new().unwrap();

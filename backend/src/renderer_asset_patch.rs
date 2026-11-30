@@ -55,6 +55,8 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_MESSAGE_BYTES: usize = 256 << 20;
 /// 同时在页面里改写的资产数：每份改写都要在内存里持有数倍于 bundle 的副本。
 const MAX_CONCURRENT_PATCHES: usize = 2;
+const BASE64_OFFLOAD_BYTES: usize = 64 * 1024;
+const CDP_JSON_OFFLOAD_BYTES: usize = 256 * 1024;
 
 static NEXT_MESSAGE_ID: AtomicU64 = AtomicU64::new(1);
 static SERVICE: OnceLock<Mutex<Option<ServiceHandle>>> = OnceLock::new();
@@ -517,7 +519,7 @@ type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<CommandResult>>>>;
 /// 浏览器端点上的命令通道；会话级命令带扁平化 sessionId。
 #[derive(Clone)]
 struct BrowserConnection {
-    outgoing: mpsc::UnboundedSender<Message>,
+    outgoing: mpsc::Sender<Message>,
     pending: Pending,
 }
 
@@ -543,56 +545,81 @@ impl BrowserConnection {
     }
 
     async fn call(&self, method: &str, params: Value, session_id: Option<&str>) -> Result<Value> {
-        self.call_ref_with_timeout(method, &params, session_id, COMMAND_TIMEOUT)
+        self.call_with_timeout(method, params, session_id, COMMAND_TIMEOUT)
             .await
     }
 
     async fn call_with_timeout(
         &self,
         method: &str,
-        params: Value,
+        mut params: Value,
         session_id: Option<&str>,
         timeout: Duration,
     ) -> Result<Value> {
-        self.call_ref_with_timeout(method, &params, session_id, timeout)
-            .await
+        let id = next_message_id();
+        let frame = Self::encode_frame(id, method, &mut params, session_id).await?;
+        drop(params);
+        self.send_command(id, method, frame, timeout).await
     }
 
     async fn call_ref(
         &self,
         method: &str,
-        params: &Value,
+        params: &mut Value,
         session_id: Option<&str>,
-    ) -> Result<Value> {
-        self.call_ref_with_timeout(method, params, session_id, COMMAND_TIMEOUT)
-            .await
-    }
-
-    async fn call_ref_with_timeout(
-        &self,
-        method: &str,
-        params: &Value,
-        session_id: Option<&str>,
-        timeout: Duration,
     ) -> Result<Value> {
         let id = next_message_id();
+        let frame = Self::encode_frame(id, method, params, session_id).await?;
+        self.send_command(id, method, frame, COMMAND_TIMEOUT).await
+    }
+
+    async fn encode_frame(
+        id: u64,
+        method: &str,
+        params: &mut Value,
+        session_id: Option<&str>,
+    ) -> Result<Message> {
+        // A control byte can expand to six bytes in JSON. Keep even escape-heavy
+        // frames over the wire-size threshold off the async worker.
+        let inline_limit = ((CDP_JSON_OFFLOAD_BYTES - 128) / 6)
+            .saturating_sub(method.len())
+            .saturating_sub(session_id.map_or(0, str::len));
+        if !crate::local_router::json_value_reaches_serialized_threshold(params, inline_limit) {
+            return Ok(Self::frame(id, method, params, session_id));
+        }
+        // Transfer ownership for the blocking call, then give the same allocation
+        // back to callers that need it for a retry or a successful cache write.
+        let owned = params.take();
+        let method = method.to_owned();
+        let session = session_id.map(str::to_owned);
+        let (owned, frame) = tokio::task::spawn_blocking(move || {
+            let frame = Self::frame(id, &method, &owned, session.as_deref());
+            (owned, frame)
+        })
+        .await?;
+        *params = owned;
+        Ok(frame)
+    }
+
+    async fn send_command(
+        &self,
+        id: u64,
+        method: &str,
+        frame: Message,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let slot = tokio::time::timeout_at(deadline, self.outgoing.reserve())
+            .await
+            .with_context(|| format!("CDP command {method} timed out"))?
+            .with_context(|| format!("补丁服务连接已关闭，CDP command {method} 未发送"))?;
         let (respond, response) = oneshot::channel();
         self.pending
             .lock()
             .expect("patch command registry poisoned")
             .insert(id, respond);
-        if self
-            .outgoing
-            .send(Self::frame(id, method, params, session_id))
-            .is_err()
-        {
-            self.pending
-                .lock()
-                .expect("patch command registry poisoned")
-                .remove(&id);
-            bail!("补丁服务连接已关闭，CDP command {method} 未发送");
-        }
-        match tokio::time::timeout(timeout, response).await {
+        slot.send(frame);
+        match tokio::time::timeout_at(deadline, response).await {
             Ok(Ok(Ok(value))) => Ok(value),
             Ok(Ok(Err(error))) => bail!("CDP command {method} failed: {error}"),
             Ok(Err(_)) => bail!("补丁服务连接已关闭，CDP command {method} 无响应"),
@@ -607,11 +634,64 @@ impl BrowserConnection {
     }
 
     /// 不需要结果的命令（放行、恢复、分离）：应答到达时没有登记，直接丢弃。
-    fn notify(&self, method: &str, params: Value, session_id: Option<&str>) {
-        let _ = self
-            .outgoing
-            .send(Self::frame(next_message_id(), method, &params, session_id));
+    async fn notify(&self, method: &str, mut params: Value, session_id: Option<&str>) {
+        if let Ok(frame) =
+            Self::encode_frame(next_message_id(), method, &mut params, session_id).await
+        {
+            drop(params);
+            let _ = self.outgoing.send(frame).await;
+        }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn large_fulfillment_preserves_the_body_allocation_under_backpressure() {
+    let (outgoing, mut frames) = mpsc::channel(1);
+    outgoing
+        .send(Message::Ping(Default::default()))
+        .await
+        .unwrap();
+    let connection = BrowserConnection {
+        outgoing,
+        pending: Pending::default(),
+    };
+    assert!(
+        connection
+            .call_with_timeout("Target.getTargets", json!({}), None, Duration::ZERO)
+            .await
+            .is_err()
+    );
+    assert!(connection.pending.lock().unwrap().is_empty());
+    let mut params = json!({});
+    params["body"] = Value::String("x".repeat(CDP_JSON_OFFLOAD_BYTES));
+    let original = params["body"].as_str().unwrap().as_ptr();
+    let peer = async {
+        assert!(matches!(frames.recv().await, Some(Message::Ping(_))));
+        let Some(Message::Text(text)) = frames.recv().await else {
+            panic!("expected CDP command")
+        };
+        let frame: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            frame["params"]["body"].as_str().unwrap().len(),
+            CDP_JSON_OFFLOAD_BYTES
+        );
+        let id = frame["id"].as_u64().unwrap();
+        connection
+            .pending
+            .lock()
+            .unwrap()
+            .remove(&id)
+            .unwrap()
+            .send(Ok(json!({})))
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        connection.call_ref("Fetch.fulfillRequest", &mut params, Some("s")),
+        peer
+    );
+    result.unwrap();
+    assert_eq!(params["body"].as_str().unwrap().as_ptr(), original);
 }
 
 async fn run_service(debug_port: u16, context: Arc<ServiceContext>) {
@@ -670,13 +750,18 @@ where
         + 'static,
 {
     let (mut writer, mut reader) = socket.split();
-    let (outgoing, mut outgoing_rx) = mpsc::unbounded_channel::<Message>();
-    let writer_task = tokio::spawn(async move {
+    let (outgoing, mut outgoing_rx) = mpsc::channel::<Message>(128);
+    let mut writer_task = tokio::spawn(async move {
         while let Some(message) = outgoing_rx.recv().await {
-            if writer.send(message).await.is_err() {
+            if !matches!(
+                tokio::time::timeout(COMMAND_TIMEOUT, writer.send(message)).await,
+                Ok(Ok(()))
+            ) {
                 break;
             }
         }
+        // Wake all queued senders and the reader even if the closing handshake stalls.
+        drop(outgoing_rx);
         let _ = writer.close().await;
     });
     let connection = BrowserConnection {
@@ -707,6 +792,7 @@ where
     tasks.spawn(attach_pages(connection.clone(), context.clone()));
     let result = loop {
         tokio::select! {
+            biased;
             message = reader.next() => {
                 let text = match message {
                     Some(Ok(Message::Text(text))) => text,
@@ -714,7 +800,15 @@ where
                     Some(Ok(_)) => continue,
                     Some(Err(error)) => break Err(error).context("读取补丁服务 CDP 消息失败"),
                 };
-                let Ok(payload) = serde_json::from_str::<Value>(&text) else {
+                let parsed = if text.len() >= CDP_JSON_OFFLOAD_BYTES {
+                    match tokio::task::spawn_blocking(move || serde_json::from_str::<Value>(&text)).await {
+                        Ok(parsed) => parsed,
+                        Err(error) => break Err(error).context("解析补丁服务 CDP 消息失败"),
+                    }
+                } else {
+                    serde_json::from_str(&text)
+                };
+                let Ok(payload) = parsed else {
                     continue;
                 };
                 if let Some(id) = payload.get("id").and_then(Value::as_u64) {
@@ -733,6 +827,7 @@ where
                 }
                 dispatch_event(payload, &connection, &context, &mut tasks);
             }
+            _ = connection.outgoing.closed() => break Err(anyhow::anyhow!("补丁服务 CDP 写入连接已关闭")),
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
         }
     };
@@ -746,7 +841,13 @@ where
         });
     tasks.shutdown().await;
     drop(connection);
-    let _ = writer_task.await;
+    if tokio::time::timeout(COMMAND_TIMEOUT, &mut writer_task)
+        .await
+        .is_err()
+    {
+        writer_task.abort();
+        let _ = writer_task.await;
+    }
     result
 }
 
@@ -818,7 +919,7 @@ async fn attach_pages(connection: BrowserConnection, context: Arc<ServiceContext
 }
 
 fn dispatch_event(
-    payload: Value,
+    mut payload: Value,
     connection: &BrowserConnection,
     context: &Arc<ServiceContext>,
     tasks: &mut tokio::task::JoinSet<()>,
@@ -831,7 +932,7 @@ fn dispatch_event(
             tasks.spawn(on_attached(
                 connection.clone(),
                 context.clone(),
-                payload["params"].clone(),
+                payload["params"].take(),
             ));
         }
         "Target.detachedFromTarget" => {
@@ -851,7 +952,7 @@ fn dispatch_event(
                 connection.clone(),
                 context.clone(),
                 session_id,
-                payload["params"].clone(),
+                payload["params"].take(),
             ));
         }
         _ => {}
@@ -866,13 +967,15 @@ async fn on_attached(connection: BrowserConnection, context: Arc<ServiceContext>
     let target_id = target["targetId"].as_str().unwrap_or_default();
     let url = target["url"].as_str().unwrap_or_default();
     let waiting = params["waitingForDebugger"].as_bool().unwrap_or(false);
-    let resume = || {
+    let resume = || async {
         if waiting {
-            connection.notify(
-                "Runtime.runIfWaitingForDebugger",
-                json!({}),
-                Some(session_id),
-            );
+            connection
+                .notify(
+                    "Runtime.runIfWaitingForDebugger",
+                    json!({}),
+                    Some(session_id),
+                )
+                .await;
         }
     };
     let detach = || {
@@ -880,33 +983,37 @@ async fn on_attached(connection: BrowserConnection, context: Arc<ServiceContext>
             "Target.detachFromTarget",
             json!({ "sessionId": session_id }),
             None,
-        );
+        )
     };
     if target["type"] != "page" {
-        resume();
-        detach();
+        resume().await;
+        detach().await;
         return;
     }
     let attached_before_load = waiting || url.is_empty() || url == "about:blank";
-    {
+    let duplicate = {
         let mut pages = context.pages.lock().expect("patch page registry poisoned");
         if pages.values().any(|page| page.target_id == target_id) {
-            drop(pages);
-            resume();
-            detach();
-            return;
-        }
-        pages.insert(
-            session_id.to_string(),
-            PageEntry {
-                target_id: target_id.to_string(),
-                stats: PageStats {
-                    attached_before_load,
-                    ..PageStats::default()
+            true
+        } else {
+            pages.insert(
+                session_id.to_string(),
+                PageEntry {
+                    target_id: target_id.to_string(),
+                    stats: PageStats {
+                        attached_before_load,
+                        ..PageStats::default()
+                    },
+                    patch_object_id: Arc::new(tokio::sync::Mutex::new(None)),
                 },
-                patch_object_id: Arc::new(tokio::sync::Mutex::new(None)),
-            },
-        );
+            );
+            false
+        }
+    };
+    if duplicate {
+        resume().await;
+        detach().await;
+        return;
     }
     // Fetch 拦截由浏览器侧处理，页面暂停时也会应答；落位后才放行页面。
     if let Err(error) = connection
@@ -925,7 +1032,7 @@ async fn on_attached(connection: BrowserConnection, context: Arc<ServiceContext>
     // Page commands need a running renderer and only apply to potential main
     // documents; Fetch interception is already active above so a slow or timed-out
     // Page.enable never delays asset patching or misses sourceGate.
-    resume();
+    resume().await;
     if context.startup_animation
         && startup::accepts_target_url(url)
         && let Err(error) = startup::register_player(&connection, session_id).await
@@ -959,17 +1066,17 @@ async fn on_request_paused(
             "Fetch.continueRequest",
             json!({ "requestId": request_id }),
             session,
-        );
+        )
     };
     if context.startup_animation
-        && let Some(asset) = startup::asset_response(url, &params)
+        && let Some(asset) = startup::asset_response_async(url, &params).await
     {
         if let Err(error) = connection
             .call("Fetch.fulfillRequest", asset, session)
             .await
         {
             log_patch_skip(url, format!("startup asset: {error:#}"));
-            pass_through();
+            pass_through().await;
         }
         return;
     }
@@ -979,19 +1086,21 @@ async fn on_request_paused(
         // 关闭宠物时只放行当前选中宠物的精灵图：语音浮窗仍会显示它，其余
         // 每张解码后约 13 MB，主要由设置页的选择网格一次性加载。
         if pet == selected_pet_id(&context).await {
-            pass_through();
+            pass_through().await;
         } else {
-            connection.notify(
-                "Fetch.failRequest",
-                json!({ "requestId": request_id, "errorReason": "BlockedByClient" }),
-                session,
-            );
+            connection
+                .notify(
+                    "Fetch.failRequest",
+                    json!({ "requestId": request_id, "errorReason": "BlockedByClient" }),
+                    session,
+                )
+                .await;
             context.update_page(&session_id, |stats| stats.blocked += 1);
         }
         return;
     }
     if !is_patchable_asset_url(url) {
-        pass_through();
+        pass_through().await;
         return;
     }
     let response_stage =
@@ -1001,11 +1110,11 @@ async fn on_request_paused(
         // 已确认无需改写的资产在内存索引直通，免去竞争补丁并发许可与读盘。
         if context.cache.is_known_unchanged(url) {
             context.update_page(&session_id, |stats| stats.cache_hits += 1);
-            pass_through();
+            pass_through().await;
             return;
         }
         let Ok(permit) = context.permits.acquire().await else {
-            pass_through();
+            pass_through().await;
             return;
         };
         match context.cache.load(url).await {
@@ -1029,14 +1138,14 @@ async fn on_request_paused(
                     Err(error) => {
                         log_patch_skip(url, format!("fulfill cached: {error:#}"));
                         context.update_page(&session_id, |stats| stats.skipped += 1);
-                        pass_through();
+                        pass_through().await;
                     }
                 }
             }
             Some(CachedAsset::Unchanged) => {
                 context.update_page(&session_id, |stats| stats.cache_hits += 1);
                 drop(permit);
-                pass_through();
+                pass_through().await;
             }
             None => {
                 drop(permit);
@@ -1050,7 +1159,7 @@ async fn on_request_paused(
                 if let Err(error) = intercept {
                     log_patch_skip(url, format!("interceptResponse: {error:#}"));
                     context.update_page(&session_id, |stats| stats.skipped += 1);
-                    pass_through();
+                    pass_through().await;
                 }
             }
         }
@@ -1058,11 +1167,11 @@ async fn on_request_paused(
     }
     let status = params["responseStatusCode"].as_i64().unwrap_or(0);
     if params.get("responseErrorReason").is_some() || !(200..300).contains(&status) {
-        pass_through();
+        pass_through().await;
         return;
     }
     let Ok(permit) = context.permits.acquire().await else {
-        pass_through();
+        pass_through().await;
         return;
     };
     let headers = fresh_response_headers(
@@ -1072,26 +1181,28 @@ async fn on_request_paused(
             .unwrap_or_default(),
     );
     match patch_response(&connection, &context, &session_id, request_id, url).await {
-        Ok(Some(patched)) => {
-            let body_base64 = base64::engine::general_purpose::STANDARD.encode(patched.as_bytes());
-            drop(patched);
+        Ok(Some(body_base64)) => {
             let mut params = json!({
                 "requestId": request_id,
                 "responseCode": status,
                 "responseHeaders": headers,
             });
-            params["body"] = Value::String(body_base64.clone());
+            params["body"] = Value::String(body_base64);
             let fulfilled = connection
-                .call("Fetch.fulfillRequest", params, session)
+                .call_ref("Fetch.fulfillRequest", &mut params, session)
                 .await;
             drop(permit);
             if let Err(error) = fulfilled {
+                drop(params);
                 log_patch_skip(url, format!("fulfillRequest: {error:#}"));
                 context.update_page(&session_id, |stats| stats.skipped += 1);
-                pass_through();
+                pass_through().await;
                 return;
             }
             context.update_page(&session_id, |stats| stats.patched += 1);
+            let Value::String(body_base64) = params["body"].take() else {
+                unreachable!("fulfillRequest body is a base64 string");
+            };
             let patch = StoredPatch {
                 status,
                 headers,
@@ -1101,14 +1212,14 @@ async fn on_request_paused(
         }
         Ok(None) => {
             drop(permit);
-            pass_through();
+            pass_through().await;
             context.cache.store_background(url, None);
         }
         Err(error) => {
             drop(permit);
             log_patch_skip(url, format!("{error:#}"));
             context.update_page(&session_id, |stats| stats.skipped += 1);
-            pass_through();
+            pass_through().await;
         }
     }
 }
@@ -1205,7 +1316,15 @@ async fn patch_response(
             session,
         )
         .await?;
-    let source = take_response_source(body)?;
+    let source = if body["result"]["base64Encoded"] == true
+        && body["result"]["body"]
+            .as_str()
+            .is_some_and(|raw| raw.len() >= BASE64_OFFLOAD_BYTES)
+    {
+        tokio::task::spawn_blocking(move || take_response_source(body)).await??
+    } else {
+        take_response_source(body)?
+    };
     // 数字 chunk 大多与补丁无关：先按预编译复合前置规则预筛，免得把源码送进页面求值。
     if !context.matcher.matches_asset(url, &source) {
         return Ok(None);
@@ -1216,16 +1335,26 @@ async fn patch_response(
         "functionDeclaration": PATCH_CALL_FUNCTION,
         "arguments": [
             { "value": url },
-            { "value": source },
+            { "value": null },
         ],
         "returnByValue": true,
     });
-    let first_attempt = connection
-        .call_ref("Runtime.callFunctionOn", &call_params, session)
-        .await
-        .and_then(parse_patch_outcome);
+    call_params["arguments"][1]["value"] = Value::String(source);
+    let first_attempt = if reused {
+        connection
+            .call_ref("Runtime.callFunctionOn", &mut call_params, session)
+            .await
+    } else {
+        connection
+            .call("Runtime.callFunctionOn", call_params.take(), session)
+            .await
+    }
+    .and_then(parse_patch_outcome);
     let outcome = match first_attempt {
-        Ok(outcome) if outcome.installed => outcome,
+        Ok(outcome) if outcome.installed => {
+            drop(call_params);
+            outcome
+        }
         first_result if reused => {
             // 页面重载或执行上下文切换后缓存的 objectId 可能失效，重装入口后重试一次。
             let stale = call_params["objectId"].as_str().map(str::to_string);
@@ -1233,7 +1362,7 @@ async fn patch_response(
                 ensure_patch_object_id(connection, context, session_id, stale.as_deref()).await?;
             call_params["objectId"] = Value::String(fresh_id);
             match connection
-                .call_ref("Runtime.callFunctionOn", &call_params, session)
+                .call("Runtime.callFunctionOn", call_params, session)
                 .await
                 .and_then(parse_patch_outcome)
             {
@@ -1241,23 +1370,35 @@ async fn patch_response(
                 Err(retry_err) => {
                     if let Ok(outcome) = first_result {
                         for record in &outcome.logs {
-                            record_patch_log(record);
+                            record_patch_log(record).await;
                         }
                     }
                     return Err(retry_err);
                 }
             }
         }
-        Ok(outcome) => outcome,
+        Ok(outcome) => {
+            drop(call_params);
+            outcome
+        }
         Err(error) => return Err(error),
     };
     for record in &outcome.logs {
-        record_patch_log(record);
+        record_patch_log(record).await;
     }
     if !outcome.installed {
         bail!("页面未能装上补丁入口");
     }
-    Ok(outcome.patched)
+    let Some(patched) = outcome.patched else {
+        return Ok(None);
+    };
+    let offload = patched.len() >= BASE64_OFFLOAD_BYTES;
+    let encode = move || base64::engine::general_purpose::STANDARD.encode(patched);
+    Ok(Some(if offload {
+        tokio::task::spawn_blocking(encode).await?
+    } else {
+        encode()
+    }))
 }
 
 fn take_response_source(mut body: Value) -> Result<String> {
@@ -1273,6 +1414,7 @@ fn take_response_source(mut body: Value) -> Result<String> {
             _ => None,
         })
         .unwrap_or_default();
+    drop(body);
     if !base64_encoded {
         return Ok(raw);
     }
@@ -1293,7 +1435,7 @@ struct PatchOutcome {
     logs: Vec<String>,
 }
 
-fn record_patch_log(payload: &str) {
+async fn record_patch_log(payload: &str) {
     let parsed: Value = serde_json::from_str(payload).unwrap_or_else(|_| json!({}));
     let operation = parsed
         .get("operation")
@@ -1304,7 +1446,22 @@ fn record_patch_log(payload: &str) {
         .and_then(Value::as_str)
         .unwrap_or(payload);
     let context = parsed.get("context").cloned().unwrap_or_else(|| json!({}));
-    error_log::record_failure("patch_failed", operation, message, context);
+    let static_operation = match operation {
+        "renderer_asset_patch" => "renderer_asset_patch",
+        "patch_codex_renderer_asset" => "patch_codex_renderer_asset",
+        // Gate names come from the renderer. Preserve their diagnostic identity
+        // without interning arbitrary strings for the lifetime of the process.
+        _ => {
+            error_log::record_failure_async("patch_failed", operation, message, context).await;
+            return;
+        }
+    };
+    error_log::enqueue_failure(
+        "patch_failed",
+        static_operation,
+        message.to_owned(),
+        context,
+    );
 }
 
 fn log_patch_skip(url: &str, reason: String) {

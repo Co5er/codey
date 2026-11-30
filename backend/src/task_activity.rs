@@ -18,6 +18,7 @@ pub(crate) async fn task_counts() -> Value {
     let scanned = tokio::task::spawn_blocking(move || {
         let mut cache = cache;
         let events = cache.refresh(&home);
+        cache.release_database_connections();
         let counts = counts_from_events(&events);
         (cache, counts)
     })

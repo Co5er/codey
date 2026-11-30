@@ -1,6 +1,7 @@
 use super::*;
 
 const MAX_PORTABLE_TICKETS: usize = 128;
+const MAX_PORTABLE_SOURCE_RETRIES: usize = 128;
 const PREPARE_TTL: Duration = Duration::from_secs(120);
 const RETAIN_TTL: Duration = Duration::from_secs(15 * 60);
 
@@ -8,6 +9,31 @@ const RETAIN_TTL: Duration = Duration::from_secs(15 * 60);
 pub(crate) struct PortableSourceRetry {
     identity: [u8; 32],
     expires_at: Instant,
+}
+
+fn remember_source_retry(
+    retries: &mut HashMap<String, PortableSourceRetry>,
+    key: &str,
+    identity: [u8; 32],
+    now: Instant,
+) {
+    retries.retain(|_, retry| retry.expires_at > now);
+    if retries.len() >= MAX_PORTABLE_SOURCE_RETRIES
+        && !retries.contains_key(key)
+        && let Some(oldest) = retries
+            .iter()
+            .min_by_key(|(_, retry)| retry.expires_at)
+            .map(|(key, _)| key.clone())
+    {
+        retries.remove(&oldest);
+    }
+    retries.insert(
+        key.to_owned(),
+        PortableSourceRetry {
+            identity,
+            expires_at: now + RETAIN_TTL,
+        },
+    );
 }
 
 fn retry_identity(
@@ -625,25 +651,11 @@ impl PortableAttempt {
             // 错误响应尚未写完时，状态查询和失败清理也必须可用。
             // 外层 CompactionGuard 继续阻止并发压缩，直到当前响应处理结束。
             ticket.state = "failed";
-            bindings
-                .portable_source_retries
-                .retain(|_, retry| retry.expires_at > Instant::now());
-            if bindings.portable_source_retries.len() >= MAX_PORTABLE_TICKETS
-                && !bindings.portable_source_retries.contains_key(&self.key)
-                && let Some(oldest) = bindings
-                    .portable_source_retries
-                    .iter()
-                    .min_by_key(|(_, retry)| retry.expires_at)
-                    .map(|(key, _)| key.clone())
-            {
-                bindings.portable_source_retries.remove(&oldest);
-            }
-            bindings.portable_source_retries.insert(
-                self.key.clone(),
-                PortableSourceRetry {
-                    identity,
-                    expires_at: Instant::now() + RETAIN_TTL,
-                },
+            remember_source_retry(
+                &mut bindings.portable_source_retries,
+                &self.key,
+                identity,
+                Instant::now(),
             );
         }
     }
@@ -803,6 +815,28 @@ impl RouteBindings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_retry_cache_prunes_expired_then_evicts_the_earliest_expiry() {
+        let now = Instant::now();
+        let mut retries = HashMap::new();
+        for i in 0..MAX_PORTABLE_SOURCE_RETRIES {
+            remember_source_retry(
+                &mut retries,
+                &i.to_string(),
+                [0; 32],
+                now + Duration::from_millis(i as u64),
+            );
+        }
+        let next = now + Duration::from_secs(1);
+        retries.get_mut("2").unwrap().expires_at = next;
+        remember_source_retry(&mut retries, "first", [1; 32], next);
+        assert!(!retries.contains_key("2"));
+        assert!(retries.contains_key("0"));
+        remember_source_retry(&mut retries, "second", [2; 32], next);
+        assert!(!retries.contains_key("0"));
+        assert_eq!(retries.len(), MAX_PORTABLE_SOURCE_RETRIES);
+    }
 
     fn cold_native_history(source: &str, target: &str) -> tempfile::TempDir {
         let home = tempfile::tempdir().unwrap();

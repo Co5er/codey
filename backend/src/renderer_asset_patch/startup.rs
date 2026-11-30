@@ -50,7 +50,7 @@ pub(super) async fn register_player(
     Ok(())
 }
 
-pub(super) fn asset_response(url: &str, params: &Value) -> Option<Value> {
+fn prepare_asset_response(url: &str, params: &Value) -> Option<(Value, &'static [u8])> {
     let (content, mime) = match url.strip_prefix(ASSET_PREFIX)? {
         "intro.mp4" => (INTRO, "video/mp4"),
         "loop.mp4" => (LOOP, "video/mp4"),
@@ -92,12 +92,35 @@ pub(super) fn asset_response(url: &str, params: &Value) -> Option<Value> {
         None => (200, content),
     };
     headers.push(json!({ "name": "Content-Length", "value": body.len().to_string() }));
-    Some(json!({
-        "requestId": params["requestId"],
-        "responseCode": status,
-        "responseHeaders": headers,
-        "body": base64::engine::general_purpose::STANDARD.encode(body),
-    }))
+    Some((
+        json!({
+            "requestId": params["requestId"],
+            "responseCode": status,
+            "responseHeaders": headers,
+        }),
+        body,
+    ))
+}
+
+fn encode_asset((mut response, body): (Value, &[u8])) -> Value {
+    response["body"] = Value::String(base64::engine::general_purpose::STANDARD.encode(body));
+    response
+}
+
+#[cfg(test)]
+pub(super) fn asset_response(url: &str, params: &Value) -> Option<Value> {
+    prepare_asset_response(url, params).map(encode_asset)
+}
+
+pub(super) async fn asset_response_async(url: &str, params: &Value) -> Option<Value> {
+    let asset = prepare_asset_response(url, params)?;
+    if asset.1.len() >= super::BASE64_OFFLOAD_BYTES {
+        tokio::task::spawn_blocking(move || encode_asset(asset))
+            .await
+            .ok()
+    } else {
+        Some(encode_asset(asset))
+    }
 }
 
 fn byte_range(range: &str, length: usize) -> Option<(usize, usize)> {

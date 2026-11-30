@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use codey_runtime_core::codex_sqlite::CodexSessionDbDiscoveryCache;
@@ -11,6 +11,30 @@ use crate::sqlite_util::table_columns;
 
 const FALLBACK_SESSION_NAME: &str = "未命名会话";
 const MAX_SESSION_NAME_CHARS: usize = 80;
+const MAX_CACHED_DB_CONNECTIONS: usize = 4;
+
+pub(crate) fn open_cached_read_connection<T>(
+    path: &Path,
+    busy_timeout: Duration,
+    connections: &mut HashMap<PathBuf, T>,
+    opened_at: impl Fn(&T) -> Instant,
+) -> rusqlite::Result<Connection> {
+    if connections.len() >= MAX_CACHED_DB_CONNECTIONS
+        && let Some(oldest) = connections
+            .iter()
+            .min_by_key(|(_, entry)| opened_at(entry))
+            .map(|(path, _)| path.clone())
+    {
+        connections.remove(&oldest);
+    }
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    connection.busy_timeout(busy_timeout)?;
+    connection.execute_batch("PRAGMA cache_size = -1024;")?;
+    Ok(connection)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DatabaseSignature {
@@ -30,6 +54,7 @@ struct DatabaseSignature {
 struct CachedConnection {
     signature: DatabaseSignature,
     connection: Connection,
+    opened_at: Instant,
 }
 
 #[derive(Debug, Default)]
@@ -180,20 +205,20 @@ impl SessionMetadataCache {
             return true;
         }
         self.connections.remove(path);
-        let Ok(connection) = Connection::open_with_flags(
+        let Ok(connection) = open_cached_read_connection(
             path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            Duration::from_millis(250),
+            &mut self.connections,
+            |entry| entry.opened_at,
         ) else {
             return false;
         };
-        if connection.busy_timeout(Duration::from_millis(250)).is_err() {
-            return false;
-        }
         self.connections.insert(
             path.to_path_buf(),
             CachedConnection {
                 signature,
                 connection,
+                opened_at: Instant::now(),
             },
         );
         true
@@ -407,6 +432,32 @@ mod tests {
     use super::*;
     use rusqlite::params;
     use tempfile::tempdir;
+
+    #[test]
+    fn readonly_connections_limit_page_caches_and_open_handles() {
+        let home = tempdir().unwrap();
+        let mut cache = SessionMetadataCache::default();
+        for i in 0..=MAX_CACHED_DB_CONNECTIONS {
+            let path = home.path().join(i.to_string());
+            Connection::open(&path).unwrap();
+            assert!(cache.ensure_connection(&path));
+            let connection = &cache.connections[&path].connection;
+            for (sql, expected) in [
+                ("PRAGMA cache_size", -1024),
+                ("PRAGMA busy_timeout", 250),
+                ("PRAGMA temp_store", 0),
+            ] {
+                assert_eq!(
+                    connection
+                        .query_row(sql, [], |row| row.get::<_, i32>(0))
+                        .unwrap(),
+                    expected
+                );
+            }
+        }
+        assert_eq!(cache.connections.len(), MAX_CACHED_DB_CONNECTIONS);
+        assert!(!cache.connections.contains_key(&home.path().join("0")));
+    }
 
     #[test]
     fn timestamp_batches_support_single_column_missing_and_invalid_values() {

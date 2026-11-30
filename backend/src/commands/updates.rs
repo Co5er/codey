@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 #[cfg(target_os = "macos")]
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,8 +21,19 @@ const UPDATE_CHECK_CACHE_TTL: Duration = Duration::from_secs(30);
 const UPDATE_DOWNLOAD_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_UPDATE_MANIFEST_BYTES: usize = 1024 * 1024;
 static DEVICE_IDENTITY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-// 被服务端拒绝登记的服务地址在本进程内不再重试，按地址区分避免并行测试互相影响。
-static REJECTED_REGISTRATIONS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+const MAX_REJECTED_REGISTRATIONS: usize = 64;
+static REJECTED_REGISTRATIONS: std::sync::Mutex<VecDeque<String>> =
+    std::sync::Mutex::new(VecDeque::new());
+
+fn remember_rejection(rejected: &mut VecDeque<String>, url: &str) {
+    if rejected.iter().any(|entry| entry == url) {
+        return;
+    }
+    if rejected.len() == MAX_REJECTED_REGISTRATIONS {
+        rejected.pop_front();
+    }
+    rejected.push_back(url.to_owned());
+}
 
 fn device_http_client_builder() -> reqwest::ClientBuilder {
     // 注册请求体和检查、上报请求头都包含密钥，禁止转发到重定向目标。
@@ -579,12 +591,9 @@ async fn load_or_register_device(
         .map_err(|error| {
             device_identity_failure("register", format!("注册设备失败：{}", error.without_url()))
         })?;
-    // 服务端拒绝登记说明当前构建不在发布渠道内，本进程内不再重复登记。
+    // 记住最近被拒绝登记的服务地址，避免对同一发布服务重复登记。
     if response.status() == reqwest::StatusCode::FORBIDDEN {
-        REJECTED_REGISTRATIONS
-            .lock()
-            .unwrap()
-            .push(base_url.to_string());
+        remember_rejection(&mut REJECTED_REGISTRATIONS.lock().unwrap(), base_url);
         return Err(device_identity_failure(
             "register",
             "注册设备失败：发布管理服务拒绝登记",
@@ -1620,6 +1629,19 @@ fn spawn_update_installer(_update_path: &Path, _asset: &UpdateAssetInfo) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_registrations_are_unique_and_evict_in_fifo_order() {
+        let mut rejected = VecDeque::new();
+        for i in 0..MAX_REJECTED_REGISTRATIONS {
+            remember_rejection(&mut rejected, &i.to_string());
+        }
+        remember_rejection(&mut rejected, "0");
+        remember_rejection(&mut rejected, "new");
+        assert_eq!(rejected.len(), MAX_REJECTED_REGISTRATIONS);
+        assert_eq!(rejected.front().unwrap(), "1");
+        assert_eq!(rejected.back().unwrap(), "new");
+    }
 
     #[tokio::test]
     async fn device_requests_reject_redirects_but_public_requests_still_follow_them() {

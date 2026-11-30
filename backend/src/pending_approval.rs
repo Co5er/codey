@@ -6,12 +6,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use codey_runtime_core::codex_sqlite::CodexSessionDbDiscoveryCache;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, params};
 use serde::Serialize;
 
 pub(crate) mod file_events;
 mod parser;
 
+use crate::session_model::BoundedRolloutReader;
 use parser::RolloutParseState;
 
 const RECENT_SESSION_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
@@ -134,9 +135,10 @@ impl RolloutFingerprint {
         self.len
     }
 
-    fn set_prefix(&mut self, source: &[u8]) {
-        self.len = source.len().min(ROLLOUT_FINGERPRINT_LEN);
-        self.bytes[..self.len].copy_from_slice(&source[..self.len]);
+    fn push_head(&mut self, source: &[u8]) {
+        let len = source.len().min(ROLLOUT_FINGERPRINT_LEN - self.len);
+        self.bytes[self.len..self.len + len].copy_from_slice(&source[..len]);
+        self.len += len;
     }
 
     fn push_tail(&mut self, source: &[u8]) {
@@ -165,6 +167,8 @@ impl RolloutFingerprint {
 #[derive(Debug, Clone, Default)]
 struct RolloutReadState {
     consumed_bytes: u64,
+    // An oversized line may still be growing at EOF. Drain its suffix on resume.
+    skipping_line: bool,
     /// Leading bytes of the file. Provider normalisation rewrites the
     /// `session_meta` header in place, which leaves the tail untouched.
     head_fingerprint: RolloutFingerprint,
@@ -177,16 +181,10 @@ struct RolloutReadState {
 }
 
 impl RolloutReadState {
-    fn advance(&mut self, chunk: &str, consumed: usize) {
-        if consumed == 0 {
-            return;
-        }
-        let taken = &chunk.as_bytes()[..consumed];
-        if self.consumed_bytes == 0 {
-            self.head_fingerprint.set_prefix(taken);
-        }
-        self.consumed_bytes += consumed as u64;
-        self.tail_fingerprint.push_tail(taken);
+    fn advance(&mut self, chunk: &[u8]) {
+        self.head_fingerprint.push_head(chunk);
+        self.consumed_bytes += chunk.len() as u64;
+        self.tail_fingerprint.push_tail(chunk);
     }
 }
 
@@ -201,6 +199,7 @@ struct CachedRolloutEvents {
 struct CachedDatabaseConnection {
     signature: RolloutSignature,
     connection: Connection,
+    opened_at: Instant,
 }
 
 #[derive(Debug, Default)]
@@ -320,9 +319,11 @@ impl RecentSessionEventCache {
             self.database_connections.remove(database_path);
         }
         if !self.database_connections.contains_key(database_path) {
-            let Ok(connection) = Connection::open_with_flags(
+            let Ok(connection) = crate::session_metadata::open_cached_read_connection(
                 database_path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                Duration::from_secs(5),
+                &mut self.database_connections,
+                |entry| entry.opened_at,
             ) else {
                 return false;
             };
@@ -335,6 +336,7 @@ impl RecentSessionEventCache {
                 CachedDatabaseConnection {
                     signature,
                     connection,
+                    opened_at: Instant::now(),
                 },
             );
         }
@@ -543,7 +545,10 @@ fn read_rollout_update(
     let full = || {
         let file = fs::File::open(path).ok()?;
         let mut state = RolloutReadState::default();
-        consume_rollout_reader(BufReader::new(file), &mut state)?;
+        consume_rollout_reader(
+            &mut BoundedRolloutReader::new(BufReader::new(file)),
+            &mut state,
+        )?;
         Some((state, false))
     };
     let Some(mut state) = resumable else {
@@ -590,24 +595,27 @@ fn read_rollout_update(
     {
         return full();
     }
-    consume_rollout_reader(BufReader::new(file), &mut state)?;
+    consume_rollout_reader(
+        &mut BoundedRolloutReader::new(BufReader::new(file)),
+        &mut state,
+    )?;
     Some((state, true))
 }
 
-fn consume_rollout_reader(mut reader: impl BufRead, state: &mut RolloutReadState) -> Option<()> {
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let read = reader.read_line(&mut line).ok()?;
-        if read == 0 {
-            return Some(());
-        }
-        let consumed = state.parser.consume(&line);
-        state.advance(&line, consumed);
-        if state.parser.is_subagent() {
-            return Some(());
+fn consume_rollout_reader(
+    reader: &mut BoundedRolloutReader<impl BufRead>,
+    state: &mut RolloutReadState,
+) -> Option<()> {
+    reader.skipping_line = state.skipping_line;
+    while let Some(line) = reader.next_line(|chunk| state.advance(chunk)).ok()? {
+        let consumed = state.parser.consume(line);
+        state.advance(&line.as_bytes()[..consumed]);
+        if consumed < line.len() || state.parser.is_subagent() {
+            break;
         }
     }
+    state.skipping_line = reader.skipping_line;
+    Some(())
 }
 
 fn query_recent_codey_rollouts(
@@ -667,6 +675,52 @@ fn query_recent_codey_rollouts(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn oversized_rollout_resumes_at_its_exact_fingerprints_and_skips_an_appended_suffix() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let len = 24 << 20;
+        file.write_all(b"head").unwrap();
+        std::io::copy(&mut std::io::repeat(b'x').take(len), &mut file).unwrap();
+        file.write_all(b"tail").unwrap();
+        let mut reader =
+            BoundedRolloutReader::new(BufReader::with_capacity(8111, file.reopen().unwrap()));
+        let mut state = RolloutReadState::default();
+        consume_rollout_reader(&mut reader, &mut state).unwrap();
+        assert!((8 << 20..=16 << 20).contains(&reader.peak_capacity));
+        assert_eq!(state.consumed_bytes, len + 8);
+        assert_eq!(
+            state.head_fingerprint.as_slice(),
+            [b"head".as_slice(), &[b'x'; 60]].concat()
+        );
+        assert_eq!(
+            state.tail_fingerprint.as_slice(),
+            [&[b'x'; 60][..], b"tail"].concat()
+        );
+
+        let event = |id| {
+            format!(
+                "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"{id}\"}}}}\n"
+            )
+        };
+        write!(file, "{}{}", event("oversized-suffix"), event("after")).unwrap();
+        let (state, resumed) = read_rollout_update(file.path(), Some(state)).unwrap();
+        assert!(resumed);
+        assert_eq!(state.parser.events().started_turns, ["after"]);
+        assert_eq!(
+            state.consumed_bytes,
+            file.as_file().metadata().unwrap().len()
+        );
+        let after = event("after");
+        assert_eq!(
+            state.tail_fingerprint.as_slice(),
+            &after.as_bytes()[after.len() - ROLLOUT_FINGERPRINT_LEN..]
+        );
+        write!(file, "{}", event("next")).unwrap();
+        let (state, resumed) = read_rollout_update(file.path(), Some(state)).unwrap();
+        assert!(resumed);
+        assert_eq!(state.parser.events().started_turns, ["after", "next"]);
+    }
 
     #[test]
     fn recent_rollout_query_skips_malformed_rows_without_losing_valid_sessions() {
@@ -965,6 +1019,24 @@ mod tests {
         assert_eq!(updated.started_turns.len(), 1, "history must not be lost");
         assert_eq!(updated.completed_turns.len(), 1);
         assert_eq!(updated.turn_configurations["thread-1"].len(), 40);
+    }
+
+    #[test]
+    fn partial_line_stops_the_poll_even_if_more_bytes_arrive_after_eof() {
+        struct GrowingRollout(std::array::IntoIter<&'static [u8], 3>);
+        impl Read for GrowingRollout {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0.next().unwrap_or_default().read(buf)
+            }
+        }
+
+        let chunks = [b"{}\n{\"type\":".as_slice(), b"", b"\"event_msg\"}\n"];
+        let mut reader =
+            BoundedRolloutReader::new(BufReader::new(GrowingRollout(chunks.into_iter())));
+        let mut state = RolloutReadState::default();
+        consume_rollout_reader(&mut reader, &mut state).unwrap();
+        assert_eq!(state.consumed_bytes, 3);
+        assert_eq!(state.tail_fingerprint.as_slice(), b"{}\n");
     }
 
     #[test]

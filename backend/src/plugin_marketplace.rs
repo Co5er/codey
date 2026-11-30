@@ -1,18 +1,131 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::error_log;
 
-type InstalledPluginsCache = HashMap<PathBuf, (Option<Vec<u8>>, HashMap<String, bool>)>;
-type MarketplaceEntriesCache = HashMap<PathBuf, (Vec<u8>, Vec<(String, Map<String, Value>)>)>;
+const MAX_INSTALLED_PLUGINS_CACHE: usize = 16;
+const MAX_MARKETPLACE_ENTRIES_CACHE: usize = 16;
+const MAX_MARKETPLACE_CACHE_BYTES: usize = 4 * 1024 * 1024;
+type MarketplaceEntries = Vec<(String, Map<String, Value>)>;
 
-static INSTALLED_PLUGINS_CACHE: OnceLock<Mutex<InstalledPluginsCache>> = OnceLock::new();
-static MARKETPLACE_ENTRIES_CACHE: OnceLock<Mutex<MarketplaceEntriesCache>> = OnceLock::new();
+#[derive(Clone)]
+enum PluginFileData {
+    Installed(Arc<HashMap<String, bool>>),
+    Marketplace(Arc<MarketplaceEntries>),
+}
+
+impl PluginFileData {
+    fn retained_bytes(&self) -> usize {
+        fn object_bytes(object: &Map<String, Value>) -> usize {
+            // preserve_order stores each hash/key/value in an IndexMap entry plus a hash index.
+            const ENTRY_BYTES: usize = size_of::<(usize, String, Value)>() + size_of::<usize>();
+            object
+                .iter()
+                .map(|(key, value)| ENTRY_BYTES + key.capacity() + value_bytes(value))
+                .sum()
+        }
+        fn value_bytes(value: &Value) -> usize {
+            match value {
+                Value::String(text) => text.capacity(),
+                Value::Array(items) => {
+                    items.capacity() * size_of::<Value>()
+                        + items.iter().map(value_bytes).sum::<usize>()
+                }
+                Value::Object(object) => object_bytes(object),
+                _ => 0,
+            }
+        }
+        match self {
+            Self::Installed(map) => {
+                2 * map.capacity() * size_of::<(String, bool)>()
+                    + map.keys().map(String::capacity).sum::<usize>()
+            }
+            Self::Marketplace(entries) => {
+                entries.capacity() * size_of::<(String, Map<String, Value>)>()
+                    + entries
+                        .iter()
+                        .map(|(id, template)| id.capacity() + object_bytes(template))
+                        .sum::<usize>()
+            }
+        }
+    }
+}
+
+struct CachedPluginFile {
+    path: PathBuf,
+    fingerprint: Option<[u8; 32]>,
+    data: PluginFileData,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct PluginFileCache(VecDeque<CachedPluginFile>);
+
+impl PluginFileCache {
+    fn get(&mut self, path: &Path, fingerprint: Option<[u8; 32]>) -> Option<PluginFileData> {
+        let index = self
+            .0
+            .iter()
+            .position(|entry| entry.path == path && entry.fingerprint == fingerprint)?;
+        let entry = self.0.remove(index)?;
+        let data = entry.data.clone();
+        self.0.push_back(entry);
+        Some(data)
+    }
+
+    fn insert(&mut self, entry: CachedPluginFile) {
+        self.0.retain(|cached| cached.path != entry.path);
+        if entry.bytes > MAX_MARKETPLACE_CACHE_BYTES {
+            return;
+        }
+        let limit = match entry.data {
+            PluginFileData::Installed(_) => MAX_INSTALLED_PLUGINS_CACHE,
+            PluginFileData::Marketplace(_) => MAX_MARKETPLACE_ENTRIES_CACHE,
+        };
+        let same_kind = |cached: &CachedPluginFile| {
+            std::mem::discriminant(&cached.data) == std::mem::discriminant(&entry.data)
+        };
+        if self.0.iter().filter(|cached| same_kind(cached)).count() >= limit
+            && let Some(oldest) = self.0.iter().position(same_kind)
+        {
+            self.0.remove(oldest);
+        }
+        let mut bytes = self.0.iter().map(|cached| cached.bytes).sum::<usize>() + entry.bytes;
+        while bytes > MAX_MARKETPLACE_CACHE_BYTES {
+            bytes -= self
+                .0
+                .pop_front()
+                .expect("oversized entries were excluded")
+                .bytes;
+        }
+        self.0.push_back(entry);
+    }
+}
+
+static PLUGIN_FILE_CACHE: Mutex<PluginFileCache> = Mutex::new(PluginFileCache(VecDeque::new()));
+
+fn cache_plugins(
+    file_cache: &Mutex<PluginFileCache>,
+    path: PathBuf,
+    fingerprint: Option<[u8; 32]>,
+    data: PluginFileData,
+) {
+    let bytes = size_of::<CachedPluginFile>() + path.capacity() + data.retained_bytes();
+    if let Ok(mut cache) = file_cache.lock() {
+        cache.insert(CachedPluginFile {
+            path,
+            fingerprint,
+            data,
+            bytes,
+        });
+    }
+}
 
 /// Repairs the official/local marketplace registration without touching the
 /// Codex installation directory. The core crate owns the platform-specific
@@ -73,8 +186,11 @@ pub fn marketplaces_status(home: &Path) -> Value {
 }
 
 pub fn list_plugins(home: &Path) -> Result<Value> {
-    let installed = installed_plugins(home)?;
-    let entries_cache = MARKETPLACE_ENTRIES_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    list_plugins_with_cache(home, &PLUGIN_FILE_CACHE)
+}
+
+fn list_plugins_with_cache(home: &Path, file_cache: &Mutex<PluginFileCache>) -> Result<Value> {
+    let installed = installed_plugins(home, file_cache)?;
     let mut plugins = Vec::new();
     for marketplace_path in marketplace_paths(home) {
         let bytes = match fs::read(&marketplace_path) {
@@ -93,104 +209,102 @@ pub fn list_plugins(home: &Path) -> Result<Value> {
                 continue;
             }
         };
-        if let Ok(guard) = entries_cache.lock()
-            && let Some((cached_bytes, cached_entries)) = guard.get(&marketplace_path)
-            && *cached_bytes == bytes
-        {
-            for (id, template) in cached_entries {
-                let mut object = template.clone();
-                object.insert("installed".into(), Value::Bool(installed.contains_key(id)));
-                object.insert(
-                    "enabled".into(),
-                    Value::Bool(installed.get(id).copied().unwrap_or(false)),
-                );
-                plugins.push(Value::Object(object));
-            }
-            continue;
-        }
-        let mut marketplace = match serde_json::from_slice::<Value>(&bytes) {
-            Ok(marketplace) => marketplace,
-            Err(error) => {
-                error_log::record_failure(
-                    "patch_status_failed",
-                    "parse_plugin_marketplace_file",
-                    format!("{}: {error}", marketplace_path.display()),
-                    serde_json::json!({
-                        "path": marketplace_path,
-                    }),
-                );
-                continue;
-            }
-        };
-        let marketplace_name = marketplace
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("local")
-            .to_string();
-        let root = marketplace_path
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| home.join(".tmp").join("plugins"));
-        let Some(entries) = marketplace
-            .get_mut("plugins")
-            .and_then(Value::as_array_mut)
-            .map(std::mem::take)
-        else {
-            continue;
-        };
-        let mut parsed_entries = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let Value::Object(mut object) = entry else {
-                continue;
+        let fingerprint = Some(Sha256::digest(&bytes).into());
+        let cached = file_cache
+            .lock()
+            .ok()
+            .and_then(|mut cache| cache.get(&marketplace_path, fingerprint));
+        let entries = if let Some(PluginFileData::Marketplace(entries)) = cached {
+            entries
+        } else {
+            let mut marketplace = match serde_json::from_slice::<Value>(&bytes) {
+                Ok(marketplace) => marketplace,
+                Err(error) => {
+                    error_log::record_failure(
+                        "patch_status_failed",
+                        "parse_plugin_marketplace_file",
+                        format!("{}: {error}", marketplace_path.display()),
+                        serde_json::json!({
+                            "path": marketplace_path,
+                        }),
+                    );
+                    continue;
+                }
             };
-            let name = object
+            let marketplace_name = marketplace
                 .get("name")
                 .and_then(Value::as_str)
-                .or_else(|| {
-                    object
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .and_then(|id| id.split('@').next())
-                })
-                .unwrap_or_default()
-                .trim()
+                .unwrap_or("local")
                 .to_string();
-            if name.is_empty() {
+            let root = marketplace_path
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| home.join(".tmp").join("plugins"));
+            let Some(entries) = marketplace
+                .get_mut("plugins")
+                .and_then(Value::as_array_mut)
+                .map(std::mem::take)
+            else {
                 continue;
+            };
+            let mut parsed_entries = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let Value::Object(mut object) = entry else {
+                    continue;
+                };
+                let name = object
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        object
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .and_then(|id| id.split('@').next())
+                    })
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                let plugin_root = root.join("plugins").join(&name);
+                let id = format!("{name}@{marketplace_name}");
+                object.insert("name".into(), Value::String(name.clone()));
+                object.insert("id".into(), Value::String(id.clone()));
+                object.insert(
+                    "marketplaceName".into(),
+                    Value::String(marketplace_name.clone()),
+                );
+                object.insert(
+                    "marketplacePath".into(),
+                    Value::String(marketplace_path.to_string_lossy().to_string()),
+                );
+                object.insert(
+                    "localPath".into(),
+                    Value::String(plugin_root.to_string_lossy().to_string()),
+                );
+                merge_manifest(&mut object, &plugin_root);
+                parsed_entries.push((id, object));
             }
-            let plugin_root = root.join("plugins").join(&name);
-            let id = format!("{name}@{marketplace_name}");
-            object.insert("name".into(), Value::String(name.clone()));
-            object.insert("id".into(), Value::String(id.clone()));
-            object.insert(
-                "marketplaceName".into(),
-                Value::String(marketplace_name.clone()),
+            let entries = Arc::new(parsed_entries);
+            cache_plugins(
+                file_cache,
+                marketplace_path,
+                fingerprint,
+                PluginFileData::Marketplace(Arc::clone(&entries)),
             );
+            entries
+        };
+        for (id, template) in entries.iter() {
+            let mut object = template.clone();
+            object.insert("installed".into(), Value::Bool(installed.contains_key(id)));
             object.insert(
-                "marketplacePath".into(),
-                Value::String(marketplace_path.to_string_lossy().to_string()),
-            );
-            object.insert(
-                "localPath".into(),
-                Value::String(plugin_root.to_string_lossy().to_string()),
-            );
-            merge_manifest(&mut object, &plugin_root);
-            let mut with_status = object.clone();
-            with_status.insert("installed".into(), Value::Bool(installed.contains_key(&id)));
-            with_status.insert(
                 "enabled".into(),
-                Value::Bool(installed.get(&id).copied().unwrap_or(false)),
+                Value::Bool(installed.get(id).copied().unwrap_or(false)),
             );
-            parsed_entries.push((id, object));
-            plugins.push(Value::Object(with_status));
-        }
-        if let Ok(mut guard) = entries_cache.lock() {
-            if guard.len() >= 32 && !guard.contains_key(&marketplace_path) {
-                guard.clear();
-            }
-            guard.insert(marketplace_path, (bytes, parsed_entries));
+            plugins.push(Value::Object(object));
         }
     }
     let count = plugins.len();
@@ -234,24 +348,23 @@ fn merge_manifest(plugin: &mut Map<String, Value>, plugin_root: &Path) {
     }
 }
 
-fn installed_plugins(home: &Path) -> Result<HashMap<String, bool>> {
+fn installed_plugins(
+    home: &Path,
+    file_cache: &Mutex<PluginFileCache>,
+) -> Result<Arc<HashMap<String, bool>>> {
     let config_path = home.join("config.toml");
-    let config_bytes = match fs::read(&config_path) {
-        Ok(bytes) => Some(Ok(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Err(())),
+    let fingerprint = match fs::read(&config_path) {
+        Ok(bytes) => Some(Some(Sha256::digest(bytes).into())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(None),
         Err(_) => None,
     };
-    let cache = INSTALLED_PLUGINS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(ref state) = config_bytes
-        && let Ok(guard) = cache.lock()
-        && let Some((cached_bytes, cached_map)) = guard.get(home)
-        && match (state, cached_bytes) {
-            (Ok(bytes), Some(cached)) => bytes == cached,
-            (Err(()), None) => true,
-            _ => false,
-        }
+    if let Some(fingerprint) = fingerprint
+        && let Some(PluginFileData::Installed(map)) = file_cache
+            .lock()
+            .ok()
+            .and_then(|mut cache| cache.get(&config_path, fingerprint))
     {
-        return Ok(cached_map.clone());
+        return Ok(map);
     }
     let snapshot = codey_runtime_core::config_manager::ConfigManager::for_home(home)
         .load()
@@ -274,13 +387,14 @@ fn installed_plugins(home: &Path) -> Result<HashMap<String, bool>> {
                 .collect::<HashMap<_, _>>()
         })
         .unwrap_or_default();
-    if let Some(state) = config_bytes
-        && let Ok(mut guard) = cache.lock()
-    {
-        if guard.len() >= 16 && !guard.contains_key(home) {
-            guard.clear();
-        }
-        guard.insert(home.to_path_buf(), (state.ok(), map.clone()));
+    let map = Arc::new(map);
+    if let Some(fingerprint) = fingerprint {
+        cache_plugins(
+            file_cache,
+            config_path,
+            fingerprint,
+            PluginFileData::Installed(Arc::clone(&map)),
+        );
     }
     Ok(map)
 }
@@ -288,6 +402,146 @@ fn installed_plugins(home: &Path) -> Result<HashMap<String, bool>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_caches_bound_both_kinds_and_share_a_byte_budget() {
+        let mut cache = PluginFileCache::default();
+        let entries = Arc::new(Vec::new());
+        let installed = PluginFileData::Installed(Arc::default());
+        let marketplace = PluginFileData::Marketplace(Arc::clone(&entries));
+        let file = |path: String, data, bytes| CachedPluginFile {
+            path: path.into(),
+            fingerprint: None,
+            data,
+            bytes,
+        };
+        for i in 0..MAX_INSTALLED_PLUGINS_CACHE {
+            cache.insert(file(format!("i{i}"), installed.clone(), 1));
+        }
+        for i in 0..MAX_MARKETPLACE_ENTRIES_CACHE {
+            cache.insert(file(format!("m{i}"), marketplace.clone(), 1));
+        }
+        assert!(cache.get(Path::new("i0"), None).is_some());
+        assert!(cache.get(Path::new("m0"), None).is_some());
+        cache.insert(file("new-installed".into(), installed.clone(), 1));
+        cache.insert(file("new-market".into(), marketplace.clone(), 1));
+        assert_eq!(
+            cache.0.len(),
+            MAX_INSTALLED_PLUGINS_CACHE + MAX_MARKETPLACE_ENTRIES_CACHE
+        );
+        assert!(cache.get(Path::new("i1"), None).is_none());
+        assert!(cache.get(Path::new("m1"), None).is_none());
+        let Some(PluginFileData::Marketplace(hit)) = cache.get(Path::new("m0"), None) else {
+            panic!("expected marketplace hit")
+        };
+        assert!(Arc::ptr_eq(&entries, &hit));
+        assert!(cache.get(Path::new("i0"), None).is_some());
+        cache.insert(file(
+            "large".into(),
+            marketplace.clone(),
+            MAX_MARKETPLACE_CACHE_BYTES - 1,
+        ));
+        assert_eq!(cache.0.len(), 2);
+        assert!(cache.get(Path::new("i0"), None).is_some());
+        assert!(cache.get(Path::new("m0"), None).is_none());
+        cache.insert(file(
+            "large".into(),
+            marketplace,
+            MAX_MARKETPLACE_CACHE_BYTES,
+        ));
+        assert_eq!(cache.0.len(), 1);
+        cache.insert(file(
+            "large".into(),
+            installed,
+            MAX_MARKETPLACE_CACHE_BYTES + 1,
+        ));
+        assert!(cache.0.is_empty());
+
+        let mut template = Map::new();
+        template.insert(
+            "description".into(),
+            Value::String("x".repeat(MAX_MARKETPLACE_CACHE_BYTES)),
+        );
+        let manifest = PluginFileData::Marketplace(Arc::new(vec![("id".into(), template)]));
+        assert!(manifest.retained_bytes() > MAX_MARKETPLACE_CACHE_BYTES);
+    }
+
+    #[test]
+    fn plugin_list_reuses_all_four_cache_entries_for_125_plugins() {
+        use std::fmt::Write;
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let [main, api, remote, ..] = marketplace_paths(home);
+        let manifest = serde_json::to_vec(&json!({
+            "description": "Search issues and manage projects",
+            "keywords": ["search", "issues"],
+            "interface": {
+                "displayName": "Issue tracker", "brandColor": "#5E6AD2",
+                "category": "Productivity", "developerName": "Example",
+                "logo": "./assets/logo.png", "composerIcon": "./assets/icon.svg",
+                "shortDescription": "Manage projects", "longDescription": "Search, create and update issues",
+                "defaultPrompt": ["Find open issues"], "capabilities": ["read", "write"],
+                "screenshots": ["./assets/preview.png"], "websiteURL": "https://example.com"
+            }
+        })).unwrap();
+        let mut config = String::new();
+        for (path, market, count) in [(main, "main", 65), (api, "api", 50), (remote, "remote", 10)]
+        {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let plugin_dir = path.ancestors().nth(3).unwrap().join("plugins");
+            let mut plugins = Vec::new();
+            for i in 0..count {
+                let name = format!("{market}-{i}");
+                let manifest_dir = plugin_dir.join(&name).join(".codex-plugin");
+                fs::create_dir_all(&manifest_dir).unwrap();
+                fs::write(manifest_dir.join("plugin.json"), &manifest).unwrap();
+                plugins.push(json!({
+                    "name": name, "category": "Productivity",
+                    "source": {"source": "local", "path": format!("./plugins/{name}")},
+                    "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"}
+                }));
+                writeln!(config, "[plugins.\"{name}@{market}\"]\nenabled = true").unwrap();
+            }
+            fs::write(
+                path,
+                json!({"name": market, "plugins": plugins}).to_string(),
+            )
+            .unwrap();
+        }
+        fs::write(home.join("config.toml"), config).unwrap();
+        let cache = Mutex::default();
+        let first = list_plugins_with_cache(home, &cache).unwrap();
+        assert_eq!(first["count"], 125);
+        assert_eq!(
+            first["plugins"][0]["interface"]["defaultPrompt"][0],
+            "Find open issues"
+        );
+        assert_eq!(first["plugins"][0]["enabled"], true);
+        let previous: Vec<_> = {
+            let cache = cache.lock().unwrap();
+            let bytes = cache.0.iter().map(|file| file.bytes).sum::<usize>();
+            assert!(bytes < MAX_MARKETPLACE_CACHE_BYTES / 2, "{bytes} bytes");
+            cache.0.iter().map(|file| file.data.clone()).collect()
+        };
+        assert_eq!(previous.len(), 4);
+        assert_eq!(list_plugins_with_cache(home, &cache).unwrap(), first);
+        let cache = cache.lock().unwrap();
+        assert_eq!(cache.0.len(), 4);
+        for (first, second) in previous.iter().zip(&cache.0) {
+            assert!(
+                match (first, &second.data) {
+                    (PluginFileData::Installed(a), PluginFileData::Installed(b)) =>
+                        Arc::ptr_eq(a, b),
+                    (PluginFileData::Marketplace(a), PluginFileData::Marketplace(b)) =>
+                        Arc::ptr_eq(a, b),
+                    _ => false,
+                },
+                "cache miss for {}",
+                second.path.display()
+            );
+        }
+    }
 
     fn write_marketplace(home: &Path, directory: &str, name: &str, plugin: &str) {
         let root = home.join(".tmp").join(directory);

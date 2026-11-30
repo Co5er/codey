@@ -80,11 +80,44 @@ impl Drop for BridgePumpHandle {
 /// 同一 target 上已注册的持久文档脚本标识（按 WebSocket 地址区分目标）。重复
 /// 装桥时先注销上一批再注册，否则每次重试或看门狗重建都会让脚本在后续导航里
 /// 多执行一遍。标识只在同一 target 上有效；目标销毁后的残项随下次装桥清掉。
-static DOCUMENT_SCRIPT_REGISTRATIONS: OnceLock<Mutex<HashMap<String, Vec<String>>>> =
+const MAX_DOCUMENT_SCRIPT_TARGETS: usize = 32;
+const MAX_DOCUMENT_SCRIPTS_PER_TARGET: usize = 64;
+
+#[derive(Default)]
+struct DocumentScriptRegistrations(VecDeque<(String, VecDeque<String>)>);
+
+impl DocumentScriptRegistrations {
+    fn take(&mut self, target: &str) -> VecDeque<String> {
+        self.0
+            .iter()
+            .position(|(url, _)| url == target)
+            .and_then(|index| self.0.remove(index))
+            .map(|(_, scripts)| scripts)
+            .unwrap_or_default()
+    }
+
+    fn remember(&mut self, target: &str, identifiers: impl IntoIterator<Item = String>) {
+        let mut scripts = self.take(target);
+        for identifier in identifiers {
+            if scripts.len() == MAX_DOCUMENT_SCRIPTS_PER_TARGET {
+                scripts.pop_front();
+            }
+            scripts.push_back(identifier);
+        }
+        if !scripts.is_empty() {
+            if self.0.len() == MAX_DOCUMENT_SCRIPT_TARGETS {
+                self.0.pop_front();
+            }
+            self.0.push_back((target.to_owned(), scripts));
+        }
+    }
+}
+
+static DOCUMENT_SCRIPT_REGISTRATIONS: OnceLock<Mutex<DocumentScriptRegistrations>> =
     OnceLock::new();
 
-fn document_script_registrations() -> &'static Mutex<HashMap<String, Vec<String>>> {
-    DOCUMENT_SCRIPT_REGISTRATIONS.get_or_init(|| Mutex::new(HashMap::new()))
+fn document_script_registrations() -> &'static Mutex<DocumentScriptRegistrations> {
+    DOCUMENT_SCRIPT_REGISTRATIONS.get_or_init(Mutex::default)
 }
 
 /// addScriptToEvaluateOnNewDocument 的响应带 `result.identifier`；注册一条记
@@ -100,9 +133,7 @@ fn remember_document_script(websocket_url: &str, response: &Value) {
     document_script_registrations()
         .lock()
         .expect("document script registry poisoned")
-        .entry(websocket_url.to_string())
-        .or_default()
-        .push(identifier.to_string());
+        .remember(websocket_url, [identifier.to_string()]);
 }
 
 static NEXT_MESSAGE_ID: AtomicU64 = AtomicU64::new(100);
@@ -359,8 +390,7 @@ pub async fn install_bridge_with_timings(
     let stale_registrations = document_script_registrations()
         .lock()
         .expect("document script registry poisoned")
-        .remove(websocket_url)
-        .unwrap_or_default();
+        .take(websocket_url);
 
     // 流水线发送独立的 Runtime 会话初始化命令（不开启 Debugger/DOM/Network 等重型域，
     // 并显式将异步调用栈深度设为 0，规避 rspack 海量 chunk 下的调试器开销）。
@@ -410,9 +440,7 @@ pub async fn install_bridge_with_timings(
                 document_script_registrations()
                     .lock()
                     .expect("document script registry poisoned")
-                    .entry(websocket_url.to_string())
-                    .or_default()
-                    .extend(stale_registrations);
+                    .remember(websocket_url, stale_registrations);
             }
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "bridge.page_enable_skipped",
@@ -1199,6 +1227,27 @@ mod tests {
     use tokio_tungstenite::tungstenite::Error as WebSocketError;
 
     type SocketStep<T> = Pin<Box<dyn Future<Output = Result<T, WebSocketError>> + Send>>;
+
+    #[test]
+    fn document_scripts_bound_targets_and_identifiers_and_remove_empty_entries() {
+        let mut registrations = DocumentScriptRegistrations::default();
+        for i in 0..MAX_DOCUMENT_SCRIPT_TARGETS {
+            registrations.remember(&i.to_string(), [i.to_string()]);
+        }
+        registrations.remember(
+            "0",
+            (0..=MAX_DOCUMENT_SCRIPTS_PER_TARGET).map(|i| i.to_string()),
+        );
+        registrations.remember("new", ["script".into()]);
+        assert_eq!(registrations.0.len(), MAX_DOCUMENT_SCRIPT_TARGETS);
+        assert!(registrations.take("1").is_empty());
+        let scripts = registrations.take("0");
+        assert_eq!(scripts.len(), MAX_DOCUMENT_SCRIPTS_PER_TARGET);
+        assert_eq!(scripts.front().unwrap(), "1");
+        assert_eq!(registrations.0.len(), MAX_DOCUMENT_SCRIPT_TARGETS - 1);
+        registrations.remember("empty", []);
+        assert_eq!(registrations.0.len(), MAX_DOCUMENT_SCRIPT_TARGETS - 1);
+    }
 
     struct ControlledSocket {
         send_ready: SocketStep<()>,

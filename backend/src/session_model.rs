@@ -17,6 +17,84 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 
 const ROLLOUT_READ_BUFFER_BYTES: usize = 64 * 1024;
+const MAX_ROLLOUT_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) struct BoundedRolloutReader<R> {
+    reader: R,
+    line: Vec<u8>,
+    pub(crate) skipping_line: bool,
+    #[cfg(test)]
+    pub(crate) peak_capacity: usize,
+}
+
+impl<R: BufRead> BoundedRolloutReader<R> {
+    pub(crate) fn new(reader: R) -> Self {
+        Self {
+            reader,
+            line: Vec::new(),
+            skipping_line: false,
+            #[cfg(test)]
+            peak_capacity: 0,
+        }
+    }
+
+    /// Oversized lines are drained in borrowed chunks, including their delimiter.
+    pub(crate) fn next_line(
+        &mut self,
+        mut skipped: impl FnMut(&[u8]),
+    ) -> std::io::Result<Option<&str>> {
+        if self.line.capacity() > 256 * 1024 {
+            self.line = Vec::new();
+        } else {
+            self.line.clear();
+        }
+        loop {
+            let available = match self.reader.fill_buf() {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => result?,
+            };
+            if available.is_empty() {
+                if self.line.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+            let newline = memchr::memchr(b'\n', available);
+            let len = newline.map_or(available.len(), |index| index + 1);
+            let chunk = &available[..len];
+            if !self.skipping_line && len > MAX_ROLLOUT_LINE_BYTES - self.line.len() {
+                skipped(&self.line);
+                self.line = Vec::new();
+                self.skipping_line = true;
+            }
+            if self.skipping_line {
+                skipped(chunk);
+                self.reader.consume(len);
+                self.skipping_line = newline.is_none();
+                continue;
+            }
+            let needed = self.line.len() + len;
+            if needed > self.line.capacity() {
+                let capacity = needed
+                    .max(2 * self.line.capacity())
+                    .min(MAX_ROLLOUT_LINE_BYTES);
+                self.line.reserve_exact(capacity - self.line.len());
+                #[cfg(test)]
+                {
+                    self.peak_capacity = self.peak_capacity.max(self.line.capacity());
+                }
+            }
+            self.line.extend_from_slice(chunk);
+            self.reader.consume(len);
+            if newline.is_some() {
+                break;
+            }
+        }
+        std::str::from_utf8(&self.line)
+            .map(Some)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    }
+}
 
 // Only model metadata leaves this module; conversation items are never returned.
 fn validate_thread_id(thread_id: &str) -> Result<()> {
@@ -476,20 +554,45 @@ fn read_rollout_model(path: &Path, thread_id: &str) -> Result<Option<RolloutMode
             return Ok(cached_model.clone());
         }
     }
+    let mut reader =
+        BoundedRolloutReader::new(BufReader::with_capacity(ROLLOUT_READ_BUFFER_BYTES, file));
+    let model = scan_rollout_model(&mut reader, thread_id)?;
+    if let Ok(mut guard) = cache.lock() {
+        if guard.entries.len() >= 256
+            && !guard.entries.contains_key(&key)
+            && let Some(oldest_key) = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, _, order))| *order)
+                .map(|(k, _)| k.clone())
+        {
+            guard.entries.remove(&oldest_key);
+        }
+        guard.next_order = guard.next_order.wrapping_add(1);
+        let order = guard.next_order;
+        guard
+            .entries
+            .insert(key, (fingerprint, model.clone(), order));
+    }
+    Ok(model)
+}
+
+fn scan_rollout_model(
+    reader: &mut BoundedRolloutReader<impl BufRead>,
+    thread_id: &str,
+) -> Result<Option<RolloutModelTuple>> {
     let max_timestamp_ms = chrono::Utc::now()
         .timestamp_millis()
         .saturating_add(300_000);
     let mut model = None;
     let mut session_provider = None;
     let mut identity = RolloutIdentity::default();
-    let mut reader = BufReader::with_capacity(ROLLOUT_READ_BUFFER_BYTES, file);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            break;
+    let mut skipped = false;
+    while let Some(line) = reader.next_line(|_| skipped = true)? {
+        if std::mem::take(&mut skipped) {
+            identity.require_owner()?;
         }
-        let Some(record) = metadata_record(&line, "turn_context") else {
+        let Some(record) = metadata_record(line, "turn_context") else {
             identity.require_owner()?;
             continue;
         };
@@ -531,23 +634,6 @@ fn read_rollout_model(path: &Path, thread_id: &str) -> Result<Option<RolloutMode
         }
     }
     identity.require_owner()?;
-    if let Ok(mut guard) = cache.lock() {
-        if guard.entries.len() >= 256
-            && !guard.entries.contains_key(&key)
-            && let Some(oldest_key) = guard
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, _, order))| *order)
-                .map(|(k, _)| k.clone())
-        {
-            guard.entries.remove(&oldest_key);
-        }
-        guard.next_order = guard.next_order.wrapping_add(1);
-        let order = guard.next_order;
-        guard
-            .entries
-            .insert(key, (fingerprint, model.clone(), order));
-    }
     Ok(model)
 }
 
@@ -791,6 +877,59 @@ mod latency_bench;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_rollout_line_releases_its_buffer_and_preserves_following_metadata() {
+        let header = b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"saved\"}}\n";
+        let turn = b"\n{\"type\":\"turn_context\",\"payload\":{\"model\":\"route/after\"}}";
+        let stream = header
+            .as_slice()
+            .chain(std::io::repeat(b'x').take(24 << 20))
+            .chain(turn.as_slice());
+        let mut reader = BoundedRolloutReader::new(BufReader::with_capacity(8001, stream));
+        let model = scan_rollout_model(&mut reader, "saved").unwrap().unwrap();
+        assert_eq!(model.0, "route/after");
+        assert!((8 << 20..=MAX_ROLLOUT_LINE_BYTES).contains(&reader.peak_capacity));
+        assert!(reader.line.capacity() <= 256 * 1024);
+    }
+
+    #[test]
+    fn oversized_first_line_cannot_establish_rollout_ownership_from_a_later_record() {
+        let header = b"\n{\"type\":\"session_meta\",\"payload\":{\"id\":\"saved\"}}\n";
+        let stream = std::io::repeat(b'x')
+            .take(MAX_ROLLOUT_LINE_BYTES as u64)
+            .chain(header.as_slice());
+        let mut reader = BoundedRolloutReader::new(BufReader::new(stream));
+        let error = scan_rollout_model(&mut reader, "saved").unwrap_err();
+        assert_eq!(error.to_string(), "无法确认会话记录标识");
+    }
+
+    #[test]
+    fn rollout_line_at_the_limit_is_accepted_and_one_extra_byte_is_skipped() {
+        let next = "{\"type\":\"turn_context\",\"payload\":{\"model\":\"route/next\"}}\n";
+        let stream = std::io::repeat(b'x')
+            .take((MAX_ROLLOUT_LINE_BYTES - 1) as u64)
+            .chain(&b"\n"[..])
+            .chain(std::io::repeat(b'x').take(MAX_ROLLOUT_LINE_BYTES as u64))
+            .chain(&b"\n"[..])
+            .chain(next.as_bytes());
+        let mut reader = BoundedRolloutReader::new(BufReader::new(stream));
+        assert_eq!(
+            reader
+                .next_line(|_| panic!("line at limit"))
+                .unwrap()
+                .unwrap()
+                .len(),
+            MAX_ROLLOUT_LINE_BYTES
+        );
+        let mut skipped = 0;
+        assert_eq!(
+            reader.next_line(|chunk| skipped += chunk.len()).unwrap(),
+            Some(next)
+        );
+        assert_eq!(skipped, MAX_ROLLOUT_LINE_BYTES + 1);
+        assert!(reader.line.capacity() <= 256 * 1024);
+    }
 
     fn remember_settings(
         home: &Path,

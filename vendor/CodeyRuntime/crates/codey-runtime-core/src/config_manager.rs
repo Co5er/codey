@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -311,8 +311,29 @@ struct ConfigManagerInner {
 }
 
 static PROCESS_LOCKS: OnceLock<Mutex<BTreeMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
-static GLOBAL_SNAPSHOT_CACHE: OnceLock<RwLock<BTreeMap<PathBuf, CachedConfigSnapshot>>> =
-    OnceLock::new();
+const MAX_GLOBAL_SNAPSHOT_CACHE_ENTRIES: usize = 32;
+
+#[derive(Default)]
+struct GlobalSnapshotCache(VecDeque<(PathBuf, CachedConfigSnapshot)>);
+
+impl GlobalSnapshotCache {
+    fn get(&self, path: &Path) -> Option<&CachedConfigSnapshot> {
+        self.0
+            .iter()
+            .find(|(key, _)| key == path)
+            .map(|(_, entry)| entry)
+    }
+
+    fn insert(&mut self, path: PathBuf, entry: CachedConfigSnapshot) {
+        self.0.retain(|(key, _)| key != &path);
+        if self.0.len() == MAX_GLOBAL_SNAPSHOT_CACHE_ENTRIES {
+            self.0.pop_front();
+        }
+        self.0.push_back((path, entry));
+    }
+}
+
+static GLOBAL_SNAPSHOT_CACHE: OnceLock<RwLock<GlobalSnapshotCache>> = OnceLock::new();
 
 impl ConfigManager {
     pub fn new(path: impl Into<PathBuf>) -> Self {
@@ -498,11 +519,8 @@ impl ConfigManager {
             *guard = Some(entry.clone());
         }
         if self.inner.use_global_cache && metadata != ConfigFileMetadata::Unsupported {
-            let cache = GLOBAL_SNAPSHOT_CACHE.get_or_init(|| RwLock::new(BTreeMap::new()));
+            let cache = GLOBAL_SNAPSHOT_CACHE.get_or_init(RwLock::default);
             if let Ok(mut guard) = cache.write() {
-                if guard.len() >= 64 && !guard.contains_key(&self.inner.path) {
-                    guard.clear();
-                }
                 guard.insert(self.inner.path.clone(), entry);
             }
         }
@@ -1003,6 +1021,26 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
+
+    #[test]
+    fn global_snapshot_cache_replaces_only_the_oldest_entry() {
+        let mut cache = GlobalSnapshotCache::default();
+        let entry = CachedConfigSnapshot {
+            metadata: ConfigFileMetadata::Missing,
+            snapshot: Arc::new(
+                build_snapshot(Path::new("config.toml"), false, Vec::new()).unwrap(),
+            ),
+        };
+        for i in 0..MAX_GLOBAL_SNAPSHOT_CACHE_ENTRIES {
+            cache.insert(i.to_string().into(), entry.clone());
+        }
+        cache.insert("0".into(), entry.clone());
+        cache.insert("new".into(), entry);
+        assert_eq!(cache.0.len(), MAX_GLOBAL_SNAPSHOT_CACHE_ENTRIES);
+        assert!(cache.get(Path::new("0")).is_some());
+        assert!(cache.get(Path::new("1")).is_none());
+        assert!(cache.get(Path::new("2")).is_some());
+    }
 
     #[derive(Default)]
     struct CollectingAudit(Mutex<Vec<ConfigAuditEvent>>);

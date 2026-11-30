@@ -4,6 +4,30 @@ use super::*;
 // 该固定上限也限制了紧急路径上的 JSON 解析和分配。
 const MAX_EMERGENCY_INTERRUPT_BYTES: usize = 4 * 1024;
 const MAX_PENDING_WEBSOCKET_MESSAGES: usize = 8;
+const UPSTREAM_WS_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+impl UpstreamWebSocketLiveness {
+    /// While cached, last_activity_at is the last application frame. Control
+    /// frames advance the heartbeat schedule but never renew the idle deadline.
+    fn cached_maintenance(
+        &self,
+        now: Instant,
+        heartbeat_activity: Option<Instant>,
+        idle_timeout: Duration,
+    ) -> (Instant, UpstreamWebSocketMaintenanceAction) {
+        let idle_deadline = self.last_activity_at + idle_timeout;
+        let mut transport = *self;
+        if let Some(at) = heartbeat_activity {
+            transport.record_activity(at);
+        }
+        let action = if now >= idle_deadline {
+            UpstreamWebSocketMaintenanceAction::Drop
+        } else {
+            transport.maintenance_action(now)
+        };
+        (transport.maintenance_deadline().min(idle_deadline), action)
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct BudgetedWebSocketMessage {
@@ -362,6 +386,11 @@ impl WebSocketResponsesDownstream {
         parse_websocket_message(message, permit).await.map(Some)
     }
 
+    fn discard_idle_upstream(&mut self, heartbeat_activity: &mut Option<Instant>) {
+        self.upstream.take();
+        *heartbeat_activity = None;
+    }
+
     pub(crate) async fn next_message(&mut self) -> Result<Option<BudgetedWebSocketMessage>> {
         self.write_steering_notifications().await?;
         if let Some(body) = self.steering.take_continuation() {
@@ -391,24 +420,30 @@ impl WebSocketResponsesDownstream {
         }
         let idle_deadline = tokio::time::Instant::now() + DOWNSTREAM_WEBSOCKET_IDLE_TIMEOUT;
         let mut idle_slot = None;
-        loop {
+        let mut heartbeat_activity = None;
+        let message = loop {
+            let now = tokio::time::Instant::now().into_std();
             if self.upstream.as_ref().is_some_and(|cached| {
-                !self
-                    .websocket_backoffs
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .route_is_current(&cached.route_id, &cached.config_identity)
+                now >= cached.liveness.last_activity_at + UPSTREAM_WS_IDLE_TIMEOUT
+                    || !self
+                        .websocket_backoffs
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .route_is_current(&cached.route_id, &cached.config_identity)
             }) {
-                self.upstream.take();
+                self.discard_idle_upstream(&mut heartbeat_activity);
             }
             if !self.pending_messages.is_empty()
                 && self.upstream.as_ref().is_none_or(|upstream| {
                     upstream.liveness.heartbeat_sent_at.is_none()
-                        && upstream.liveness.maintenance_deadline()
-                            > tokio::time::Instant::now().into_std()
+                        && upstream
+                            .liveness
+                            .cached_maintenance(now, heartbeat_activity, UPSTREAM_WS_IDLE_TIMEOUT)
+                            .0
+                            > now
                 })
             {
-                return Ok(self.pending_messages.pop_front());
+                break self.pending_messages.pop_front();
             }
             if idle_slot.is_none() {
                 idle_slot = Some(IdleDownstreamRegistry::register(&self.idle_registry));
@@ -424,7 +459,10 @@ impl WebSocketResponsesDownstream {
                 }
                 continue;
             };
-            let maintenance_deadline = upstream.liveness.maintenance_deadline();
+            let maintenance_deadline = upstream
+                .liveness
+                .cached_maintenance(now, heartbeat_activity, UPSTREAM_WS_IDLE_TIMEOUT)
+                .0;
             let entered_monotonic = std::time::Instant::now();
             let entered_wall = std::time::SystemTime::now();
             let event = {
@@ -456,7 +494,7 @@ impl WebSocketResponsesDownstream {
             if wake_clock_jumped {
                 // 系统休眠/唤醒后 NAT 映射可能已失效，先丢弃缓存上游连接，
                 // 避免新请求踩中半开套接字或在不完整状态下做 Ping。
-                self.upstream.take();
+                self.discard_idle_upstream(&mut heartbeat_activity);
                 if matches!(
                     event,
                     IdleWebSocketEvent::MaintainUpstream | IdleWebSocketEvent::Upstream(_)
@@ -467,10 +505,14 @@ impl WebSocketResponsesDownstream {
 
             match event {
                 IdleWebSocketEvent::Evicted => {
-                    self.upstream.take();
+                    self.discard_idle_upstream(&mut heartbeat_activity);
                     return Ok(None);
                 }
                 IdleWebSocketEvent::ConfigurationChanged => continue,
+                IdleWebSocketEvent::Downstream(Some(Ok(WebSocketMessage::Ping(payload)))) => {
+                    self.write_pong(payload).await?;
+                }
+                IdleWebSocketEvent::Downstream(Some(Ok(WebSocketMessage::Pong(_)))) => {}
                 IdleWebSocketEvent::Downstream(message) => {
                     let message = idle_downstream_message(message)?;
                     if matches!(&message, Some(WebSocketMessage::Text(_)))
@@ -483,13 +525,13 @@ impl WebSocketResponsesDownstream {
                         // probe is unresolved. Reconnect before attempting it;
                         // the deterministic HTTP fallback remains available if
                         // that fresh handshake fails.
-                        self.upstream.take();
+                        self.discard_idle_upstream(&mut heartbeat_activity);
                     }
                     let Some(message) = message else {
                         return Ok(None);
                     };
                     if let Some(message) = self.admit_message(message, false).await? {
-                        return Ok(Some(message));
+                        break Some(message);
                     }
                 }
                 IdleWebSocketEvent::Upstream(Some(Ok(WebSocketMessage::Ping(payload)))) => {
@@ -500,14 +542,11 @@ impl WebSocketResponsesDownstream {
                         .socket
                         .send(WebSocketMessage::Pong(payload));
                     match tokio::time::timeout(UPSTREAM_WEBSOCKET_PONG_TIMEOUT, pong).await {
-                        Ok(Ok(())) => self
-                            .upstream
-                            .as_mut()
-                            .expect("cached upstream must exist after Pong write")
-                            .liveness
-                            .record_activity(tokio::time::Instant::now().into_std()),
+                        Ok(Ok(())) => {
+                            heartbeat_activity = Some(tokio::time::Instant::now().into_std())
+                        }
                         Ok(Err(_)) | Err(_) => {
-                            self.upstream.take();
+                            self.discard_idle_upstream(&mut heartbeat_activity);
                         }
                     }
                 }
@@ -516,7 +555,8 @@ impl WebSocketResponsesDownstream {
                         .as_mut()
                         .expect("cached upstream must exist after Pong read")
                         .liveness
-                        .record_pong(tokio::time::Instant::now().into_std());
+                        .heartbeat_sent_at = None;
+                    heartbeat_activity = Some(tokio::time::Instant::now().into_std());
                 }
                 IdleWebSocketEvent::Upstream(Some(Ok(_)))
                 | IdleWebSocketEvent::Upstream(Some(Err(_)))
@@ -524,7 +564,7 @@ impl WebSocketResponsesDownstream {
                     // No application events are valid between responses. A
                     // Close, EOF, read failure, or unexpected data frame makes
                     // the cache ineligible without affecting the downstream.
-                    self.upstream.take();
+                    self.discard_idle_upstream(&mut heartbeat_activity);
                 }
                 IdleWebSocketEvent::MaintainUpstream => {
                     let now = tokio::time::Instant::now().into_std();
@@ -533,11 +573,12 @@ impl WebSocketResponsesDownstream {
                         .as_ref()
                         .expect("cached upstream must exist during maintenance")
                         .liveness
-                        .maintenance_action(now);
+                        .cached_maintenance(now, heartbeat_activity, UPSTREAM_WS_IDLE_TIMEOUT)
+                        .1;
                     match action {
                         UpstreamWebSocketMaintenanceAction::None => {}
                         UpstreamWebSocketMaintenanceAction::Drop => {
-                            self.upstream.take();
+                            self.discard_idle_upstream(&mut heartbeat_activity);
                         }
                         UpstreamWebSocketMaintenanceAction::SendPing => {
                             let ping = self
@@ -555,14 +596,29 @@ impl WebSocketResponsesDownstream {
                                     .liveness
                                     .record_heartbeat_sent(now),
                                 Ok(Err(_)) | Err(_) => {
-                                    self.upstream.take();
+                                    self.discard_idle_upstream(&mut heartbeat_activity);
                                 }
                             }
                         }
                     }
                 }
             }
+        };
+        if let Some(upstream) = self.upstream.as_mut() {
+            // Admission can cross the idle deadline after the downstream frame arrives.
+            let now = tokio::time::Instant::now().into_std();
+            if now >= upstream.liveness.last_activity_at + UPSTREAM_WS_IDLE_TIMEOUT {
+                self.discard_idle_upstream(&mut heartbeat_activity);
+            } else if let Some(at) = heartbeat_activity
+                && message
+                    .as_ref()
+                    .and_then(BudgetedWebSocketMessage::body)
+                    .is_some_and(Value::is_object)
+            {
+                upstream.liveness.record_activity(at);
+            }
         }
+        Ok(message)
     }
 
     async fn wait_for_idle_downstream(
@@ -694,7 +750,10 @@ impl WebSocketResponsesDownstream {
                 && cached.url == *upstream_url
                 && cached.config_identity == route.websocket_config
                 && cached.liveness.heartbeat_sent_at.is_none()
-                && cached.liveness.maintenance_action(now)
+                && cached
+                    .liveness
+                    .cached_maintenance(now, None, UPSTREAM_WS_IDLE_TIMEOUT)
+                    .1
                     != UpstreamWebSocketMaintenanceAction::Drop
         });
         if !cached_available {
@@ -3384,9 +3443,178 @@ mod admission_tests {
 
 #[cfg(test)]
 mod idle_disconnect_tests {
-    use super::super::tests::local_websocket_pair;
+    use super::super::tests::{local_websocket_pair, router_config};
     use super::*;
     use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
+
+    #[test]
+    fn cached_upstream_websocket_expires_after_two_minutes_despite_heartbeats() {
+        let last_response = Instant::now();
+        let liveness = UpstreamWebSocketLiveness::new(last_response);
+        let deadline = last_response + Duration::from_secs(120);
+        let last_pong = deadline - Duration::from_secs(1);
+        assert_eq!(
+            liveness.cached_maintenance(last_pong, Some(last_pong), UPSTREAM_WS_IDLE_TIMEOUT),
+            (deadline, UpstreamWebSocketMaintenanceAction::None)
+        );
+        assert_eq!(
+            liveness.cached_maintenance(deadline, Some(deadline), UPSTREAM_WS_IDLE_TIMEOUT),
+            (deadline, UpstreamWebSocketMaintenanceAction::Drop)
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_upstream_websocket_restarts_heartbeat_on_the_next_request() {
+        let (mut config, provider, model) = router_config("http://127.0.0.1/v1".into());
+        config.profiles[0].supports_websockets = true;
+        let snapshot = RouterSnapshot::from_config(&config);
+        let route = &snapshot.routes[&provider];
+        let headers = HeaderMap::new();
+        let (socket, _client) = local_websocket_pair().await;
+        let (mut peer, upstream) = local_websocket_pair().await;
+        let mut downstream = WebSocketResponsesDownstream::new(socket);
+        let last_response = tokio::time::Instant::now().into_std()
+            - UPSTREAM_WEBSOCKET_HEARTBEAT_INTERVAL
+            - Duration::from_secs(1);
+        downstream.upstream = Some(CachedUpstreamWebSocket {
+            route_id: route.provider_id.clone(),
+            url: route.upstream_websocket_url.as_ref().unwrap().clone(),
+            auth_identity: UpstreamWebSocketAuthIdentity::for_route(route, &headers),
+            response_ids: VecDeque::new(),
+            config_identity: route.websocket_config,
+            liveness: UpstreamWebSocketLiveness::new(last_response),
+            socket: upstream,
+        });
+        let request = json!({"type": "response.create", "model": model, "input": "next"});
+        let queued = downstream
+            .admit_message(WebSocketMessage::Text(request.to_string().into()), false)
+            .await
+            .unwrap()
+            .unwrap();
+        downstream.pending_messages.push_back(queued);
+        let proxy = async {
+            let message = downstream.next_message().await.unwrap().unwrap();
+            assert!(
+                downstream
+                    .upstream
+                    .as_ref()
+                    .unwrap()
+                    .liveness
+                    .last_activity_at
+                    > last_response
+            );
+            let mut body = message.parsed_body.unwrap().unwrap();
+            downstream
+                .proxy_upstream_websocket(route, &headers, &mut body, false, None)
+                .await
+                .unwrap()
+        };
+        let server = async {
+            let WebSocketMessage::Ping(payload) = peer.next().await.unwrap().unwrap() else {
+                panic!("expected idle heartbeat");
+            };
+            peer.send(WebSocketMessage::Pong(payload)).await.unwrap();
+            let WebSocketMessage::Text(text) = peer.next().await.unwrap().unwrap() else {
+                panic!("expected request after idle Pong");
+            };
+            assert_eq!(
+                serde_json::from_str::<Value>(&text).unwrap()["type"],
+                "response.create"
+            );
+            drop(peer.take_message_permit());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), peer.next())
+                    .await
+                    .is_err(),
+                "the idle Pong must keep the next in-turn Ping from firing immediately"
+            );
+            tokio::time::pause();
+            tokio::time::advance(UPSTREAM_WEBSOCKET_HEARTBEAT_INTERVAL).await;
+            tokio::time::resume();
+            let WebSocketMessage::Ping(payload) = peer.next().await.unwrap().unwrap() else {
+                panic!("expected in-turn heartbeat after a full interval");
+            };
+            peer.send(WebSocketMessage::Pong(payload)).await.unwrap();
+            let done = json!({"type":"response.completed", "response":{"id":"resp-next","status":"completed","output":[]}});
+            peer.send(WebSocketMessage::Text(done.to_string().into()))
+                .await
+                .unwrap();
+        };
+        let (attempt, ()) = tokio::time::timeout(
+            UPSTREAM_WEBSOCKET_HEARTBEAT_INTERVAL + Duration::from_secs(5),
+            async { tokio::join!(proxy, server) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(attempt, UpstreamWebSocketAttempt::Completed);
+    }
+
+    #[tokio::test]
+    async fn expired_upstream_websocket_preserves_the_downstream_continuation() {
+        let (socket, mut client) = local_websocket_pair().await;
+        let (mut peer, upstream) = local_websocket_pair().await;
+        let mut downstream = WebSocketResponsesDownstream::new(socket);
+        let previous = "resp_codey_previous";
+        downstream.adapted_history.last = Some((previous.into(), vec![Arc::new(json!("history"))]));
+        let remaining = Duration::from_secs(10);
+        downstream.upstream = Some(CachedUpstreamWebSocket {
+            route_id: "route".into(),
+            url: "ws://upstream.example".into(),
+            auth_identity: UpstreamWebSocketAuthIdentity::default(),
+            response_ids: VecDeque::new(),
+            config_identity: [0; 32],
+            liveness: UpstreamWebSocketLiveness::new(
+                tokio::time::Instant::now().into_std() - (UPSTREAM_WS_IDLE_TIMEOUT - remaining),
+            ),
+            socket: upstream,
+        });
+        let next = json!({"type":"response.create", "previous_response_id":previous});
+        let send_request = async {
+            let Some(Ok(WebSocketMessage::Ping(payload))) = peer.next().await else {
+                panic!("expected idle heartbeat");
+            };
+            peer.send(WebSocketMessage::Pong(payload)).await.unwrap();
+            // The reply to this Ping confirms that the preceding Pong has been read.
+            peer.send(WebSocketMessage::Ping(Default::default()))
+                .await
+                .unwrap();
+            assert!(matches!(
+                peer.next().await,
+                Some(Ok(WebSocketMessage::Pong(_)))
+            ));
+            client
+                .send(WebSocketMessage::Pong(Default::default()))
+                .await
+                .unwrap();
+            client
+                .send(WebSocketMessage::Ping(Default::default()))
+                .await
+                .unwrap();
+            assert!(matches!(
+                client.next().await,
+                Some(Ok(WebSocketMessage::Pong(_)))
+            ));
+
+            tokio::time::pause();
+            tokio::time::advance(remaining).await;
+            tokio::time::resume();
+            client
+                .send(WebSocketMessage::Text(next.to_string().into()))
+                .await
+                .unwrap();
+        };
+        let (message, ()) = tokio::time::timeout(remaining + Duration::from_secs(5), async {
+            tokio::join!(downstream.next_message(), send_request)
+        })
+        .await
+        .unwrap();
+        let message = message.unwrap().unwrap();
+        assert_eq!(message.body(), Some(&next));
+        assert!(downstream.upstream.is_none());
+        let (id, history) = downstream.adapted_history.last.unwrap();
+        assert_eq!(id, previous);
+        assert_eq!(*history[0], "history");
+    }
 
     #[test]
     fn peer_disconnects_end_the_idle_wait_without_an_error() {
