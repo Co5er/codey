@@ -1,7 +1,7 @@
 #[cfg(target_os = "macos")]
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
@@ -38,14 +38,14 @@ fn device_http_client_builder() -> reqwest::ClientBuilder {
 
 /// 返回访问 `url` 的设备身份客户端，随系统代理变化重建。
 async fn device_http_client(url: &str) -> Result<reqwest::Client, String> {
-    static CLIENT: OnceLock<Result<SystemProxyClient, String>> = OnceLock::new();
+    static CLIENT: tokio::sync::OnceCell<SystemProxyClient> = tokio::sync::OnceCell::const_new();
     let client = CLIENT
-        .get_or_init(|| {
-            SystemProxyClient::new_blocking(device_http_client_builder)
+        .get_or_try_init(|| async {
+            SystemProxyClient::new(device_http_client_builder)
+                .await
                 .map_err(|error| format!("创建设备更新客户端失败：{error:#}"))
         })
-        .as_ref()
-        .map_err(Clone::clone)?;
+        .await?;
     Ok(client.current(url).await)
 }
 
@@ -492,10 +492,10 @@ async fn read_device_identity(store: &ConfigStore) -> Result<Option<DeviceIdenti
 
 fn device_identity_failure(stage: &'static str, error: impl Into<String>) -> String {
     let error = error.into();
-    crate::error_log::record_failure(
+    crate::error_log::enqueue_failure(
         "device_identity_failed",
         stage,
-        &error,
+        error.clone(),
         json!({ "stage": stage }),
     );
     error

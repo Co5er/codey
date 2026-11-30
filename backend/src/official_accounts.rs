@@ -1719,7 +1719,7 @@ pub async fn refresh_if_stale_cached(
     let Some(refresh_token) = record.refresh_token().map(ToString::to_string) else {
         return Ok(false);
     };
-    let owned_client = official_http_client(client, proxied_clients, upstream_proxy)?;
+    let owned_client = official_http_client(client, proxied_clients, upstream_proxy).await?;
     let response = owned_client
         .post(OAUTH_TOKEN_URL)
         .timeout(Duration::from_secs(20))
@@ -1752,7 +1752,7 @@ pub async fn refresh_if_stale(
     refresh_if_stale_cached(client, record, upstream_proxy, None).await
 }
 
-fn official_http_client(
+async fn official_http_client(
     default_client: &reqwest::Client,
     proxied_clients: Option<&Mutex<HashMap<String, reqwest::Client>>>,
     upstream_proxy: Option<&str>,
@@ -1763,21 +1763,13 @@ fn official_http_client(
     else {
         return Ok(default_client.clone());
     };
-    if let Some(cache) = proxied_clients {
-        let mut clients = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(client) = clients.get(proxy) {
-            return Ok(client.clone());
-        }
-        let client = build_official_proxy_client(proxy)?;
-        if clients.len() >= MAX_OFFICIAL_PROXY_CLIENTS {
-            clients.clear();
-        }
-        clients.insert(proxy.to_string(), client.clone());
-        return Ok(client);
-    }
-    build_official_proxy_client(proxy)
+    crate::provider_models::cached_proxy_client(
+        proxied_clients,
+        proxy,
+        MAX_OFFICIAL_PROXY_CLIENTS,
+        build_official_proxy_client,
+    )
+    .await
 }
 
 fn build_official_proxy_client(proxy: &str) -> Result<reqwest::Client> {
@@ -2991,7 +2983,7 @@ pub async fn refresh_siwc_if_stale(
         }));
     }
     let request_client =
-        official_http_client(client, proxied_clients, record.upstream_proxy.as_deref())?;
+        official_http_client(client, proxied_clients, record.upstream_proxy.as_deref()).await?;
     let response = request_client
         .post(SIWC_TOKEN_URL)
         .timeout(Duration::from_secs(20))
@@ -3958,7 +3950,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_account_does_not_attempt_token_refresh() {
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = test_http_client().await;
         let mut record = OfficialAccountRecord::from_auth(
             chatgpt_auth("acct", "a@example.com", "2026-01-01T00:00:00Z"),
             1,
@@ -3990,7 +3982,7 @@ mod tests {
                 .unwrap();
             String::from_utf8_lossy(&bytes[..count]).to_string()
         });
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = test_http_client().await;
         let mut record = OfficialAccountRecord::from_auth(
             chatgpt_auth("acct", "a@example.com", "2026-01-01T00:00:00Z"),
             1,
@@ -4012,20 +4004,149 @@ mod tests {
         assert_eq!(record.auth, original);
     }
 
-    #[test]
-    fn official_proxy_clients_are_reused_for_the_same_proxy() {
+    async fn test_http_client() -> reqwest::Client {
+        tokio::task::spawn_blocking(|| reqwest::Client::builder().no_proxy().build().unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn official_proxy_clients_are_reused_for_the_same_proxy() {
         let cache = Mutex::new(HashMap::new());
+        let default_client = test_http_client().await;
+        official_http_client(&default_client, Some(&cache), Some("   "))
+            .await
+            .unwrap();
+        assert!(cache.lock().unwrap().is_empty());
+        let proxy = "http://127.0.0.1:9";
+        official_http_client(&default_client, Some(&cache), Some(proxy))
+            .await
+            .unwrap();
+        // A warm lookup completes on its first poll, without scheduling another build.
+        assert!(matches!(
+            futures_util::poll!(Box::pin(official_http_client(
+                &default_client,
+                Some(&cache),
+                Some(" http://127.0.0.1:9 ")
+            ))),
+            std::task::Poll::Ready(Ok(_))
+        ));
+        let error = official_http_client(&default_client, Some(&cache), Some("not a proxy url"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "官方账号上游代理无效");
+        for port in 10..10 + MAX_OFFICIAL_PROXY_CLIENTS {
+            let proxy = format!("http://127.0.0.1:{port}");
+            official_http_client(&default_client, Some(&cache), Some(&proxy))
+                .await
+                .unwrap();
+            let cached = cache.lock().unwrap();
+            assert!(cached.contains_key(&proxy));
+            assert!(cached.len() <= MAX_OFFICIAL_PROXY_CLIENTS);
+        }
+    }
+
+    #[test]
+    fn auth_proxy_builds_and_error_log_yield_on_two_workers() {
+        use crate::local_router::{OfficialRouteAuth, validate_managed_official_account};
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("record");
+        fs::write(&path, b"{}").unwrap();
+        let auth = OfficialRouteAuth {
+            account_id: "fixture".into(),
+            email: None,
+            path: path.clone(),
+            record_path: path.clone(),
+            siwc_path: None,
+            accepts_incoming_authorization: false,
+        };
+        let marker = uuid::Uuid::new_v4().to_string();
+        let log_marker = marker.clone();
         let default_client = reqwest::Client::builder().no_proxy().build().unwrap();
-        official_http_client(&default_client, Some(&cache), Some("http://127.0.0.1:9")).unwrap();
-        official_http_client(&default_client, Some(&cache), Some("http://127.0.0.1:9")).unwrap();
-        official_http_client(&default_client, Some(&cache), Some("http://127.0.0.1:10")).unwrap();
+        let worker = runtime.spawn(async move {
+            let (release, hold) = std::sync::mpsc::channel();
+            let (busy, started) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                busy.send(()).unwrap();
+                let _ = hold.recv();
+            });
+            started.await.unwrap();
+            let cache = Mutex::default();
+            let proxy = TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+                .await
+                .unwrap();
+            let mut profile = crate::config::ProviderProfile::new("fixture");
+            profile.base_url = "http://models.invalid/v1".into();
+            profile.upstream_proxy = format!("http://{}", proxy.local_addr().unwrap());
+            let serve = async {
+                use tokio::io::{AsyncBufReadExt, BufReader};
+                let (stream, _) = proxy.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    assert_ne!(stream.read_until(b'\n', &mut headers).await.unwrap(), 0);
+                }
+                stream
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n[\"a\"]",
+                    )
+                    .await
+                    .unwrap();
+            };
+            let validation = validate_managed_official_account(&auth);
+            let official =
+                official_http_client(&default_client, Some(&cache), Some("http://127.0.0.1:9"));
+            let models = crate::provider_models::fetch_catalog(&profile, &default_client);
+            let write = crate::error_log::record_failure_async(
+                "two_worker_regression",
+                "write",
+                log_marker,
+                json!({}),
+            );
+            tokio::pin!(validation, official, models, write);
+            assert!(futures_util::poll!(&mut validation).is_pending());
+            assert!(futures_util::poll!(&mut official).is_pending());
+            assert!(futures_util::poll!(&mut models).is_pending());
+            assert!(futures_util::poll!(&mut write).is_pending());
+            assert!(cache.try_lock().is_ok());
+            let heartbeat = Instant::now();
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                tokio::spawn(async {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            eprintln!(
+                "two-worker timer with four queued operations: {:?}",
+                heartbeat.elapsed()
+            );
+            release.send(()).unwrap();
+            let (valid, client, models, (), _, ()) =
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(validation, official, models, write, blocker, serve)
+                })
+                .await
+                .unwrap();
+            valid.unwrap();
+            client.unwrap();
+            assert_eq!(models.unwrap().models, ["a"]);
+        });
+        runtime.block_on(worker).unwrap();
         assert!(
-            official_http_client(&default_client, Some(&cache), Some("not a proxy url")).is_err()
+            fs::read_to_string(crate::error_log::error_log_path())
+                .unwrap()
+                .contains(&marker)
         );
-        let cached = cache.lock().unwrap();
-        assert_eq!(cached.len(), 2);
-        assert!(cached.contains_key("http://127.0.0.1:9"));
-        assert!(cached.contains_key("http://127.0.0.1:10"));
     }
 
     fn unsigned_jwt(payload: Value) -> String {
@@ -4900,7 +5021,7 @@ mod tests {
         assert!(!exported.contains("127.0.0.1:7890"));
         assert!(!exported.contains("gateway.example"));
 
-        let imported = official_account_from_manual_input(&reqwest::Client::new(), &exported)
+        let imported = official_account_from_manual_input(&test_http_client().await, &exported)
             .await
             .unwrap();
         assert_eq!(imported.id, original.id);

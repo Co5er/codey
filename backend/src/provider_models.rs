@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -9,6 +9,8 @@ use reqwest::{
     header::{ACCEPT, HeaderMap, HeaderValue, USER_AGENT},
 };
 use serde_json::Value;
+use tokio::sync::OnceCell;
+use tokio::time::Instant;
 
 use crate::config::ProviderProfile;
 use crate::local_router::{UpstreamProtocol, apply_upstream_headers, prepare_upstream_headers};
@@ -19,6 +21,10 @@ use crate::system_proxy_client::SystemProxyClient;
 
 const PROVIDER_MODEL_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_PROVIDER_MODEL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PROVIDER_MODEL_PROXY_CLIENTS: usize = 8;
+const PROXY_CLIENT_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+type ModelProxyClientCache = Mutex<HashMap<String, (Client, Instant)>>;
+static PROXY_CLIENTS: LazyLock<ModelProxyClientCache> = LazyLock::new(Mutex::default);
 pub(crate) const MAX_PROVIDER_MODELS: usize = 10_000;
 pub(crate) const MAX_PROVIDER_MODEL_ID_BYTES: usize = 512;
 
@@ -84,16 +90,99 @@ impl fmt::Display for ModelListError {
 
 impl std::error::Error for ModelListError {}
 
-pub(crate) fn http_client() -> &'static SystemProxyClient {
-    static CLIENT: OnceLock<SystemProxyClient> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        SystemProxyClient::new_blocking(|| {
-            Client::builder()
-                .connect_timeout(Duration::from_secs(5))
-                .redirect(reqwest::redirect::Policy::none())
-        })
-        .expect("provider model HTTP client should be constructible")
-    })
+fn provider_http_client_builder() -> reqwest::ClientBuilder {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+}
+
+pub(crate) struct LazyProviderHttpClient(OnceCell<SystemProxyClient>);
+
+impl LazyProviderHttpClient {
+    pub(crate) async fn current(&self, url: &str) -> Client {
+        self.0
+            .get_or_init(|| async {
+                SystemProxyClient::new(provider_http_client_builder)
+                    .await
+                    .expect("provider model HTTP client should be constructible")
+            })
+            .await
+            .current(url)
+            .await
+    }
+}
+
+pub(crate) fn http_client() -> &'static LazyProviderHttpClient {
+    static CLIENT: LazyProviderHttpClient = LazyProviderHttpClient(OnceCell::const_new());
+    &CLIENT
+}
+
+pub(crate) trait ProxyClientEntry {
+    fn from_client(client: Client) -> Self;
+    fn fresh_client(&self) -> Option<&Client>;
+}
+
+impl ProxyClientEntry for Client {
+    fn from_client(client: Client) -> Self {
+        client
+    }
+
+    fn fresh_client(&self) -> Option<&Client> {
+        Some(self)
+    }
+}
+
+impl ProxyClientEntry for (Client, Instant) {
+    fn from_client(client: Client) -> Self {
+        (client, Instant::now())
+    }
+
+    fn fresh_client(&self) -> Option<&Client> {
+        (self.1.elapsed() < PROXY_CLIENT_MAX_AGE).then_some(&self.0)
+    }
+}
+
+/// 官方账号刷新和模型同步各自保留代理连接池。并发构建时保留最先发布且仍有效的客户端。
+pub(crate) async fn cached_proxy_client<E: ProxyClientEntry>(
+    cache: Option<&Mutex<HashMap<String, E>>>,
+    proxy: &str,
+    capacity: usize,
+    build: impl FnOnce(&str) -> Result<Client> + Send + 'static,
+) -> Result<Client> {
+    if let Some(cache) = cache
+        && let Some(client) = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(proxy)
+            .and_then(E::fresh_client)
+            .cloned()
+    {
+        return Ok(client);
+    }
+    let address = proxy.to_owned();
+    let client = tokio::task::spawn_blocking(move || build(&address))
+        .await
+        .context("创建代理 HTTP 客户端任务异常退出")??;
+    if let Some(cache) = cache {
+        let mut clients = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = clients.get(proxy).and_then(E::fresh_client) {
+            return Ok(existing.clone());
+        }
+        if clients.len() >= capacity && !clients.contains_key(proxy) {
+            clients.clear();
+        }
+        clients.insert(proxy.to_owned(), E::from_client(client.clone()));
+    }
+    Ok(client)
+}
+
+fn build_provider_proxy_client(proxy: &str) -> Result<Client> {
+    provider_http_client_builder()
+        .proxy(reqwest::Proxy::all(proxy).context("线路上游代理地址无效")?)
+        .build()
+        .context("创建线路代理客户端失败")
 }
 
 #[cfg(test)]
@@ -114,14 +203,13 @@ pub(crate) async fn fetch_catalog(
     let client = if profile.upstream_proxy.trim().is_empty() {
         client
     } else {
-        let proxy =
-            reqwest::Proxy::all(profile.upstream_proxy.trim()).context("线路上游代理地址无效")?;
-        proxied_client = Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .redirect(reqwest::redirect::Policy::none())
-            .proxy(proxy)
-            .build()
-            .context("创建线路代理客户端失败")?;
+        proxied_client = cached_proxy_client(
+            Some(&PROXY_CLIENTS),
+            profile.upstream_proxy.trim(),
+            MAX_PROVIDER_MODEL_PROXY_CLIENTS,
+            build_provider_proxy_client,
+        )
+        .await?;
         &proxied_client
     };
     let endpoints = model_endpoints(&base)?;
@@ -271,6 +359,125 @@ mod tests {
     use crate::config::UPSTREAM_PROTOCOL_ANTHROPIC_MESSAGES;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn racing_proxy_builds_release_the_lock_and_reuse_the_winning_pool() {
+        let cache = std::sync::Arc::new(ModelProxyClientCache::default());
+        let slow_cache = cache.clone();
+        let proxy = "http://127.0.0.1:9";
+        let (started, building) = tokio::sync::oneshot::channel();
+        let (release, hold) = std::sync::mpsc::channel();
+        let slow = tokio::spawn(async move {
+            cached_proxy_client(
+                Some(&slow_cache),
+                proxy,
+                MAX_PROVIDER_MODEL_PROXY_CLIENTS,
+                move |address| {
+                    started.send(()).unwrap();
+                    hold.recv_timeout(Duration::from_secs(5)).unwrap();
+                    build_provider_proxy_client(address)
+                },
+            )
+            .await
+        });
+        building.await.unwrap();
+        assert!(cache.try_lock().unwrap().is_empty());
+        cached_proxy_client(
+            Some(&cache),
+            proxy,
+            MAX_PROVIDER_MODEL_PROXY_CLIENTS,
+            |_| Ok(Client::builder().no_proxy().https_only(true).build()?),
+        )
+        .await
+        .unwrap();
+        release.send(()).unwrap();
+        let reused = slow.await.unwrap().unwrap();
+        // Only the client that won insertion rejects HTTP before opening a connection.
+        assert!(reused.get(proxy).send().await.unwrap_err().is_builder());
+        let reused = cached_proxy_client(
+            Some(&cache),
+            proxy,
+            MAX_PROVIDER_MODEL_PROXY_CLIENTS,
+            |_| panic!("a cache hit must not build a client"),
+        )
+        .await
+        .unwrap();
+        assert!(reused.get(proxy).send().await.unwrap_err().is_builder());
+
+        for port in 10..10 + MAX_PROVIDER_MODEL_PROXY_CLIENTS {
+            let proxy = format!("http://127.0.0.1:{port}");
+            cached_proxy_client(
+                Some(&cache),
+                &proxy,
+                MAX_PROVIDER_MODEL_PROXY_CLIENTS,
+                build_provider_proxy_client,
+            )
+            .await
+            .unwrap();
+            let cached = cache.lock().unwrap();
+            assert!(cached.contains_key(&proxy));
+            assert!(cached.len() <= MAX_PROVIDER_MODEL_PROXY_CLIENTS);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn model_proxy_client_expires_ten_minutes_after_creation() {
+        let cache = ModelProxyClientCache::default();
+        let proxy = "http://127.0.0.1:9";
+        let get = || cached_proxy_client(Some(&cache), proxy, 1, build_provider_proxy_client);
+        get().await.unwrap();
+        let built_at = cache.lock().unwrap()[proxy].1;
+
+        tokio::time::advance(Duration::from_secs(599)).await;
+        get().await.unwrap();
+        assert_eq!(cache.lock().unwrap()[proxy].1, built_at);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        get().await.unwrap();
+        assert_eq!(
+            cache.lock().unwrap()[proxy].1,
+            built_at + Duration::from_secs(600)
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_reuses_the_same_proxy_connection_across_fetches() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            for _ in 0..2 {
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    assert_ne!(stream.read_until(b'\n', &mut headers).await.unwrap(), 0);
+                }
+                assert!(headers.starts_with(b"GET http://models.invalid/v1/models "));
+                stream
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n[\"a\"]")
+                    .await
+                    .unwrap();
+            }
+        });
+        let mut profile = ProviderProfile::new("fixture");
+        profile.base_url = "http://models.invalid/v1".into();
+        profile.upstream_proxy = format!(" http://{proxy} ");
+        let direct = tokio::task::spawn_blocking(Client::new).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for _ in 0..2 {
+                assert_eq!(fetch(&profile, &direct).await.unwrap(), ["a"]);
+            }
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+        profile.upstream_proxy = "not a proxy url".into();
+        assert_eq!(
+            fetch(&profile, &direct).await.unwrap_err().to_string(),
+            "线路上游代理地址无效"
+        );
+    }
 
     #[test]
     fn speed_tiers_are_extracted_from_every_supported_shape_without_catalog_fields() {
@@ -610,7 +817,8 @@ mod tests {
             ("x-remove".into(), String::new()),
             ("x-tenant".into(), "tenant".into()),
         ]);
-        let models = fetch(&profile, &http_client().cached()).await.unwrap();
+        let client = http_client().current(&profile.normalized_base_url()).await;
+        let models = fetch(&profile, &client).await.unwrap();
         assert_eq!(models, ["test-model"]);
         server.await.unwrap();
     }
@@ -639,7 +847,8 @@ mod tests {
             profile
                 .model_request_headers
                 .insert("x-api-key".into(), "test-secret".into());
-            let error = fetch(&profile, &http_client().cached()).await.unwrap_err();
+            let client = http_client().current(&profile.normalized_base_url()).await;
+            let error = fetch(&profile, &client).await.unwrap_err();
             assert!(error.to_string().contains(&status.to_string()));
             server.await.unwrap();
             assert!(

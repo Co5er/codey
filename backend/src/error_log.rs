@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex, OnceLock, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -691,6 +692,87 @@ pub fn record_failure(
     record_failure_with_metadata(event, operation, error, FailureMetadata::default(), context);
 }
 
+/// For synchronous error callbacks on async workers. A full queue drops the new
+/// record; callers that need a completed write await `record_failure_async`.
+pub(crate) fn enqueue_failure(
+    event: &'static str,
+    operation: &'static str,
+    error: String,
+    context: Value,
+) -> bool {
+    enqueue_failure_with_metadata(event, operation, error, FailureMetadata::default(), context)
+}
+
+pub(crate) fn enqueue_failure_with_metadata(
+    event: &'static str,
+    operation: &'static str,
+    error: String,
+    metadata: FailureMetadata,
+    context: Value,
+) -> bool {
+    struct QueuedFailure {
+        event: &'static str,
+        operation: &'static str,
+        error: String,
+        metadata: FailureMetadata,
+        context: Value,
+    }
+    static DROPPED: AtomicUsize = AtomicUsize::new(0);
+    static QUEUE: LazyLock<Option<mpsc::SyncSender<QueuedFailure>>> = LazyLock::new(|| {
+        let (tx, rx) = mpsc::sync_channel::<QueuedFailure>(64);
+        std::thread::Builder::new()
+            .name("codey-error-log".into())
+            .spawn(move || {
+                while let Ok(failure) = rx.recv() {
+                    let dropped = DROPPED.swap(0, Ordering::Relaxed);
+                    if dropped != 0 {
+                        eprintln!("Codey 错误日志队列已满，已丢弃 {dropped} 条记录");
+                    }
+                    record_failure_with_metadata(
+                        failure.event,
+                        failure.operation,
+                        failure.error,
+                        failure.metadata,
+                        failure.context,
+                    );
+                }
+            })
+            .ok()?;
+        Some(tx)
+    });
+    try_enqueue_failure(
+        QUEUE.as_ref(),
+        QueuedFailure {
+            event,
+            operation,
+            error,
+            metadata,
+            context,
+        },
+        &DROPPED,
+    )
+    .unwrap_or_else(|reason| {
+        eprintln!("Codey 错误日志队列{reason}，已丢弃记录（{event}/{operation}）");
+        false
+    })
+}
+
+fn try_enqueue_failure<T>(
+    queue: Option<&mpsc::SyncSender<T>>,
+    record: T,
+    dropped: &AtomicUsize,
+) -> Result<bool, &'static str> {
+    let sender = queue.ok_or("不可用")?;
+    match sender.try_send(record) {
+        Ok(()) => Ok(true),
+        Err(mpsc::TrySendError::Full(_)) => {
+            dropped.fetch_add(1, Ordering::Relaxed);
+            Ok(false)
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => Err("已断开"),
+    }
+}
+
 pub fn record_failure_with_metadata(
     event: impl Into<String>,
     operation: impl Into<String>,
@@ -945,6 +1027,59 @@ fn file_is_from_different_day(path: &Path, today: NaiveDate) -> std::io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queue_reports_unavailable_and_disconnected_senders() {
+        let dropped = AtomicUsize::new(0);
+        assert_eq!(try_enqueue_failure(None, (), &dropped), Err("不可用"));
+
+        let (sender, receiver) = mpsc::sync_channel(1);
+        assert_eq!(try_enqueue_failure(Some(&sender), (), &dropped), Ok(true));
+        assert_eq!(try_enqueue_failure(Some(&sender), (), &dropped), Ok(false));
+        drop(receiver);
+        assert_eq!(
+            try_enqueue_failure(Some(&sender), (), &dropped),
+            Err("已断开")
+        );
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_failure_serializes_off_worker_and_is_on_disk_when_awaited() {
+        struct ContextThread(std::thread::ThreadId);
+        impl Serialize for ContextThread {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                assert_ne!(self.0, std::thread::current().id());
+                serializer.serialize_str("off worker")
+            }
+        }
+        let operation = uuid::Uuid::new_v4().to_string();
+        let marker = operation.clone();
+        tokio::spawn(async move {
+            record_failure_with_metadata_async(
+                "async_log_test",
+                operation,
+                "fixture",
+                FailureMetadata {
+                    stage: Some("write".into()),
+                    recoverable: Some(true),
+                },
+                ContextThread(std::thread::current().id()),
+            )
+            .await;
+        })
+        .await
+        .unwrap();
+        let log = fs::read_to_string(error_log_path()).unwrap();
+        let record = log
+            .lines()
+            .filter_map(|line| serde_json::from_str::<ErrorRecord>(line).ok())
+            .find(|record| record.operation == marker)
+            .unwrap();
+        assert_eq!(record.context, "off worker");
+        assert_eq!(record.stage.as_deref(), Some("write"));
+        assert_eq!(record.recoverable, Some(true));
+    }
 
     #[test]
     fn recursive_log_sanitization_removes_credentials_and_url_secrets() {

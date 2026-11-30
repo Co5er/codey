@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -14,11 +15,12 @@ const OWNER: &[u8] = b"Codey managed computer-use plugin v1\n";
 const LICENSE: &[u8] = include_bytes!("../../vendor/ComputerUse/LICENSE");
 const INFO_PLIST: &[u8] = include_bytes!("../resources/computer-use/Info.plist");
 #[cfg(any(target_os = "macos", windows))]
-const NATIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/computer-use-native"));
+static NATIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/computer-use-native"));
 #[cfg(not(any(target_os = "macos", windows)))]
-const NATIVE: &[u8] = &[];
+static NATIVE: &[u8] = &[];
 #[cfg(target_os = "macos")]
 const SIGNATURE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/computer-use-signature"));
+static NATIVE_SHA256: LazyLock<String> = LazyLock::new(|| crate::fs_util::sha256_hex(NATIVE));
 static NATIVE_VERSION: LazyLock<String> = LazyLock::new(|| plugin_version(NATIVE));
 
 pub(crate) fn marketplace_path(home: &Path) -> PathBuf {
@@ -74,8 +76,16 @@ pub(crate) fn is_available(home: &Path) -> bool {
             .is_some_and(|manifest| manifest["version"].as_str() == Some(NATIVE_VERSION.as_str()))
 }
 
+fn native_sha256(native: &[u8]) -> Cow<'static, str> {
+    if std::ptr::eq(native.as_ptr(), NATIVE.as_ptr()) && native.len() == NATIVE.len() {
+        Cow::Borrowed(NATIVE_SHA256.as_str())
+    } else {
+        Cow::Owned(crate::fs_util::sha256_hex(native))
+    }
+}
+
 fn plugin_version(native: &[u8]) -> String {
-    format!("1.0.0+{}", &crate::fs_util::sha256_hex(native)[..16])
+    format!("1.0.0+{}", &native_sha256(native)[..16])
 }
 
 fn executable_path(root: &Path, native: &[u8]) -> PathBuf {
@@ -85,7 +95,7 @@ fn executable_path(root: &Path, native: &[u8]) -> PathBuf {
         // Windows cannot replace a running executable. Existing sessions keep
         // their old binary until they exit; new installs use the new hash.
         root.join("runtime")
-            .join(crate::fs_util::sha256_hex(native))
+            .join(native_sha256(native).as_ref())
             .join("codey-computer-use.exe")
     }
 }
@@ -274,6 +284,45 @@ fn write_managed(root: &Path, path: &Path, bytes: &[u8]) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_digest_is_borrowed_only_for_the_embedded_binary() {
+        let Cow::Borrowed(digest) = native_sha256(NATIVE) else {
+            panic!("embedded digest was recomputed")
+        };
+        assert!(std::ptr::eq(digest, NATIVE_SHA256.as_str()));
+        if !NATIVE.is_empty() {
+            assert!(matches!(native_sha256(&NATIVE[..0]), Cow::Owned(_)));
+        }
+        let root = Path::new("fixture");
+        let mut custom = *b"test";
+        for first in *b"ab" {
+            custom[0] = first;
+            let expected = crate::fs_util::sha256_hex(&custom);
+            assert!(matches!(native_sha256(&custom), Cow::Owned(value) if value == expected));
+            assert_eq!(
+                plugin_version(&custom),
+                format!("1.0.0+{}", &expected[..16])
+            );
+            if !cfg!(target_os = "macos") {
+                assert_eq!(
+                    executable_path(root, &custom),
+                    root.join("runtime")
+                        .join(expected)
+                        .join("codey-computer-use.exe")
+                );
+            }
+        }
+        assert_eq!(plugin_version(NATIVE), format!("1.0.0+{}", &digest[..16]));
+        if !cfg!(target_os = "macos") {
+            assert_eq!(
+                executable_path(root, NATIVE),
+                root.join("runtime")
+                    .join(digest)
+                    .join("codey-computer-use.exe")
+            );
+        }
+    }
 
     #[test]
     fn status_does_not_create_resources_or_config() {

@@ -1,6 +1,177 @@
 use super::*;
 
 #[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+#[cfg(windows)]
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, HANDLE, WAIT_FAILED, WAIT_OBJECT_0,
+};
+#[cfg(windows)]
+use windows::Win32::System::Threading::{
+    CreateEventW, GetExitCodeProcess, INFINITE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+};
+
+#[cfg(windows)]
+fn open_windows_wait_handle(pid: u32) -> Result<Option<OwnedHandle>> {
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        )
+    };
+    // A process can grant permission to wait without granting access to its exit code.
+    let handle = match handle {
+        Err(error) if error.code() == ERROR_ACCESS_DENIED.to_hresult() => unsafe {
+            OpenProcess(PROCESS_SYNCHRONIZE, false, pid)
+        },
+        other => other,
+    };
+    match handle {
+        Ok(handle) => Ok(Some(unsafe { OwnedHandle::from_raw_handle(handle.0) })),
+        Err(error) if error.code() == ERROR_INVALID_PARAMETER.to_hresult() => Ok(None),
+        Err(error) => {
+            Err(error).with_context(|| format!("failed to open Windows process id {pid}"))
+        }
+    }
+}
+
+#[cfg(windows)]
+struct WindowsPidWait {
+    cancel: Arc<OwnedHandle>,
+    result: oneshot::Receiver<Result<Option<u32>>>,
+}
+
+#[cfg(windows)]
+impl WindowsPidWait {
+    fn start(process: Arc<OwnedHandle>, pid: u32) -> Result<(Self, std::thread::JoinHandle<()>)> {
+        let event = unsafe { CreateEventW(None, true, false, None) }?;
+        let cancel = Arc::new(unsafe { OwnedHandle::from_raw_handle(event.0) });
+        let event = Arc::clone(&cancel);
+        let (tx, result) = oneshot::channel();
+        let thread = std::thread::Builder::new()
+            .name("codey-win-exit-wait".into())
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                // Both owners stay on this thread until the kernel wait returns.
+                let _ = tx.send(Self::wait_on_handles(&process, &event, pid));
+            })?;
+        Ok((Self { cancel, result }, thread))
+    }
+
+    fn wait_on_handles(
+        process: &OwnedHandle,
+        event: &OwnedHandle,
+        pid: u32,
+    ) -> Result<Option<u32>> {
+        let process = HANDLE(process.as_raw_handle());
+        let handles = [process, HANDLE(event.as_raw_handle())];
+        match unsafe { WaitForMultipleObjects(&handles, false, INFINITE) } {
+            WAIT_OBJECT_0 => Ok(Self::exit_code(process, pid)),
+            status if status.0 == WAIT_OBJECT_0.0 + 1 => Ok(None),
+            WAIT_FAILED => Err(windows::core::Error::from_win32())
+                .with_context(|| format!("failed to wait for Windows process id {pid}")),
+            status => anyhow::bail!(
+                "unexpected wait result {} for Windows process id {pid}",
+                status.0
+            ),
+        }
+    }
+
+    fn exit_code(process: HANDLE, pid: u32) -> Option<u32> {
+        let mut code = 0;
+        if let Err(error) = unsafe { GetExitCodeProcess(process, &mut code) } {
+            let _ = codey_runtime_core::diagnostic_log::append_diagnostic_log(
+                "launcher.process_exit_status_failed",
+                serde_json::json!({ "processId": pid, "detail": error.to_string() }),
+            );
+            return None;
+        }
+        Some(code)
+    }
+
+    async fn wait(mut self) -> Result<Option<u32>> {
+        (&mut self.result)
+            .await
+            .context("Windows 进程等待线程异常退出")?
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsPidWait {
+    fn drop(&mut self) {
+        let _ = unsafe { SetEvent(HANDLE(self.cancel.as_raw_handle())) };
+    }
+}
+
+#[cfg(windows)]
+async fn wait_for_windows_pid_exit(pid: u32) -> Result<Option<u32>> {
+    let Some(process) = open_windows_wait_handle(pid)? else {
+        return Ok(None);
+    };
+    let process = Arc::new(process);
+    let started = WindowsPidWait::start(Arc::clone(&process), pid);
+    wait_for_windows_handle_exit(&process, pid, started).await
+}
+
+#[cfg(windows)]
+async fn wait_for_windows_handle_exit(
+    process: &OwnedHandle,
+    pid: u32,
+    started: Result<(WindowsPidWait, std::thread::JoinHandle<()>)>,
+) -> Result<Option<u32>> {
+    let result = match started {
+        Ok((wait, _thread)) => wait.wait().await,
+        Err(error) => Err(error),
+    };
+    result.or_else(|error| {
+        // Probe the same process object before falling back to a PID or child lookup.
+        let handle = HANDLE(process.as_raw_handle());
+        if unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0 {
+            Ok(WindowsPidWait::exit_code(handle, pid))
+        } else {
+            Err(error)
+        }
+    })
+}
+
+#[cfg(windows)]
+async fn record_windows_wait_failure(logged_pid: &mut Option<u32>, pid: u32, error: anyhow::Error) {
+    if *logged_pid == Some(pid) {
+        return;
+    }
+    *logged_pid = Some(pid);
+    error_log::record_failure_async(
+        "process_watch_failed",
+        "wait_for_windows_codex_exit",
+        format!("{error:#}"),
+        serde_json::json!({ "processId": pid }),
+    )
+    .await;
+    eprintln!("等待 Windows Codex 进程退出失败：{error:#}");
+}
+
+#[cfg(windows)]
+async fn refresh_windows_startup_process(
+    mut process: WindowsStartupProcess,
+) -> Result<(WindowsStartupProcess, Result<bool>)> {
+    tokio::task::spawn_blocking(move || {
+        let alive = process.refresh();
+        (process, alive)
+    })
+    .await
+    .context("检测 Windows Codex 启动进程任务异常退出")
+}
+
+#[cfg(windows)]
+async fn windows_pid_is_running(pid: u32) -> Result<bool> {
+    tokio::task::spawn_blocking(move || codey_runtime_core::windows_process_is_running(pid))
+        .await
+        .context("检测 Windows Codex 进程状态任务异常退出")?
+}
+
+#[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChildProcessState {
     Running,
@@ -38,7 +209,7 @@ fn record_codex_exit_watch_started(process_id: Option<u32>, source: &str) -> Ins
     watched_at
 }
 
-fn record_codex_exit(
+async fn record_codex_exit(
     process_id: Option<u32>,
     source: &str,
     watched_at: Instant,
@@ -57,7 +228,8 @@ fn record_codex_exit(
             "success": success,
         }),
     );
-    let _ = codey_runtime_core::diagnostic_log::flush_diagnostic_log();
+    let _ =
+        tokio::task::spawn_blocking(codey_runtime_core::diagnostic_log::flush_diagnostic_log).await;
 }
 
 #[cfg(not(windows))]
@@ -91,21 +263,23 @@ pub(super) fn spawn_codex_exit_watcher(
                     watched_at,
                     status.code().map(i64::from),
                     Some(status.success()),
-                );
+                )
+                .await;
                 Some(CodexExit {
                     platform: std::env::consts::OS,
                     exit_code: status.code().map(i64::from),
                 })
             }
             Some(Err(error)) => {
-                error_log::record_failure(
+                error_log::record_failure_async(
                     "process_watch_failed",
                     "wait_for_codex_exit",
                     error.to_string(),
                     serde_json::json!({
                         "processId": process_id,
                     }),
-                );
+                )
+                .await;
                 *child.lock().await = Some(process);
                 None
             }
@@ -153,87 +327,105 @@ pub(super) fn spawn_codex_exit_watcher(
         };
         let watched_at = record_codex_exit_watch_started(watched_process_id, source);
         let mut exit_code = None;
-        let natural_exit = if let Some(mut process) = startup_process {
-            let mut interval = tokio::time::interval(Duration::from_secs(1));
-            loop {
-                tokio::select! {
-                    _ = &mut shutdown_rx => break false,
-                    _ = interval.tick() => match process.refresh() {
-                        Ok(true) => {
-                            watched_process_id = Some(process.process_id());
-                            let _ = child_process_state(&child).await;
-                        }
-                        Ok(false) => {
-                            watched_process_id = Some(process.process_id());
-                            let _ = child_process_state(&child).await;
-                            exit_code = process.exit_code().ok().flatten();
-                            break true;
-                        }
+        let watch = async {
+            let mut logged_wait_failure_pid = None;
+            if let Some(mut process) = startup_process {
+                loop {
+                    let (refreshed, alive) = match refresh_windows_startup_process(process).await {
+                        Ok(result) => result,
                         Err(error) => {
-                            watched_process_id = Some(process.process_id());
-                            error_log::record_failure(
+                            error_log::record_failure_async(
                                 "process_watch_failed",
                                 "track_windows_codex_desktop_process",
                                 format!("{error:#}"),
-                                serde_json::json!({ "processId": process.process_id() }),
-                            );
+                                serde_json::json!({ "processId": watched_process_id }),
+                            )
+                            .await;
+                            return false;
                         }
-                    }
-                }
-            }
-        } else if let Some(process_id) = process_id {
-            tokio::select! {
-                _ = &mut shutdown_rx => false,
-                result = codey_runtime_core::launcher::wait_for_windows_process_exit(process_id) => {
-                    match result {
-                        Ok(code) => {
-                            exit_code = code;
-                            true
-                        }
-                        Err(error) => {
-                            error_log::record_failure(
-                                "process_watch_failed",
-                                "wait_for_windows_codex_exit",
-                                format!("{error:#}"),
-                                serde_json::json!({
-                                    "processId": process_id,
-                                }),
-                            );
-                            eprintln!("等待 Windows Codex 进程退出失败：{error:#}");
-                            source = "windows_process_probe";
-                            let mut interval = tokio::time::interval(Duration::from_secs(1));
-                            loop {
-                                tokio::select! {
-                                    _ = &mut shutdown_rx => break false,
-                                    _ = interval.tick() => {
-                                        if process_probe_confirms_exit(
-                                            codey_runtime_core::windows_process_is_running(process_id),
-                                            Some(process_id),
-                                        ) {
-                                            break true;
-                                        }
-                                    }
+                    };
+                    process = refreshed;
+                    let pid = process.process_id();
+                    watched_process_id = Some(pid);
+                    match alive {
+                        Ok(alive) => {
+                            let _ = child_process_state(&child).await;
+                            if !alive {
+                                exit_code = process.exit_code().ok().flatten();
+                                return true;
+                            }
+                            match wait_for_windows_pid_exit(pid).await {
+                                Ok(_) => continue, // Refresh once to follow a possible desktop successor.
+                                Err(error) => {
+                                    record_windows_wait_failure(
+                                        &mut logged_wait_failure_pid,
+                                        pid,
+                                        error,
+                                    )
+                                    .await;
                                 }
                             }
                         }
+                        Err(error) => {
+                            error_log::record_failure_async(
+                                "process_watch_failed",
+                                "track_windows_codex_desktop_process",
+                                format!("{error:#}"),
+                                serde_json::json!({ "processId": pid }),
+                            )
+                            .await;
+                        }
                     }
+                    // Back off after a failed lookup, then retry the kernel wait.
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                 }
             }
-        } else {
-            let mut interval = tokio::time::interval(Duration::from_secs(1));
+
             loop {
-                tokio::select! {
-                    _ = &mut shutdown_rx => break false,
-                    _ = interval.tick() => match child_process_state(&child).await {
+                if let Some(pid) = watched_process_id {
+                    match wait_for_windows_pid_exit(pid).await {
+                        Ok(code) => {
+                            exit_code = code;
+                            if process_id.is_none() {
+                                match child_process_state(&child).await {
+                                    ChildProcessState::Untracked => return false,
+                                    ChildProcessState::Exited(code) => {
+                                        exit_code = code.map(|code| code as u32).or(exit_code)
+                                    }
+                                    ChildProcessState::Running => {} // The retained kernel handle confirmed exit.
+                                }
+                            }
+                            return true;
+                        }
+                        Err(error) => {
+                            record_windows_wait_failure(&mut logged_wait_failure_pid, pid, error)
+                                .await;
+                        }
+                    }
+                }
+
+                if let Some(pid) = process_id {
+                    if process_probe_confirms_exit(windows_pid_is_running(pid).await, Some(pid)) {
+                        source = "windows_process_probe";
+                        return true;
+                    }
+                } else {
+                    match child_process_state(&child).await {
                         ChildProcessState::Running => {}
                         ChildProcessState::Exited(code) => {
                             exit_code = code.map(|code| code as u32);
-                            break true;
+                            return true;
                         }
-                        ChildProcessState::Untracked => break false,
+                        ChildProcessState::Untracked => return false,
                     }
                 }
+                // An unavailable handle is inconclusive. Try to register again after the error.
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
+        };
+        let natural_exit = tokio::select! {
+            _ = &mut shutdown_rx => false,
+            result = watch => result,
         };
         if natural_exit {
             record_codex_exit(
@@ -242,7 +434,8 @@ pub(super) fn spawn_codex_exit_watcher(
                 watched_at,
                 exit_code.map(i64::from),
                 exit_code.map(|code| code == 0),
-            );
+            )
+            .await;
             codex_exited.store(true, Ordering::Release);
             let _ = exit_tx.send(CodexExit {
                 platform: "windows",
@@ -344,12 +537,13 @@ pub(super) async fn spawn_codex(
             {
                 Ok(wrapper) => (Some(wrapper), None),
                 Err(error) => {
-                    error_log::record_failure(
+                    error_log::record_failure_async(
                         "compatibility_fallback",
                         "prepare_windows_codex_cli_wrapper",
                         format!("{error:#}"),
                         serde_json::json!({ "platform": "windows" }),
-                    );
+                    )
+                    .await;
                     (None, Some(error))
                 }
             };
@@ -389,7 +583,7 @@ pub(super) async fn spawn_codex(
                 Ok(launch) => launch,
                 Err(error) => {
                     let retry = should_retry_startup(&error, attempt);
-                    error_log::record_failure(
+                    error_log::record_failure_async(
                         "launch_failed",
                         "spawn_windows_codex",
                         format!("启动尝试 {attempt}/2：{error:#}"),
@@ -407,7 +601,8 @@ pub(super) async fn spawn_codex(
                             "runtimeOverrideCount": runtime_config_overrides.len(),
                             "subagentGateActive": subagent_gate_active,
                         }),
-                    );
+                    )
+                    .await;
                     if retry {
                         continue;
                     }
@@ -439,7 +634,7 @@ pub(super) async fn spawn_codex(
                 spawned.performance_detail =
                     "Codex 已启动，但部分启动设置未能应用；页面功能以检测结果为准，下次启动将重试"
                         .to_string();
-                error_log::record_failure(
+                error_log::record_failure_async(
                     "patch_degraded",
                     "start_without_startup_patch",
                     startup_error,
@@ -447,7 +642,8 @@ pub(super) async fn spawn_codex(
                         "platform": "windows",
                         "processId": spawned.process_id,
                     }),
-                );
+                )
+                .await;
                 return Ok(spawned);
             };
             let startup_result =
@@ -455,7 +651,7 @@ pub(super) async fn spawn_codex(
 
             match startup_result {
                 Ok(()) => {
-                    let _ = spawned_codex_alive(&mut spawned).await;
+                    let _ = probe_startup_process(&mut spawned).await;
                     spawned.startup_injection_mode = "cli".to_string();
                     spawned.performance_status = "ready".to_string();
                     spawned.performance_detail = "Codex 启动成功".to_string();
@@ -469,7 +665,17 @@ pub(super) async fn spawn_codex(
                         .downcast_ref::<crate::codex_startup_patch::StartupProcessExited>()
                         .is_some_and(|exited| exited.exit_code == Some(0));
                     let mut startup_error = format!("启动尝试 {attempt}/2：{error:#}");
-                    error_log::record_failure(
+                    let probe_dir = app_dir.clone();
+                    let pid = spawned.process_id;
+                    let processes = tokio::task::spawn_blocking(move || {
+                        windows_startup_process_details(&probe_dir, pid)
+                    })
+                    .await
+                    .unwrap_or_else(|error| serde_json::json!({ "queryError": error.to_string() }));
+                    let remaining_budget_ms = deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .as_millis();
+                    error_log::record_failure_async(
                         "patch_failed",
                         "confirm_cli_wrapper_startup",
                         startup_error.clone(),
@@ -477,13 +683,14 @@ pub(super) async fn spawn_codex(
                             "platform": "windows",
                             "processId": spawned.process_id,
                             "startupAttempt": attempt,
-                            "processes": windows_startup_process_details(app_dir, spawned.process_id),
+                            "processes": processes,
                             "retryable": retryable,
                             "singleInstanceExitSuspected": single_instance_exit,
-                            "remainingBudgetMs": deadline.saturating_duration_since(tokio::time::Instant::now()).as_millis(),
+                            "remainingBudgetMs": remaining_budget_ms,
                             "runtimeConfigOverrideCount": runtime_config_overrides.len(),
                         }),
-                    );
+                    )
+                    .await;
                     if let Err(cleanup_error) =
                         stop_windows_spawned_codex(&mut spawned, app_dir).await
                     {
@@ -546,7 +753,7 @@ pub(super) async fn spawn_codex(
                             fallback.performance_detail =
                             "Codex 已启动，但部分启动设置未能应用；页面功能以检测结果为准，下次启动将重试"
                                 .to_string();
-                            error_log::record_failure(
+                            error_log::record_failure_async(
                                 "patch_degraded",
                                 "restart_without_startup_patch",
                                 startup_error,
@@ -554,7 +761,8 @@ pub(super) async fn spawn_codex(
                                     "platform": "windows",
                                     "processId": fallback.process_id,
                                 }),
-                            );
+                            )
+                            .await;
                             return Ok(fallback);
                         }
                         Err(fallback_error) => anyhow::bail!(
@@ -616,7 +824,7 @@ pub(super) async fn spawn_codex(
                 Ok(spawned)
             }
             Err(error) => {
-                error_log::record_failure(
+                error_log::record_failure_async(
                     "patch_failed",
                     "confirm_cli_wrapper_startup",
                     format!("{error:#}"),
@@ -625,7 +833,8 @@ pub(super) async fn spawn_codex(
                         "processId": spawned.process_id,
                         "processGroupId": spawned.process_group_id,
                     }),
-                );
+                )
+                .await;
                 // `.app` 经 `open` 启动时跟踪到的 PID 属于 open 进程，借助
                 // remote-debugging 端口参数定位真正的 Electron 进程树。
                 let launch_marker = format!("--remote-debugging-port={debug_port}");
@@ -638,7 +847,7 @@ pub(super) async fn spawn_codex(
                 .await
                 .map(|_| ());
                 if let Err(stop_error) = &stop_result {
-                    error_log::record_failure(
+                    error_log::record_failure_async(
                         "cleanup_failed",
                         "cleanup_macos_after_startup_patch_failure",
                         format!("{stop_error:#}"),
@@ -647,7 +856,8 @@ pub(super) async fn spawn_codex(
                             "processId": spawned.process_id,
                             "processGroupId": spawned.process_group_id,
                         }),
-                    );
+                    )
+                    .await;
                     eprintln!("Codex 启动补丁失败后的进程清理失败：{stop_error:#}");
                 }
                 if let Some(child) = spawned.child.take() {
@@ -1492,7 +1702,7 @@ async fn launch_windows_codex_without_compatibility(
     spawned.performance_status = "degraded".to_string();
     spawned.performance_detail =
         "Codex 已启动，但部分启动设置未能应用；页面功能以检测结果为准，下次启动将重试".to_string();
-    error_log::record_failure(
+    error_log::record_failure_async(
         "patch_degraded",
         "start_without_startup_patch",
         startup_error,
@@ -1500,15 +1710,22 @@ async fn launch_windows_codex_without_compatibility(
             "platform": "windows",
             "processId": spawned.process_id,
         }),
-    );
+    )
+    .await;
     Ok(spawned)
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-async fn spawned_codex_alive(spawned: &mut SpawnedCodex) -> Result<bool> {
+async fn probe_startup_process(
+    spawned: &mut SpawnedCodex,
+) -> Result<Option<crate::codex_startup_patch::StartupProcessExited>> {
+    use crate::codex_startup_patch::StartupProcessExited;
+
     #[cfg(windows)]
-    if let Some(process) = &mut spawned.startup_process {
-        let alive = process.refresh()?;
+    if let Some(process) = spawned.startup_process.take() {
+        let (process, alive) = refresh_windows_startup_process(process).await?;
+        let process = spawned.startup_process.insert(process);
+        let alive = alive?;
         spawned.process_id = Some(process.process_id());
         if let Some(child) = spawned.child.as_mut()
             && child
@@ -1518,78 +1735,71 @@ async fn spawned_codex_alive(spawned: &mut SpawnedCodex) -> Result<bool> {
         {
             spawned.child.take();
         }
-        return Ok(alive);
+        return Ok((!alive).then(|| StartupProcessExited {
+            process_id: spawned.process_id,
+            exit_code: process.exit_code().ok().flatten(),
+        }));
     }
     if let Some(child) = spawned.child.as_mut() {
-        return child
+        return Ok(child
             .try_wait()
-            .map(|status| status.is_none())
-            .context("检测 Codex 子进程状态失败");
+            .context("检测 Codex 子进程状态失败")?
+            .map(|status| StartupProcessExited {
+                process_id: spawned.process_id,
+                exit_code: status.code().map(|code| code as u32),
+            }));
     }
     #[cfg(windows)]
-    if let Some(process_id) = spawned.process_id {
-        // If opening the activation handle failed, keep the conservative PID probe.
-        return codey_runtime_core::windows_process_is_running(process_id);
+    if let Some(pid) = spawned.process_id
+        && !windows_pid_is_running(pid).await?
+    {
+        return Ok(Some(StartupProcessExited {
+            process_id: Some(pid),
+            exit_code: None,
+        }));
     }
-    Ok(true)
+    Ok(None)
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, test))]
 fn process_probe_confirms_exit(probe: Result<bool>, process_id: Option<u32>) -> bool {
     match probe {
         Ok(running) => !running,
         Err(error) => {
-            let _ = codey_runtime_core::diagnostic_log::append_diagnostic_log(
-                "launcher.process_probe_failed",
-                serde_json::json!({ "processId": process_id, "detail": format!("{error:#}") }),
-            );
+            record_process_probe_failure(process_id, &error);
             false
         }
     }
 }
 
-/// Resolves once the launched process is gone; never resolves without one.
+#[cfg(any(windows, target_os = "macos", test))]
+fn record_process_probe_failure(process_id: Option<u32>, error: &anyhow::Error) {
+    let _ = codey_runtime_core::diagnostic_log::append_diagnostic_log(
+        "launcher.process_probe_failed",
+        serde_json::json!({ "processId": process_id, "detail": format!("{error:#}") }),
+    );
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 async fn startup_process_exited(
-    spawned: Option<&mut SpawnedCodex>,
-) -> crate::codex_startup_patch::StartupProcessExited {
-    let Some(spawned) = spawned else {
-        return std::future::pending().await;
-    };
-    let mut interval = tokio::time::interval(Duration::from_secs(1));
-    interval.tick().await;
-    loop {
-        interval.tick().await;
-        if process_probe_confirms_exit(spawned_codex_alive(spawned).await, spawned.process_id) {
-            let exit_code = spawned.child.as_mut().and_then(|child| {
-                child
-                    .try_wait()
-                    .ok()
-                    .flatten()
-                    .and_then(|status| status.code())
-                    .map(|code| code as u32)
-            });
-            #[cfg(windows)]
-            let exit_code = exit_code.or_else(|| {
-                spawned
-                    .startup_process
-                    .as_ref()
-                    .and_then(|process| process.exit_code().ok().flatten())
-            });
-            let _ = codey_runtime_core::diagnostic_log::append_diagnostic_log(
-                "launcher.startup_process_exited",
-                serde_json::json!({
-                    "processId": spawned.process_id,
-                    "exitCode": exit_code,
-                    "exitCodeHex": exit_code.map(|code| format!("0x{code:08X}")),
-                }),
-            );
-            return crate::codex_startup_patch::StartupProcessExited {
-                process_id: spawned.process_id,
-                exit_code,
-            };
+    spawned: &mut SpawnedCodex,
+) -> Option<crate::codex_startup_patch::StartupProcessExited> {
+    let exited = match probe_startup_process(spawned).await {
+        Ok(status) => status?,
+        Err(error) => {
+            record_process_probe_failure(spawned.process_id, &error);
+            return None;
         }
-    }
+    };
+    let _ = codey_runtime_core::diagnostic_log::append_diagnostic_log(
+        "launcher.startup_process_exited",
+        serde_json::json!({
+            "processId": exited.process_id,
+            "exitCode": exited.exit_code,
+            "exitCodeHex": exited.exit_code.map(|code| format!("0x{code:08X}")),
+        }),
+    );
+    Some(exited)
 }
 
 /// 等待 CLI 包装器确认：启动期间进程退出会立即结束等待，
@@ -1600,11 +1810,23 @@ async fn confirm_cli_wrapper_startup(
     deadline: tokio::time::Instant,
     spawned: Option<&mut SpawnedCodex>,
 ) -> Result<()> {
-    let exited = startup_process_exited(spawned);
     let ready = wait_for_cli_wrapper(handshake, deadline);
-    tokio::select! {
-        exited = exited => Err(exited.into()),
-        result = ready => result,
+    let Some(spawned) = spawned else {
+        return ready.await;
+    };
+    tokio::pin!(ready);
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    interval.tick().await;
+    loop {
+        tokio::select! {
+            result = &mut ready => return result,
+            _ = interval.tick() => {
+                // Finish each refresh and restore its owned process handle before returning the handshake.
+                if let Some(exited) = startup_process_exited(spawned).await {
+                    return Err(exited.into());
+                }
+            }
+        }
     }
 }
 
@@ -1619,7 +1841,12 @@ async fn watch_cli_wrapper_marker(path: &std::path::Path, poll_interval: Duratio
     let mut invalid_logged = false;
     loop {
         interval.tick().await;
-        match CliWrapperMarker::read(path) {
+        let marker_path = path.to_owned();
+        match tokio::task::spawn_blocking(move || CliWrapperMarker::read(&marker_path))
+            .await
+            .context("读取 CLI 包装器执行记录任务异常退出")
+            .and_then(|result| result)
+        {
             Ok(None) => {}
             Ok(Some(marker)) => match marker.status {
                 CliWrapperMarkerStatus::Launching => {
@@ -1651,12 +1878,13 @@ async fn watch_cli_wrapper_marker(path: &std::path::Path, poll_interval: Duratio
             Err(error) => {
                 if !invalid_logged {
                     invalid_logged = true;
-                    error_log::record_failure(
+                    error_log::record_failure_async(
                         "compatibility_fallback",
                         "read_cli_wrapper_marker",
                         format!("{error:#}"),
                         serde_json::json!({ "marker": path }),
-                    );
+                    )
+                    .await;
                 }
             }
         }
@@ -1751,7 +1979,7 @@ async fn wait_for_cli_wrapper_with_timings(
         }
     })
     .await;
-    let _ = std::fs::remove_file(&marker_path);
+    let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(marker_path)).await;
     result.with_context(|| {
         if authenticated {
             "Codex CLI 包装器已连接，但等待目标程序执行确认超时"
@@ -1788,7 +2016,7 @@ pub(super) async fn reap_child_after_cleanup(mut child: Child, operation: &'stat
     let needs_kill = match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
         Ok(Ok(_)) => false,
         Ok(Err(error)) => {
-            error_log::record_failure(
+            error_log::record_failure_async(
                 "cleanup_failed",
                 operation,
                 error.to_string(),
@@ -1796,7 +2024,8 @@ pub(super) async fn reap_child_after_cleanup(mut child: Child, operation: &'stat
                     "processId": process_id,
                     "phase": "wait",
                 }),
-            );
+            )
+            .await;
             true
         }
         Err(_) => true,
@@ -1805,7 +2034,7 @@ pub(super) async fn reap_child_after_cleanup(mut child: Child, operation: &'stat
         return;
     }
     if let Err(error) = child.kill().await {
-        error_log::record_failure(
+        error_log::record_failure_async(
             "cleanup_failed",
             operation,
             error.to_string(),
@@ -1813,10 +2042,11 @@ pub(super) async fn reap_child_after_cleanup(mut child: Child, operation: &'stat
                 "processId": process_id,
                 "phase": "kill",
             }),
-        );
+        )
+        .await;
     }
     if let Err(error) = child.wait().await {
-        error_log::record_failure(
+        error_log::record_failure_async(
             "cleanup_failed",
             operation,
             error.to_string(),
@@ -1824,7 +2054,8 @@ pub(super) async fn reap_child_after_cleanup(mut child: Child, operation: &'stat
                 "processId": process_id,
                 "phase": "wait_after_kill",
             }),
-        );
+        )
+        .await;
     }
 }
 
@@ -1917,6 +2148,154 @@ fn spawn_command(command: Vec<String>, environment: &[(String, String)]) -> Resu
         performance_detail: String::new(),
         startup_injection_mode: String::new(),
     })
+}
+
+#[cfg(all(test, windows))]
+mod windows_exit_tests {
+    use super::*;
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    fn waiting_child() -> Child {
+        tokio::process::Command::new("cmd.exe")
+            .args(["/d", "/q", "/c", "set /p gate= & exit /b 37"])
+            .creation_flags(0x08000000)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn failed_windows_wait_probes_the_retained_handle_before_falling_back() {
+        let mut child = waiting_child();
+        let input = child.stdin.take().unwrap();
+        let pid = child.id().unwrap();
+        let handle = open_windows_wait_handle(pid).unwrap().unwrap();
+        let failed_wait = || {
+            let started = Err(anyhow::anyhow!("wait thread unavailable"));
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                wait_for_windows_handle_exit(&handle, pid, started),
+            )
+        };
+
+        let error = failed_wait().await.unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "wait thread unavailable");
+        drop(input);
+        assert_eq!(child.wait().await.unwrap().code(), Some(37));
+        assert_eq!(failed_wait().await.unwrap().unwrap(), Some(37));
+    }
+
+    #[tokio::test]
+    async fn all_windows_exit_watchers_deliver_the_signaled_exit_code() {
+        for source in ["direct", "pid", "desktop"] {
+            let mut process = waiting_child();
+            let mut input = process.stdin.take().unwrap();
+            let pid = process.id().unwrap();
+            let desktop = (source == "desktop").then(|| WindowsStartupProcess::open(pid).unwrap());
+            let child = Arc::new(Mutex::new(Some(process)));
+            let exited = Arc::new(AtomicBool::new(false));
+            let (_shutdown, exit, task) = spawn_codex_exit_watcher(
+                child.clone(),
+                (source == "pid").then_some(pid),
+                desktop,
+                exited.clone(),
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            // Keep Tokio time stationary while the child exits. Even a short
+            // polling interval would need a clock tick to deliver the result.
+            tokio::time::pause();
+            let frozen = tokio::time::Instant::now();
+            let (finished, hold) = std::sync::mpsc::channel::<()>();
+            let mut watchdog =
+                tokio::task::spawn_blocking(move || hold.recv_timeout(Duration::from_secs(3)));
+            let started = Instant::now();
+            input.write_all(b"go\r\n").await.unwrap();
+            drop(input);
+            let result = tokio::select! {
+                result = exit => result.unwrap(),
+                _ = &mut watchdog => panic!("{source} needed a timer tick to observe exit"),
+            };
+            assert_eq!(tokio::time::Instant::now(), frozen, "{source}");
+            finished.send(()).unwrap();
+            watchdog.await.unwrap().unwrap();
+            tokio::time::resume();
+            assert_eq!(result.exit_code, Some(37), "{source}");
+            eprintln!("{source} exit notification: {:?}", started.elapsed());
+            assert!(exited.load(Ordering::Acquire));
+            task.await.unwrap();
+            if source == "pid" {
+                assert_eq!(
+                    child_process_state(&child).await,
+                    ChildProcessState::Exited(Some(37))
+                );
+            } else {
+                assert!(child.lock().await.is_none());
+            }
+        }
+        assert_eq!(wait_for_windows_pid_exit(u32::MAX).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn shutdown_and_dropped_waits_release_the_windows_wait_thread() {
+        let mut process = waiting_child();
+        let input = process.stdin.take().unwrap();
+        let pid = process.id().unwrap();
+        let handle = Arc::new(open_windows_wait_handle(pid).unwrap().unwrap());
+        let child = Arc::new(Mutex::new(Some(process)));
+        let exited = Arc::new(AtomicBool::new(false));
+        let (shutdown, exit, task) =
+            spawn_codex_exit_watcher(child.clone(), None, None, exited.clone());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let started = Instant::now();
+        shutdown.send(()).unwrap();
+        let limit = Duration::from_millis(200);
+        tokio::time::timeout(limit, task).await.unwrap().unwrap();
+        eprintln!("watcher shutdown: {:?}", started.elapsed());
+        assert!(exit.await.is_err());
+        assert!(!exited.load(Ordering::Acquire));
+
+        for shutdown in [true, false] {
+            let (wait, thread) = WindowsPidWait::start(Arc::clone(&handle), pid).unwrap();
+            let (started_tx, started_rx) = oneshot::channel();
+            let (tx, rx) = oneshot::channel();
+            let task = tokio::spawn(async move {
+                let mut waiting = Box::pin(wait.wait());
+                assert!(futures_util::poll!(&mut waiting).is_pending());
+                started_tx.send(()).unwrap();
+                tokio::select! { _ = rx => {}, _ = waiting => panic!("child was still alive") }
+            });
+            started_rx.await.unwrap();
+            let started = Instant::now();
+            tokio::time::timeout(limit, async {
+                if shutdown {
+                    tx.send(()).unwrap();
+                    task.await.unwrap();
+                } else {
+                    task.abort();
+                    assert!(task.await.unwrap_err().is_cancelled());
+                }
+                tokio::task::spawn_blocking(move || thread.join().unwrap())
+                    .await
+                    .unwrap();
+            })
+            .await
+            .expect("cancelled OS thread must terminate");
+            eprintln!(
+                "wait thread joined (shutdown={shutdown}): {:?}",
+                started.elapsed()
+            );
+        }
+        assert_eq!(
+            child_process_state(&child).await,
+            ChildProcessState::Running
+        );
+        drop(input);
+        child.lock().await.take().unwrap().wait().await.unwrap();
+    }
 }
 
 #[cfg(test)]

@@ -394,16 +394,15 @@ const SHARED_CLIENT_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 /// to pick up root store changes. Channels have no fixed host, so the proxy is
 /// compared for an arbitrary host.
 pub(crate) async fn shared_notification_http_client() -> Result<Client> {
-    static SHARED: std::sync::OnceLock<SystemProxyClient> = std::sync::OnceLock::new();
-    let shared = match SHARED.get() {
-        Some(shared) => shared,
-        None => {
-            let client = SystemProxyClient::new_blocking(notification_http_client_builder)
-                .context("创建通知 HTTP 客户端失败")?
-                .with_max_age(SHARED_CLIENT_MAX_AGE);
-            SHARED.get_or_init(|| client)
-        }
-    };
+    static SHARED: tokio::sync::OnceCell<SystemProxyClient> = tokio::sync::OnceCell::const_new();
+    let shared = SHARED
+        .get_or_try_init(|| async {
+            SystemProxyClient::new(notification_http_client_builder)
+                .await
+                .context("创建通知 HTTP 客户端失败")
+                .map(|client| client.with_max_age(SHARED_CLIENT_MAX_AGE))
+        })
+        .await?;
     Ok(shared.current_for_any_host().await)
 }
 

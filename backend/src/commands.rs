@@ -139,7 +139,7 @@ pub struct AppState {
     /// ClawBot flows, and constructing a reqwest client loads the system root
     /// certificates, which is measurable on the startup path.
     wechat_claw_login_http_client:
-        std::sync::OnceLock<crate::system_proxy_client::SystemProxyClient>,
+        tokio::sync::OnceCell<crate::system_proxy_client::SystemProxyClient>,
     /// Official-account resolution started before the update check so the two
     /// startup waits overlap.
     official_account_probe_prewarm: Mutex<Option<OfficialAccountProbePrewarm>>,
@@ -286,7 +286,7 @@ impl AppState {
             webhook_http_client_override: None,
             #[cfg(test)]
             notification_codex_home: None,
-            wechat_claw_login_http_client: std::sync::OnceLock::new(),
+            wechat_claw_login_http_client: tokio::sync::OnceCell::new(),
             official_account_probe_prewarm: Mutex::new(None),
             official_account_logins: Mutex::new(crate::official_accounts::LoginSessions::default()),
             official_siwc_logins: Mutex::new(crate::official_accounts::SiwcLoginSessions::default()),
@@ -410,12 +410,14 @@ impl AppState {
     /// iLink 地址随渠道变化，按任意主机判定系统代理是否变化。
     pub(crate) async fn wechat_claw_login_http_client(&self) -> reqwest::Client {
         self.wechat_claw_login_http_client
-            .get_or_init(|| {
-                crate::system_proxy_client::SystemProxyClient::new_blocking(
+            .get_or_init(|| async {
+                crate::system_proxy_client::SystemProxyClient::new(
                     wechat_claw_login_http_client_builder,
                 )
+                .await
                 .expect("create WeChat ClawBot login HTTP client")
             })
+            .await
             .current_for_any_host()
             .await
     }
@@ -647,18 +649,19 @@ impl AppState {
                 {
                     Ok(Ok(result)) => result,
                     Ok(Err(error)) => {
-                        error_log::record_failure(
+                        error_log::record_failure_async(
                             "patch_status_failed",
                             "list_plugins",
                             format!("{error:#}"),
                             json!({
                                 "codexHome": home,
                             }),
-                        );
+                        )
+                        .await;
                         api_error_message(error.to_string())
                     }
                     Err(error) => {
-                        error_log::record_failure(
+                        error_log::record_failure_async(
                             "patch_status_failed",
                             "list_plugins",
                             error.to_string(),
@@ -666,7 +669,8 @@ impl AppState {
                                 "codexHome": home,
                                 "taskJoinFailed": true,
                             }),
-                        );
+                        )
+                        .await;
                         api_error_message(format!("插件列表任务异常退出：{error}"))
                     }
                 }
@@ -769,12 +773,13 @@ where
         return Ok(false);
     }
     restore_default_context_budgets(state).await?;
-    error_log::record_failure(
+    error_log::record_failure_async(
         "context_recovery",
         "restore_default_context_budgets_for_launch",
         reason.to_string(),
         json!({ "purpose": purpose.as_str() }),
-    );
+    )
+    .await;
     Ok(true)
 }
 
@@ -895,7 +900,7 @@ async fn commit_official_launch_routes(
     let known_provider_ids = official_accounts::known_official_account_provider_ids(&previous);
     let current_accounts = state.official_accounts();
     let probe_home = home.clone();
-    let (official_launch, account_provider_ids) = tokio::task::spawn_blocking(move || {
+    let (previous, next, account_provider_ids) = tokio::task::spawn_blocking(move || {
         let mut official_launch = official_launch;
         let account_provider_ids =
             official_launch.reconcile_current_accounts(&probe_home, &current_accounts)?;
@@ -904,14 +909,21 @@ async fn commit_official_launch_routes(
             account_provider_ids,
             &known_provider_ids,
         )?;
-        Ok::<_, anyhow::Error>((official_launch, account_provider_ids))
+        let next = if previous.local_router_enabled {
+            route_config_for_official_probe(&previous, official_launch)
+        } else {
+            Ok(read_only_config_for_official_probe(
+                previous.clone(),
+                official_launch.status,
+            ))
+        };
+        Ok::<_, anyhow::Error>((previous, next, account_provider_ids))
     })
     .await
     .map_err(|error| format!("校验官方账号线路任务异常退出：{error}"))?
     .map_err(|error| format!("校验官方账号线路失败：{error:#}"))?;
+    let mut next = next?;
     if !previous.local_router_enabled {
-        let mut next =
-            read_only_config_for_official_probe(previous.clone(), official_launch.status);
         official_accounts::prune_deleted_account_state(&mut next, &account_provider_ids);
         if persisted_config_changed(&previous, &next) {
             next.settings_revision = previous.settings_revision.saturating_add(1);
@@ -920,7 +932,6 @@ async fn commit_official_launch_routes(
         *state.config.write().await = next;
         return Ok(());
     }
-    let mut next = route_config_for_official_probe(&previous, official_launch)?;
     official_accounts::reconcile_official_route_changes_async(
         &previous,
         &mut next,
@@ -934,12 +945,13 @@ async fn commit_official_launch_routes(
         official_accounts::reconcile_official_account_short_names(&state.official_accounts(), &next)
             .await
     {
-        error_log::record_failure(
+        error_log::record_failure_async(
             "official_account_short_name_reconcile_failed",
             "prepare_routes_for_current_launch",
             error,
             json!({}),
-        );
+        )
+        .await;
     }
 
     if persisted_config_changed(&previous, &next) {
@@ -1576,12 +1588,13 @@ pub async fn load_codey_config(state: &Arc<AppState>) -> Result<Value, String> {
     let runtime_running = state.runtime.lock().await.is_some();
     timings.mark("runtimeLockMs");
     if !runtime_running && let Err(error) = prepare_routes_for_current_launch(state).await {
-        error_log::record_failure(
+        error_log::record_failure_async(
             "route_prepare_failed",
             "load_codey_config",
             error,
             json!({}),
-        );
+        )
+        .await;
     }
     timings.mark("prepareRoutesMs");
     let imported = ensure_default_route_imported(state).await;
@@ -1628,12 +1641,13 @@ pub(super) async fn ensure_default_route_imported(state: &Arc<AppState>) -> bool
     let current_provider = match current_codex_provider_for_initial_import().await {
         Ok(provider) => provider,
         Err(error) => {
-            error_log::record_failure(
+            error_log::record_failure_async(
                 "route_import_failed",
                 "ensure_default_route_imported",
                 error,
                 json!({}),
-            );
+            )
+            .await;
             return false;
         }
     };
@@ -1648,7 +1662,7 @@ pub(super) async fn ensure_default_route_imported(state: &Arc<AppState>) -> bool
             status.changed
         }
         Err(error) => {
-            error_log::record_failure(
+            error_log::record_failure_async(
                 "route_import_failed",
                 "ensure_default_route_imported",
                 error,
@@ -1656,7 +1670,8 @@ pub(super) async fn ensure_default_route_imported(state: &Arc<AppState>) -> bool
                     "providerId": current_provider.id,
                     "providerName": current_provider.name,
                 }),
-            );
+            )
+            .await;
             false
         }
     }
@@ -2529,12 +2544,13 @@ async fn hot_reload_runtime_request_log_locked(
         Ok(None) => RouteRequestLogHotReloadOutcome::default(),
         Err(error) => {
             let error = format!("请求日志热更新失败：{error:#}");
-            error_log::record_failure(
+            error_log::record_failure_async(
                 "route_request_log_hot_reload_failed",
                 "reconfigure_route_request_log",
                 error.clone(),
                 json!({}),
-            );
+            )
+            .await;
             RouteRequestLogHotReloadOutcome::failed(error)
         }
     }
@@ -2563,7 +2579,7 @@ fn schedule_crashpad_pending_refresh(state: &Arc<AppState>, protection_enabled: 
         match result {
             Ok(run) => {
                 if !run.cleanup.errors.is_empty() || run.cleanup.still_over_limit {
-                    error_log::record_failure(
+                    error_log::record_failure_async(
                         "cleanup_failed",
                         "refresh_crashpad_pending_protection",
                         if run.cleanup.still_over_limit {
@@ -2579,7 +2595,8 @@ fn schedule_crashpad_pending_refresh(state: &Arc<AppState>, protection_enabled: 
                             "stillOverLimit": run.cleanup.still_over_limit,
                             "bytesReclaimed": run.cleanup.bytes_reclaimed,
                         }),
-                    );
+                    )
+                    .await;
                 }
                 stats.replace(run.snapshot);
             }
@@ -2841,14 +2858,15 @@ async fn hot_reload_runtime_subagent_config_locked(
                 return SubagentHotReloadOutcome::pending_restart(error.to_string());
             }
             let error = format!("{error:#}");
-            error_log::record_failure(
+            error_log::record_failure_async(
                 "patch_verification_failed",
                 "reconcile_subagent_runtime_files",
                 error.clone(),
                 json!({
                     "roleCount": config.subagent_roles.len(),
                 }),
-            );
+            )
+            .await;
             SubagentHotReloadOutcome::failed(error)
         }
     }
@@ -3050,12 +3068,15 @@ async fn query_stored_official_account_usage(
         .await
         {
             Ok(Ok(_)) => {}
-            Ok(Err(error)) => error_log::record_failure(
-                "official_account_plan_update_failed",
-                "query_official_account_usage",
-                format!("{error:#}"),
-                json!({ "accountId": account_id }),
-            ),
+            Ok(Err(error)) => {
+                error_log::record_failure_async(
+                    "official_account_plan_update_failed",
+                    "query_official_account_usage",
+                    format!("{error:#}"),
+                    json!({ "accountId": account_id }),
+                )
+                .await
+            }
             Err(_) => {}
         }
     }
@@ -3130,12 +3151,13 @@ async fn mark_official_account_invalid(
         Ok(Err(error)) => format!("{error:#}"),
         Err(error) => format!("保存官方账号失效标记任务异常退出：{error}"),
     };
-    error_log::record_failure(
+    error_log::record_failure_async(
         "official_account_invalid_save_failed",
         "mark_official_account_invalid",
         error,
         json!({ "accountId": account_id }),
-    );
+    )
+    .await;
     false
 }
 

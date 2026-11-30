@@ -132,13 +132,17 @@ pub(crate) async fn resolve_official_upstream_auth(
 
 /// 不使用凭据缓存的 TTL 判断账号是否存在，旧路由快照也必须遵守删除结果。
 pub(crate) async fn validate_managed_official_account(auth: &OfficialRouteAuth) -> Result<()> {
-    let metadata = std::fs::metadata(&auth.record_path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            anyhow::anyhow!("官方账号已移除，请刷新线路后重试")
-        } else {
-            anyhow::anyhow!(error).context("无法确认官方账号记录，已停止转发")
-        }
-    })?;
+    let path = auth.record_path.clone();
+    let metadata = tokio::task::spawn_blocking(move || std::fs::metadata(path))
+        .await
+        .context("无法确认官方账号记录，已停止转发")?
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                anyhow::anyhow!("官方账号已移除，请刷新线路后重试")
+            } else {
+                anyhow::anyhow!(error).context("无法确认官方账号记录，已停止转发")
+            }
+        })?;
     anyhow::ensure!(metadata.is_file(), "官方账号记录不是文件，已停止转发");
     Ok(())
 }
@@ -475,5 +479,61 @@ pub(crate) fn upstream_authority(base_url: &str) -> String {
     match url.port() {
         Some(port) => format!("{host}:{port}"),
         None => host,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn managed_auth_checks_every_snapshot_after_deletion() {
+        let dir = tokio::task::spawn_blocking(|| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("account"), b"{}").unwrap();
+            dir
+        })
+        .await
+        .unwrap();
+        let path = dir.path().join("account");
+        let mut auth = OfficialRouteAuth {
+            account_id: "fixture".into(),
+            email: None,
+            path: path.clone(),
+            record_path: path.clone(),
+            siwc_path: None,
+            accepts_incoming_authorization: true,
+        };
+        validate_managed_official_account(&auth).await.unwrap();
+        tokio::task::spawn_blocking(move || std::fs::remove_file(path))
+            .await
+            .unwrap()
+            .unwrap();
+        for result in futures_util::future::join_all(
+            (0..16).map(|_| validate_managed_official_account(&auth)),
+        )
+        .await
+        {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "官方账号已移除，请刷新线路后重试"
+            );
+        }
+        auth.record_path = dir.path().to_owned();
+        assert_eq!(
+            validate_managed_official_account(&auth)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "官方账号记录不是文件，已停止转发"
+        );
+        auth.record_path = dir.path().join("invalid\0name");
+        assert_eq!(
+            validate_managed_official_account(&auth)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "无法确认官方账号记录，已停止转发"
+        );
     }
 }

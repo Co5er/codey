@@ -479,12 +479,24 @@ async fn merge_changes(
             )
         };
         if refresh_roots {
-            let mut native = native.lock().unwrap_or_else(|error| error.into_inner());
-            if reset_roots {
-                native.reset_children();
-            }
-            let result = native.refresh_children(&shared.native_home);
-            if result.is_err() {
+            let native = Arc::clone(&native);
+            let state = Arc::clone(&shared);
+            let home = shared.native_home.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                if state.stopped.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let mut native = native.lock().unwrap_or_else(|error| error.into_inner());
+                if state.stopped.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if reset_roots {
+                    native.reset_children();
+                }
+                native.refresh_children(&home)
+            })
+            .await;
+            if !matches!(result, Ok(Ok(()))) {
                 shared.degraded();
             }
         }
