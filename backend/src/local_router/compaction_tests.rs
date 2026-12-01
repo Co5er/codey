@@ -2,6 +2,185 @@ use super::tests::router_config;
 use super::*;
 use crate::config::RemoteCompactionProtocol;
 
+#[tokio::test]
+async fn rollout_recovery_restart_hands_off_and_recalls_without_using_rate_limited_source() {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const SENTINEL: &str = "EARLY_file_error_E39";
+    let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (mut config, source, model) =
+        router_config(format!("http://{}/v1", a.local_addr().unwrap()));
+    config.profiles[0].supports_remote_compaction = true;
+    let mut target = config.profiles[0].clone();
+    target.id = "offline-target".into();
+    target.base_url = format!("http://{}/v1", b.local_addr().unwrap());
+    let target_id = target.provider_id().to_owned();
+    config.profiles.push(target);
+    config
+        .selected_models_by_provider
+        .insert(target_id.clone(), vec![model.clone()]);
+    config.model_context_by_provider.insert(
+        target_id.clone(),
+        BTreeMap::from([(
+            model.clone(),
+            crate::config::ModelContextConfig {
+                context_window_tokens: 1_000_000,
+                auto_compact_token_limit: None,
+                reserve_output_tokens: None,
+            },
+        )]),
+    );
+    let thread = Uuid::new_v4().to_string();
+    let source_model = model_alias(&source, &model);
+    let target_model = model_alias(&target_id, &model);
+    let history = json!({"type":"message","role":"user","content":SENTINEL});
+    let sealed = json!({"type":"compaction","encrypted_content":"source-only-offline-cipher"});
+    let hits_a = Arc::new(AtomicUsize::new(0));
+    let source_mock = tokio::spawn({
+        let hits = Arc::clone(&hits_a);
+        let sealed = sealed.clone();
+        async move {
+            let (mut socket, _) = a.accept().await.unwrap();
+            read_http_request(&mut socket).await.unwrap();
+            write_json_response(
+                &mut socket,
+                200,
+                &json!({"id":"source-window","status":"completed","output":[sealed]}),
+            )
+            .await
+            .unwrap();
+            drop(socket);
+            loop {
+                let (mut socket, _) = a.accept().await.unwrap();
+                hits.fetch_add(1, Ordering::Relaxed);
+                read_http_request(&mut socket).await.unwrap();
+                write_json_response(
+                    &mut socket,
+                    429,
+                    &json!({"error":{"code":"rate_limit_exceeded","message":"source exhausted"}}),
+                )
+                .await
+                .unwrap();
+            }
+        }
+    });
+    let client = test_http_client_builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let post = |router: &LocalRouter, model: &str, input: Value| {
+        client
+            .post(format!("{}/responses", router.endpoint.base_url))
+            .bearer_auth(&router.endpoint.token)
+            .header("thread-id", &thread)
+            .json(&json!({"model":model,"input":input,"stream":false}))
+    };
+    let seed = LocalRouter::start(&config).await.unwrap();
+    let trigger = json!({"type":"compaction_trigger"});
+    let result = post(&seed, &source_model, json!([history, trigger]))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(result["output"], json!([sealed]));
+    let home = tokio::task::spawn_blocking({
+        let thread = thread.clone();
+        move || {
+            let home = tempfile::tempdir().unwrap();
+            let sessions = home.path().join("sessions");
+            std::fs::create_dir(&sessions).unwrap();
+            let mut file = std::fs::File::create(sessions.join(format!("rollout-test-{thread}.jsonl"))).unwrap();
+            for record in [
+                json!({"type":"session_meta","payload":{"id":thread}}),
+                json!({"type":"turn_context","payload":{"turn_id":"early","model":source_model}}),
+                json!({"type":"response_item","payload":history}),
+                json!({"type":"compacted","payload":{"replacement_history":result["output"],"resume_metadata":{"previous_turn_settings":{"model":source_model}}}}),
+            ] { writeln!(file,"{record}").unwrap(); }
+            // Source detection during prepare and the cold replay both see the writer's partial UTF-8 tail.
+            file.write_all(b"{\"type\":\"event_msg\",\"payload\":{\"message\":\"\xe4").unwrap();
+            home
+        }
+    }).await.unwrap();
+    let old_cache = seed.portable_history_cache.clone();
+    seed.stop().await.unwrap();
+    drop(seed);
+    assert!(old_cache.upgrade().is_none());
+    let router = Arc::new(LocalRouter::start(&config).await.unwrap());
+    router
+        .portable_history_cache
+        .upgrade()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .rollout_home_override = Some(home.path().to_owned());
+    let prepared = tokio::task::spawn_blocking({
+        let router = Arc::clone(&router);
+        let prepare = json!({"threadId":thread,"targetProviderId":target_id,"targetModel":model});
+        let path = home.path().to_owned();
+        move || {
+            router
+                .portable_compaction_from_home("prepare", &prepare, &path)
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(prepared["required"], true);
+    let handle = json!({"threadId":thread,"token":prepared["token"]});
+    let target_mock = tokio::spawn(async move {
+        for id in ["summary", "recall"] {
+            let (mut socket, _) = b.accept().await.unwrap();
+            let request = read_http_request(&mut socket).await.unwrap();
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let text = body["input"].to_string();
+            assert!(text.contains(SENTINEL));
+            assert!(!body.to_string().contains("source-only-offline-cipher"));
+            write_json_response(&mut socket,200,&json!({"id":id,"status":"completed","output":[
+                {"type":"message","role":"assistant","content":[{"type":"output_text","text":SENTINEL}]}
+            ]})).await.unwrap();
+        }
+    });
+    let summary = post(&router, &target_model, json!([sealed, trigger]))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        router.portable_compaction("status", &handle).unwrap()["state"],
+        "completed"
+    );
+    router.portable_compaction("confirm", &handle).unwrap();
+    assert!(router.bindings.lock().unwrap().routes[&format!("thread-id:{thread}")].portable);
+    let mut recall = summary["output"].as_array().unwrap().clone();
+    recall.push(json!({"role":"user","content":"Recall the error code."}));
+    let answer = post(&router, &target_model, Value::Array(recall))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(answer["output"][0]["content"][0]["text"], SENTINEL);
+    target_mock.await.unwrap();
+    assert_eq!(hits_a.load(Ordering::Relaxed), 0);
+    router.stop().await.unwrap();
+    source_mock.abort();
+    assert!(source_mock.await.unwrap_err().is_cancelled());
+}
+
 #[test]
 fn gateway_summary_budget_uses_route_alias_without_cross_route_fallback() {
     let metadata = BTreeMap::from([

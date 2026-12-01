@@ -1,6 +1,34 @@
 use super::*;
+
 use crate::route_request_log::RequestInputState;
 use serde::de::{DeserializeSeed, SeqAccess};
+
+async fn run_rollout_recovery(
+    body: Value,
+    permit: Option<OwnedSemaphorePermit>,
+    recover: impl FnOnce(&Value) -> rollout_recovery::RolloutRecoveryOutcome + Send + 'static,
+) -> (
+    Value,
+    Option<OwnedSemaphorePermit>,
+    rollout_recovery::RolloutRecoveryOutcome,
+) {
+    use rollout_recovery::{RecoveryUnavailableReason, RolloutRecoveryOutcome};
+    // Either owner can outlive the request. The body and its reservation stay together,
+    // including when Tokio drops a queued task before it ever starts.
+    let original = Arc::new((body, permit));
+    let worker = Arc::clone(&original);
+    let outcome = tokio::task::spawn_blocking(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recover(&worker.0))).unwrap_or(
+            RolloutRecoveryOutcome::Unavailable(RecoveryUnavailableReason::Panicked),
+        )
+    })
+    .await
+    .unwrap_or(RolloutRecoveryOutcome::Unavailable(
+        RecoveryUnavailableReason::Cancelled,
+    ));
+    let (body, permit) = Arc::into_inner(original).expect("rollout worker has finished");
+    (body, permit, outcome)
+}
 
 const INSPECT_NATIVE_HISTORY: &str = "inspect Responses history with Value";
 
@@ -2364,13 +2392,72 @@ impl RouterServer {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .snapshot();
-            if attempt.prepare_target(
+            let hot = attempt.prepare_target(
                 &mut body,
                 &cache,
                 portable_target_metadata.as_ref(),
                 &mut request._body_budget_permit,
                 &self.request_body_budget,
-            ) {
+            );
+            drop(cache);
+            let mut path = "hot";
+            let mut status = match hot {
+                TargetPreparation::Prepared => "prepared",
+                TargetPreparation::Rejected => "rejected",
+                TargetPreparation::CacheMiss { .. } => "cache_miss",
+            };
+            let mut unavailable = None;
+            if let TargetPreparation::CacheMiss { input_limit } = hot
+                && let Some(key) = portable_request_key(&request)
+                && let Some(thread) = key.strip_prefix("thread-id:")
+            {
+                path = "cold";
+                let thread = thread.to_owned();
+                let (index, home) = self.rollout_recovery_context();
+                let (worker, _request_alive) = oneshot::channel::<()>();
+                let outcome;
+                (body, request._body_budget_permit, outcome) = run_rollout_recovery(
+                    body,
+                    request._body_budget_permit.take(),
+                    move |original| {
+                        let home = home
+                            .as_deref()
+                            .unwrap_or_else(|| crate::codex_config::codex_home());
+                        rollout_recovery::recover_for_portable_target(
+                            home,
+                            &index,
+                            &thread,
+                            original,
+                            || worker.is_closed(),
+                        )
+                    },
+                )
+                .await;
+                match outcome {
+                    rollout_recovery::RolloutRecoveryOutcome::Recovered(restoration) => {
+                        if let Some(restored) = attempt.prepare_target_with_restoration(
+                            restoration,
+                            input_limit,
+                            &mut request._body_budget_permit,
+                            &self.request_body_budget,
+                        ) {
+                            body = restored;
+                            status = "prepared";
+                        } else {
+                            status = "rejected";
+                        }
+                    }
+                    rollout_recovery::RolloutRecoveryOutcome::Unavailable(reason) => {
+                        unavailable = Some(reason);
+                        status = "unavailable";
+                    }
+                }
+            }
+            let _ = codey_runtime_core::diagnostic_log::append_diagnostic_log(
+                "router.portable_handoff",
+                json!({"path":path, "outcome":status, "reason":unavailable}),
+            );
+            if attempt.uses_target {
                 body_mutated = true;
                 encoded_body = None;
             }
@@ -3463,6 +3550,25 @@ where
 mod native_metadata_tests {
     use super::super::{lifecycle_tests::test_server, tests::router_config};
     use super::*;
+
+    #[tokio::test]
+    async fn rollout_recovery_worker_panic_returns_the_source_body_and_its_permit() {
+        let original = json!({"input":[{"type":"compaction","encrypted_content":"source-only"}]});
+        let pool = Arc::new(Semaphore::new(3));
+        let permit = Arc::clone(&pool).try_acquire_many_owned(2).unwrap();
+        let (body, permit, outcome) =
+            run_rollout_recovery(original.clone(), Some(permit), |_| panic!("fixture")).await;
+        assert_eq!(body, original);
+        assert_eq!(pool.available_permits(), 1);
+        assert!(matches!(
+            outcome,
+            rollout_recovery::RolloutRecoveryOutcome::Unavailable(
+                rollout_recovery::RecoveryUnavailableReason::Panicked
+            )
+        ));
+        drop(permit);
+        assert_eq!(pool.available_permits(), 3);
+    }
 
     fn request(body: Vec<u8>) -> HttpRequest {
         HttpRequest {

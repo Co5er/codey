@@ -2,9 +2,9 @@ use serde::Serialize;
 
 use super::*;
 
-const PORTABLE_HISTORY_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const PORTABLE_HISTORY_BYTES: usize = 16 * 1024 * 1024;
 const PORTABLE_HISTORY_ENTRIES: usize = 64;
-const PORTABLE_HISTORY_ITEMS: usize = 16_384;
+pub(super) const PORTABLE_HISTORY_ITEMS: usize = 16_384;
 const PORTABLE_HISTORY_TTL: Duration = Duration::from_secs(15 * 60);
 pub(crate) const PORTABLE_HISTORY_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -90,6 +90,9 @@ pub(crate) struct PortableHistoryEntry {
 pub(crate) struct PortableHistoryCache {
     entries: VecDeque<Arc<PortableHistoryEntry>>,
     budget: Arc<Mutex<HistoryBudget>>,
+    pub(super) rollout_index_cache: Arc<Mutex<rollout_recovery::RolloutIndexCache>>,
+    #[cfg(test)]
+    pub(super) rollout_home_override: Option<PathBuf>,
     #[cfg(test)]
     materializations: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -176,7 +179,7 @@ impl PortableHistorySnapshot {
         portable_request_size(body)?;
         let scope = portable_scope(key, route, model);
         let instructions = instructions_digest(body)?;
-        let plan = self.plan(scope, instructions, body)?;
+        let plan = self.plan(scope, instructions, body).ok()?;
         let mut reservation =
             HistoryReservation::acquire(&self.budget, plan.normalization_budget(false)?)?;
         let mut history = json!({"input": plan.materialize(false)});
@@ -234,7 +237,14 @@ impl PortableHistoryCheckpoint {
     }
 }
 
+#[derive(Debug)]
+pub(super) enum RestoreError {
+    CacheMiss,
+    Rejected,
+}
+
 impl PortableHistorySnapshot {
+    #[cfg(test)]
     pub(crate) fn restoration<'a>(
         &'a self,
         key: &str,
@@ -242,24 +252,29 @@ impl PortableHistorySnapshot {
         model: &str,
         body: &'a Value,
     ) -> Option<PortableHistoryRestore<'a>> {
-        let body_bytes = portable_request_size(body)?;
-        let instructions = instructions_digest(body)?;
+        self.try_restoration(key, route, model, body).ok()
+    }
+
+    pub(super) fn try_restoration<'a>(
+        &'a self,
+        key: &str,
+        route: &RouteTarget,
+        model: &str,
+        body: &'a Value,
+    ) -> Result<PortableHistoryRestore<'a>, RestoreError> {
+        let body_bytes = portable_request_size(body).ok_or(RestoreError::Rejected)?;
+        let instructions = instructions_digest(body).ok_or(RestoreError::Rejected)?;
         let plan = self.plan(portable_scope(key, route, model), instructions, body)?;
-        let old_input_bytes = serialized_size(body.get("input")?, PORTABLE_HISTORY_BYTES)?;
-        let input_bytes = plan.normalization_budget(true)?;
-        let restored_bytes = body_bytes
-            .checked_sub(old_input_bytes)?
-            .checked_add(input_bytes)?;
-        if restored_bytes > PORTABLE_HISTORY_BYTES {
-            return None;
-        }
-        Some(PortableHistoryRestore {
-            body,
-            plan,
+        let restored_bytes = plan
+            .restored_size(body, body_bytes)
+            .ok_or(RestoreError::Rejected)?;
+        Ok(PortableHistoryRestore {
+            item_count: plan.items.len(),
+            input: RestoreInput::Snapshot(body, plan),
             body_bytes,
             restored_bytes,
             #[cfg(test)]
-            materializations: Arc::clone(&self.materializations),
+            materializations: Some(Arc::clone(&self.materializations)),
         })
     }
 
@@ -268,16 +283,16 @@ impl PortableHistorySnapshot {
         scope: [u8; 32],
         instructions: Option<[u8; 32]>,
         body: &'a Value,
-    ) -> Option<HistoryPlan<'a>> {
+    ) -> Result<HistoryPlan<'a>, RestoreError> {
         if let Some(text) = body.get("input").and_then(Value::as_str) {
-            return Some(HistoryPlan {
+            return Ok(HistoryPlan {
                 items: Vec::new(),
                 text: Some(text),
                 trigger: None,
                 expanded: false,
             });
         }
-        let (mut items, trigger) = request_history(body)?;
+        let (mut items, trigger) = request_history(body).ok_or(RestoreError::Rejected)?;
         let expanded = items.iter().any(|item| is_opaque_compaction(item));
         if expanded {
             let now = Instant::now();
@@ -291,13 +306,20 @@ impl PortableHistorySnapshot {
                         .zip(&entry.output)
                         .all(|(actual, expected)| *actual == expected)
             });
-            let entry = matches.next()?;
+            let entry = matches.next().ok_or(RestoreError::CacheMiss)?;
             if matches.any(|other| other.checkpoint.input != entry.checkpoint.input) {
-                return None;
+                return Err(RestoreError::Rejected);
             }
             let tail = &items[entry.output.len()..];
-            if entry.checkpoint.input.len().checked_add(tail.len())? > PORTABLE_HISTORY_ITEMS {
-                return None;
+            if entry
+                .checkpoint
+                .input
+                .len()
+                .checked_add(tail.len())
+                .ok_or(RestoreError::Rejected)?
+                > PORTABLE_HISTORY_ITEMS
+            {
+                return Err(RestoreError::Rejected);
             }
             items = entry
                 .checkpoint
@@ -306,8 +328,8 @@ impl PortableHistorySnapshot {
                 .chain(tail.iter().copied())
                 .collect();
         }
-        validate_history(items.iter().copied(), false)?;
-        Some(HistoryPlan {
+        validate_history(items.iter().copied(), false).ok_or(RestoreError::Rejected)?;
+        Ok(HistoryPlan {
             items,
             text: None,
             trigger,
@@ -317,20 +339,60 @@ impl PortableHistorySnapshot {
 }
 
 pub(crate) struct PortableHistoryRestore<'a> {
-    body: &'a Value,
-    plan: HistoryPlan<'a>,
+    input: RestoreInput<'a>,
+    item_count: usize,
     body_bytes: usize,
     restored_bytes: usize,
     #[cfg(test)]
-    materializations: Arc<std::sync::atomic::AtomicUsize>,
+    materializations: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+enum RestoreInput<'a> {
+    Snapshot(&'a Value, HistoryPlan<'a>),
+    Rollout(Value, RetainedMemoryBudget),
 }
 
 impl PortableHistoryRestore<'_> {
+    pub(super) fn from_recovered_input(
+        body: &Value,
+        mut items: Vec<Value>,
+        allocation: RetainedMemoryBudget,
+    ) -> Option<PortableHistoryRestore<'static>> {
+        instructions_digest(body)?;
+        let (_, trigger) = request_history(body)?;
+        let item_count = items.len();
+        if item_count.checked_add(usize::from(trigger.is_some()))? > PORTABLE_HISTORY_ITEMS {
+            return None;
+        }
+        validate_history(items.iter(), false)?;
+        let plan = HistoryPlan {
+            items: items.iter().collect(),
+            text: None,
+            trigger,
+            expanded: true,
+        };
+        let body_bytes = portable_request_size(body)?;
+        let restored_bytes = plan.restored_size(body, body_bytes)?;
+        if let Some(trigger) = trigger {
+            items.push(trigger.clone());
+        }
+        let mut history = replace_history(body, Value::Array(items))?;
+        normalize_and_validate(&mut history)?;
+        Some(PortableHistoryRestore {
+            input: RestoreInput::Rollout(history, allocation),
+            item_count,
+            body_bytes,
+            restored_bytes,
+            #[cfg(test)]
+            materializations: None,
+        })
+    }
+
     // 对纯文本历史按一字节一个 token 的上界计量，并预留协议项开销和摘要指令。
     pub(crate) fn input_token_bound(&self) -> Option<u64> {
         let bytes = self
             .restored_bytes
-            .checked_add(self.plan.items.len().checked_mul(32)?)?
+            .checked_add(self.item_count.checked_mul(32)?)?
             .checked_add(4096)?;
         u64::try_from(bytes).ok()
     }
@@ -343,29 +405,47 @@ impl PortableHistoryRestore<'_> {
 
     pub(crate) fn materialize(self) -> Option<Value> {
         #[cfg(test)]
-        self.materializations
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut restored = if self.plan.expanded {
-            let mut object = serde_json::Map::new();
-            for (field, value) in self.body.as_object()? {
-                if field != "input" {
-                    object.insert(field.clone(), value.clone());
-                }
-            }
-            object.insert("input".into(), self.plan.materialize(true));
-            Value::Object(object)
-        } else {
-            self.body.clone()
-        };
-        normalize_native_responses_context(&mut restored, true);
-        let (items, _) = request_history(&restored)?;
-        if items.iter().any(|item| item["type"] == "compaction") {
-            return None;
+        if let Some(counter) = self.materializations {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        validate_history(items.iter().copied(), false)?;
-        serialized_size(&restored, PORTABLE_HISTORY_BYTES)?;
-        Some(restored)
+        match self.input {
+            RestoreInput::Rollout(restored, _allocation) => Some(restored),
+            RestoreInput::Snapshot(body, plan) => {
+                let mut restored = if plan.expanded {
+                    replace_history(body, plan.materialize(true))?
+                } else {
+                    body.clone()
+                };
+                normalize_and_validate(&mut restored)?;
+                Some(restored)
+            }
+        }
     }
+}
+
+fn replace_history(body: &Value, input: Value) -> Option<Value> {
+    let mut object = serde_json::Map::new();
+    for (field, value) in body.as_object()? {
+        if field != "input" {
+            object.insert(field.clone(), value.clone());
+        }
+    }
+    object.insert("input".into(), input);
+    Some(Value::Object(object))
+}
+
+fn normalize_and_validate(restored: &mut Value) -> Option<()> {
+    normalize_native_responses_context(restored, true);
+    let (items, _) = request_history(restored)?;
+    if items.iter().any(|item| {
+        item["type"] == "compaction" || item.get("encrypted_content").is_some_and(|v| !v.is_null())
+    }) {
+        return None;
+    }
+    validate_history(items, false)?;
+    validate_cross_route_context(restored).ok()?;
+    serialized_size(restored, PORTABLE_HISTORY_BYTES)?;
+    Some(())
 }
 
 struct HistoryPlan<'a> {
@@ -376,6 +456,13 @@ struct HistoryPlan<'a> {
 }
 
 impl HistoryPlan<'_> {
+    fn restored_size(&self, body: &Value, bytes: usize) -> Option<usize> {
+        let old = serialized_size(body.get("input")?, PORTABLE_HISTORY_BYTES)?;
+        let restored = bytes
+            .checked_sub(old)?
+            .checked_add(self.normalization_budget(true)?)?;
+        (restored <= PORTABLE_HISTORY_BYTES).then_some(restored)
+    }
     // Codey 摘要解码后可能含需 JSON 转义的字符，提前预留上界再复制。
     fn normalization_budget(&self, include_trigger: bool) -> Option<usize> {
         let mut bytes = self.serialized_bytes(include_trigger)?;
@@ -468,7 +555,7 @@ fn instructions_digest(body: &Value) -> Option<Option<[u8; 32]>> {
     Some(Some(digest.finalize().into()))
 }
 
-fn portable_request_size(body: &Value) -> Option<usize> {
+pub(super) fn portable_request_size(body: &Value) -> Option<usize> {
     body.as_object()?;
     for name in ["previous_response_id", "conversation", "prompt"] {
         if body
@@ -481,7 +568,7 @@ fn portable_request_size(body: &Value) -> Option<usize> {
     serialized_size(body, PORTABLE_HISTORY_BYTES)
 }
 
-fn request_history(body: &Value) -> Option<(Vec<&Value>, Option<&Value>)> {
+pub(super) fn request_history(body: &Value) -> Option<(Vec<&Value>, Option<&Value>)> {
     let input = body.get("input")?;
     let items = match input {
         Value::Array(items) => items.as_slice(),
@@ -506,7 +593,7 @@ fn serialized_size(value: &(impl Serialize + ?Sized), limit: usize) -> Option<us
     bounded_json_bytes(&value, limit).ok()
 }
 
-fn is_opaque_compaction(item: &Value) -> bool {
+pub(super) fn is_opaque_compaction(item: &Value) -> bool {
     item["type"] == "compaction"
         && item
             .get("encrypted_content")

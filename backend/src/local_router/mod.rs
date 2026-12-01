@@ -215,6 +215,7 @@ mod resource_budget;
 mod response_delivery;
 mod response_failure;
 mod responses;
+mod rollout_recovery;
 mod server;
 mod sse;
 mod sse_anthropic;

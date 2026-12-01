@@ -139,7 +139,7 @@ impl LocalRouter {
         self.portable_compaction_from_home(operation, payload, crate::codex_config::codex_home())
     }
 
-    fn portable_compaction_from_home(
+    pub(super) fn portable_compaction_from_home(
         &self,
         operation: &str,
         payload: &Value,
@@ -383,6 +383,13 @@ impl LocalRouter {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum TargetPreparation {
+    Prepared,
+    CacheMiss { input_limit: u64 },
+    Rejected,
+}
+
 pub(crate) struct PortableAttempt {
     bindings: Arc<Mutex<RouteBindings>>,
     key: String,
@@ -393,7 +400,7 @@ pub(crate) struct PortableAttempt {
     target: Arc<RouteTarget>,
     target_model: String,
     pub(crate) uses_target: bool,
-    retry_source: bool,
+    pub(super) retry_source: bool,
     completed: bool,
 }
 
@@ -510,32 +517,49 @@ impl PortableAttempt {
         Ok(Some(attempt))
     }
 
-    pub(crate) fn prepare_target(
+    pub(super) fn prepare_target(
         &mut self,
         body: &mut Value,
         cache: &PortableHistorySnapshot,
         metadata: Option<&serde_json::Map<String, Value>>,
         permit: &mut Option<OwnedSemaphorePermit>,
         body_budget: &Arc<Semaphore>,
-    ) -> bool {
+    ) -> TargetPreparation {
+        let Some(input_limit) = self.target_input_limit(body, metadata) else {
+            return TargetPreparation::Rejected;
+        };
+        let restoration = match cache.try_restoration(&self.key, &self.source, &self.model, body) {
+            Ok(restoration) => restoration,
+            Err(RestoreError::CacheMiss) => return TargetPreparation::CacheMiss { input_limit },
+            Err(RestoreError::Rejected) => return TargetPreparation::Rejected,
+        };
+        let Some(restored) =
+            self.prepare_target_with_restoration(restoration, input_limit, permit, body_budget)
+        else {
+            return TargetPreparation::Rejected;
+        };
+        *body = restored;
+        TargetPreparation::Prepared
+    }
+
+    fn target_input_limit(
+        &self,
+        body: &Value,
+        metadata: Option<&serde_json::Map<String, Value>>,
+    ) -> Option<u64> {
         if self.retry_source {
-            return false;
+            return None;
         }
-        let Some(metadata) = metadata.filter(|metadata| {
+        let metadata = metadata.filter(|metadata| {
             matches!(
                 metadata.get("codey_context_source").and_then(Value::as_str),
                 Some("official_catalog" | "user_declared" | "plugin_declared")
             )
-        }) else {
-            return false;
-        };
-        let Some(window) = metadata
+        })?;
+        let window = metadata
             .get("context_window")
             .and_then(Value::as_u64)
-            .filter(|n| *n > 0)
-        else {
-            return false;
-        };
+            .filter(|n| *n > 0)?;
         let window = window.saturating_mul(
             metadata
                 .get("effective_context_window_percent")
@@ -548,35 +572,26 @@ impl PortableAttempt {
             .and_then(Value::as_u64)
             .filter(|limit| *limit > 0)
             .map_or(window, |limit| window.min(limit));
-        let Ok(output_budget) = gateway_compaction_output_budget(body, Some(metadata)) else {
-            return false;
-        };
-        let Some(restoration) = cache.restoration(&self.key, &self.source, &self.model, body)
-        else {
-            return false;
-        };
-        if restoration
-            .input_token_bound()
-            .and_then(|input| input.checked_add(output_budget))
-            .is_none_or(|total| total > window)
-        {
-            return false;
+        let output_budget = gateway_compaction_output_budget(body, Some(metadata)).ok()?;
+        window.checked_sub(output_budget)
+    }
+
+    pub(super) fn prepare_target_with_restoration(
+        &mut self,
+        restoration: PortableHistoryRestore<'_>,
+        input_limit: u64,
+        permit: &mut Option<OwnedSemaphorePermit>,
+        body_budget: &Arc<Semaphore>,
+    ) -> Option<Value> {
+        if self.retry_source || restoration.input_token_bound()? > input_limit {
+            return None;
         }
-        let Some(required_bytes) = restoration.request_budget_bytes() else {
-            return false;
-        };
+        let required_bytes = restoration.request_budget_bytes()?;
         // 新增许可先独立持有；恢复或校验失败时自动归还，原请求预算保持不变。
-        let Ok(additional_permit) =
+        let additional_permit =
             reserve_request_body_budget_growth(permit.as_ref(), body_budget, required_bytes)
-        else {
-            return false;
-        };
-        let Some(restored) = restoration.materialize() else {
-            return false;
-        };
-        if validate_cross_route_context(&restored).is_err() {
-            return false;
-        }
+                .ok()?;
+        let restored = restoration.materialize()?;
         if let Some(additional_permit) = additional_permit {
             if let Some(held) = permit.as_mut() {
                 held.merge(additional_permit);
@@ -584,9 +599,8 @@ impl PortableAttempt {
                 *permit = Some(additional_permit);
             }
         }
-        *body = restored;
         self.uses_target = true;
-        true
+        Some(restored)
     }
 
     pub(crate) async fn target_metadata(
@@ -2490,7 +2504,7 @@ mod tests {
             Some(&target_metadata(1_000_000)),
             &mut None,
             &Arc::new(Semaphore::new(REQUEST_BODY_BUDGET_PERMITS)),
-        )
+        ) == TargetPreparation::Prepared
     }
 
     #[tokio::test]
@@ -2539,13 +2553,10 @@ mod tests {
                     .clone(),
             ),
         ] {
-            assert!(!attempt.prepare_target(
-                &mut body,
-                &snapshot,
-                metadata.as_ref(),
-                &mut permit,
-                &pool
-            ));
+            assert_eq!(
+                attempt.prepare_target(&mut body, &snapshot, metadata.as_ref(), &mut permit, &pool),
+                TargetPreparation::Rejected
+            );
             assert_eq!(body, original);
             assert_eq!(attempt.route().provider_id, source);
             assert_eq!(permit.as_ref().unwrap().num_permits(), held);
@@ -2553,13 +2564,16 @@ mod tests {
         let blocker = Arc::clone(&pool)
             .try_acquire_many_owned(pool.available_permits() as u32)
             .unwrap();
-        assert!(!attempt.prepare_target(
-            &mut body,
-            &snapshot,
-            Some(&target_metadata(1_000_000)),
-            &mut permit,
-            &pool
-        ));
+        assert_eq!(
+            attempt.prepare_target(
+                &mut body,
+                &snapshot,
+                Some(&target_metadata(1_000_000)),
+                &mut permit,
+                &pool
+            ),
+            TargetPreparation::Rejected
+        );
         assert_eq!(
             snapshot
                 .materializations
@@ -2569,13 +2583,16 @@ mod tests {
         assert_eq!(body, original);
         assert_eq!(permit.as_ref().unwrap().num_permits(), held);
         drop(blocker);
-        assert!(attempt.prepare_target(
-            &mut body,
-            &snapshot,
-            Some(&target_metadata(1_000_000)),
-            &mut permit,
-            &pool
-        ));
+        assert_eq!(
+            attempt.prepare_target(
+                &mut body,
+                &snapshot,
+                Some(&target_metadata(1_000_000)),
+                &mut permit,
+                &pool
+            ),
+            TargetPreparation::Prepared
+        );
         assert_eq!(
             snapshot
                 .materializations
@@ -2639,13 +2656,16 @@ mod tests {
                     .request_budget_bytes()
                     .unwrap();
                 assert!(request_body_budget_permit_count(required).unwrap() > held.unwrap_or(0));
-                assert!(!attempt.prepare_target(
-                    &mut body,
-                    &snapshot,
-                    Some(&metadata),
-                    &mut permit,
-                    &pool,
-                ));
+                assert_eq!(
+                    attempt.prepare_target(
+                        &mut body,
+                        &snapshot,
+                        Some(&metadata),
+                        &mut permit,
+                        &pool,
+                    ),
+                    TargetPreparation::Rejected
+                );
                 materializations += 1;
                 assert_eq!(
                     snapshot
@@ -2664,7 +2684,10 @@ mod tests {
         }
         let mut body = json!({"input":[opaque,{"type":"compaction_trigger"}]});
         let mut permit = None;
-        assert!(attempt.prepare_target(&mut body, &snapshot, Some(&metadata), &mut permit, &pool));
+        assert_eq!(
+            attempt.prepare_target(&mut body, &snapshot, Some(&metadata), &mut permit, &pool),
+            TargetPreparation::Prepared
+        );
         assert_eq!(attempt.route().provider_id, target);
         assert!(permit.as_ref().unwrap().num_permits() > 0);
         assert_eq!(
@@ -2678,7 +2701,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn portable_small_target_window_keeps_source_credentials_and_ciphertext() {
+    async fn portable_history_hot_small_window_keeps_source_without_reading_rollout() {
         let (router, upstream, source, target, model) = fixture().await;
         {
             let mut snapshot = router.snapshot.write().unwrap();
@@ -2688,6 +2711,31 @@ mod tests {
                 .unwrap()
                 .context_window_tokens = 8192;
         }
+        // The matching cold preimage would fit the small target. Its use would send the next
+        // request with target credentials; the mock below requires a source fallback instead.
+        let home = tempfile::tempdir().unwrap();
+        let sessions = home.path().join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        rusqlite::Connection::open(home.path().join("state_5.sqlite"))
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE threads (id TEXT, rollout_path TEXT);
+             INSERT INTO threads VALUES ('parent','sessions/rollout-fixture-parent.jsonl');",
+            )
+            .unwrap();
+        let rows = [
+            json!({"type":"session_meta","payload":{"id":"parent"}}),
+            json!({"type":"response_item","payload":{"role":"user","content":"fits"}}),
+            json!({"type":"compacted","payload":{"replacement_history":[
+                {"type":"compaction","encrypted_content":"small-target-source-window"}]}}),
+        ];
+        std::fs::write(
+            sessions.join("rollout-fixture-parent.jsonl"),
+            rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        )
+        .unwrap();
+        let cache = router.portable_history_cache.upgrade().unwrap();
+        cache.lock().unwrap().rollout_home_override = Some(home.path().to_owned());
         let mock = tokio::spawn(async move {
             for native in [true, false] {
                 let (mut socket, _) = upstream.accept().await.unwrap();
@@ -2758,6 +2806,15 @@ mod tests {
                 &json!({"threadId":"parent","token":prepared["token"]}),
             )
             .unwrap();
+        assert!(
+            cache
+                .lock()
+                .unwrap()
+                .rollout_index_cache
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
         mock.await.unwrap();
         router.stop().await.unwrap();
     }

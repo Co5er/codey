@@ -995,6 +995,24 @@ pub(crate) struct RouterServer {
 const MAX_PROXIED_CLIENTS: usize = 8;
 
 impl RouterServer {
+    // 两种缓存随同一台网关释放。索引有独立的锁和预算，热映射过期不影响偏移索引。
+    pub(super) fn rollout_recovery_context(
+        &self,
+    ) -> (
+        Arc<Mutex<rollout_recovery::RolloutIndexCache>>,
+        Option<PathBuf>,
+    ) {
+        let cache = self
+            .portable_history_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        #[cfg(test)]
+        let home = cache.rollout_home_override.clone();
+        #[cfg(not(test))]
+        let home = None;
+        (Arc::clone(&cache.rollout_index_cache), home)
+    }
+
     /// 线路地址无效时直接返回当前客户端，错误留给后续发送步骤报告。
     pub(crate) async fn default_client(&self, route: &RouteTarget) -> reqwest::Client {
         match route.upstream_url.as_deref() {

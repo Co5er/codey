@@ -18,10 +18,12 @@ use serde_json::{Value, json, value::RawValue};
 
 const ROLLOUT_READ_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_ROLLOUT_LINE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const COMPACTION_ROLLOUT_LINE_BYTES: usize = 32 * 1024 * 1024;
 
 pub(crate) struct BoundedRolloutReader<R> {
     reader: R,
     line: Vec<u8>,
+    line_limit: usize,
     pub(crate) skipping_line: bool,
     #[cfg(test)]
     pub(crate) peak_capacity: usize,
@@ -29,9 +31,14 @@ pub(crate) struct BoundedRolloutReader<R> {
 
 impl<R: BufRead> BoundedRolloutReader<R> {
     pub(crate) fn new(reader: R) -> Self {
+        Self::with_line_limit(reader, MAX_ROLLOUT_LINE_BYTES)
+    }
+
+    pub(crate) fn with_line_limit(reader: R, line_limit: usize) -> Self {
         Self {
             reader,
             line: Vec::new(),
+            line_limit,
             skipping_line: false,
             #[cfg(test)]
             peak_capacity: 0,
@@ -42,6 +49,17 @@ impl<R: BufRead> BoundedRolloutReader<R> {
     pub(crate) fn next_line(
         &mut self,
         mut skipped: impl FnMut(&[u8]),
+    ) -> std::io::Result<Option<&str>> {
+        self.read_line(false, |chunk| {
+            skipped(chunk);
+            Ok(())
+        })
+    }
+
+    fn read_line(
+        &mut self,
+        allow_partial_utf8_tail: bool,
+        mut skipped: impl FnMut(&[u8]) -> std::io::Result<()>,
     ) -> std::io::Result<Option<&str>> {
         if self.line.capacity() > 256 * 1024 {
             self.line = Vec::new();
@@ -62,22 +80,20 @@ impl<R: BufRead> BoundedRolloutReader<R> {
             let newline = memchr::memchr(b'\n', available);
             let len = newline.map_or(available.len(), |index| index + 1);
             let chunk = &available[..len];
-            if !self.skipping_line && len > MAX_ROLLOUT_LINE_BYTES - self.line.len() {
-                skipped(&self.line);
+            if !self.skipping_line && len > self.line_limit - self.line.len() {
+                skipped(&self.line)?;
                 self.line = Vec::new();
                 self.skipping_line = true;
             }
             if self.skipping_line {
-                skipped(chunk);
+                skipped(chunk)?;
                 self.reader.consume(len);
                 self.skipping_line = newline.is_none();
                 continue;
             }
             let needed = self.line.len() + len;
             if needed > self.line.capacity() {
-                let capacity = needed
-                    .max(2 * self.line.capacity())
-                    .min(MAX_ROLLOUT_LINE_BYTES);
+                let capacity = needed.max(2 * self.line.capacity()).min(self.line_limit);
                 self.line.reserve_exact(capacity - self.line.len());
                 #[cfg(test)]
                 {
@@ -90,9 +106,20 @@ impl<R: BufRead> BoundedRolloutReader<R> {
                 break;
             }
         }
-        std::str::from_utf8(&self.line)
-            .map(Some)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        match std::str::from_utf8(&self.line) {
+            Ok(line) => Ok(Some(line)),
+            Err(error) if allow_partial_utf8_tail && error.error_len().is_none() => Ok(None),
+            Err(error) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+        }
+    }
+
+    pub(crate) fn next_checked_line(&mut self) -> Result<Option<&str>> {
+        Ok(self.read_line(true, |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                "会话记录单行超出读取上限",
+            ))
+        })?)
     }
 }
 
@@ -637,7 +664,7 @@ fn scan_rollout_model(
     Ok(model)
 }
 
-fn checked_path(home: &Path, path: &Path) -> Result<PathBuf> {
+pub(crate) fn checked_path(home: &Path, path: &Path) -> Result<PathBuf> {
     let path = path.canonicalize()?;
     if !path.starts_with(home) {
         bail!("会话元数据不在 Codex 数据目录内");
@@ -683,7 +710,7 @@ fn metadata_record(line: &str, wanted_type: &str) -> Option<Value> {
 }
 
 #[derive(Default)]
-struct RolloutIdentity {
+pub(crate) struct RolloutIdentity {
     seen: bool,
     ancestors: HashSet<String>,
     current_session: bool,
@@ -696,8 +723,12 @@ fn own_settings(record: &Value, thread_id: &str) -> bool {
 }
 
 impl RolloutIdentity {
+    pub(crate) fn allows_thread(&self, id: &str, thread_id: &str) -> bool {
+        id == thread_id || (!self.current_session && self.ancestors.contains(id))
+    }
+
     // 首条元数据确定文件归属；分叉历史随后可以包含已声明的父会话和祖先。
-    fn observe(&mut self, record: &Value, thread_id: &str) -> Result<bool> {
+    pub(crate) fn observe(&mut self, record: &Value, thread_id: &str) -> Result<bool> {
         if record["type"] != "session_meta" {
             self.require_owner()?;
             if own_settings(record, thread_id) {
@@ -722,9 +753,12 @@ impl RolloutIdentity {
         {
             let parent = parent.as_str().context("无效的父会话标识")?;
             validate_thread_id(parent)?;
-            if parent != thread_id {
-                self.ancestors.insert(parent.to_owned());
-            }
+            anyhow::ensure!(parent != id && parent != thread_id, "会话父链循环");
+            anyhow::ensure!(
+                id != thread_id || first || self.ancestors.contains(parent),
+                "会话头部未声明此父会话"
+            );
+            self.ancestors.insert(parent.to_owned());
         }
         // 继承回合的时间会被重写，只有明确属于本会话的元数据或设置事件能结束继承段。
         self.current_session =
@@ -739,7 +773,7 @@ impl RolloutIdentity {
         }
     }
 
-    fn require_owner(&self) -> Result<()> {
+    pub(crate) fn require_owner(&self) -> Result<()> {
         if !self.seen {
             bail!("无法确认会话记录标识");
         }
@@ -747,10 +781,7 @@ impl RolloutIdentity {
     }
 }
 
-// 压缩后的 turn_context 可能已记录失败的目标模型，源模型只取压缩记录自身。
-// 官方直连的原始模型名保留为无前缀值；调用方只能向官方同模型尝试完整重放，
-// 不能据此推断原账号或把历史标记为可移植。
-pub(crate) fn native_compaction_source(home: &Path, thread_id: &str) -> Result<Option<String>> {
+pub(crate) fn resolve_rollout_path(home: &Path, thread_id: &str) -> Result<Option<PathBuf>> {
     validate_thread_id(thread_id)?;
     let home = home.canonicalize().context("找不到 Codex 数据目录")?;
     let mut rollout = None;
@@ -779,27 +810,32 @@ pub(crate) fn native_compaction_source(home: &Path, thread_id: &str) -> Result<O
             break;
         }
     }
-    let Some(rollout) = rollout
+    rollout
         .filter(|p| p.is_file())
         .or_else(|| crate::message_delete::find_rollout_file_by_session_id(&home, thread_id))
-    else {
+        .map(|path| checked_path(&home, &path))
+        .transpose()
+}
+
+// 压缩后的 turn_context 可能已记录失败的目标模型，源模型只取压缩记录自身。
+// 官方直连的原始模型名保留为无前缀值；调用方只能向官方同模型尝试完整重放，
+// 不能据此推断原账号或把历史标记为可移植。
+pub(crate) fn native_compaction_source(home: &Path, thread_id: &str) -> Result<Option<String>> {
+    let Some(rollout) = resolve_rollout_path(home, thread_id)? else {
         return Ok(None);
     };
     let mut identity = RolloutIdentity::default();
     let mut source = None;
     let mut native_history = false;
     let mut provider = None;
-    let mut reader = BufReader::with_capacity(
-        ROLLOUT_READ_BUFFER_BYTES,
-        File::open(checked_path(&home, &rollout)?)?,
+    let file = File::open(rollout)?;
+    let len = file.metadata()?.len();
+    let mut reader = BoundedRolloutReader::with_line_limit(
+        BufReader::with_capacity(ROLLOUT_READ_BUFFER_BYTES, file.take(len)),
+        COMPACTION_ROLLOUT_LINE_BYTES,
     );
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            break;
-        }
-        let Some(record) = metadata_record(&line, "compacted") else {
+    while let Some(line) = reader.next_checked_line()? {
+        let Some(record) = metadata_record(line, "compacted") else {
             identity.require_owner()?;
             continue;
         };
@@ -977,6 +1013,53 @@ mod tests {
                 "id":"ancestor","model_provider":"ancestor-provider"
             }}),
         ]
+    }
+
+    #[test]
+    fn session_model_accepts_native_fork_resume_and_spawn_lineage() {
+        const OWNER: &str = "019f0000-0000-7000-8000-000000000002";
+        const PARENT: &str = "019f0000-0000-7000-8000-000000000001";
+        let home = rollout_home();
+        let db = Connection::open(home.path().join("state_5.sqlite")).unwrap();
+        db.execute("UPDATE threads SET id=?1", [OWNER]).unwrap();
+        let meta = |payload| json!({"timestamp":"2026-11-01T00:00:00Z","type":"session_meta","payload":payload});
+        let turn = |model| json!({"type":"turn_context","payload":{"turn_id":"019f0000-0000-7000-8000-000000000003","cwd":"/repo","model":model}});
+        let settings = json!({"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":OWNER,
+            "thread_settings":{"model":"child/fork","model_provider_id":"codey_router"}}});
+        let fork = meta(
+            json!({"id":OWNER,"forked_from_id":PARENT,"source":"vscode","cli_version":"0.172.0","model_provider":"codey_router"}),
+        );
+        let mut records = vec![fork.clone(), settings, turn("child/fork")];
+        write_rollout(home.path(), &records);
+        assert_eq!(read(home.path(), OWNER).unwrap()["model"], "child/fork");
+        records.push(turn("child/resumed"));
+        write_rollout(home.path(), &records);
+        assert_eq!(read(home.path(), OWNER).unwrap()["model"], "child/resumed");
+
+        let spawn = meta(json!({"id":OWNER,"source":{"subagent":{"thread_spawn":{
+            "parent_thread_id":PARENT,"depth":1,"agent_nickname":"worker","agent_role":"default"
+        }}},"cli_version":"0.172.0","model_provider":"codey_router"}));
+        // A spawned thread can have its own empty history or inherit an explicitly declared fork.
+        for inherited in [false, true] {
+            let mut child = spawn.clone();
+            let mut records = Vec::new();
+            if inherited {
+                child["payload"]["forked_from_id"] = PARENT.into();
+                records.extend([
+                    child.clone(),
+                    meta(json!({"id":PARENT,"source":"cli","model_provider":"openai"})),
+                    turn("parent/inherited"),
+                    child,
+                ]);
+            } else {
+                records.push(child);
+            }
+            records.push(turn("child/worker"));
+            write_rollout(home.path(), &records);
+            let result = read(home.path(), OWNER).unwrap();
+            assert_eq!(result["model"], "child/worker");
+            assert_eq!(result["modelProvider"], "codey_router");
+        }
     }
 
     #[test]
