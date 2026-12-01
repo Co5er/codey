@@ -11,8 +11,8 @@ const OPENAI_API_CURATED_MARKETPLACE: &str = "openai-api-curated";
 const LEGACY_REMOTE_MARKETPLACE: &str = "openai-curated-remote";
 const CODEY_CURATED_MARKETPLACE: &str = "codey-curated";
 const ROLE_SPECIFIC_PLUGINS_MARKETPLACE: &str = "role-specific-plugins";
-const CODEY_CURATED_MARKETPLACE_ZIP: &[u8] =
-    include_bytes!("../../../assets/plugin-marketplaces/openai-curated-remote.zip");
+const CODEY_CURATED_MARKETPLACE_ZIP_ZST: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/openai-curated-remote.zip.zst"));
 
 pub fn ensure_openai_curated_marketplace_config(home: &Path) -> anyhow::Result<bool> {
     ensure_managed_remote_registration_available(home)?;
@@ -60,7 +60,8 @@ pub fn ensure_openai_curated_remote_marketplace_available(
     ensure_managed_remote_registration_available(home)?;
     let mut initialized = false;
     if local_openai_curated_remote_marketplace_root(home)?.is_none() {
-        install_openai_curated_remote_marketplace_zip(home, CODEY_CURATED_MARKETPLACE_ZIP)?;
+        let zip_bytes = decode_embedded_marketplace_zip()?;
+        install_openai_curated_remote_marketplace_zip(home, &zip_bytes)?;
         initialized = true;
     }
     let configured = ensure_openai_curated_remote_marketplace_config(home)?;
@@ -68,6 +69,17 @@ pub fn ensure_openai_curated_remote_marketplace_available(
         initialized,
         configured,
     })
+}
+
+fn decode_embedded_marketplace_zip() -> anyhow::Result<Vec<u8>> {
+    const MAX_ZIP_BYTES: u64 = 64 * 1024 * 1024;
+    let size = zstd::zstd_safe::get_frame_content_size(CODEY_CURATED_MARKETPLACE_ZIP_ZST)
+        .ok()
+        .flatten()
+        .filter(|size| *size <= MAX_ZIP_BYTES)
+        .context("内置插件市场帧的解压大小无效")?;
+    zstd::bulk::decompress(CODEY_CURATED_MARKETPLACE_ZIP_ZST, size as usize)
+        .context("解压内置插件市场失败")
 }
 
 pub fn openai_curated_marketplace_status(home: &Path) -> MarketplaceStatus {
@@ -796,6 +808,41 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_marketplace_matches_every_original_zip_entry() {
+        let original = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/plugin-marketplaces/openai-curated-remote.zip"
+        ))
+        .unwrap();
+        #[cfg(debug_assertions)]
+        assert!(CODEY_CURATED_MARKETPLACE_ZIP_ZST.len() < original.len());
+        #[cfg(not(debug_assertions))]
+        assert!(CODEY_CURATED_MARKETPLACE_ZIP_ZST.len() + 1536 * 1024 <= original.len());
+        let decoded = decode_embedded_marketplace_zip().unwrap();
+        let mut expected = zip::ZipArchive::new(Cursor::new(original)).unwrap();
+        let mut actual = zip::ZipArchive::new(Cursor::new(decoded)).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        for index in 0..expected.len() {
+            let mut source = expected.by_index(index).unwrap();
+            let mut stored = actual.by_index(index).unwrap();
+            assert_eq!(stored.name_raw(), source.name_raw());
+            assert_eq!(stored.compression(), zip::CompressionMethod::Stored);
+            if let Some(mode) = source.unix_mode() {
+                assert_eq!(stored.unix_mode(), Some(mode), "{}", source.name());
+            }
+            let mut original = Vec::new();
+            let mut decoded = Vec::new();
+            source.read_to_end(&mut original).unwrap();
+            stored.read_to_end(&mut decoded).unwrap();
+            assert!(
+                decoded == original,
+                "mismatched content in {}",
+                source.name()
+            );
+        }
+    }
 
     fn expected_marketplace_path(path: &Path) -> String {
         marketplace_config_path(path)

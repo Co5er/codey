@@ -10,7 +10,7 @@ use anyhow::{Context, bail};
 use futures_util::stream::FuturesUnordered;
 use futures_util::{Sink, SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -30,27 +30,60 @@ pub type BridgeHandler = Arc<
         + Sync,
 >;
 
+#[derive(Debug)]
+struct PumpEvaluateRequest {
+    script: String,
+    await_promise: bool,
+    reply: oneshot::Sender<anyhow::Result<Value>>,
+}
+
 #[must_use = "dropping the handle closes the CDP bridge message pump"]
 #[derive(Debug)]
 pub struct BridgePumpHandle {
     task: Option<tokio::task::JoinHandle<()>>,
     closing: Arc<AtomicBool>,
     shutdown: Arc<Notify>,
-    /// 发送端随泵任务一起释放（含被中止），接收端据此得知泵已结束。
-    finished: watch::Receiver<()>,
+    evaluations: mpsc::Sender<PumpEvaluateRequest>,
 }
 
 impl BridgePumpHandle {
     pub fn is_finished(&self) -> bool {
-        self.task
-            .as_ref()
-            .is_none_or(tokio::task::JoinHandle::is_finished)
+        self.evaluations.is_closed()
     }
 
     /// 消息泵结束时返回，看门狗据此立即重建桥接，不必等下一轮巡检。
     pub async fn finished(&self) {
-        let mut finished = self.finished.clone();
-        while finished.changed().await.is_ok() {}
+        self.evaluations.closed().await;
+    }
+
+    pub async fn evaluate_script_with_await_promise(
+        &self,
+        script: &str,
+        await_promise: bool,
+    ) -> anyhow::Result<Value> {
+        self.evaluate_script_with_await_promise_timeout(script, await_promise, CDP_COMMAND_TIMEOUT)
+            .await
+    }
+
+    pub async fn evaluate_script_with_await_promise_timeout(
+        &self,
+        script: &str,
+        await_promise: bool,
+        timeout: Duration,
+    ) -> anyhow::Result<Value> {
+        let (reply, reply_rx) = oneshot::channel();
+        tokio::time::timeout(timeout, async {
+            self.evaluations
+                .send(PumpEvaluateRequest {
+                    script: script.to_owned(),
+                    await_promise,
+                    reply,
+                })
+                .await
+                .map_err(|_| anyhow::anyhow!("CDP bridge pump closed"))?;
+            reply_rx.await.context("CDP bridge pump closed")?
+        })
+        .await?
     }
 
     pub async fn close(mut self) {
@@ -536,15 +569,21 @@ pub async fn install_bridge_with_timings(
     };
     drop(probe_timer);
 
+    Ok((spawn_bridge_pump(session, websocket_url), probe))
+}
+
+fn spawn_bridge_pump(
+    session: CdpSession<ConnectedCdpSocket>,
+    websocket_url: &str,
+) -> BridgePumpHandle {
     let closing = Arc::new(AtomicBool::new(false));
     let shutdown = Arc::new(Notify::new());
     let task_closing = Arc::clone(&closing);
     let task_shutdown = Arc::clone(&shutdown);
     let task_websocket_url = websocket_url.to_owned();
-    let (finished_tx, finished) = watch::channel(());
+    let (evaluations, requests) = mpsc::channel(4);
     let task = tokio::spawn(async move {
-        let _finished = finished_tx;
-        if let Err(error) = run_bridge_pump(session, task_closing, task_shutdown).await {
+        if let Err(error) = run_bridge_pump(session, task_closing, task_shutdown, requests).await {
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "bridge.pump_failed",
                 json!({
@@ -555,15 +594,12 @@ pub async fn install_bridge_with_timings(
         }
     });
 
-    Ok((
-        BridgePumpHandle {
-            task: Some(task),
-            closing,
-            shutdown,
-            finished,
-        },
-        probe,
-    ))
+    BridgePumpHandle {
+        task: Some(task),
+        closing,
+        shutdown,
+        evaluations,
+    }
 }
 
 pub fn runtime_evaluate_params(script: &str) -> Value {
@@ -721,6 +757,7 @@ async fn run_bridge_pump(
     session: CdpSession<ConnectedCdpSocket>,
     closing: Arc<AtomicBool>,
     shutdown: Arc<Notify>,
+    mut requests: mpsc::Receiver<PumpEvaluateRequest>,
 ) -> anyhow::Result<()> {
     let CdpSession {
         socket,
@@ -738,6 +775,7 @@ async fn run_bridge_pump(
     let mut ready = VecDeque::<BridgeCompletion>::new();
     let mut concurrent = FuturesUnordered::<BridgeCallFuture>::new();
     let mut serial = FuturesUnordered::<BridgeCallFuture>::new();
+    let mut pending_evals = HashMap::<u64, oneshot::Sender<anyhow::Result<Value>>>::new();
     let mut stream_open = true;
 
     while let Some(message) = binding_calls.pop_front() {
@@ -798,12 +836,33 @@ async fn run_bridge_pump(
                     ready.push_back(completion);
                 }
             }
+            Some(request) = requests.recv(), if can_read => {
+                // Keep the binding queue bounded. The caller's deadline also covers waiting
+                // for capacity; a late reply to a cancelled evaluation has no recipient.
+                pending_evals.retain(|_, reply| !reply.is_closed());
+                if request.reply.is_closed() {
+                    continue;
+                }
+                let id = next_message_id();
+                let params = runtime_evaluate_params_with_await_promise(
+                    &request.script,
+                    request.await_promise,
+                );
+                pending_evals.insert(id, request.reply);
+                send_pump_evaluate(&mut writer, id, params).await?;
+            }
             message = reader.next(), if can_read => {
                 match message {
                     Some(Ok(Message::Text(text))) => {
                         let value = serde_json::from_str::<Value>(&text)
                             .context("failed to parse CDP message")?;
-                        if value.get("method").and_then(Value::as_str)
+                        if let Some(id) = value["id"].as_u64()
+                            && let Some(reply) = pending_evals.remove(&id)
+                        {
+                            let result = command_result(value, "Runtime.evaluate", id)
+                                .and_then(ensure_runtime_evaluate_succeeded);
+                            let _ = reply.send(result);
+                        } else if value.get("method").and_then(Value::as_str)
                             == Some("Runtime.bindingCalled")
                         {
                             queue_bridge_dispatch(
@@ -816,6 +875,9 @@ async fn run_bridge_pump(
                     }
                     Some(Ok(Message::Close(_))) | None => {
                         stream_open = false;
+                        requests.close();
+                        while requests.try_recv().is_ok() {}
+                        pending_evals.clear();
                     }
                     Some(Ok(_)) => {}
                     Some(Err(error)) => {
@@ -942,17 +1004,7 @@ where
         }
     };
     let message_id = next_message_id();
-    let sent = writer
-        .send(Message::Text(
-            json!({
-                "id": message_id,
-                "method": "Runtime.evaluate",
-                "params": runtime_evaluate_params(&expression),
-            })
-            .to_string()
-            .into(),
-        ))
-        .await;
+    let sent = send_pump_evaluate(writer, message_id, runtime_evaluate_params(&expression)).await;
     if let Err(error) = &sent {
         let _ = crate::diagnostic_log::append_diagnostic_log(
             failure_event,
@@ -964,6 +1016,21 @@ where
         );
     }
     sent.with_context(|| format!("failed to send bridge response for request {request_id}"))
+}
+
+async fn send_pump_evaluate<S>(writer: &mut S, id: u64, params: Value) -> anyhow::Result<()>
+where
+    S: Sink<Message> + Unpin,
+    S::Error: std::error::Error + Send + Sync + 'static,
+{
+    let command = json!({"id": id, "method": "Runtime.evaluate", "params": params});
+    tokio::time::timeout(
+        CDP_COMMAND_TIMEOUT,
+        writer.send(Message::Text(command.to_string().into())),
+    )
+    .await
+    .context("timed out writing CDP bridge command")??;
+    Ok(())
 }
 
 struct CdpSession<S> {
@@ -1227,6 +1294,106 @@ mod tests {
     use tokio_tungstenite::tungstenite::Error as WebSocketError;
 
     type SocketStep<T> = Pin<Box<dyn Future<Output = Result<T, WebSocketError>> + Send>>;
+
+    #[tokio::test]
+    async fn bridge_pump_routes_nested_binding_and_discards_late_evaluation_replies() {
+        type ServerSocket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+        async fn receive(socket: &mut ServerSocket) -> Value {
+            let frame = socket.next().await.unwrap().unwrap();
+            serde_json::from_str(frame.to_text().unwrap()).unwrap()
+        }
+        async fn send(socket: &mut ServerSocket, frame: Value) {
+            socket
+                .send(Message::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (client, mut socket) = tokio::join!(connect_cdp_websocket(&url), async {
+            tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap()
+        });
+        let session = CdpSession::new(client.unwrap()).with_handler(Arc::new(|path, _| {
+            Box::pin(async move {
+                assert_eq!(path, "/backend/health");
+                Ok(json!({"status":"ok"}))
+            })
+        }));
+        let pump = spawn_bridge_pump(session, &url);
+        // Cancel only once the renderer has the request. Its eventual error reply
+        // must not complete the following health probe.
+        let stale = tokio::select! {
+            frame = receive(&mut socket) => frame,
+            result = pump.evaluate_script_with_await_promise("stalled", false) => {
+                panic!("stalled request finished before reaching the renderer: {result:?}")
+            }
+        };
+        assert_eq!(stale["params"]["expression"], "stalled");
+        let renderer = async {
+            let probe = receive(&mut socket).await;
+            assert_eq!(probe["params"]["expression"], bridge_health_check_script());
+            assert_eq!(probe["params"]["awaitPromise"], true);
+            send(
+                &mut socket,
+                json!({"id":stale["id"], "error":{"message":"late"}}),
+            )
+            .await;
+            let payload = json!({"id":"callback", "path":"/backend/health", "payload":{}});
+            send(
+                &mut socket,
+                json!({"method":"Runtime.bindingCalled","params":{"payload":payload.to_string()}}),
+            )
+            .await;
+            let completion = receive(&mut socket).await;
+            assert!(
+                completion["params"]["expression"]
+                    .as_str()
+                    .unwrap()
+                    .contains("__codexSessionDeleteResolve")
+            );
+            assert_ne!(completion["id"], probe["id"]);
+            send(&mut socket, json!({"id":completion["id"], "result":{}})).await;
+            send(
+                &mut socket,
+                json!({"id":probe["id"], "result":{"result":{"value":"healthy"}}}),
+            )
+            .await;
+            let failing = receive(&mut socket).await;
+            send(
+                &mut socket,
+                json!({"id":failing["id"], "result":{"exceptionDetails":{"text":"fixture"}}}),
+            )
+            .await;
+            let _pending = receive(&mut socket).await;
+            socket.close(None).await.unwrap();
+        };
+        let caller = async {
+            let result = pump
+                .evaluate_script_with_await_promise(bridge_health_check_script(), true)
+                .await
+                .unwrap();
+            assert_eq!(result["result"]["result"]["value"], "healthy");
+            let error = pump
+                .evaluate_script_with_await_promise("throws", false)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("fixture"));
+            let error = pump
+                .evaluate_script_with_await_promise("disconnect", false)
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "CDP bridge pump closed");
+            assert!(pump.is_finished());
+        };
+        tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(renderer, caller)
+        })
+        .await
+        .unwrap();
+        pump.close().await;
+    }
 
     #[test]
     fn document_scripts_bound_targets_and_identifiers_and_remove_empty_entries() {

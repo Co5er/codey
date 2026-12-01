@@ -1,13 +1,15 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use sha2::{Digest, Sha256};
+
 pub fn build() {
     println!("cargo:rerun-if-changed=../vendor/ComputerUse");
     println!("cargo:rerun-if-changed=resources/computer-use/Info.plist");
     let target = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    let output = out_dir.join("computer-use-native");
+    let output = out_dir.join("computer-use-native-raw");
     match target.as_str() {
         "macos" => {
             let arch = match arch.as_str() {
@@ -76,8 +78,23 @@ pub fn build() {
                     .env("CGO_ENABLED", "0"),
             );
         }
-        _ => {}
+        _ => return,
     }
+    let raw = std::fs::read(&output).expect("读取 Computer Use 可执行文件失败");
+    let digest = format!("{:x}", Sha256::digest(&raw));
+    std::fs::write(out_dir.join("computer-use-native.sha256"), &digest).unwrap();
+    println!(
+        "cargo:rustc-env=CODEY_COMPUTER_USE_VERSION=1.0.0+{}",
+        &digest[..16]
+    );
+    let level = if std::env::var("PROFILE").as_deref() == Ok("release") {
+        19
+    } else {
+        3
+    };
+    let compressed = std::fs::File::create(out_dir.join("computer-use-native.zst")).unwrap();
+    zstd::stream::copy_encode(raw.as_slice(), compressed, level).expect("压缩 Computer Use 失败");
+    std::fs::remove_file(output).unwrap();
 }
 
 fn checked(command: &mut Command) {

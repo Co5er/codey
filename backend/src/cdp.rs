@@ -285,6 +285,18 @@ impl std::error::Error for InjectionRetryFailure {
 }
 
 impl InjectedTarget {
+    pub(crate) fn new(
+        websocket_url: Arc<str>,
+        pump: BridgePumpHandle,
+        injection_statuses: Arc<[InjectionScriptStatus]>,
+    ) -> Self {
+        Self {
+            websocket_url,
+            pump,
+            injection_statuses,
+        }
+    }
+
     pub fn websocket_url(&self) -> &str {
         &self.websocket_url
     }
@@ -305,6 +317,14 @@ impl InjectedTarget {
 
     pub async fn pump_closed(&self) {
         self.pump.finished().await;
+    }
+
+    pub async fn check_health(&self) -> Result<TargetHealth> {
+        let response = self
+            .pump
+            .evaluate_script_with_await_promise(bridge_health_check_script(), true)
+            .await;
+        target_health_from_evaluate_result(response)
     }
 
     pub async fn close(self) {
@@ -1127,11 +1147,7 @@ impl EstablishedInjection {
     /// 不属于注入本身的成败。
     fn into_injected(self, injection_statuses: Arc<[InjectionScriptStatus]>) -> InjectedTarget {
         spawn_request_gate_settle(self.target_id, self.websocket_url.clone());
-        InjectedTarget {
-            websocket_url: self.websocket_url,
-            pump: self.pump,
-            injection_statuses,
-        }
+        InjectedTarget::new(self.websocket_url, self.pump, injection_statuses)
     }
 }
 
@@ -2372,9 +2388,8 @@ pub enum TargetHealth {
     Healthy,
     Unhealthy,
     Busy,
-    /// 探测连接可用，但页面端点没有在 CDP 命令预算内产生任何回应。
-    /// 页面忙碌时命令仍会被 renderer 排队执行并回包，完全不回应只出现在
-    /// renderer 已被回收或页面重载导致 page target 被替换的情况。
+    /// CDP 命令在预算内未收到回应。常驻连接超时后，看门狗用独立连接
+    /// 区分目标端点失效与页面仍可连接但暂未响应。
     Unresponsive,
 }
 
@@ -2413,12 +2428,14 @@ async fn is_target_healthy_with_timeout(
             .await
         }
     };
+    target_health_from_evaluate_result(response)
+}
+
+fn target_health_from_evaluate_result(response: Result<serde_json::Value>) -> Result<TargetHealth> {
     match response {
         Ok(result) => Ok(target_health_from_evaluate_response(&result)),
         Err(error) => {
-            // 探测每次都新建 CDP 连接。命令超时意味着端点收下了连接却不执行
-            // 命令，与"页面忙而桥接仍在"是两种状态：前者只能重新发现 target，
-            // 后者保守等待。这里把超时单独标出来，交给看门狗分级处理。
+            // 命令超时与页面主动返回 busy 走不同的看门狗恢复策略。
             if error
                 .downcast_ref::<tokio::time::error::Elapsed>()
                 .is_some()
@@ -2431,11 +2448,8 @@ async fn is_target_healthy_with_timeout(
 }
 
 pub fn target_health_error_requires_rediscovery(error: &anyhow::Error) -> bool {
-    // Renderer command deadlines are deliberately inconclusive: injecting more
-    // work into a busy page can make it less responsive. A Tungstenite error,
-    // however, means the saved page endpoint could not carry the probe at all
-    // (including HTTP upgrade failures from a replaced CDP target), so the
-    // watchdog must rediscover `/json` instead of retrying the stale URL.
+    // 常驻连接超时才发起独立探测。独立连接的 WebSocket 错误（含升级失败）
+    // 要求重新发现目标；单纯的命令超时仍按连续无响应计数。
     error
         .downcast_ref::<tokio_tungstenite::tungstenite::Error>()
         .is_some()

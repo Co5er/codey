@@ -1632,6 +1632,41 @@ struct InjectionWatchdog {
     task: tokio::task::JoinHandle<()>,
 }
 
+async fn check_injection_health(target: &cdp::InjectedTarget) -> InjectionHealth {
+    let result = match target.check_health().await {
+        Ok(cdp::TargetHealth::Unresponsive) => cdp::is_target_healthy(target.websocket_url()).await,
+        // The reply can drop just before the pump closes its request channel.
+        Err(error) if target.pump_finished() || error.is::<oneshot::error::RecvError>() => {
+            return InjectionHealth::BridgeClosed;
+        }
+        result => result,
+    };
+    match result {
+        Ok(cdp::TargetHealth::Healthy) => InjectionHealth::Healthy,
+        Ok(cdp::TargetHealth::Unhealthy) => InjectionHealth::Unhealthy,
+        Ok(cdp::TargetHealth::Unresponsive) => InjectionHealth::Unresponsive,
+        Ok(cdp::TargetHealth::Busy) => InjectionHealth::Inconclusive,
+        Err(error) => {
+            let rediscover = cdp::target_health_error_requires_rediscovery(&error);
+            error_log::record_failure_async(
+                "injection_health_check_failed",
+                "check_cdp_bridge_health",
+                format!("{error:#}"),
+                serde_json::json!({
+                    "websocketUrl": target.websocket_url(),
+                    "requiresTargetRediscovery": rediscover,
+                }),
+            )
+            .await;
+            if rediscover {
+                InjectionHealth::TargetUnavailable
+            } else {
+                InjectionHealth::Inconclusive
+            }
+        }
+    }
+}
+
 fn spawn_injection_watchdog(
     injected_target: cdp::InjectedTarget,
     debug_port: u16,
@@ -1651,9 +1686,8 @@ fn spawn_injection_watchdog(
         let mut reported_health: Option<InjectionHealth> = None;
         let mut endpoint_losses: u8 = 0;
         let mut confirm_unhealthy = false;
+        let mut watch_pump_close = true;
         'watchdog: loop {
-            // 泵已结束而重建失败时不再监听，否则会跳过重试间隔空转。
-            let pump_running = !target.pump_finished();
             let wait = if confirm_unhealthy {
                 CDP_WATCHDOG_UNHEALTHY_CONFIRM_INTERVAL
             } else {
@@ -1662,60 +1696,17 @@ fn spawn_injection_watchdog(
             tokio::select! {
                 biased;
                 _ = &mut shutdown_rx => break,
-                _ = target.pump_closed(), if pump_running => {}
+                _ = target.pump_closed(), if watch_pump_close => {}
                 _ = tokio::time::sleep(wait) => {}
             }
             // A finished message pump means the in-page bridge can no longer
             // reach the backend at all. Probing again cannot change that, so
             // rebuild immediately instead of waiting for the next verdict.
-            let health = if target.pump_finished() {
-                InjectionHealth::BridgeClosed
-            } else {
-                tokio::select! {
-                    biased;
-                    _ = &mut shutdown_rx => break 'watchdog,
-                    result = cdp::is_target_healthy(target.websocket_url()) => {
-                        match result {
-                            Ok(cdp::TargetHealth::Healthy) => InjectionHealth::Healthy,
-                            Ok(cdp::TargetHealth::Unhealthy) => InjectionHealth::Unhealthy,
-                            Ok(cdp::TargetHealth::Unresponsive) => InjectionHealth::Unresponsive,
-                            Ok(cdp::TargetHealth::Busy) => {
-                                // The renderer answered CDP but the in-page bridge
-                                // round-trip missed its budget: the bridge is still
-                                // installed, the page is just busy. Reinjecting
-                                // would pile more script work onto a stalled page.
-                                InjectionHealth::Inconclusive
-                            }
-                            Err(error) => {
-                                let requires_rediscovery =
-                                    cdp::target_health_error_requires_rediscovery(&error);
-                                error_log::record_failure_async(
-                                    "injection_health_check_failed",
-                                    "check_cdp_bridge_health",
-                                    format!("{error:#}"),
-                                    serde_json::json!({
-                                        "websocketUrl": target.websocket_url(),
-                                        "requiresTargetRediscovery": requires_rediscovery,
-                                    }),
-                                )
-                                .await;
-                                if requires_rediscovery {
-                                    // The saved /devtools/page endpoint no longer
-                                    // accepts CDP traffic. Rediscover immediately;
-                                    // retrying this URL cannot repair a replaced
-                                    // Windows renderer target.
-                                    InjectionHealth::TargetUnavailable
-                                } else {
-                                    // A busy renderer can miss the diagnostic
-                                    // deadline while its bridge remains installed.
-                                    // Reinjecting in that state adds more CDP/script
-                                    // work to an already stalled page.
-                                    InjectionHealth::Inconclusive
-                                }
-                            }
-                        }
-                    }
-                }
+            let health = tokio::select! {
+                biased;
+                _ = &mut shutdown_rx => break 'watchdog,
+                _ = target.pump_closed() => InjectionHealth::BridgeClosed,
+                health = check_injection_health(&target) => health,
             };
             // Record every transition once so a stuck bridge leaves a trace in
             // the runtime log. Probing is periodic, so steady states stay quiet.
@@ -1771,11 +1762,15 @@ fn spawn_injection_watchdog(
                     *watchdog_statuses.write().await = next_statuses;
                     *watchdog_websocket_url.write().await = next_websocket_url;
                     previous.close().await;
+                    watch_pump_close = true;
                     failure_counters = InjectionFailureCounters::default();
                     endpoint_losses = 0;
                     retry_interval = CDP_WATCHDOG_INTERVAL;
                 }
                 Err(error) => {
+                    // Only back off a close already handled for this target. A new close
+                    // between probes (or during recovery) must still wake the watchdog.
+                    watch_pump_close = health != InjectionHealth::BridgeClosed;
                     let endpoint_unreachable = error.debug_endpoint_unreachable();
                     let error_message = format!("{error:#}");
                     // 低频恢复中的相同端点故障不重复写错误日志；阶段变化仍记录。

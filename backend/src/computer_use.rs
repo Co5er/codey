@@ -1,7 +1,5 @@
-use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
 use anyhow::{Context, Result, ensure};
 use codey_runtime_core::config_manager::ConfigManager;
@@ -15,13 +13,19 @@ const OWNER: &[u8] = b"Codey managed computer-use plugin v1\n";
 const LICENSE: &[u8] = include_bytes!("../../vendor/ComputerUse/LICENSE");
 const INFO_PLIST: &[u8] = include_bytes!("../resources/computer-use/Info.plist");
 #[cfg(any(target_os = "macos", windows))]
-static NATIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/computer-use-native"));
+static NATIVE_ZST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/computer-use-native.zst"));
 #[cfg(not(any(target_os = "macos", windows)))]
-static NATIVE: &[u8] = &[];
+static NATIVE_ZST: &[u8] = &[];
+#[cfg(any(target_os = "macos", windows))]
+static NATIVE_SHA256: &str = include_str!(concat!(env!("OUT_DIR"), "/computer-use-native.sha256"));
+#[cfg(not(any(target_os = "macos", windows)))]
+static NATIVE_SHA256: &str = "";
+#[cfg(any(target_os = "macos", windows))]
+const NATIVE_VERSION: &str = env!("CODEY_COMPUTER_USE_VERSION");
+#[cfg(not(any(target_os = "macos", windows)))]
+const NATIVE_VERSION: &str = "";
 #[cfg(target_os = "macos")]
 const SIGNATURE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/computer-use-signature"));
-static NATIVE_SHA256: LazyLock<String> = LazyLock::new(|| crate::fs_util::sha256_hex(NATIVE));
-static NATIVE_VERSION: LazyLock<String> = LazyLock::new(|| plugin_version(NATIVE));
 
 pub(crate) fn marketplace_path(home: &Path) -> PathBuf {
     marketplace_root(home).join(".agents/plugins/marketplace.json")
@@ -33,19 +37,24 @@ fn marketplace_root(home: &Path) -> PathBuf {
 
 /// Called only by explicit user preparation; Codex owns installation and enablement.
 pub(crate) fn prepare(home: &Path) -> Result<bool> {
-    ensure!(!NATIVE.is_empty(), "当前平台不支持桌面工具");
-    install(home, NATIVE)
+    ensure!(!NATIVE_SHA256.is_empty(), "当前平台不支持桌面工具");
+    let raw = zstd::stream::decode_all(NATIVE_ZST).context("解压内置桌面工具失败")?;
+    ensure!(
+        crate::fs_util::sha256_hex(&raw) == NATIVE_SHA256,
+        "内置桌面工具 SHA-256 校验失败"
+    );
+    install_with_digest(home, &raw, NATIVE_SHA256)
 }
 
 pub(crate) fn status(home: &Path) -> Value {
     json!({
-        "supported": !NATIVE.is_empty(),
+        "supported": !NATIVE_SHA256.is_empty(),
         "ready": is_available(home),
     })
 }
 
 pub(crate) fn is_available(home: &Path) -> bool {
-    if NATIVE.is_empty() {
+    if NATIVE_SHA256.is_empty() {
         return false;
     }
     let Ok(home) = home.canonicalize() else {
@@ -69,33 +78,26 @@ pub(crate) fn is_available(home: &Path) -> bool {
             .iter()
             .all(|path| plugin.join(path).is_file())
         && fs::read(root.join(".codey-owner")).is_ok_and(|bytes| bytes == OWNER)
-        && executable_path(&root, NATIVE).is_file()
+        && executable_path_for_digest(&root, NATIVE_SHA256).is_file()
         && fs::read(plugin.join(".codex-plugin/plugin.json"))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .is_some_and(|manifest| manifest["version"].as_str() == Some(NATIVE_VERSION.as_str()))
+            .is_some_and(|manifest| manifest["version"].as_str() == Some(NATIVE_VERSION))
 }
 
-fn native_sha256(native: &[u8]) -> Cow<'static, str> {
-    if std::ptr::eq(native.as_ptr(), NATIVE.as_ptr()) && native.len() == NATIVE.len() {
-        Cow::Borrowed(NATIVE_SHA256.as_str())
-    } else {
-        Cow::Owned(crate::fs_util::sha256_hex(native))
-    }
-}
-
-fn plugin_version(native: &[u8]) -> String {
-    format!("1.0.0+{}", &native_sha256(native)[..16])
-}
-
+#[cfg(test)]
 fn executable_path(root: &Path, native: &[u8]) -> PathBuf {
+    executable_path_for_digest(root, &crate::fs_util::sha256_hex(native))
+}
+
+fn executable_path_for_digest(root: &Path, digest: &str) -> PathBuf {
     if cfg!(target_os = "macos") {
         root.join("runtime/Codey Computer Use.app/Contents/MacOS/codey-computer-use")
     } else {
         // Windows cannot replace a running executable. Existing sessions keep
         // their old binary until they exit; new installs use the new hash.
         root.join("runtime")
-            .join(native_sha256(native).as_ref())
+            .join(digest)
             .join("codey-computer-use.exe")
     }
 }
@@ -125,7 +127,12 @@ fn registration(doc: &DocumentMut, root: &Path) -> Result<bool> {
     Ok(true)
 }
 
+#[cfg(test)]
 fn install(home: &Path, native: &[u8]) -> Result<bool> {
+    install_with_digest(home, native, &crate::fs_util::sha256_hex(native))
+}
+
+fn install_with_digest(home: &Path, native: &[u8], digest: &str) -> Result<bool> {
     let home = home.canonicalize().context("无法定位 Codex 配置目录")?;
     let root = marketplace_root(&home);
     let manager = ConfigManager::for_home(&home);
@@ -157,7 +164,7 @@ fn install(home: &Path, native: &[u8]) -> Result<bool> {
     }
     let snapshot = manager.load()?;
     let registered = registration(snapshot.document(), &root)?;
-    let executable = executable_path(&root, native);
+    let executable = executable_path_for_digest(&root, digest);
     let plugin = root.join("plugins").join(PLUGIN);
     let mut changed = write_managed(&root, &executable, native)?;
     #[cfg(unix)]
@@ -179,7 +186,7 @@ fn install(home: &Path, native: &[u8]) -> Result<bool> {
     }
     changed |= write_managed(&root, &plugin.join("LICENSE"), LICENSE)?;
     let manifest = json!({
-        "name": PLUGIN, "version": plugin_version(native),
+        "name": PLUGIN, "version": format!("1.0.0+{}", &digest[..16]),
         "description": "读取桌面应用状态，通过辅助功能完成点击、输入和滚动。",
         "author": {"name": "Codey"}, "license": "MIT",
         "mcpServers": "./.mcp.json",
@@ -285,43 +292,18 @@ fn write_managed(root: &Path, path: &Path, bytes: &[u8]) -> Result<bool> {
 mod tests {
     use super::*;
 
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
-    fn native_digest_is_borrowed_only_for_the_embedded_binary() {
-        let Cow::Borrowed(digest) = native_sha256(NATIVE) else {
-            panic!("embedded digest was recomputed")
-        };
-        assert!(std::ptr::eq(digest, NATIVE_SHA256.as_str()));
-        if !NATIVE.is_empty() {
-            assert!(matches!(native_sha256(&NATIVE[..0]), Cow::Owned(_)));
-        }
+    fn embedded_native_matches_build_digest_and_version() {
+        let raw = zstd::stream::decode_all(NATIVE_ZST).unwrap();
+        assert!(NATIVE_ZST.len() < raw.len() * 3 / 4);
+        assert_eq!(crate::fs_util::sha256_hex(&raw), NATIVE_SHA256);
+        assert_eq!(format!("1.0.0+{}", &NATIVE_SHA256[..16]), NATIVE_VERSION);
         let root = Path::new("fixture");
-        let mut custom = *b"test";
-        for first in *b"ab" {
-            custom[0] = first;
-            let expected = crate::fs_util::sha256_hex(&custom);
-            assert!(matches!(native_sha256(&custom), Cow::Owned(value) if value == expected));
-            assert_eq!(
-                plugin_version(&custom),
-                format!("1.0.0+{}", &expected[..16])
-            );
-            if !cfg!(target_os = "macos") {
-                assert_eq!(
-                    executable_path(root, &custom),
-                    root.join("runtime")
-                        .join(expected)
-                        .join("codey-computer-use.exe")
-                );
-            }
-        }
-        assert_eq!(plugin_version(NATIVE), format!("1.0.0+{}", &digest[..16]));
-        if !cfg!(target_os = "macos") {
-            assert_eq!(
-                executable_path(root, NATIVE),
-                root.join("runtime")
-                    .join(digest)
-                    .join("codey-computer-use.exe")
-            );
-        }
+        assert_eq!(
+            executable_path(root, &raw),
+            executable_path_for_digest(root, NATIVE_SHA256)
+        );
     }
 
     #[test]
@@ -384,7 +366,7 @@ mod tests {
         prepare(temp.path()).unwrap();
         assert!(is_available(temp.path()));
         let root = marketplace_root(&temp.path().canonicalize().unwrap());
-        let executable = executable_path(&root, NATIVE);
+        let executable = executable_path_for_digest(&root, NATIVE_SHA256);
         #[cfg(target_os = "macos")]
         assert!(
             std::process::Command::new("codesign")
