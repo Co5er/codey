@@ -783,9 +783,25 @@ impl<D: ResponsesDownstream + ?Sized> ResponsesDownstream for LifecycleDownstrea
         discard: bool,
         probe: Option<&RouteRequestLogProbe>,
     ) -> Result<UpstreamWebSocketAttempt> {
-        self.inner
+        let attempt = self
+            .inner
             .try_proxy_upstream_websocket_with_probe(route, headers, body, discard, probe)
-            .await
+            .await?;
+        if attempt == UpstreamWebSocketAttempt::Completed {
+            // 直通终态绕过 write_event。失败由归一化事件记录，HTTP 回退仍由实际响应定状态。
+            match CURRENT_LIFECYCLE_FAILURE
+                .try_with(|failure| failure.take())
+                .ok()
+                .flatten()
+            {
+                Some((status, code)) => {
+                    self.status = Some(status);
+                    self.error = Some(code);
+                }
+                None => self.status = Some(200),
+            }
+        }
+        Ok(attempt)
     }
 }
 

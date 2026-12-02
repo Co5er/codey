@@ -203,6 +203,7 @@ pub(super) fn load_or_create_router_token_at(path: &Path) -> String {
 }
 
 pub(crate) struct LocalRouter {
+    pub(super) handoff_rollouts: handoff_selection::HandoffRollouts,
     #[cfg(test)]
     pub(crate) portable_history_cache: std::sync::Weak<Mutex<PortableHistoryCache>>,
     #[cfg(test)]
@@ -316,6 +317,8 @@ impl LocalRouter {
             request_log: Arc::clone(&request_log),
         };
         let server = Arc::new(server);
+        let handoff_rollouts =
+            handoff_selection::HandoffRollouts::new(server.rollout_recovery_context().0);
         #[cfg(test)]
         let portable_history_cache = Arc::downgrade(&server.portable_history_cache);
         #[cfg(test)]
@@ -329,6 +332,7 @@ impl LocalRouter {
             Arc::clone(&listener_worker),
         ));
         let router = Self {
+            handoff_rollouts,
             #[cfg(test)]
             portable_history_cache,
             #[cfg(test)]
@@ -1077,6 +1081,7 @@ impl ResponsesRequestKind {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RouteBindings {
+    pub(super) handoff_history: HashMap<String, handoff_selection::HistoryObservation>,
     pub(crate) portable_source_retries: HashMap<String, PortableSourceRetry>,
     pub(crate) portable_tickets: HashMap<String, PortableTicket>,
     pub(crate) compacting: HashSet<String>,
@@ -1141,6 +1146,7 @@ impl RouteBindings {
                 continue;
             }
             self.next_generation = self.next_generation.wrapping_add(1);
+            self.handoff_history.remove(key);
             let generation = self.next_generation;
             self.routes.insert(
                 key.clone(),
@@ -1164,6 +1170,7 @@ impl RouteBindings {
                 .is_some_and(|binding| binding.generation == generation)
             {
                 self.routes.remove(&expired);
+                self.handoff_history.remove(&expired);
             }
         }
         // Repeated turns refresh the same thread binding. Keep those updates
@@ -1184,6 +1191,9 @@ impl RouteBindings {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RouterSnapshot {
     pub(crate) settings_revision: u64,
+    pub(crate) portable_handoff_v2: bool,
+    pub(crate) portable_handoff_threshold_tokens: u64,
+    pub(crate) portable_handoff_budget_tokens: u64,
     pub(crate) declared_model_contexts: BTreeMap<String, crate::config::ModelContextConfig>,
     pub(crate) routes: HashMap<String, Arc<RouteTarget>>,
     pub(crate) aliases: HashMap<String, AliasTarget>,
@@ -1339,6 +1349,13 @@ impl RouterSnapshot {
         Self {
             declared_model_contexts: config.runtime_enabled_model_contexts(),
             settings_revision: config.settings_revision,
+            portable_handoff_v2: config.portable_handoff_v2,
+            portable_handoff_threshold_tokens: crate::config::handoff_threshold_tokens(
+                config.portable_handoff_threshold_tokens,
+            ),
+            portable_handoff_budget_tokens: crate::config::handoff_budget_tokens(
+                config.portable_handoff_budget_tokens,
+            ),
             routes,
             aliases,
             raw_models,

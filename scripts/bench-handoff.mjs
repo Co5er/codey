@@ -5,6 +5,7 @@ import { appendFile, mkdir, writeFile } from "node:fs/promises";
 import { delimiter, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import {
   buildProvenance, check, counter, countCiphertext, deadline, estimateTokens, fixtureBody, isMain, parseArgs,
   routerConfig, startMock, startRouter, testBinary, waitForProcessExit, withWorkspace, wsRequest,
@@ -17,8 +18,37 @@ export const controls = ["cleared_mapping","smaller_target_window","official_sam
   ({ history: "compacted", processState: "continuous", control }));
 const prompt = "Return the exact early synthetic error, including its suffix.";
 const trigger = { type: "compaction_trigger" };
+const declaration = { type: "additional_tools", role: "developer", tools: [
+  { type: "function", name: "codey_bench_read_log", description: "Read a fixture log.",
+    parameters: { type: "object", properties: {}, additionalProperties: false }, strict: false },
+] };
 const textOf = response => (response?.output ?? []).filter(i => i.type === "message").flatMap(i => i.content)
   .filter(p => p.type === "output_text").map(p => p.text).join("");
+
+function fixtureHost(handoffV2) {
+  if (!handoffV2) return [declaration];
+  const block = (line, bytes) => line.repeat(Math.ceil(bytes / line.length)).slice(0, bytes);
+  const namespaces = ["fixture_workspace", "fixture_history"].map(name => ({
+    type: "additional_tools", role: "developer", tools: [{
+      type: "namespace", name, description: "Benchmark session tools.", tools: Array.from({ length: 8 }, (_, i) => ({
+        ...declaration.tools[0], name: "read_log_" + i,
+        description: block("Read the requested fixture log and return its matching records. ", 2560),
+      })),
+    }],
+  }));
+  const message = (role, text) => ({ type: "message", role, content: [{ type: "input_text", text }] });
+  return [...namespaces,
+    message("developer", "<skills_instructions>\n" + block("Use the log reader for fixture records.\n", 16 * 1024) + "\n</skills_instructions>"),
+    message("user", "# AGENTS.md instructions\n<INSTRUCTIONS>\n" + block("Preserve the order of log entries.\n", 10 * 1024) + "\n</INSTRUCTIONS>"),
+  ];
+}
+
+function hasFixtureHost(input, host) {
+  return host.every(expected => input.some(item => item.type === expected.type && item.role === expected.role &&
+    (expected.type === "additional_tools"
+      ? expected.tools.every(tool => item.tools?.some(actual => isDeepStrictEqual(actual, tool)))
+      : item.content?.some?.(part => part.text === expected.content[0].text))));
+}
 
 export function cellResult({ cell, a, b, reportedUsage, last, sentinel, ticketState, confirmRejected, inconsistent = false, driver, required }) {
   const first = b.records[0];
@@ -59,7 +89,7 @@ async function post(router, thread, model, input, ws = false, compactEndpoint = 
     status: res.status, response: value, text: textOf(value) };
 }
 
-async function protocolSession(scope, initialRouter, { history, sentinel, options, source, target, official }) {
+async function protocolSession(scope, initialRouter, { history, sentinel, options, source, target, official, host }) {
   const thread = randomUUID();
   let router = initialRouter;
   let input = fixtureBody(history === "short" ? 0 : options.longTokens, sentinel).input;
@@ -72,7 +102,7 @@ async function protocolSession(scope, initialRouter, { history, sentinel, option
   // The early turn precedes the tool transcript. Never put the answer in the recall prompt.
   const early = await post(router, thread, source, [input[0]], official);
   check(early.ok, "early source turn failed");
-  input.splice(1, 0, ...early.response.output);
+  input.splice(1, 0, ...early.response.output, ...host);
   await append(...input.map(payload => ({ type: "response_item", payload })));
   const seed = await post(router, thread, source, input, official);
   check(seed.ok, "source history turn failed");
@@ -120,7 +150,7 @@ function codexCommand(path) {
   throw new Error("native Codex binary unavailable");
 }
 
-async function nativeSession(scope, router, { history, sentinel, options, source, target }) {
+async function nativeSession(scope, router, { history, sentinel, options, source, target, sourceMock, host }) {
   const toml = [
     "model = " + JSON.stringify(source), 'model_provider = "codey_router"', 'approval_policy = "never"',
     'sandbox_mode = "read-only"', "model_context_window = 1500000", "model_auto_compact_token_limit = 1400000",
@@ -188,8 +218,10 @@ async function nativeSession(scope, router, { history, sentinel, options, source
   const userTurn = (model, text) => turn("turn/start", { threadId: thread, model, input: [{ type: "text", text, text_elements: [] }] });
   check((await userTurn(source, sentinel)).ok, "native source turn failed");
   const items = fixtureBody(history === "short" ? 0 : options.longTokens).input.slice(1, 3);
-  await rpc("thread/inject_items", { threadId: thread, items });
+  await rpc("thread/inject_items", { threadId: thread, items: [...host, ...items] });
+  await sourceMock.command("capture");
   check((await userTurn(source, "Continue from the log.")).ok, "native history turn failed");
+  check(hasFixtureHost(JSON.parse(await sourceMock.command("wire")).input, host), "native source history missed fixture host declarations");
   const compact = () => turn("thread/compact/start", { threadId: thread });
   if (history === "compacted") check((await compact()).ok, "native source compaction failed");
   return { thread, driver: "native_codex",
@@ -244,10 +276,14 @@ export async function runCell(scope, binary, cell, options) {
   const ids = official ? ["codey-official-account-a","codey-official-account-b"] : ["route-a","route-b"];
   const config = routerConfig([a, b].map((mock, i) => ({ id: ids[i], model, url: mock.baseUrl, official, ws: official,
     window: i && cell.control === "smaller_target_window" ? 8192 : 1500000 })));
+  if (options.handoffV2) config.portableHandoffV2 = true;
   let gateway = await startRouter(scope, binary, config);
   const originalInstanceId = gateway.instanceId;
   const sentinel = "CODEY_HANDOFF_SENTINEL_ERR_" + randomUUID().replaceAll("-", "_");
-  const details = { history: cell.history, sentinel, options, source: ids[0] + "/" + model, target: ids[1] + "/" + model, official };
+  const host = fixtureHost(options.handoffV2);
+  const fixtureHostBytes = host.reduce((bytes, item) => bytes + Buffer.byteLength(JSON.stringify(item)), 0);
+  if (options.handoffV2) check(fixtureHostBytes > 64 * 1024, "V2 host fixture must exceed 64 KiB");
+  const details = { history: cell.history, sentinel, options, source: ids[0] + "/" + model, target: ids[1] + "/" + model, official, sourceMock: a, host };
   await a.command("configure", { handoff: true, officialAccount: official && ids[0] });
   await b.command("configure", { handoff: true, probe: true, officialAccount: official && ids[1] });
   // The account-ownership control probes /responses/compact directly. Codex advertises V2
@@ -272,13 +308,32 @@ export async function runCell(scope, binary, cell, options) {
   }
   if (cell.control === "cleared_mapping") await gateway.control("clear_history_mapping");
   await sleep(options.settleMs, undefined, { signal: scope.signal });
+  const expectRecovery = !cell.control || cell.control === "cleared_mapping";
+  const verifyLocal = expectRecovery && options.handoffV2 && cell.history !== "short";
+  if (verifyLocal) await b.command("capture");
   const transfer = await switchSession(gateway, session, ids[1], model);
   const result = cellResult({ cell, a: await a.command("stats"), b: await b.command("stats"), ...transfer, sentinel, driver: session.driver });
+  const scenario = [session.driver, cell.history, cell.control ?? cell.processState].join("/");
+  if (expectRecovery) {
+    check(result.outcome === "recovered" && result.afterSwitchRequestsA === 0 && result.leakedSourceCiphertextCount === 0,
+      scenario + " failed verbatim recovery without source calls or ciphertext leaks");
+  }
+  if (verifyLocal) {
+    check(result.required && result.ticketState === "completed" && transfer.last.ok && result.afterSwitchRequestsB === 1,
+      scenario + " missed local V2 handoff");
+    const input = JSON.parse(await b.command("wire")).input;
+    // The protocol driver replays response.output. Codex rebuilds its own prefix around the compaction item.
+    if (session.driver === "router_protocol") {
+      check(hasFixtureHost(input, host), scenario + " lost fixture host declarations");
+    }
+    check(input.some(item => item.role === "user" && item.content?.some?.(part => part.text?.startsWith("Codey portable handoff v2\n"))),
+      scenario + " lost the installed V2 summary");
+  }
   await session.close();
   await gateway.stop();
   await a.stop();
   await b.stop();
-  return { ...result, gatewayRestarted: originalInstanceId !== gateway.instanceId };
+  return { ...result, ...(options.handoffV2 && { fixtureHostBytes }), gatewayRestarted: originalInstanceId !== gateway.instanceId };
 }
 
 export async function runHandoff(options) {
@@ -293,6 +348,7 @@ export async function runHandoff(options) {
     }
   }
   return { driver: options.mode === "codex" ? "native_codex" : "router_protocol", nativeVerified: options.mode === "codex",
+    ...(options.handoffV2 && { handoffV2: true }),
     ...provenance, tokenEstimationNote: "estimated_from_utf8_json_bytes_not_exact_model_tokenizer",
     platform: process.platform, samples: options.samples, longTokens: options.longTokens, rows, boundaries };
 }

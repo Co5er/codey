@@ -52,6 +52,8 @@ export function parseArgs(args, handoff = false) {
     } else if (handoff && flag === "--mode") {
       options.mode = args[++i];
       check(["router", "codex"].includes(options.mode), "invalid handoff mode");
+    } else if (handoff && flag === "--handoff-v2") {
+      options.handoffV2 = true;
     } else if (handoff && flag === "--codex-bin") {
       options.codexBin = args[++i];
       check(options.codexBin && !options.codexBin.startsWith("-"), "missing Codex binary");

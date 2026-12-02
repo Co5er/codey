@@ -195,7 +195,7 @@ enum EncryptedContentRewrite {
     Drop,
 }
 
-fn input_items(body: &Value) -> &[Value] {
+pub(super) fn input_items(body: &Value) -> &[Value] {
     match body.get("input") {
         Some(Value::Array(items)) => items,
         Some(item @ Value::Object(_)) => std::slice::from_ref(item),
@@ -319,7 +319,14 @@ fn validate_context_response_reference(body: &Value) -> Result<()> {
 }
 
 pub(crate) fn validate_cross_route_history_items(body: &Value) -> Result<()> {
-    validate_portable_context_items(input_items(body), true)?;
+    let items = input_items(body);
+    validate_portable_context_items(items, true)?;
+    if items.iter().any(|item| {
+        item["type"] == "additional_tools"
+            && (native_item_requires_http(item) || portable_history::contains_encrypted(item))
+    }) {
+        anyhow::bail!("context_not_portable: additional_tools 工具声明无法跨线路重放");
+    }
     validate_context_item_references(body)
 }
 
@@ -1128,6 +1135,12 @@ async fn write_compaction_response_as_events<D: ResponsesDownstream + ?Sized>(
     response: &Value,
 ) -> Result<()> {
     write_responses_response_events(downstream, response).await?;
+    finish_compaction_response_events(downstream).await
+}
+
+pub(super) async fn finish_compaction_response_events<D: ResponsesDownstream + ?Sized>(
+    downstream: &mut D,
+) -> Result<()> {
     // HTTP 成功终态完整写出后，先提交票据、检查点和原生绑定，再单独结束分块传输。
     // 直接调用转换器的场景仍使用原有收尾流程。
     if !downstream.is_websocket()

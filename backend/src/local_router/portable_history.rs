@@ -618,6 +618,29 @@ fn completed_item(item: &Value) -> bool {
         .is_none_or(|status| status.is_null() || status == "completed")
 }
 
+pub(super) fn contains_encrypted(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            map.contains_key("encrypted_content") || map.values().any(contains_encrypted)
+        }
+        Value::Array(parts) => parts.iter().any(contains_encrypted),
+        _ => false,
+    }
+}
+
+pub(super) const ADDITIONAL_TOOLS_FIELDS: &[&str] = &["type", "id", "role", "tools", "status"];
+
+pub(super) fn validate_additional_tools(item: &Value) -> Option<()> {
+    known_fields(item, ADDITIONAL_TOOLS_FIELDS)?;
+    // Native replay checks the developer role and each tool definition's type.
+    (item["type"] == "additional_tools"
+        && completed_item(item)
+        && optional_text(item, "id")
+        && !native_item_requires_http(item)
+        && !contains_encrypted(&item["tools"]))
+    .then_some(())
+}
+
 fn text_parts(value: &Value, kinds: &[&str], allow_string: bool) -> Option<()> {
     if allow_string && value.is_string() {
         return Some(());
@@ -674,6 +697,7 @@ fn validate_history<'a>(
                     true,
                 )?;
             }
+            "additional_tools" => validate_additional_tools(item)?,
             "function_call" | "custom_tool_call" => {
                 let payload = if kind == "function_call" {
                     "arguments"
@@ -817,6 +841,95 @@ mod tests {
         assert_eq!(restored, expected);
         assert_eq!(source, original);
         assert_eq!(next["input"][0]["encrypted_content"], "opaque");
+    }
+
+    #[test]
+    fn additional_tools_survive_checkpoint_capture_and_restoration() {
+        let mut cache = PortableHistoryCache::default();
+        let route = route();
+        let declaration = json!({
+            "type":"additional_tools", "id":"at_1", "role":"developer", "status":"completed",
+            "tools":[{"type":"namespace","name":"work","tools":[{"type":"function","name":"read"}]}]
+        });
+        let clear = json!({"type":"additional_tools","role":"developer","tools":[]});
+        let user = json!({"role":"user","content":"use the tool"});
+        let opaque = json!({"type":"compaction","encrypted_content":"opaque"});
+        let source = json!({"input":[declaration, user]});
+        let response = json!({"object":"response.compaction","output":[declaration, opaque]});
+        remember(&mut cache, &route, &source, &response);
+
+        let next = json!({"input":[declaration, opaque, clear]});
+        let restored = cache.restore("thread:one", &route, "model", &next).unwrap();
+        assert_eq!(restored["input"], json!([declaration, user, clear]));
+    }
+
+    #[test]
+    fn malformed_or_encrypted_additional_tools_cannot_enter_a_checkpoint() {
+        let mut cache = PortableHistoryCache::default();
+        let route = route();
+        let source = json!({"input":"use the tool"});
+        for (field, value) in [
+            ("role", json!("user")),
+            ("id", json!(7)),
+            ("status", json!("in_progress")),
+            ("extra", Value::Null),
+            ("tools", json!({})),
+            ("tools", json!([{}])),
+            ("tools", json!([{"type":" "}])),
+            ("encrypted_content", Value::Null),
+            (
+                "tools",
+                json!([{"type":"function","parameters":{"anyOf":[{"encrypted_content":null}]}}]),
+            ),
+        ] {
+            let mut bad = json!({"type":"additional_tools","role":"developer","tools":[]});
+            bad[field] = value;
+            let body = json!({"input":[bad]});
+            assert!(
+                cache
+                    .capture("thread:one", &route, "model", &body)
+                    .is_none()
+            );
+            assert!(!handoff_selection::selectable_history(
+                input_items(&body),
+                false
+            ));
+
+            let checkpoint = cache
+                .capture("thread:one", &route, "model", &source)
+                .unwrap();
+            let mut response = compact("opaque");
+            response["output"].as_array_mut().unwrap().push(bad);
+            assert!(checkpoint.finish(&response).is_none());
+        }
+    }
+
+    #[test]
+    fn v2_off_cross_route_additional_tools_accept_extensions_and_reject_unsafe_history() {
+        let declaration = json!({
+            "type":"additional_tools","role":"developer","tools":[{"type":"future_tool_type"}],
+            "future_metadata":{"version":2}
+        });
+        let check = |item: &Value| validate_cross_route_history_items(&json!({"input":[item]}));
+        assert!(check(&declaration).is_ok());
+        assert!(validate_additional_tools(&declaration).is_none());
+        for (field, value) in [
+            ("role", json!("user")),
+            ("tools", Value::Null),
+            ("tools", json!([{"type":" "}])),
+            (
+                "tools",
+                json!([{"type":"function","parameters":[{"encrypted_content":null}]}]),
+            ),
+            (
+                "future_metadata",
+                json!([{"nested":{"encrypted_content":"opaque"}}]),
+            ),
+        ] {
+            let mut bad = declaration.clone();
+            bad[field] = value;
+            assert!(check(&bad).is_err(), "{field}");
+        }
     }
 
     #[test]

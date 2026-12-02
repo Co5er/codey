@@ -20,6 +20,10 @@ test("CLI selects isolated/legacy/native modes and rejects invalid arguments wit
   assert.deepEqual(parseArgs(["--protocols","chat,anthropic"]).protocols, ["chat","anthropic"]);
   assert.equal(parseHandoffArgs(["--codex-bin","fixture-bin"]).mode, "codex");
   assert.equal(parseHandoffArgs(["--mode","router"]).mode, "router");
+  assert.equal(parseHandoffArgs([]).handoffV2, undefined);
+  assert.equal(parseHandoffArgs(["--handoff-v2"]).handoffV2, true);
+  assert.equal(parseHandoffArgs(["--codex-bin","fixture-bin","--handoff-v2"]).handoffV2, true);
+  assert.throws(() => parseArgs(["--handoff-v2"]));
   for (const args of [["--samples","0"],["--samples","NaN"],["--protocols","toString"],["--samples","1","--samples","2"],
     ["--long-tokens","149999"],["--protocols","chat,chat"],["--legacy"],["--legacy","private/value"],["--isolated","filter"]]) {
     assert.throws(() => parseArgs(args));

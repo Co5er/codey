@@ -205,6 +205,10 @@ impl CodeyConfig {
         self.update_manifest_url = default_update_manifest_url();
         self.release_admin_url = default_release_admin_url();
         self.stream_max_retries = self.stream_max_retries.min(100);
+        self.portable_handoff_threshold_tokens =
+            handoff_threshold_tokens(self.portable_handoff_threshold_tokens);
+        self.portable_handoff_budget_tokens =
+            handoff_budget_tokens(self.portable_handoff_budget_tokens);
         self.route_request_log.normalize();
         self.profiles
             .retain(|profile| !profile.id.trim().is_empty());

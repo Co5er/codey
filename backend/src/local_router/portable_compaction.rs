@@ -61,6 +61,10 @@ fn retry_identity(
 
 #[derive(Clone, Debug)]
 pub(crate) struct PortableTicket {
+    rollout_end: u64,
+    plain_inputs: Option<handoff_selection::PlainHandoffInputs>,
+    local_rejection: Option<handoff_selection::Rejection>,
+    confirmed: bool,
     token: String,
     source: Arc<RouteTarget>,
     model: String,
@@ -151,30 +155,80 @@ impl LocalRouter {
             .and_then(valid_codex_session_id)
             .context("缺少有效的 threadId")?;
         let key = format!("thread-id:{thread}");
-        let restore_source = if operation == "prepare"
-            && !self
-                .bindings
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .routes
-                .contains_key(&key)
-        {
-            crate::session_model::native_compaction_source(home, thread)?
+        let requested_target = if operation == "prepare" {
+            Some((
+                payload["targetProviderId"]
+                    .as_str()
+                    .context("缺少 targetProviderId")?,
+                payload["targetModel"]
+                    .as_str()
+                    .context("缺少 targetModel")?,
+            ))
         } else {
             None
         };
-        let snapshot = self
-            .snapshot
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut bindings = self
-            .bindings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut probe = handoff_selection::RolloutProbe::default();
+        let mut inspected = false;
+        let mut native_source = None;
+        let mut metadata = None;
+        let (snapshot, mut bindings, target_route) = loop {
+            let snapshot = self
+                .snapshot
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let bindings = self
+                .bindings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some((provider, model)) = requested_target else {
+                break (snapshot, bindings, None);
+            };
+            let target = snapshot.target_for_request(model, Some(provider), None)?;
+            let known = bindings.routes.get(&key);
+            let inspect = !inspected
+                && snapshot.portable_handoff_v2
+                && !known.is_some_and(|binding| {
+                    binding.provider_id == target.provider_id
+                        && binding.context_config == Some(target.route.context_config)
+                        && model_id::equal(&binding.upstream_model, &target.upstream_model)
+                });
+            let restore = known.is_none() && native_source.is_none();
+            if !inspect && !restore {
+                // Keep both guards through the binding decision when no file I/O is needed.
+                break (snapshot, bindings, Some(target));
+            }
+            let threshold = snapshot.portable_handoff_threshold_tokens;
+            let observed_bytes = bindings
+                .handoff_history
+                .get(&key)
+                .map_or(0, |h| h.text_bytes);
+            let need_hint =
+                known.is_none_or(|b| b.portable && observed_bytes.div_ceil(4) < threshold);
+            drop(bindings);
+            drop(snapshot);
+            if inspect {
+                probe = self.handoff_rollouts.inspect(home, thread, need_hint);
+                inspected = true;
+                if observed_bytes
+                    .max(probe.hint.as_ref().map_or(0, |h| h.text_bytes))
+                    .div_ceil(4)
+                    >= threshold
+                {
+                    metadata = Some(crate::model_catalog::runtime_context_metadata(home));
+                }
+            }
+            if restore {
+                native_source = Some(probe.native_source(home, thread)?);
+            }
+            // Re-resolve the target and inspect if a binding or V2 setting changed during I/O.
+        };
+        let restore_source = native_source.flatten();
+        let hint = probe.hint;
+        let rollout_end = probe.end;
         for ticket in bindings.portable_tickets.values_mut() {
             ticket.expire();
         }
-        if operation == "prepare" {
+        if let Some(target_route) = target_route {
             bindings
                 .portable_source_retries
                 .retain(|_, retry| retry.expires_at > Instant::now());
@@ -195,18 +249,19 @@ impl LocalRouter {
                         .contains(&format!("session-id:{thread}")),
                 "此会话正在压缩，请完成后重试"
             );
-            let target = payload
-                .get("targetProviderId")
-                .and_then(Value::as_str)
-                .context("缺少 targetProviderId")?;
-            let target_model = payload
-                .get("targetModel")
-                .and_then(Value::as_str)
-                .context("缺少 targetModel")?;
-            let target_route = snapshot.target_for_request(target_model, Some(target), None)?;
+            let plain_source = hint
+                .as_ref()
+                .filter(|h| {
+                    snapshot.portable_handoff_v2
+                        && !h.opaque
+                        && h.selectable
+                        && h.text_bytes.div_ceil(4) >= snapshot.portable_handoff_threshold_tokens
+                })
+                .and_then(|h| h.source.as_deref())
+                .filter(|model| model.contains('/'));
             // 文件读取期间可能已有请求确认了活动线路，不能覆盖该绑定。
             if !bindings.routes.contains_key(&key)
-                && let Some(source) = restore_source.as_deref()
+                && let Some(source) = restore_source.as_deref().or(plain_source)
             {
                 if !source.contains('/') {
                     anyhow::ensure!(
@@ -218,39 +273,128 @@ impl LocalRouter {
                     // 所选官方账号验证；失败仍保留原历史并返回上游错误。
                     return Ok(json!({"status":"ok","required":false}));
                 }
-                anyhow::ensure!(
-                    snapshot.aliases.contains_key(&model_id::key(source)),
-                    "压缩历史的源线路或模型已不可用，请恢复原线路后重试"
-                );
-                let resolved = snapshot.target_for_request(source, None, None)?;
+                let resolved = snapshot
+                    .aliases
+                    .contains_key(&model_id::key(source))
+                    .then(|| snapshot.target_for_request(source, None, None))
+                    .transpose();
+                if restore_source.is_none()
+                    && !matches!(&resolved, Ok(Some(selection)) if selection.fallback_reason.is_none())
+                {
+                    return Ok(json!({"status":"ok","required":false}));
+                }
+                let resolved =
+                    resolved?.context("压缩历史的源线路或模型已不可用，请恢复原线路后重试")?;
                 anyhow::ensure!(
                     resolved.fallback_reason.is_none(),
                     "压缩历史的源线路已不可用"
                 );
                 anyhow::ensure!(
-                    ProtocolBridge::from_upstream_protocol(resolved.protocol)
-                        == ProtocolBridge::NativeResponses,
+                    restore_source.is_none()
+                        || ProtocolBridge::from_upstream_protocol(resolved.protocol)
+                            == ProtocolBridge::NativeResponses,
                     "压缩历史的源线路协议已变化"
                 );
                 bindings.remember_resolved(
                     std::slice::from_ref(&key),
                     &resolved,
                     false,
-                    true,
-                    Some(false),
+                    restore_source.is_some(),
+                    Some(restore_source.is_none()),
                 );
             }
             let Some(binding) = bindings.routes.get(&key).cloned() else {
                 return Ok(json!({"status":"ok","required":false}));
             };
-            if binding.portable
-                || (binding.provider_id == target_route.provider_id
-                    && binding.context_config == Some(target_route.route.context_config))
-                || binding.can_replay_official_history(
-                    &snapshot,
-                    &target_route.route,
-                    &target_route.upstream_model,
-                )
+            let target_window = metadata
+                .as_ref()
+                .and_then(|m| {
+                    portable_model_metadata(
+                        m,
+                        &snapshot,
+                        &target_route.provider_id,
+                        &target_route.upstream_model,
+                    )
+                })
+                .as_ref()
+                .and_then(|m| PortableAttempt::effective_window(Some(m)));
+            let plain_inputs = handoff_selection::PlainHandoffInputs {
+                history_end: probe.history_end,
+                budget: snapshot.portable_handoff_budget_tokens,
+                threshold: snapshot.portable_handoff_threshold_tokens,
+                target_window,
+            };
+            if snapshot.portable_handoff_v2
+                && let Some(history) = bindings.handoff_history.get_mut(&key)
+                && let Some((target, previous)) = &history.plain_rejection
+            {
+                if *previous == plain_inputs && target.matches(&target_route) {
+                    return Ok(json!({"status":"ok","required":false}));
+                }
+                history.plain_rejection = None;
+            }
+            if snapshot.portable_handoff_v2
+                && bindings.portable_tickets.get(&key).is_some_and(|ticket| {
+                    ticket.confirmed
+                        && ticket.generation == binding.generation
+                        && ticket.target.provider_id == target_route.provider_id
+                        && ticket.target.context_config == target_route.route.context_config
+                        && model_id::equal(&ticket.target_model, &target_route.upstream_model)
+                })
+            {
+                return Ok(json!({"status":"ok","required":false}));
+            }
+            let observation = bindings.handoff_history.get(&key);
+            let same_route = binding.provider_id == target_route.provider_id
+                && binding.context_config == Some(target_route.route.context_config);
+            if same_route && model_id::equal(&binding.upstream_model, &target_route.upstream_model)
+            {
+                return Ok(json!({"status":"ok","required":false}));
+            }
+            let rollout_bytes = hint
+                .as_ref()
+                .filter(|h| {
+                    h.source.as_deref().is_some_and(|m| {
+                        model_id::equal(
+                            m,
+                            &model_alias(&binding.provider_id, &binding.upstream_model),
+                        )
+                    })
+                })
+                .map_or(0, |h| h.text_bytes);
+            let long_plain = snapshot.portable_handoff_v2
+                && binding.portable
+                && rollout_bytes
+                    .max(observation.map_or(0, |h| h.text_bytes))
+                    .div_ceil(4)
+                    >= snapshot.portable_handoff_threshold_tokens;
+            let rejected = snapshot.portable_handoff_v2
+                && observation
+                    .and_then(|h| h.rejected_target.as_ref())
+                    .is_some_and(|target| target.matches(&target_route));
+            if long_plain
+                && (observation.is_some_and(|h| h.unsupported)
+                    || !snapshot
+                        .routes
+                        .get(&binding.provider_id)
+                        .is_some_and(|source| {
+                            binding.context_config == Some(source.context_config)
+                                && source.models.contains(&binding.upstream_model)
+                        })
+                    || hint.as_ref().is_some_and(|h| !h.opaque && !h.selectable)
+                    || target_window.is_none_or(|w| w <= handoff_selection::MIN_BODY_TOKENS as u64))
+            {
+                return Ok(json!({"status":"ok","required":false}));
+            }
+            if !long_plain
+                && !rejected
+                && (same_route
+                    || binding.portable
+                    || binding.can_replay_official_history(
+                        &snapshot,
+                        &target_route.route,
+                        &target_route.upstream_model,
+                    ))
             {
                 return Ok(json!({"status":"ok","required":false}));
             }
@@ -258,8 +402,10 @@ impl LocalRouter {
                 .routes
                 .get(&binding.provider_id)
                 .context("源线路已不可用，无法生成交接摘要")?;
-            if ProtocolBridge::from_upstream_protocol(source.protocol)
-                != ProtocolBridge::NativeResponses
+            if !long_plain
+                && !rejected
+                && ProtocolBridge::from_upstream_protocol(source.protocol)
+                    != ProtocolBridge::NativeResponses
             {
                 return Ok(json!({"status":"ok","required":false}));
             }
@@ -281,16 +427,21 @@ impl LocalRouter {
                 &target_route.upstream_model,
                 binding.generation,
             );
-            let retry_source = bindings
-                .portable_source_retries
-                .get(&key)
-                .is_some_and(|retry| retry.identity == identity);
+            let retry_source = !long_plain
+                && bindings
+                    .portable_source_retries
+                    .get(&key)
+                    .is_some_and(|retry| retry.identity == identity);
             if !retry_source {
                 bindings.portable_source_retries.remove(&key);
             }
             bindings.portable_tickets.insert(
                 key,
                 PortableTicket {
+                    rollout_end,
+                    plain_inputs: long_plain.then_some(plain_inputs),
+                    local_rejection: None,
+                    confirmed: false,
                     token: token.clone(),
                     source: Arc::clone(source),
                     model: binding.upstream_model.clone(),
@@ -326,7 +477,13 @@ impl LocalRouter {
             .filter(|ticket| ticket.token == token)
             .context("可移植摘要任务不存在或令牌不匹配")?;
         match operation {
-            "status" => Ok(json!({"status":"ok","state":ticket.state})),
+            "status" => {
+                let mut result = json!({"status":"ok","state":ticket.state});
+                if let Some(reason) = ticket.local_rejection {
+                    result["rejection"] = json!(reason);
+                }
+                Ok(result)
+            }
             "confirm" => {
                 anyhow::ensure!(ticket.state == "completed", "可移植摘要尚未完成");
                 let generation = ticket.generation;
@@ -361,6 +518,12 @@ impl LocalRouter {
                     "源会话已变化，请重新生成摘要"
                 );
                 binding.portable = true;
+                bindings.handoff_history.remove(&key);
+                bindings
+                    .portable_tickets
+                    .get_mut(&key)
+                    .expect("validated ticket")
+                    .confirmed = true;
                 Ok(json!({"status":"ok"}))
             }
             "cancel" => {
@@ -386,11 +549,21 @@ impl LocalRouter {
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum TargetPreparation {
     Prepared,
+    Local(Value),
+    LocalRejected(handoff_selection::Rejection),
     CacheMiss { input_limit: u64 },
     Rejected,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct LocalHandoff<'a> {
+    pub(super) budget: u64,
+    pub(super) token: &'a str,
+}
+
 pub(crate) struct PortableAttempt {
+    rollout_end: u64,
+    pub(super) plain_only: bool,
     bindings: Arc<Mutex<RouteBindings>>,
     key: String,
     token: String,
@@ -402,6 +575,27 @@ pub(crate) struct PortableAttempt {
     pub(crate) uses_target: bool,
     pub(super) retry_source: bool,
     completed: bool,
+}
+
+fn portable_model_metadata(
+    metadata: &BTreeMap<String, serde_json::Map<String, Value>>,
+    snapshot: &RouterSnapshot,
+    provider: &str,
+    model: &str,
+) -> Option<serde_json::Map<String, Value>> {
+    let mut value = gateway_compaction_model_metadata(metadata, provider, model)
+        .cloned()
+        .map(Value::Object)
+        .unwrap_or_else(|| json!({}));
+    let alias = model_alias(provider, model);
+    if let Some((_, policy)) = snapshot
+        .declared_model_contexts
+        .iter()
+        .find(|(m, _)| model_id::equal(m, &alias))
+    {
+        crate::model_catalog::apply_model_context(&mut value, Some(policy)).ok()?;
+    }
+    value.as_object().cloned()
 }
 
 impl PortableAttempt {
@@ -499,6 +693,8 @@ impl PortableAttempt {
                             )
                 });
         let attempt = Self {
+            rollout_end: ticket.rollout_end,
+            plain_only: ticket.plain_inputs.is_some(),
             bindings: Arc::clone(bindings_arc),
             key,
             token: ticket.token.clone(),
@@ -550,6 +746,13 @@ impl PortableAttempt {
         if self.retry_source {
             return None;
         }
+        Self::effective_window(metadata)?
+            .checked_sub(gateway_compaction_output_budget(body, metadata).ok()?)
+    }
+
+    pub(super) fn effective_window(
+        metadata: Option<&serde_json::Map<String, Value>>,
+    ) -> Option<u64> {
         let metadata = metadata.filter(|metadata| {
             matches!(
                 metadata.get("codey_context_source").and_then(Value::as_str),
@@ -567,13 +770,115 @@ impl PortableAttempt {
                 .unwrap_or(100)
                 .min(100),
         ) / 100;
-        let window = metadata
-            .get("max_context_window")
-            .and_then(Value::as_u64)
-            .filter(|limit| *limit > 0)
-            .map_or(window, |limit| window.min(limit));
-        let output_budget = gateway_compaction_output_budget(body, Some(metadata)).ok()?;
-        window.checked_sub(output_budget)
+        Some(
+            metadata
+                .get("max_context_window")
+                .and_then(Value::as_u64)
+                .filter(|limit| *limit > 0)
+                .map_or(window, |limit| window.min(limit)),
+        )
+    }
+
+    pub(super) fn prepare_local_handoff(
+        &self,
+        local: LocalHandoff<'_>,
+        body: &Value,
+        cache: &PortableHistorySnapshot,
+        metadata: Option<&serde_json::Map<String, Value>>,
+        permit: &Option<OwnedSemaphorePermit>,
+        body_budget: &Arc<Semaphore>,
+    ) -> TargetPreparation {
+        use handoff_selection::Rejection;
+        if self.retry_source {
+            return TargetPreparation::LocalRejected(Rejection::new("source_retry", 0));
+        }
+        let Some(window) = Self::effective_window(metadata) else {
+            return TargetPreparation::LocalRejected(Rejection::new("unknown_target_window", 0));
+        };
+        let Ok(default_reserve) = gateway_compaction_output_budget(body, metadata) else {
+            return TargetPreparation::LocalRejected(Rejection::new("invalid_output_reserve", 0));
+        };
+        let reserve = ["max_output_tokens", "max_tokens"]
+            .iter()
+            .filter_map(|key| body.get(key)?.as_u64())
+            .max()
+            .unwrap_or(default_reserve);
+        let input_limit = window.saturating_sub(reserve);
+        let response = if input_items(body)
+            .iter()
+            .any(portable_history::is_opaque_compaction)
+        {
+            if self.plain_only {
+                return TargetPreparation::LocalRejected(Rejection::new(
+                    "history_changed",
+                    reserve,
+                ));
+            }
+            if input_limit < 1024 {
+                return TargetPreparation::LocalRejected(Rejection::new(
+                    "insufficient_budget",
+                    reserve,
+                ));
+            }
+            match cache.try_restoration(&self.key, &self.source, &self.model, body) {
+                Ok(plan) => {
+                    self.select_restored_handoff(local, plan, input_limit, permit, body_budget)
+                }
+                Err(RestoreError::CacheMiss) => {
+                    return TargetPreparation::CacheMiss { input_limit };
+                }
+                Err(RestoreError::Rejected) => Err(Rejection::new("rejected_preimage", 0)),
+            }
+        } else {
+            self.select_handoff(local, body, input_limit)
+        };
+        match response {
+            Ok(value) => TargetPreparation::Local(value),
+            Err(reason) => TargetPreparation::LocalRejected(reason.with_reserve(reserve)),
+        }
+    }
+
+    pub(super) fn select_restored_handoff(
+        &self,
+        local: LocalHandoff<'_>,
+        plan: PortableHistoryRestore<'_>,
+        input_limit: u64,
+        permit: &Option<OwnedSemaphorePermit>,
+        body_budget: &Arc<Semaphore>,
+    ) -> Result<Value, handoff_selection::Rejection> {
+        let memory = handoff_selection::Rejection::new("restoration_memory_limit", 0);
+        let _extra = reserve_request_body_budget_growth(
+            permit.as_ref(),
+            body_budget,
+            plan.request_budget_bytes().ok_or(memory)?,
+        )
+        .map_err(|_| memory)?;
+        self.select_handoff(
+            local,
+            &plan
+                .materialize()
+                .ok_or(handoff_selection::Rejection::new("invalid_preimage", 0))?,
+            input_limit,
+        )
+    }
+
+    fn select_handoff(
+        &self,
+        local: LocalHandoff<'_>,
+        body: &Value,
+        input_limit: u64,
+    ) -> Result<Value, handoff_selection::Rejection> {
+        handoff_selection::select(
+            body,
+            input_limit,
+            local.budget,
+            self.key
+                .strip_prefix("thread-id:")
+                .ok_or(handoff_selection::Rejection::new("unknown_thread", 0))?,
+            self.rollout_end,
+            local.token,
+            &self.target_model,
+        )
     }
 
     pub(super) fn prepare_target_with_restoration(
@@ -608,23 +913,12 @@ impl PortableAttempt {
         snapshot: &RouterSnapshot,
     ) -> Option<serde_json::Map<String, Value>> {
         let metadata = load_runtime_context_metadata().await;
-        let mut value = gateway_compaction_model_metadata(
+        portable_model_metadata(
             &metadata,
+            snapshot,
             &self.target.provider_id,
             &self.target_model,
         )
-        .cloned()
-        .map(Value::Object)
-        .unwrap_or_else(|| json!({}));
-        let alias = model_alias(&self.target.provider_id, &self.target_model);
-        if let Some((_, policy)) = snapshot
-            .declared_model_contexts
-            .iter()
-            .find(|(model, _)| model_id::equal(model, &alias))
-        {
-            crate::model_catalog::apply_model_context(&mut value, Some(policy)).ok()?;
-        }
-        value.as_object().cloned()
     }
 
     // 上游拒绝容量估算时，下一次由用户发起的同身份交接只尝试源线路一次。
@@ -692,6 +986,35 @@ impl PortableAttempt {
 
     pub(crate) fn complete(&mut self) {
         self.completed = true;
+    }
+
+    pub(super) fn reject_plain(&self, reason: handoff_selection::Rejection) {
+        let mut bindings = self
+            .bindings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ticket) = bindings.portable_tickets.get_mut(&self.key)
+            && ticket.token == self.token
+            && ticket.state == "running"
+            && let Some(inputs) = ticket.plain_inputs
+        {
+            ticket.local_rejection = Some(reason);
+            ticket.state = "failed";
+            if bindings
+                .routes
+                .get(&self.key)
+                .is_some_and(|binding| binding.generation == self.generation)
+            {
+                bindings
+                    .handoff_history
+                    .entry(self.key.clone())
+                    .or_default()
+                    .plain_rejection = Some((
+                    handoff_selection::HandoffTarget::new(&self.target, &self.target_model),
+                    inputs,
+                ));
+            }
+        }
     }
 }
 
@@ -764,6 +1087,16 @@ impl PendingNativeCompactionBinding {
     }
 
     pub(crate) fn complete(self) {
+        self.commit(true, None, None, false);
+    }
+
+    pub(super) fn commit(
+        self,
+        native: bool,
+        portable: Option<bool>,
+        bytes: Option<(u64, bool)>,
+        incremental: bool,
+    ) {
         let mut bindings = self
             .bindings
             .lock()
@@ -783,11 +1116,52 @@ impl PendingNativeCompactionBinding {
                 unchanged.then_some(key)
             })
             .collect::<Vec<_>>();
-        bindings.remember_resolved(&keys, &self.resolved, self.refresh_session, true, None);
+        bindings.remember_with_handoff_size(
+            &keys,
+            &self.resolved,
+            self.refresh_session,
+            native,
+            portable,
+            bytes,
+            incremental,
+        );
     }
 }
 
 impl RouteBindings {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn remember_with_handoff_size(
+        &mut self,
+        keys: &[String],
+        resolved: &RouteSelection,
+        refresh_session: bool,
+        native: bool,
+        portable: Option<bool>,
+        bytes: Option<(u64, bool)>,
+        incremental: bool,
+    ) {
+        let history = bytes.and_then(|(bytes, unsupported)| {
+            let key = keys.iter().find(|key| key.starts_with("thread-id:"))?;
+            let previous = self.handoff_history.get(key).filter(|_| incremental);
+            Some((
+                key,
+                previous.map_or(0, |h| h.text_bytes).saturating_add(bytes),
+                unsupported || previous.is_some_and(|h| h.unsupported),
+            ))
+        });
+        self.remember_resolved(keys, resolved, refresh_session, native, portable);
+        if let Some((key, text_bytes, unsupported)) = history {
+            self.handoff_history.insert(
+                key.clone(),
+                handoff_selection::HistoryObservation {
+                    text_bytes,
+                    unsupported,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
     pub(crate) fn remember_resolved(
         &mut self,
         keys: &[String],
@@ -863,7 +1237,7 @@ mod tests {
             json!({"type":"turn_context","payload":{"model":target}}),
         ];
         std::fs::write(
-            home.path().join("session.jsonl"),
+            home.path().join("rollout-parent.jsonl"),
             records
                 .iter()
                 .map(Value::to_string)
@@ -875,7 +1249,7 @@ mod tests {
         db.execute_batch("CREATE TABLE threads (id TEXT, rollout_path TEXT, model TEXT);")
             .unwrap();
         db.execute(
-            "INSERT INTO threads VALUES ('parent','session.jsonl',?1)",
+            "INSERT INTO threads VALUES ('parent','rollout-parent.jsonl',?1)",
             [target],
         )
         .unwrap();
@@ -884,11 +1258,273 @@ mod tests {
 
     #[tokio::test]
     async fn official_account_switch_preflight_preserves_native_history_without_source_quota() {
+        official_account_preflight(false).await;
+    }
+
+    #[tokio::test]
+    async fn handoff_selection_official_same_model_direct_replay_until_rejected() {
+        official_account_preflight(true).await;
+    }
+
+    #[tokio::test]
+    async fn official_account_switch_websocket_commits_before_the_next_continuation() {
+        let (mut config, upstream, source, target, model) = fixture_config("provider-model").await;
+        let home = tempfile::tempdir().unwrap();
+        for profile in &mut config.profiles {
+            profile.supports_websockets = true;
+        }
+        config.portable_handoff_v2 = true;
+        config.route_request_log.enabled = true;
+        config.route_request_log.backend = crate::config::RouteRequestLogBackend::Sqlite;
+        let router = LocalRouter::start_with_logger(
+            &config,
+            Arc::new(RouteRequestLogController::with_root(home.path().to_owned())),
+        )
+        .await
+        .unwrap();
+        {
+            let mut guard = router.snapshot.write().unwrap();
+            let snapshot = Arc::make_mut(&mut guard);
+            for account in [&source, &target] {
+                let route = Arc::make_mut(snapshot.routes.get_mut(account).unwrap());
+                route.official_account = true;
+                route.upstream_url = Ok("https://chatgpt.com/backend-api/codex/responses".into());
+                route.upstream_proxy = Some("http://127.0.0.1:9".into());
+                let path = home.path().join(format!("{account}.json"));
+                std::fs::write(
+                    &path,
+                    json!({"auth_mode":"chatgpt","tokens":{
+                        "access_token":format!("fixture-{account}"), "account_id":account
+                    }})
+                    .to_string(),
+                )
+                .unwrap();
+                route.official_auth = Some(OfficialRouteAuth {
+                    account_id: account.clone(),
+                    email: None,
+                    path: path.clone(),
+                    record_path: path,
+                    siwc_path: None,
+                    accepts_incoming_authorization: false,
+                });
+            }
+        }
+        let mock = tokio::spawn(async move {
+            for ids in [&["resp-a"][..], &["resp-b1", "resp-b2"], &["rejected"]] {
+                let (stream, _) = upstream.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                for &id in ids {
+                    let msg = ws.next().await.unwrap().unwrap();
+                    let request: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                    assert_eq!(request["type"], "response.create");
+                    if id == "resp-b1" {
+                        assert!(request["previous_response_id"].is_null());
+                        assert!(request["input"].to_string().contains("seed on A"));
+                    } else if id == "resp-b2" {
+                        assert_eq!(request["previous_response_id"], "resp-b1");
+                    } else if id == "rejected" {
+                        assert!(request["previous_response_id"].is_null());
+                        assert!(request["input"].to_string().contains("continue on B"));
+                    }
+                    let event = if id == "rejected" {
+                        json!({"type":"error","status":400,"error":{"code":"invalid_encrypted_content","message":"ciphertext rejected"}})
+                    } else {
+                        json!({"type":"response.completed","response":{"id":id,"status":"completed","output":[]}})
+                    };
+                    ws.send(WebSocketMessage::Text(event.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let mut ws = super::super::tests::connect_router_websocket_with_headers(
+            &router.endpoint(),
+            &[("thread-id", "parent")],
+        )
+        .await;
+        let source_route = router
+            .snapshot
+            .read()
+            .unwrap()
+            .target_for_request(&model, Some(&source), None)
+            .unwrap();
+        let mut previous = Value::Null;
+        for (account, input, id) in [
+            (&source, "seed on A", "resp-a"),
+            (&target, "switch to B", "resp-b1"),
+            (&target, "continue on B", "resp-b2"),
+            (&source, "try A again", "rejected"),
+        ] {
+            let mut body = json!({"type":"response.create","model":model_alias(account, &model),"input":input});
+            if !previous.is_null() {
+                body["previous_response_id"] = previous.take();
+            }
+            ws.send(WebSocketMessage::Text(body.to_string().into()))
+                .await
+                .unwrap();
+            let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let event: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            let bindings = router.bindings.lock().unwrap();
+            let binding = &bindings.routes["thread-id:parent"];
+            if id == "rejected" {
+                assert_eq!(event["type"], "response.failed", "{event}");
+                assert_eq!(event["response"]["error"]["codey"]["httpStatus"], 400);
+                assert_eq!(
+                    event["response"]["error"]["codey"]["originalCode"],
+                    "invalid_encrypted_content"
+                );
+                assert_eq!(binding.provider_id, target);
+                assert!(
+                    bindings.handoff_history["thread-id:parent"]
+                        .rejected_target
+                        .as_ref()
+                        .is_some_and(|rejected| rejected.matches(&source_route))
+                );
+            } else {
+                assert_eq!(event["type"], "response.completed", "{id}: {event}");
+                assert_eq!(event["response"]["status"], "completed");
+                assert_eq!(event["response"]["id"], id);
+                assert_eq!(&binding.provider_id, account);
+                previous = event["response"]["id"].clone();
+            }
+        }
+        mock.await.unwrap();
+        ws.close(None).await.unwrap();
+        assert_eq!(
+            router
+                .portable_compaction_from_home(
+                    "prepare",
+                    &json!({"threadId":"parent","targetProviderId":source,"targetModel":model}),
+                    home.path()
+                )
+                .unwrap()["required"],
+            true
+        );
+        router.stop().await.unwrap();
+        let log = crate::route_request_log::query_route_request_logs(
+            home.path(),
+            config.route_request_log.backend,
+            Default::default(),
+        )
+        .unwrap();
+        let target_turns: Vec<_> = log
+            .items
+            .iter()
+            .filter(|r| r.provider.as_ref() == Some(&target))
+            .collect();
+        assert_eq!(target_turns.len(), 2);
+        for turn in target_turns {
+            assert_eq!(turn.request_protocol, "ws");
+            assert_eq!(turn.upstream_transport.as_deref(), Some("ws"));
+            assert_eq!(turn.status_code, Some(200));
+        }
+    }
+
+    #[tokio::test]
+    async fn handoff_selection_same_route_model_change_replays_until_rejected_or_long() {
+        let (router, upstream, _, target, model) = fixture().await;
+        let home = tempfile::tempdir().unwrap();
+        {
+            let mut guard = router.snapshot.write().unwrap();
+            let snapshot = Arc::make_mut(&mut guard);
+            snapshot.portable_handoff_v2 = true;
+            snapshot.portable_handoff_threshold_tokens = 4096;
+            Arc::make_mut(snapshot.routes.get_mut(&target).unwrap())
+                .models
+                .insert(model.clone());
+            snapshot
+                .raw_models
+                .entry(model.clone())
+                .or_default()
+                .push(AliasTarget {
+                    provider_id: target.clone(),
+                    model: model.clone(),
+                });
+        }
+        bind_source(&router, &target, &model);
+        let prepare = |model: &str| {
+            router
+                .portable_compaction_from_home(
+                    "prepare",
+                    &json!({"threadId":"parent","targetProviderId":target,"targetModel":model}),
+                    home.path(),
+                )
+                .unwrap()
+        };
+        // 原生压缩后的绑定含密文，同线路可先原样尝试。
+        assert!(!router.bindings.lock().unwrap().routes["thread-id:parent"].portable);
+        assert_eq!(prepare("target-model")["required"], false);
+        let mock = tokio::spawn(async move {
+            let (mut socket, _) = upstream.accept().await.unwrap();
+            let request = read_http_request(&mut socket).await.unwrap();
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(body["input"][0]["encrypted_content"], "native");
+            write_json_response(&mut socket, 400, &json!({"error":{"code":"invalid_encrypted_content","message":"incompatible model"}})).await.unwrap();
+        });
+        let response = post(
+            &client(),
+            &router,
+            "parent",
+            &model_alias(&target, "target-model"),
+            json!([{"type":"compaction","encrypted_content":"native"}]),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(response.status(), 400);
+        mock.await.unwrap();
+        assert_eq!(
+            router.bindings.lock().unwrap().routes["thread-id:parent"].upstream_model,
+            model
+        );
+        assert_eq!(prepare(&model)["required"], false);
+        let rejected = prepare("target-model");
+        assert_eq!(rejected["required"], true);
+        router
+            .portable_compaction(
+                "cancel",
+                &json!({"threadId":"parent","token":rejected["token"]}),
+            )
+            .unwrap();
+        let resolved = router
+            .snapshot
+            .read()
+            .unwrap()
+            .target_for_request(&model, Some(&target), None)
+            .unwrap();
+        router.bindings.lock().unwrap().remember_with_handoff_size(
+            &["thread-id:parent".into()],
+            &resolved,
+            false,
+            false,
+            Some(true),
+            Some((20_000, false)),
+            false,
+        );
+        assert_eq!(prepare(&model)["required"], false);
+        assert_eq!(prepare("target-model")["required"], true);
+        router.stop().await.unwrap();
+    }
+
+    async fn official_account_preflight(v2: bool) {
         for siwc in [false, true] {
             let (router, _upstream, source, target, _) = fixture().await;
             {
                 let mut snapshot = router.snapshot.write().unwrap();
                 let snapshot = Arc::make_mut(&mut snapshot);
+                snapshot.portable_handoff_v2 = v2;
+                snapshot
+                    .raw_models
+                    .entry("target-model".into())
+                    .or_default()
+                    .push(AliasTarget {
+                        provider_id: source.clone(),
+                        model: "target-model".into(),
+                    });
                 for id in [&source, &target] {
                     let route = Arc::make_mut(snapshot.routes.get_mut(id).unwrap());
                     route.official_account = true;
@@ -909,7 +1545,7 @@ mod tests {
                 }
             }
             let home = cold_native_history("target-model", "route-b/target-model");
-            let path = home.path().join("session.jsonl");
+            let path = home.path().join("rollout-parent.jsonl");
             let contents = std::fs::read_to_string(&path)
                 .unwrap()
                 .replace("codey_router", "openai");
@@ -926,12 +1562,31 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
             bind_source(&router, &source, "target-model");
             let before = router.bindings.lock().unwrap().routes["thread-id:parent"].clone();
+            assert_eq!(before.provider_id, source);
             assert_eq!(
                 router.portable_compaction("prepare", &payload).unwrap()["required"],
                 false
             );
             assert_binding_unchanged(&router, &before);
             assert!(router.bindings.lock().unwrap().portable_tickets.is_empty());
+            if v2 {
+                let rejected = handoff_selection::HandoffTarget::new(
+                    &router.snapshot.read().unwrap().routes[&target],
+                    "target-model",
+                );
+                router
+                    .bindings
+                    .lock()
+                    .unwrap()
+                    .handoff_history
+                    .entry("thread-id:parent".into())
+                    .or_default()
+                    .rejected_target = Some(rejected);
+                assert_eq!(
+                    router.portable_compaction("prepare", &payload).unwrap()["required"],
+                    true
+                );
+            }
             {
                 let snapshot = router.snapshot.read().unwrap();
                 let route = snapshot.routes[&target].as_ref().clone();
@@ -977,11 +1632,21 @@ mod tests {
 
     #[tokio::test]
     async fn portable_compaction_cold_native_history_restores_source_before_target() {
+        missing_preimage_uses_source(false).await;
+    }
+
+    #[tokio::test]
+    async fn handoff_selection_missing_both_preimages_uses_source() {
+        missing_preimage_uses_source(true).await;
+    }
+
+    async fn missing_preimage_uses_source(v2: bool) {
         let (router, upstream, source, target, model) = fixture().await;
+        Arc::make_mut(&mut router.snapshot.write().unwrap()).portable_handoff_v2 = v2;
         let source_alias = model_alias(&source, &model);
         let target_alias = model_alias(&target, "target-model");
         let home = cold_native_history(&source_alias, &target_alias);
-        let before = std::fs::read(home.path().join("session.jsonl")).unwrap();
+        let before = std::fs::read(home.path().join("rollout-parent.jsonl")).unwrap();
         let payload =
             json!({"threadId":"parent","targetProviderId":target,"targetModel":"target-model"});
         let prepared = router
@@ -1036,7 +1701,7 @@ mod tests {
         );
         upstream_task.await.unwrap();
         assert_eq!(
-            std::fs::read(home.path().join("session.jsonl")).unwrap(),
+            std::fs::read(home.path().join("rollout-parent.jsonl")).unwrap(),
             before
         );
         router.stop().await.unwrap();
@@ -2070,6 +2735,8 @@ mod tests {
             .state = "running";
         assert!(router.portable_compaction("cancel", &handle).is_err());
         let attempt = PortableAttempt {
+            rollout_end: 0,
+            plain_only: false,
             bindings: Arc::clone(&router.bindings),
             key: "thread-id:parent".into(),
             token: prepared["token"].as_str().unwrap().into(),
@@ -2456,6 +3123,19 @@ mod tests {
     async fn fixture_with_target_model(
         target_model: &str,
     ) -> (LocalRouter, TcpListener, String, String, String) {
+        let (config, upstream, source, target, model) = fixture_config(target_model).await;
+        (
+            LocalRouter::start(&config).await.unwrap(),
+            upstream,
+            source,
+            target,
+            model,
+        )
+    }
+
+    async fn fixture_config(
+        target_model: &str,
+    ) -> (CodeyConfig, TcpListener, String, String, String) {
         let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let (mut config, source, model) = super::super::tests::router_config(format!(
             "http://{}/v1",
@@ -2482,8 +3162,7 @@ mod tests {
                 },
             )]),
         );
-        let router = LocalRouter::start(&config).await.unwrap();
-        (router, upstream, source, target_id, model)
+        (config, upstream, source, target_id, model)
     }
 
     fn target_metadata(window: u64) -> serde_json::Map<String, Value> {
@@ -2702,14 +3381,25 @@ mod tests {
 
     #[tokio::test]
     async fn portable_history_hot_small_window_keeps_source_without_reading_rollout() {
+        small_window_source_fallback(false).await;
+    }
+
+    #[tokio::test]
+    async fn handoff_selection_window_below_safety_floor_keeps_source() {
+        small_window_source_fallback(true).await;
+    }
+
+    async fn small_window_source_fallback(local: bool) {
         let (router, upstream, source, target, model) = fixture().await;
         {
             let mut snapshot = router.snapshot.write().unwrap();
-            Arc::make_mut(&mut snapshot)
+            let snapshot = Arc::make_mut(&mut snapshot);
+            snapshot.portable_handoff_v2 = local;
+            snapshot
                 .declared_model_contexts
                 .get_mut(&model_alias(&target, "target-model"))
                 .unwrap()
-                .context_window_tokens = 8192;
+                .context_window_tokens = if local { 1024 } else { 8192 };
         }
         // The matching cold preimage would fit the small target. Its use would send the next
         // request with target credentials; the mock below requires a source fallback instead.
@@ -3066,6 +3756,953 @@ mod tests {
             false,
             None,
         );
+    }
+
+    #[tokio::test]
+    async fn handoff_selection_same_route_prepare_skips_the_rollout_index() {
+        let (router, _, source, target, model) = fixture().await;
+        Arc::make_mut(&mut router.snapshot.write().unwrap()).portable_handoff_v2 = true;
+        bind_source(&router, &source, &model);
+        let alias = model_alias(&source, &model);
+        let home = cold_native_history(&alias, &target);
+        let cache = Arc::clone(
+            &router
+                .portable_history_cache
+                .upgrade()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .rollout_index_cache,
+        );
+        let prepare = |provider: &str, model: &str| {
+            router
+                .portable_compaction_from_home(
+                    "prepare",
+                    &json!({"threadId":"parent","targetProviderId":provider,"targetModel":model}),
+                    home.path(),
+                )
+                .unwrap()
+        };
+        assert!(cache.lock().unwrap().is_empty());
+        for same_model in [&model, &alias] {
+            assert_eq!(prepare(&source, same_model)["required"], false);
+            assert!(cache.lock().unwrap().is_empty());
+        }
+        assert_eq!(prepare(&target, "target-model")["required"], true);
+        assert!(!cache.lock().unwrap().is_empty());
+        router.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handoff_selection_threshold_preflight_http_to_websocket_commit_and_direct_send() {
+        let (router, upstream, source, target, model) = fixture().await;
+        {
+            let mut guard = router.snapshot.write().unwrap();
+            let snapshot = Arc::make_mut(&mut guard);
+            snapshot.portable_handoff_v2 = true;
+            snapshot.portable_handoff_threshold_tokens = 4096;
+        }
+        let client = client();
+        let source_alias = model_alias(&source, &model);
+        let target_alias = model_alias(&target, "target-model");
+        let home = tempfile::tempdir().unwrap();
+        let handle_for = |thread: &str| json!({"threadId":thread,"targetProviderId":target,"targetModel":"target-model"});
+        let mock = tokio::spawn(async move {
+            for expected in ["provider-model", "provider-model", "target-model"] {
+                let (mut socket, _) = upstream.accept().await.unwrap();
+                let request = read_http_request(&mut socket).await.unwrap();
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(body["model"], expected);
+                if expected == "target-model" {
+                    assert!(
+                        body["input"]
+                            .to_string()
+                            .contains("mcp__codey_history__list_turns")
+                    );
+                    assert!(!body["input"].to_string().contains(CODEY_SUMMARY_PREFIX));
+                    assert_eq!(
+                        body["input"].as_array().unwrap().last().unwrap()["content"],
+                        "continue"
+                    );
+                }
+                write_json_response(
+                    &mut socket,
+                    200,
+                    &json!({"id":"ok","object":"response","status":"completed","output":[]}),
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let input = |tokens| json!([{"role":"user","content":"x".repeat(tokens * 4)}]);
+        for (thread, n, required) in [("short", 4095usize, false), ("long", 4096usize, true)] {
+            post(&client, &router, thread, &source_alias, input(n))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+            let ticket = router
+                .portable_compaction_from_home("prepare", &handle_for(thread), home.path())
+                .unwrap();
+            assert_eq!(ticket["required"], required);
+            if !required {
+                continue;
+            }
+            let mut ws = super::super::tests::connect_router_websocket_with_headers(
+                &router.endpoint(),
+                &[("thread-id", thread)],
+            )
+            .await;
+            let mut history = input(n);
+            history
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"type":"compaction_trigger"}));
+            ws.send(WebSocketMessage::Text(
+                json!({"type":"response.create","model":target_alias,"input":history})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let output = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let msg = ws.next().await.unwrap().unwrap();
+                    if let WebSocketMessage::Text(s) = msg {
+                        let value: Value = serde_json::from_str(&s).unwrap();
+                        if responses_event_is_terminal(&value) {
+                            assert_eq!(value["type"], "response.completed", "{value}");
+                            break value["response"]["output"].clone();
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            let handle = json!({"threadId":thread,"token":ticket["token"]});
+            assert_eq!(
+                router.portable_compaction("status", &handle).unwrap()["state"],
+                "completed"
+            );
+            router.portable_compaction("confirm", &handle).unwrap();
+            let mut next = output;
+            next.as_array_mut()
+                .unwrap()
+                .push(json!({"role":"user","content":"continue"}));
+            post(&client, &router, thread, &target_alias, next)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        }
+        mock.await.unwrap();
+        router.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handoff_selection_websocket_expands_previous_response_and_delivers_host_items_without_deltas()
+     {
+        let (router, upstream, source, target, model) = fixture().await;
+        {
+            let mut guard = router.snapshot.write().unwrap();
+            let snapshot = Arc::make_mut(&mut guard);
+            snapshot.portable_handoff_v2 = true;
+            snapshot.portable_handoff_threshold_tokens = 4096;
+        }
+        let upstream = Arc::new(upstream);
+        let seed = tokio::spawn({
+            let upstream = upstream.clone();
+            async move {
+                let (mut socket, _) = upstream.accept().await.unwrap();
+                let request = read_http_request(&mut socket).await.unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&request.body).unwrap()["model"],
+                    "provider-model"
+                );
+                write_json_response(&mut socket,200,&json!({"id":"resp_seed","object":"response","status":"completed","output":[{"id":"msg_seed","type":"message","role":"assistant","content":[{"type":"output_text","text":"source reply"}]}]})).await.unwrap();
+            }
+        });
+        let key = "ws-local";
+        let source_model = model_alias(&source, &model);
+        let declaration = json!({"type":"additional_tools","role":"developer","tools":[{"type":"function","name":"lookup"}]});
+        let mut ws = super::super::tests::connect_router_websocket_with_headers(
+            &router.endpoint(),
+            &[("thread-id", key)],
+        )
+        .await;
+        let send = json!({"type":"response.create","model":source_model,"input":[
+            {"role":"developer","content":"HOST_DEVELOPER_MUST_NOT_RENDER"},
+            {"role":"user","content":"<environment_context>HOST_ENV_MUST_NOT_RENDER</environment_context>"},
+            declaration,
+            {"role":"user","content":"old ".repeat(5000)},{"role":"user","content":"recover this native socket task"}]});
+        ws.send(WebSocketMessage::Text(send.to_string().into()))
+            .await
+            .unwrap();
+        let read_events = |mut ws: tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<TcpStream>,
+        >| async move {
+            let events = tokio::time::timeout(Duration::from_secs(5), async {
+                let mut output = Vec::new();
+                loop {
+                    if let WebSocketMessage::Text(s) = ws.next().await.unwrap().unwrap() {
+                        let e: Value = serde_json::from_str(&s).unwrap();
+                        let done = responses_event_is_terminal(&e) || e["type"] == "error";
+                        output.push(e);
+                        if done {
+                            return output;
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            (ws, events)
+        };
+        let (mut ws, first) = read_events(ws).await;
+        assert_eq!(
+            first.last().unwrap()["response"]["id"],
+            "resp_seed",
+            "{first:?}"
+        );
+        seed.await.unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let prepared = router
+            .portable_compaction_from_home(
+                "prepare",
+                &json!({"threadId":key,"targetProviderId":target,"targetModel":"target-model"}),
+                home.path(),
+            )
+            .unwrap();
+        assert_eq!(prepared["required"], true);
+        ws.send(WebSocketMessage::Text(json!({"type":"response.create","previous_response_id":"resp_seed","model":model_alias(&target,"target-model"),
+            "input":[{"type":"compaction_trigger"}]}).to_string().into())).await.unwrap();
+        let (_, events) = read_events(ws).await;
+        let terminal = events.last().unwrap();
+        assert_eq!(terminal["type"], "response.completed", "{events:?}");
+        let output = terminal["response"]["output"].as_array().unwrap();
+        assert_eq!(output[0]["id"], "item_codey_0");
+        assert_eq!(output[1]["id"], "item_codey_1");
+        assert_eq!(output[0]["role"], "developer");
+        assert_eq!(output[1]["role"], "user");
+        let mut expected = declaration;
+        expected["id"] = "item_codey_2".into();
+        assert_eq!(output[2], expected);
+        validate_compaction_result(&terminal["response"], true).unwrap();
+        let summary = codey_summary_message(&output[3]).unwrap().unwrap();
+        let text = summary["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("recover this native socket task") && text.contains("source reply"));
+        assert!(
+            !events
+                .iter()
+                .any(|e| e["type"] == "response.output_text.delta")
+        );
+        for id in ["item_codey_0", "item_codey_1", "item_codey_2"] {
+            let types = events
+                .iter()
+                .filter(|e| e["item"]["id"] == id)
+                .map(|e| {
+                    if id == "item_codey_2" {
+                        assert_eq!(e["item"], expected);
+                        assert_eq!(e["output_index"], 2);
+                    }
+                    e["type"].as_str().unwrap()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                types,
+                ["response.output_item.added", "response.output_item.done"]
+            );
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), upstream.accept())
+                .await
+                .is_err()
+        );
+        router.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handoff_selection_hot_ciphertext_uses_local_budget_and_rejections_keep_source() {
+        let (router, _upstream, source, target, model) = fixture().await;
+        bind_source(&router, &source, &model);
+        router.portable_compaction("prepare", &json!({"threadId":"parent","targetProviderId":target,"targetModel":"target-model"})).unwrap();
+        let mut attempt = acquire_attempt(&router).unwrap();
+        let mut cache = PortableHistoryCache::default();
+        let complete = json!({"input":[{"role":"user","content":"Earlier evidence src/main.rs"},
+            {"type":"reasoning","encrypted_content":"SECRET-REASONING"},
+            {"role":"assistant","content":"x".repeat(128_000)},{"role":"user","content":"recent intact"}]});
+        let seal = json!({"type":"compaction","encrypted_content":"SECRET-WINDOW"});
+        let entry = cache
+            .capture("thread-id:parent", &attempt.source, &model, &complete)
+            .unwrap()
+            .finish(&json!({"status":"completed","output":[seal]}))
+            .unwrap();
+        cache.insert(entry);
+        let mut body = json!({"input":[seal,{"type":"compaction_trigger"}]});
+        let memory = Arc::new(Semaphore::new(REQUEST_BODY_BUDGET_PERMITS));
+        let local = LocalHandoff {
+            budget: 4096,
+            token: "fixture",
+        };
+        let snapshot = cache.snapshot();
+        let run = |body: &Value, window| {
+            attempt.prepare_local_handoff(
+                local,
+                body,
+                &snapshot,
+                Some(&target_metadata(window)),
+                &None,
+                &memory,
+            )
+        };
+        let TargetPreparation::Local(response) = run(&body, 8192) else {
+            panic!("hot recovery must select locally")
+        };
+        let text = codey_summary_message(&response["output"][0])
+            .unwrap()
+            .unwrap();
+        let text = text["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("t1 user: Earlier evidence") && text.contains("recent intact"));
+        assert!(!text.contains("SECRET"));
+        assert!(matches!(
+            run(&body, 1024),
+            TargetPreparation::LocalRejected(_)
+        ));
+        body["max_output_tokens"] = 8000.into();
+        assert!(matches!(
+            run(&body, 8192),
+            TargetPreparation::LocalRejected(_)
+        ));
+        body.as_object_mut().unwrap().remove("max_output_tokens");
+        body["input"][0]["encrypted_content"] = "not-in-hot-cache".into();
+        assert!(matches!(
+            run(&body, 8192),
+            TargetPreparation::CacheMiss { .. }
+        ));
+        body["input"][0] = seal;
+        assert_eq!(
+            attempt.prepare_target(
+                &mut body,
+                &snapshot,
+                Some(&target_metadata(8192)),
+                &mut None,
+                &memory
+            ),
+            TargetPreparation::Rejected
+        );
+        assert!(!attempt.uses_target);
+        drop(attempt);
+        router.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handoff_selection_signed_offsets_survive_rollbacks_legacy_compaction_and_large_lines()
+    {
+        use std::io::Write;
+        let (router, _, _, _, _) = fixture().await;
+        for extra in [
+            json!({"type":"event_msg","payload":{"type":"thread_rolled_back","num_turns":1}}),
+            json!({"type":"event_msg","payload":{"type":"thread_rollback","num_turns":1}}),
+            json!({"type":"compacted","payload":{"message":"legacy"}}),
+            json!({"type":"event_msg","payload":{"note":"x".repeat(16*1024*1024+128)}}),
+        ] {
+            let home = cold_native_history("a/m", "b/m");
+            let mut file = std::fs::File::create(home.path().join("rollout-parent.jsonl")).unwrap();
+            for record in [
+                json!({"type":"session_meta","payload":{"id":"parent"}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"user","content":"turn"}}),
+                extra,
+            ] {
+                serde_json::to_writer(&mut file, &record).unwrap();
+                file.write_all(b"\n").unwrap();
+            }
+            let boundary = file.metadata().unwrap().len();
+            file.write_all(b"{\"partial\":\"\xe4").unwrap();
+            drop(file);
+            for inspect in [true, false, true] {
+                let end = router
+                    .handoff_rollouts
+                    .inspect(home.path(), "parent", inspect)
+                    .end;
+                assert_eq!(end, boundary);
+                let response = handoff_selection::select(
+                    &json!({"input":"task"}),
+                    4096,
+                    2048,
+                    "parent",
+                    end,
+                    "key",
+                    "b",
+                )
+                .unwrap();
+                let summary = codey_summary_message(&response["output"][0])
+                    .unwrap()
+                    .unwrap();
+                let payload = summary["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .rsplit_once("\nhandoff_handle=v1.")
+                    .unwrap()
+                    .1
+                    .split('.')
+                    .next()
+                    .unwrap();
+                use base64::Engine as _;
+                assert_eq!(
+                    serde_json::from_slice::<Value>(
+                        &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                            .decode(payload)
+                            .unwrap()
+                    )
+                    .unwrap()["e"],
+                    boundary
+                );
+            }
+        }
+        let missing = tempfile::tempdir().unwrap();
+        let end = router
+            .handoff_rollouts
+            .inspect(missing.path(), "parent", true)
+            .end;
+        assert_eq!(end, 0);
+        let response = handoff_selection::select(
+            &json!({"input":"task"}),
+            4096,
+            2048,
+            "parent",
+            end,
+            "key",
+            "b",
+        )
+        .unwrap();
+        let msg = codey_summary_message(&response["output"][0])
+            .unwrap()
+            .unwrap();
+        assert!(
+            !msg["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("\nhandoff_handle=")
+        );
+        router.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handoff_selection_cold_removed_or_disabled_plain_source_allows_passthrough() {
+        for stale_alias in [false, true] {
+            let (router, upstream, source, target, model) = fixture().await;
+            let source_model = model_alias(&source, &model);
+            {
+                let mut guard = router.snapshot.write().unwrap();
+                let snapshot = Arc::make_mut(&mut guard);
+                snapshot.portable_handoff_v2 = true;
+                snapshot.portable_handoff_threshold_tokens = 4096;
+                snapshot.routes.remove(&source);
+                if !stale_alias {
+                    snapshot.aliases.remove(&model_id::key(&source_model));
+                }
+            }
+            let home = cold_native_history(&source_model, &target);
+            let records = [
+                json!({"type":"session_meta","payload":{"id":"parent"}}),
+                json!({"type":"turn_context","payload":{"model":source_model}}),
+                json!({"type":"response_item","payload":{"role":"user","content":"a".repeat(18000)}}),
+            ];
+            std::fs::write(
+                home.path().join("rollout-parent.jsonl"),
+                records.iter().map(|v| format!("{v}\n")).collect::<String>(),
+            )
+            .unwrap();
+            let plan=router.portable_compaction_from_home("prepare",&json!({"threadId":"parent","targetProviderId":target,"targetModel":"target-model"}),home.path()).unwrap();
+            assert_eq!(plan["required"], false);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), upstream.accept())
+                    .await
+                    .is_err()
+            );
+            router.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn handoff_selection_plain_refusals_never_request_a() {
+        for case in [
+            "unknown_window",
+            "below_floor",
+            "observed_image",
+            "new_image",
+            "small_window",
+            "host_context_limit",
+        ] {
+            let (router, upstream, source, target, model) = fixture().await;
+            let target_model = model_alias(&target, "target-model");
+            {
+                let mut guard = router.snapshot.write().unwrap();
+                let snapshot = Arc::make_mut(&mut guard);
+                snapshot.portable_handoff_v2 = true;
+                snapshot.portable_handoff_threshold_tokens = 4096;
+                if case == "unknown_window" {
+                    snapshot.declared_model_contexts.clear();
+                }
+                if matches!(case, "below_floor" | "small_window") {
+                    snapshot
+                        .declared_model_contexts
+                        .get_mut(&target_model)
+                        .unwrap()
+                        .context_window_tokens = if case == "below_floor" { 1024 } else { 8192 };
+                }
+            }
+            let home = tempfile::tempdir().unwrap();
+            let upstream = Arc::new(upstream);
+            let seed = tokio::spawn({
+                let upstream = upstream.clone();
+                async move {
+                    let (mut socket, _) = upstream.accept().await.unwrap();
+                    read_http_request(&mut socket).await.unwrap();
+                    write_json_response(
+                        &mut socket,
+                        200,
+                        &json!({"id":"seed","status":"completed","output":[]}),
+                    )
+                    .await
+                    .unwrap();
+                }
+            });
+            let http = client();
+            let mut history = json!([{"role":"user","content":[{"type":"input_text","text":"x".repeat(20_000)}]}]);
+            let image = json!({"type":"input_image","image_url":"data:image/png;base64,AAAA"});
+            if case == "host_context_limit" {
+                history.as_array_mut().unwrap().insert(
+                    0,
+                    json!({"role":"developer","content":"h".repeat(512 * 1024 + 1)}),
+                );
+            }
+            if case == "observed_image" {
+                history[0]["content"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(image.clone());
+            }
+            post(
+                &http,
+                &router,
+                "plain",
+                &model_alias(&source, &model),
+                history.clone(),
+            )
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+            seed.await.unwrap();
+            let prepared=router.portable_compaction_from_home("prepare",&json!({"threadId":"plain","targetProviderId":target,"targetModel":"target-model"}),home.path()).unwrap();
+            if matches!(case, "unknown_window" | "below_floor" | "observed_image") {
+                assert_eq!(prepared["required"], false, "{case}");
+                if case == "unknown_window" {
+                    let catalog = home.path().join(crate::model_catalog::relative_path());
+                    std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+                    std::fs::write(
+                        catalog,
+                        json!({"models":[{
+                            "slug":target_model, "description":"fixture", "base_instructions":"",
+                            "codey_context_source":"official_catalog", "context_window":100_000
+                        }]})
+                        .to_string(),
+                    )
+                    .unwrap();
+                    let plan = router.portable_compaction_from_home("prepare",
+                        &json!({"threadId":"plain","targetProviderId":target,"targetModel":"target-model"}), home.path()).unwrap();
+                    assert_eq!(plan["required"], true);
+                }
+            } else {
+                assert_eq!(prepared["required"], true);
+                if case == "new_image" {
+                    history[0]["content"].as_array_mut().unwrap().push(image);
+                }
+                let body = json!({"model":target_model,"input":history,"instructions":if case=="small_window" {"i".repeat(12_000)}else {String::new()}});
+                let res = http
+                    .post(format!("{}/responses/compact", router.endpoint.base_url))
+                    .bearer_auth(&router.endpoint.token)
+                    .header("thread-id", "plain")
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), 409, "{case}");
+                let error = res.json::<Value>().await.unwrap();
+                let reason = match case {
+                    "new_image" => "unsupported_history",
+                    "host_context_limit" => "host_context_limit",
+                    _ => "insufficient_budget",
+                };
+                let message = error["error"]["message"].as_str().unwrap();
+                assert!(message.contains(reason));
+                assert_eq!(
+                    message.contains("最低窗口"),
+                    reason == "insufficient_budget"
+                );
+                assert_eq!(
+                    message.contains("最低正文预算"),
+                    reason == "insufficient_budget"
+                );
+                if reason == "host_context_limit" {
+                    assert!(message.contains("512 KiB"));
+                }
+                let status = router
+                    .portable_compaction(
+                        "status",
+                        &json!({"threadId":"plain","token":prepared["token"]}),
+                    )
+                    .unwrap();
+                assert_eq!(status["state"], "failed");
+                assert_eq!(status["rejection"]["reason"], reason);
+                assert_eq!(status["rejection"]["minimumBudgetTokens"], 1024);
+                if case == "small_window" {
+                    assert!(status["rejection"]["minimumWindowTokens"].as_u64().unwrap() > 8192);
+                }
+                let prepare = |provider: &str, model: &str| {
+                    router.portable_compaction_from_home("prepare",
+                    &json!({"threadId":"plain","targetProviderId":provider,"targetModel":model}), home.path()).unwrap()
+                };
+                assert_eq!(prepare(&target, "target-model")["required"], false);
+                router
+                    .portable_compaction(
+                        "cancel",
+                        &json!({"threadId":"plain","token":prepared["token"]}),
+                    )
+                    .unwrap();
+                assert_eq!(prepare(&target, "target-model")["required"], false);
+                assert_eq!(prepare(&source, &model)["required"], false);
+                assert_eq!(prepare(&target, "target-model")["required"], true);
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), upstream.accept())
+                    .await
+                    .is_err(),
+                "unexpected source/target LLM request for {case}"
+            );
+            router.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn handoff_selection_cold_plain_v1_summary_pins_offset_and_confirm_is_idempotent() {
+        use base64::Engine as _;
+        let (router, upstream, source, target, model) = fixture().await;
+        {
+            let mut guard = router.snapshot.write().unwrap();
+            let snapshot = Arc::make_mut(&mut guard);
+            snapshot.portable_handoff_v2 = true;
+            snapshot.portable_handoff_threshold_tokens = 4096;
+            snapshot.portable_handoff_budget_tokens = 32_768;
+        }
+        let source_model = model_alias(&source, &model);
+        let home = cold_native_history(&source_model, &target);
+        let v1 = "Previous V1 summary with an exact marker.";
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v1);
+        let declaration = json!({"type":"additional_tools","role":"developer","tools":[{"type":"custom","name":"edit","format":{"type":"text"}}]});
+        let history = json!([{"type":"compaction","encrypted_content":format!("{CODEY_SUMMARY_PREFIX}{encoded}")},
+            declaration,
+            {"role":"user","content":"x".repeat(20_000)},{"role":"user","content":"recent original"}]);
+        let mut records = vec![
+            json!({"type":"session_meta","payload":{"id":"parent"}}),
+            json!({"type":"turn_context","payload":{"model":source_model}}),
+        ];
+        for item in history.as_array().unwrap() {
+            records.push(json!({"type":"response_item","payload":item}));
+        }
+        records.push(
+            json!({"type":"turn_context","payload":{"model":model_alias(&target,"target-model")}}),
+        );
+        let complete: String = records.iter().map(|v| format!("{v}\n")).collect();
+        let end = complete.len();
+        std::fs::write(
+            home.path().join("rollout-parent.jsonl"),
+            complete + "{\"partial\":",
+        )
+        .unwrap();
+        let target_request =
+            json!({"threadId":"parent","targetProviderId":target,"targetModel":"target-model"});
+        let prepare = || {
+            router
+                .portable_compaction_from_home("prepare", &target_request, home.path())
+                .unwrap()
+        };
+        let ticket = prepare();
+        assert_eq!(ticket["required"], true);
+        let response = client()
+            .post(format!("{}/responses/compact", router.endpoint.base_url))
+            .bearer_auth(&router.endpoint.token)
+            .header("thread-id", "parent")
+            .json(&json!({"model":source_model,"input":history}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(response["object"], "response.compaction");
+        let mut expected = declaration;
+        expected["id"] = "item_codey_0".into();
+        assert_eq!(response["output"][0], expected);
+        let message = codey_summary_message(&response["output"][1])
+            .unwrap()
+            .unwrap();
+        let text = message["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("Codey portable handoff v2\nThrough turn t2\n"));
+        assert!(text.contains(v1) && text.contains("recent original"));
+        let encoded = text
+            .rsplit_once("handoff_handle=v1.")
+            .unwrap()
+            .1
+            .split_once('.')
+            .unwrap()
+            .0;
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(encoded)
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&payload).unwrap(),
+            json!({"t":"parent","e":end})
+        );
+        let handle = json!({"threadId":"parent","token":ticket["token"]});
+        router.portable_compaction("confirm", &handle).unwrap();
+        router.portable_compaction("confirm", &handle).unwrap();
+        assert_eq!(prepare()["required"], false);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), upstream.accept())
+                .await
+                .is_err()
+        );
+        router.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handoff_selection_agent_message_disables_only_the_active_rollout_history() {
+        use std::io::Write;
+        let (router, _, _, _, _) = fixture().await;
+        let home = cold_native_history("a/m", "b/m");
+        let mut file = std::fs::File::create(home.path().join("rollout-parent.jsonl")).unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"session_meta","payload":{"id":"parent"}})
+        )
+        .unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"turn_context","payload":{"model":"a/m"}})
+        )
+        .unwrap();
+        let agent = json!({"type":"agent_message","message":"collaborator reply"});
+        let user = json!({"role":"user","content":"task"});
+        assert!(handoff_selection::is_handoff_user_turn(&agent));
+        for (record, input, selectable) in [
+            (
+                json!({"type":"response_item","payload":agent}),
+                json!([agent]),
+                false,
+            ),
+            (
+                json!({"type":"response_item","payload":user}),
+                json!([agent, user]),
+                false,
+            ),
+            (
+                json!({"type":"compacted","payload":{"replacement_history":[user,agent]}}),
+                json!([user, agent]),
+                false,
+            ),
+            (
+                json!({"type":"compacted","payload":{"replacement_history":[user]}}),
+                json!([user]),
+                true,
+            ),
+        ] {
+            writeln!(file, "{record}").unwrap();
+            let probe = router.handoff_rollouts.inspect(home.path(), "parent", true);
+            assert_eq!(probe.hint.unwrap().selectable, selectable);
+            let body = json!({"input":input});
+            assert_eq!(
+                handoff_selection::selectable_history(input_items(&body), false),
+                selectable
+            );
+            assert_eq!(
+                handoff_selection::select(&body, 8192, 2048, "parent", probe.end, "key", "m")
+                    .is_ok(),
+                selectable
+            );
+        }
+        router.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handoff_selection_plain_rejection_expires_when_the_rollout_or_binding_advances() {
+        use std::io::Write;
+        let (router, _upstream, source, target, model) = fixture().await;
+        let alias = model_alias(&source, &model);
+        let home = cold_native_history(&alias, &target);
+        let path = home.path().join("rollout-parent.jsonl");
+        let records = [
+            json!({"type":"session_meta","payload":{"id":"parent"}}),
+            json!({"type":"turn_context","payload":{"model":alias}}),
+            json!({"type":"response_item","payload":{"role":"user","content":"x".repeat(20_000)}}),
+        ];
+        std::fs::write(
+            &path,
+            records
+                .iter()
+                .map(|record| format!("{record}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        {
+            let mut guard = router.snapshot.write().unwrap();
+            let snapshot = Arc::make_mut(&mut guard);
+            snapshot.portable_handoff_v2 = true;
+            snapshot.portable_handoff_threshold_tokens = 4096;
+        }
+        let payload =
+            json!({"threadId":"parent","targetProviderId":target,"targetModel":"target-model"});
+        let prepare = || {
+            router
+                .portable_compaction_from_home("prepare", &payload, home.path())
+                .unwrap()
+        };
+        let append = |record: Value| {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            writeln!(file, "{record}").unwrap();
+            file.metadata().unwrap().len()
+        };
+        let mut history_end = std::fs::metadata(&path).unwrap().len();
+        for change in [
+            "response",
+            "binding",
+            "thread_rolled_back",
+            "thread_rollback",
+            "compacted",
+            "budget",
+            "threshold",
+            "window",
+        ] {
+            let ticket = prepare();
+            assert_eq!(ticket["required"], true, "{change}");
+            assert!(
+                router
+                    .bindings
+                    .lock()
+                    .unwrap()
+                    .handoff_history
+                    .get("thread-id:parent")
+                    .is_none_or(|h| h.plain_rejection.is_none())
+            );
+            let attempt = acquire_attempt(&router).unwrap();
+            attempt.reject_plain(handoff_selection::Rejection::new("unsupported_history", 0));
+            drop(attempt);
+            router
+                .portable_compaction(
+                    "cancel",
+                    &json!({"threadId":"parent","token":ticket["token"]}),
+                )
+                .unwrap();
+            assert_eq!(prepare()["required"], false);
+            for kind in [
+                "thread_settings_applied",
+                "task_started",
+                "token_count",
+                "world_state",
+                "item_completed",
+                "token_usage_record",
+                "task_complete",
+            ] {
+                append(json!({"type":"event_msg","payload":{"type":kind}}));
+            }
+            append(json!({"type":"world_state","payload":{"full":false,"state":{"model":alias}}}));
+            let usage = json!({"input_tokens":4096,"cached_input_tokens":0,"cache_write_input_tokens":0,
+                "output_tokens":4,"reasoning_output_tokens":0,"total_tokens":4100});
+            append(json!({"type":"token_usage_record","payload":{
+                "thread_id":"parent","session_id":"parent","turn_id":"turn-1","root_turn_id":"turn-1",
+                "response_id":"resp-1","usage":usage,"turn_token_usage":usage,"thread_token_usage":usage
+            }}));
+            let complete_end = append(
+                json!({"type":"turn_context","payload":{"model":model_alias(&target,"target-model")}}),
+            );
+            let probe = router
+                .handoff_rollouts
+                .inspect(home.path(), "parent", false);
+            assert_eq!(probe.end, complete_end);
+            assert_eq!(probe.history_end, history_end);
+            assert_eq!(
+                prepare()["required"],
+                false,
+                "lifecycle records before {change}"
+            );
+            assert!(
+                router.bindings.lock().unwrap().handoff_history["thread-id:parent"]
+                    .plain_rejection
+                    .is_some()
+            );
+            match change {
+                "response" => {
+                    history_end = append(
+                        json!({"type":"response_item","payload":{"role":"assistant","content":"new progress"}}),
+                    )
+                }
+                "binding" => {
+                    let resolved = router
+                        .snapshot
+                        .read()
+                        .unwrap()
+                        .target_for_model(&alias)
+                        .unwrap();
+                    router.bindings.lock().unwrap().remember_with_handoff_size(
+                        &["thread-id:parent".into()],
+                        &resolved,
+                        false,
+                        false,
+                        Some(true),
+                        Some((24_000, false)),
+                        false,
+                    );
+                }
+                "thread_rolled_back" | "thread_rollback" => {
+                    history_end =
+                        append(json!({"type":"event_msg","payload":{"type":change,"num_turns":1}}));
+                }
+                "compacted" => {
+                    history_end = append(
+                        json!({"type":"compacted","payload":{"replacement_history":[{"role":"user","content":"remaining history"}]}}),
+                    )
+                }
+                _ => {
+                    let mut guard = router.snapshot.write().unwrap();
+                    let snapshot = Arc::make_mut(&mut guard);
+                    match change {
+                        "budget" => snapshot.portable_handoff_budget_tokens += 1024,
+                        "threshold" => snapshot.portable_handoff_threshold_tokens += 512,
+                        "window" => {
+                            snapshot
+                                .declared_model_contexts
+                                .get_mut(&model_alias(&target, "target-model"))
+                                .unwrap()
+                                .context_window_tokens += 16_384
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+        assert_eq!(prepare()["required"], true);
+        router.stop().await.unwrap();
     }
 
     fn client() -> reqwest::Client {

@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use super::portable_history::{
     PORTABLE_HISTORY_BYTES, PORTABLE_HISTORY_ITEMS, is_opaque_compaction, portable_request_size,
-    request_history,
+    request_history, validate_additional_tools,
 };
 use super::*;
 use crate::session_model::{
@@ -328,6 +328,9 @@ fn cipher(item: &Value) -> Result<Fingerprint> {
 
 pub(super) struct RolloutIndex {
     signature: FileSignature,
+    complete_end: u64,
+    // Physical end of the last history mutation, including a rollback that removed all spans.
+    pub(super) history_end: u64,
     spans: Vec<Range<u64>>,
     anchors: Vec<Anchor>,
     heap_bytes: usize,
@@ -490,6 +493,8 @@ fn build_index(
     let mut prefix = Sha256::new();
     let mut index = RolloutIndex {
         signature,
+        complete_end: end,
+        history_end: 0,
         spans: Vec::new(),
         anchors: Vec::new(),
         heap_bytes: 0,
@@ -520,6 +525,7 @@ fn build_index(
                 Some("thread_rolled_back" | "thread_rollback")
             )
         {
+            index.history_end = offsets.end;
             if p["num_turns"].as_u64() == Some(0) {
                 return Ok(());
             }
@@ -554,11 +560,13 @@ fn build_index(
         }
         match kind {
             "response_item" => {
+                index.history_end = offsets.end;
                 ensure!(p.is_object(), "无效的历史项");
                 boundaries.response(p, &record["metadata"], &offsets, history);
                 history = response_digest(history, p);
             }
             "compacted" => {
+                index.history_end = offsets.end;
                 // A legacy compact without a replacement cannot supply plaintext. Keep the
                 // boundary so a later complete plaintext checkpoint can start its own segment.
                 let items = match p.get("replacement_history") {
@@ -797,6 +805,14 @@ pub(super) struct IndexedRollout {
     file: File,
     pub(super) index: Arc<RolloutIndex>,
     allocation: RetainedMemoryBudget,
+}
+
+impl IndexedRollout {
+    /// Exclusive newline boundary in the same owned snapshot used by recovery.
+    pub(super) fn complete_end(&self) -> Result<u64> {
+        self.index.signature.check()?;
+        Ok(self.index.complete_end)
+    }
 }
 
 pub(super) fn open_indexed_rollout(
@@ -1090,11 +1106,27 @@ fn rollback_user_text(text: &str) -> RollbackItem {
     RollbackItem::Boundary
 }
 
+// Older Codex versions encode an inter-agent instruction as an assistant message.
+pub(super) fn legacy_agent_instruction(text: &str) -> bool {
+    text.trim_start().starts_with('{')
+        && serde_json::from_str::<BTreeMap<String, serde::de::IgnoredAny>>(text).is_ok_and(
+            |fields| {
+                ["author", "recipient", "trigger_turn"]
+                    .iter()
+                    .all(|&key| fields.contains_key(key))
+            },
+        )
+}
+
 fn rollback_item(item: &Value) -> RollbackItem {
     match item["type"].as_str() {
         None if item.get("type").is_none() => {}
         Some("message") => {}
         Some("agent_message") => return RollbackItem::Boundary,
+        // Codex trims pre-turn context messages only. A tool declaration stops that walk.
+        Some("additional_tools") if validate_additional_tools(item).is_some() => {
+            return RollbackItem::Other;
+        }
         Some(
             "reasoning"
             | "function_call"
@@ -1166,17 +1198,7 @@ fn rollback_item(item: &Value) -> RollbackItem {
                 RollbackItem::Other
             }
         }
-        // Older Codex versions encode an inter-agent instruction as an assistant message.
-        Some("assistant")
-            if s.trim_start().starts_with('{')
-                && serde_json::from_str::<Value>(s).is_ok_and(|v| {
-                    v.get("author").is_some()
-                        && v.get("recipient").is_some()
-                        && v.get("trigger_turn").is_some()
-                }) =>
-        {
-            RollbackItem::Unknown
-        }
+        Some("assistant") if legacy_agent_instruction(s) => RollbackItem::Unknown,
         _ => RollbackItem::Other,
     };
     if let Some(text) = item["content"].as_str() {
@@ -1477,6 +1499,56 @@ mod tests {
         match recover_for_portable_target(home, cache, THREAD, &body, || false) {
             RolloutRecoveryOutcome::Recovered(plan) => plan.materialize().context("materialize"),
             RolloutRecoveryOutcome::Unavailable(reason) => Err(reason.into()),
+        }
+    }
+
+    #[test]
+    fn rollout_recovery_keeps_additional_tools_before_a_rolled_back_turn() {
+        let home = tempfile::tempdir().unwrap();
+        let user = message("user", "keep this turn");
+        let declaration = json!({"type":"additional_tools","role":"developer","tools":[
+            {"type":"custom","name":"edit","format":{"type":"text"}}
+        ]});
+        let compacted = opaque("native");
+        write(
+            home.path(),
+            &[
+                header(),
+                response(user.clone()),
+                response(declaration.clone()),
+                response(message(
+                    "developer",
+                    "<model_switch>reverted</model_switch>",
+                )),
+                response(message("user", "revert this turn")),
+                rollback(1),
+                checkpoint(json!([compacted])),
+            ],
+        );
+        let recovered = restored(home.path(), &Mutex::default(), json!([compacted])).unwrap();
+        assert_eq!(recovered["input"], json!([user, declaration]));
+    }
+
+    #[test]
+    fn rollout_recovery_rejects_malformed_or_encrypted_additional_tools() {
+        let home = tempfile::tempdir().unwrap();
+        let compacted = opaque("native");
+        for tools in [
+            json!([{"type":null}]),
+            json!([{"type":"namespace","tools":[{"type":"custom","format":{"encrypted_content":"opaque"}}]}]),
+        ] {
+            let bad = json!({"type":"additional_tools","role":"developer","tools":tools});
+            assert!(matches!(rollback_item(&bad), RollbackItem::Unknown));
+            write(
+                home.path(),
+                &[
+                    header(),
+                    response(message("user", "keep this turn")),
+                    response(bad),
+                    checkpoint(json!([compacted])),
+                ],
+            );
+            assert!(restored(home.path(), &Mutex::default(), json!([compacted])).is_err());
         }
     }
 
@@ -2173,6 +2245,8 @@ mod tests {
     fn rollout_recovery_cache_evicts_by_lru_count_and_allocated_bytes() {
         fn index(capacity: usize) -> Arc<RolloutIndex> {
             Arc::new(RolloutIndex {
+                complete_end: 100,
+                history_end: 100,
                 signature: FileSignature {
                     path: "rollout.jsonl".into(),
                     identity: (0, 0),

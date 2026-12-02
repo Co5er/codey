@@ -632,6 +632,14 @@ pub struct CodeyConfig {
     /// keep their current behavior after upgrading.
     #[serde(default = "default_true")]
     pub local_router_enabled: bool,
+    #[serde(default)]
+    pub portable_handoff_v2: bool,
+    #[serde(default = "default_portable_handoff_threshold_tokens")]
+    #[serde(deserialize_with = "deserialize_handoff_threshold")]
+    pub portable_handoff_threshold_tokens: u64,
+    #[serde(default = "default_portable_handoff_budget_tokens")]
+    #[serde(deserialize_with = "deserialize_handoff_budget")]
+    pub portable_handoff_budget_tokens: u64,
     /// Structured, best-effort request observations for the built-in router.
     /// Disabled by default so existing installations pay no producer cost.
     #[serde(default)]
@@ -842,6 +850,9 @@ impl Default for CodeyConfig {
             settings_revision: 0,
             codey_update_policy: CodeyUpdatePolicy::Stable,
             local_router_enabled: true,
+            portable_handoff_v2: false,
+            portable_handoff_threshold_tokens: default_portable_handoff_threshold_tokens(),
+            portable_handoff_budget_tokens: default_portable_handoff_budget_tokens(),
             route_request_log: RouteRequestLogConfig::default(),
             stream_max_retries: default_stream_max_retries(),
             active_profile_id: profile.id.clone(),
@@ -885,6 +896,34 @@ impl Default for CodeyConfig {
 
 pub(super) fn default_stream_max_retries() -> u32 {
     5
+}
+
+fn default_portable_handoff_threshold_tokens() -> u64 {
+    32_768
+}
+
+fn default_portable_handoff_budget_tokens() -> u64 {
+    16_384
+}
+
+pub(crate) fn handoff_threshold_tokens(value: u64) -> u64 {
+    value.clamp(4_096, 262_144)
+}
+
+pub(crate) fn handoff_budget_tokens(value: u64) -> u64 {
+    value.clamp(1_024, 65_536)
+}
+
+fn deserialize_handoff_threshold<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<u64, D::Error> {
+    u64::deserialize(de).map(handoff_threshold_tokens)
+}
+
+fn deserialize_handoff_budget<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<u64, D::Error> {
+    u64::deserialize(de).map(handoff_budget_tokens)
 }
 
 pub(super) fn default_true() -> bool {

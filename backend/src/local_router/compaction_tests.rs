@@ -3,7 +3,58 @@ use super::*;
 use crate::config::RemoteCompactionProtocol;
 
 #[tokio::test]
+async fn handoff_selection_sse_keeps_each_host_item_out_of_assistant_text() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let body = json!({"input":[{"role":"developer","content":"developer sentinel"},{"role":"user","content":"<environment_context>environment sentinel</environment_context>"},{"role":"user","content":"task"}]});
+    let local = handoff_selection::select(&body, 8192, 4096, "t", 0, "token", "m").unwrap();
+    let serving = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut downstream = HttpResponsesDownstream::new(socket);
+        write_local_handoff_as_events(&mut downstream, &local)
+            .await
+            .unwrap();
+    });
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let mut wire = String::new();
+    client.read_to_string(&mut wire).await.unwrap();
+    serving.await.unwrap();
+    assert!(wire.contains("text/event-stream"));
+    let events = wire
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("data: "))
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .collect::<Vec<_>>();
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal["type"], "response.completed");
+    assert_eq!(events.len(), 8);
+    for (i, role) in ["developer", "user"].iter().enumerate() {
+        let id = format!("item_codey_{i}");
+        let done = &events[2 * i + 2];
+        assert_eq!(events[2 * i + 1]["type"], "response.output_item.added");
+        assert_eq!(done["type"], "response.output_item.done");
+        assert_eq!(events[2 * i + 1]["item"]["id"], id);
+        assert_eq!(done["item"]["role"], *role);
+        assert_eq!(done["item"], terminal["response"]["output"][i]);
+    }
+    assert!(
+        !events
+            .iter()
+            .any(|v| v["type"] == "response.output_text.delta")
+    );
+}
+
+#[tokio::test]
 async fn rollout_recovery_restart_hands_off_and_recalls_without_using_rate_limited_source() {
+    restart_handoff(false).await;
+}
+
+#[tokio::test]
+async fn handoff_selection_rollout_recovery_restart_uses_zero_llm_calls() {
+    restart_handoff(true).await;
+}
+
+async fn restart_handoff(local: bool) {
     use std::io::Write;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -13,6 +64,7 @@ async fn rollout_recovery_restart_hands_off_and_recalls_without_using_rate_limit
     let (mut config, source, model) =
         router_config(format!("http://{}/v1", a.local_addr().unwrap()));
     config.profiles[0].supports_remote_compaction = true;
+    config.portable_handoff_v2 = local;
     let mut target = config.profiles[0].clone();
     target.id = "offline-target".into();
     target.base_url = format!("http://{}/v1", b.local_addr().unwrap());
@@ -135,7 +187,11 @@ async fn rollout_recovery_restart_hands_off_and_recalls_without_using_rate_limit
     assert_eq!(prepared["required"], true);
     let handle = json!({"threadId":thread,"token":prepared["token"]});
     let target_mock = tokio::spawn(async move {
-        for id in ["summary", "recall"] {
+        for &id in if local {
+            &["recall"][..]
+        } else {
+            &["summary", "recall"][..]
+        } {
             let (mut socket, _) = b.accept().await.unwrap();
             let request = read_http_request(&mut socket).await.unwrap();
             let body: Value = serde_json::from_slice(&request.body).unwrap();
@@ -156,6 +212,17 @@ async fn rollout_recovery_restart_hands_off_and_recalls_without_using_rate_limit
         .json::<Value>()
         .await
         .unwrap();
+    if local {
+        let message = codey_summary_message(&summary["output"][0])
+            .unwrap()
+            .unwrap();
+        assert!(
+            message["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("mcp__codey_history__read_turn")
+        );
+    }
     assert_eq!(
         router.portable_compaction("status", &handle).unwrap()["state"],
         "completed"

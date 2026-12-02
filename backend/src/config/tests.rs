@@ -13,6 +13,59 @@ fn named_config(name: &str) -> CodeyConfig {
 }
 
 #[test]
+fn portable_handoff_defaults_clamp_and_round_trip_to_snapshot() {
+    let old: CodeyConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+    assert!(!old.portable_handoff_v2);
+    assert_eq!(
+        (
+            old.portable_handoff_threshold_tokens,
+            old.portable_handoff_budget_tokens
+        ),
+        (32_768, 16_384)
+    );
+    for (n, expected) in [
+        (0, (4_096, 1_024)),
+        (8192, (8192, 8192)),
+        (u64::MAX, (262_144, 65_536)),
+    ] {
+        let config: CodeyConfig = serde_json::from_value(serde_json::json!({
+            "portableHandoffV2":true, "portableHandoffThresholdTokens":n, "portableHandoffBudgetTokens":n
+        })).unwrap();
+        assert_eq!(
+            (
+                config.portable_handoff_threshold_tokens,
+                config.portable_handoff_budget_tokens
+            ),
+            expected
+        );
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(saved["portableHandoffBudgetTokens"], expected.1);
+        let raw = CodeyConfig {
+            portable_handoff_threshold_tokens: n,
+            portable_handoff_budget_tokens: n,
+            ..config
+        };
+        let normalized = raw.clone().normalize();
+        assert_eq!(
+            (
+                normalized.portable_handoff_threshold_tokens,
+                normalized.portable_handoff_budget_tokens
+            ),
+            expected
+        );
+        let snapshot = local_router::RouterSnapshot::from_config(&raw);
+        assert!(snapshot.portable_handoff_v2);
+        assert_eq!(
+            (
+                snapshot.portable_handoff_threshold_tokens,
+                snapshot.portable_handoff_budget_tokens
+            ),
+            expected
+        );
+    }
+}
+
+#[test]
 fn official_concurrency_profile_migrates_and_rejects_invalid_values() {
     let mut value = serde_json::to_value(ProviderProfile::new("测试线路")).unwrap();
     value.as_object_mut().unwrap().remove("maxConcurrency");
