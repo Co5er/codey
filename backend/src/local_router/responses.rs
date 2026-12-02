@@ -698,6 +698,9 @@ impl RouterServer {
             write_static_response(&mut stream, "image/png", REQUEST_LOG_ICON).await?;
             return Ok(());
         }
+        if pending.request.path == "/mcp/history" {
+            return history_mcp::handle(self, &mut stream, pending).await;
+        }
         if !self.authorized(&pending.request) {
             self.record_rejected_request(
                 &pending.request,
@@ -1041,7 +1044,7 @@ impl RouterServer {
 
     /// Waits briefly for request-buffer budget, then reads the body under the
     /// router read timeout. Returns `None` after writing the error response.
-    async fn read_admitted_request_body(
+    pub(super) async fn read_admitted_request_body(
         &self,
         stream: &mut TcpStream,
         pending: PendingHttpRequest,

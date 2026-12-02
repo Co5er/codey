@@ -30,6 +30,7 @@ mod context_budget;
 pub(crate) use context_budget::GlobalContextBudget;
 mod fastctx;
 mod fs_io;
+pub(crate) mod history_mcp;
 mod repair;
 mod runtime_role_transaction;
 
@@ -223,6 +224,7 @@ pub(crate) struct RuntimeRouterConfigOptions<'a> {
     pub required_catalog_models: &'a crate::model_catalog::RequiredCatalogModels,
     pub default_model: Option<&'a str>,
     pub fast_context_tools: bool,
+    pub portable_handoff_v2: bool,
     pub subagent_optimization: bool,
     pub subagent_model: &'a str,
     pub subagent_reasoning_effort: &'a str,
@@ -309,7 +311,7 @@ pub(crate) fn apply_runtime_router_config(
     // Most runtime values stay command-local `-c` overlays. Codex Desktop still
     // looks up a thread's saved `model_provider` from disk, so persist only the
     // live loopback `codey_router` table after the isolated overlay is ready.
-    let applied = apply_isolated_runtime_router_config(
+    let applied = apply_isolated_runtime_router_config_with_history(
         home,
         RouterApplyOptions {
             local_router: options.local_router,
@@ -328,6 +330,7 @@ pub(crate) fn apply_runtime_router_config(
             marker: &marker,
             backup_root: &backup_root,
         },
+        options.portable_handoff_v2,
     )?;
     if let Some(local_router) = options.local_router {
         persist_runtime_router_disk_provider_or_rollback(home, &marker, local_router)?;
@@ -392,9 +395,18 @@ fn fastctx_server_command() -> Result<PathBuf> {
         })
 }
 
+#[cfg(test)]
 fn apply_isolated_runtime_router_config(
     home: &Path,
     options: RouterApplyOptions<'_>,
+) -> Result<AppliedRuntimeRouterConfig> {
+    apply_isolated_runtime_router_config_with_history(home, options, false)
+}
+
+fn apply_isolated_runtime_router_config_with_history(
+    home: &Path,
+    options: RouterApplyOptions<'_>,
+    portable_handoff_v2: bool,
 ) -> Result<AppliedRuntimeRouterConfig> {
     let RouterApplyOptions {
         local_router,
@@ -595,10 +607,21 @@ fn apply_isolated_runtime_router_config(
         &mut effective_document,
         local_router.and(model_contexts),
     )?;
+    let history_endpoint = local_router.filter(|_| {
+        portable_handoff_v2
+            && !fastctx::mcp_server_exists(&persistent, history_mcp::CODEY_HISTORY_MCP_SERVER_ID)
+    });
+    if history_endpoint.is_some() {
+        fastctx::ensure_direct_only_tool_namespace(
+            &mut effective_document,
+            history_mcp::CODEY_HISTORY_MCP_NAMESPACE,
+        )?;
+    }
     let runtime_config_overrides = build_isolated_runtime_overrides(
         &effective_document,
         &runtime_agents,
         fastctx_namespace,
+        history_endpoint,
         local_router.map(|_| local_router::ROUTER_PROVIDER_ID),
         &hook_trust_entries,
         scope_guard,
@@ -2352,6 +2375,7 @@ fn build_isolated_runtime_overrides(
     effective: &DocumentMut,
     runtime_agents: &[RuntimeAgentRegistration],
     fastctx_namespace: Option<&str>,
+    history_endpoint: Option<&RuntimeRouterEndpoint>,
     provider_id: Option<&str>,
     hook_trust_entries: &[RuntimeHookTrustEntry],
     scope_guard: bool,
@@ -2530,6 +2554,11 @@ fn build_isolated_runtime_overrides(
         ] {
             push_required_document_override(&mut overrides, effective, path, key)?;
         }
+    }
+    if let Some(endpoint) = history_endpoint {
+        history_mcp::push_overrides(&mut overrides, endpoint);
+    }
+    if history_endpoint.is_some() || fastctx_namespace.is_some() || !runtime_agents.is_empty() {
         push_document_override(
             &mut overrides,
             effective,
@@ -2550,14 +2579,6 @@ fn build_isolated_runtime_overrides(
     }
 
     if !runtime_agents.is_empty() {
-        if fastctx_namespace.is_none() {
-            push_document_override(
-                &mut overrides,
-                effective,
-                &["features", "code_mode", "direct_only_tool_namespaces"],
-                "features.code_mode.direct_only_tool_namespaces",
-            )?;
-        }
         for (path, key) in [
             (&["agents", "enabled"][..], "agents.enabled"),
             (

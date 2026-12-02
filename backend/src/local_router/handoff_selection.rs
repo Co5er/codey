@@ -4,11 +4,13 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::hmac;
 
 use super::portable_history::{contains_encrypted, validate_additional_tools};
+use super::rollout_recovery::HistoryBoundary;
+pub(super) use super::rollout_recovery::is_handoff_user_turn;
 use super::*;
 
 pub(super) const MIN_BODY_TOKENS: usize = 1_024;
 const MAX_HOST_BYTES: usize = 512 * 1024;
-const TITLE: &str = "Codey portable handoff v2\nThrough turn t";
+pub(super) const TITLE: &str = "Codey portable handoff v2\nThrough turn t";
 const PRIOR_CONTEXT: &str = "Prior compaction context: ";
 const LIST: &str = "mcp__codey_history__list_turns";
 const READ: &str = "mcp__codey_history__read_turn";
@@ -81,7 +83,7 @@ pub(super) struct HandoffRollouts {
 
 #[derive(Default)]
 pub(super) struct RolloutProbe {
-    pub(super) end: u64,
+    pub(super) boundary: HistoryBoundary,
     pub(super) history_end: u64,
     pub(super) hint: Option<RolloutHint>,
     metadata: Option<Arc<RolloutMetadata>>,
@@ -143,11 +145,11 @@ impl HandoffRollouts {
                     .clone()
             })
             .flatten();
-        if rollout.complete_end().is_err() {
+        let Ok(boundary) = rollout.history_boundary() else {
             return RolloutProbe::default();
-        }
+        };
         RolloutProbe {
-            end,
+            boundary,
             history_end: rollout.index.history_end,
             hint,
             metadata: Some(metadata),
@@ -235,38 +237,6 @@ pub(super) fn counts_history_field(key: &str) -> bool {
     )
 }
 
-fn signing_key(router_token: &str) -> hmac::Key {
-    let key_bytes = Sha256::digest(
-        [
-            b"codey-history-handoff-v1:".as_slice(),
-            router_token.as_bytes(),
-        ]
-        .concat(),
-    );
-    hmac::Key::new(hmac::HMAC_SHA256, &key_bytes)
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct HandlePayload<'a> {
-    #[serde(borrow)]
-    t: Cow<'a, str>,
-    e: u64,
-}
-
-fn signed_handle(thread: &str, end: std::num::NonZeroU64, router_token: &str) -> String {
-    let payload = serde_json::to_vec(&HandlePayload {
-        t: thread.into(),
-        e: end.get(),
-    })
-    .expect("JSON handle");
-    let tag = hmac::sign(&signing_key(router_token), &payload);
-    format!(
-        "v1.{}.{}",
-        URL_SAFE_NO_PAD.encode(payload),
-        URL_SAFE_NO_PAD.encode(tag.as_ref())
-    )
-}
-
 fn previous_handoff_turn(text: &str, thread: &str, token: &str) -> Option<usize> {
     let ordinal = text.strip_prefix(TITLE)?.lines().next()?.parse().ok()?;
     if text.len() > 65_536 {
@@ -281,7 +251,7 @@ fn previous_handoff_turn(text: &str, thread: &str, token: &str) -> Option<usize>
 // Unlike a recall handle this authenticates the local summary itself, including
 // its ordinals. It also works on host-bound threads with no readable rollout.
 fn checkpoint_key(thread: &str, token: &str) -> hmac::Key {
-    let mut ctx = hmac::Context::with_key(&signing_key(token));
+    let mut ctx = hmac::Context::with_key(&history_mcp::handoff_key(token));
     ctx.update(b"codey-handoff-summary-v2\0");
     ctx.update(thread.as_bytes());
     hmac::Key::new(hmac::HMAC_SHA256, ctx.sign().as_ref())
@@ -381,44 +351,6 @@ fn item_texts(item: &Value) -> impl Iterator<Item = &str> {
             .flatten()
             .filter_map(|p| p["text"].as_str()),
     )
-}
-
-/// Classifies a Responses input item (or a rollout response_item payload) for
-/// the earlier-turn index and list_turns. Matches Codex rollback user boundaries.
-pub(crate) fn is_handoff_user_turn(item: &Value) -> bool {
-    if item["type"] == "agent_message" {
-        return true;
-    }
-    let ordinary = |text: &str| {
-        const CODEX_SUMMARY: &str = concat!(
-            "Another language model started to solve this problem and produced a summary of its thinking process. ",
-            "You also have access to the state of the tools that were used by that language model. ",
-            "Use this to build on the work that has already been done and avoid duplicating work. ",
-            "Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:\n"
-        );
-        !(session_text_kind(text).is_some()
-            || event_text(text)
-            || text.starts_with(TITLE)
-            || text.starts_with(CODEY_SUMMARY_PREFIX)
-            || text.starts_with(CODEX_SUMMARY))
-    };
-    if let Some(text) = item.as_str() {
-        return ordinary(text);
-    }
-    if item["role"] != "user" || item.get("type").is_some_and(|k| k != "message") {
-        return false;
-    }
-    let content = &item["content"];
-    if let Some(text) = content.as_str() {
-        return ordinary(text);
-    }
-    content.as_array().is_some_and(|parts| {
-        parts.iter().all(|part| match part["type"].as_str() {
-            Some("input_text" | "text") => part["text"].as_str().is_some_and(ordinary),
-            Some("input_image" | "input_audio" | "output_text") => true,
-            _ => false,
-        })
-    })
 }
 
 pub(crate) fn advance_handoff_turn(ordinal: usize, item: &Value) -> Option<usize> {
@@ -593,6 +525,7 @@ struct Transcript<'a> {
     host: Vec<&'a Value>,
     prior_context: Vec<Cow<'a, Value>>,
     prior_rows: Vec<(usize, String)>,
+    prior_through: Option<usize>,
 }
 
 impl<'a> Transcript<'a> {
@@ -784,8 +717,16 @@ impl<'a> Transcript<'a> {
                 self.items.push(Cow::Owned(item));
             }
         }
-        (previous == last && pending.is_empty() && (last != 0 || !self.prior_context.is_empty()))
-            .then_some(())
+        let covers_last = if previous == 0 {
+            !self.prior_context.is_empty()
+        } else {
+            previous == last
+        };
+        if !pending.is_empty() || !covers_last {
+            return None;
+        }
+        self.prior_through = Some(last);
+        Some(())
     }
 
     fn latest_task(&self, pos: usize, room: usize) -> Option<String> {
@@ -871,12 +812,13 @@ impl<'a> Transcript<'a> {
 
     fn retained_host(&self) -> Result<(Vec<Value>, usize), Rejection> {
         // Codex accumulates tools across declarations, including repeated namespaces.
-        // Keep the last exact duplicate so redeclarations still replay in order.
+        // Replay the last identical declaration. The host item ID is regenerated below.
+        let declaration_key = |item: &'a Value| (&item["role"], &item["tools"], item.get("status"));
         let mut declarations = HashMap::new();
         let mut latest = HashMap::new();
         for (i, item) in self.host.iter().enumerate() {
             if item["type"] == "additional_tools" {
-                declarations.insert(*item, i);
+                declarations.insert(declaration_key(item), i);
                 continue;
             }
             let role = item["role"].as_str().unwrap();
@@ -896,7 +838,7 @@ impl<'a> Transcript<'a> {
             let remaining = MAX_HOST_BYTES.saturating_sub(bytes);
             // Count before cloning so an old, superseded multi-megabyte part is never copied.
             let mut value = if item["type"] == "additional_tools" {
-                if declarations[*item] != i {
+                if declarations[&declaration_key(item)] != i {
                     continue;
                 }
                 let tools = &item["tools"];
@@ -1169,34 +1111,43 @@ fn argument_paths(paths: &mut Vec<String>, value: &Value, declared: bool) {
 #[serde(rename_all = "camelCase")]
 pub(super) struct Rejection {
     pub(super) reason: &'static str,
-    pub(super) minimum_window_tokens: u64,
-    pub(super) minimum_budget_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) minimum_window_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) minimum_budget_tokens: Option<u64>,
 }
 
 impl Rejection {
     pub(super) fn new(reason: &'static str, fixed: u64) -> Self {
+        let minimum_budget_tokens =
+            (reason == "insufficient_budget").then_some(MIN_BODY_TOKENS as u64);
         Self {
             reason,
-            minimum_window_tokens: fixed.saturating_add(MIN_BODY_TOKENS as u64),
-            minimum_budget_tokens: MIN_BODY_TOKENS as u64,
+            minimum_window_tokens: minimum_budget_tokens.map(|n| fixed.saturating_add(n)),
+            minimum_budget_tokens,
         }
     }
     pub(super) fn with_reserve(mut self, reserve: u64) -> Self {
-        self.minimum_window_tokens = self.minimum_window_tokens.saturating_add(reserve);
+        self.minimum_window_tokens = self
+            .minimum_window_tokens
+            .map(|n| n.saturating_add(reserve));
         self
     }
 
     pub(super) fn message(self) -> String {
-        let detail = match self.reason {
-            "insufficient_budget" => format!(
-                "最低窗口 {} tokens，最低正文预算 {} tokens。",
-                self.minimum_window_tokens, self.minimum_budget_tokens
-            ),
-            "host_context_limit" => format!(
+        let detail = match (
+            self.reason,
+            self.minimum_window_tokens,
+            self.minimum_budget_tokens,
+        ) {
+            ("insufficient_budget", Some(window), Some(budget)) => {
+                format!("最低窗口 {window} tokens，最低正文预算 {budget} tokens。")
+            }
+            ("host_context_limit", ..) => format!(
                 "会话指令与工具声明超过 {} KiB 的本地交接上限。",
                 MAX_HOST_BYTES / 1024
             ),
-            "history_changed" => "准备后会话历史已变化。".into(),
+            ("history_changed", ..) => "准备后会话历史已变化。".into(),
             _ => "当前历史无法生成本地交接摘要。".into(),
         };
         format!(
@@ -1211,7 +1162,7 @@ pub(super) fn select(
     input_limit: u64,
     budget: u64,
     thread: &str,
-    end: u64,
+    boundary: impl Into<HistoryBoundary>,
     token: &str,
     model: &str,
 ) -> Result<Value, Rejection> {
@@ -1237,7 +1188,7 @@ pub(super) fn select(
         return Err(Rejection::new("insufficient_budget", fixed));
     }
     let text = transcript
-        .package(limit, thread, end, token)
+        .package(limit, thread, boundary.into(), token)
         .ok_or(Rejection::new("unusable_history", fixed))?;
     let marker = format!(
         "{CODEY_SUMMARY_PREFIX}{}",
@@ -1259,16 +1210,43 @@ pub(super) fn select(
 }
 
 impl Transcript<'_> {
-    fn package(&self, limit: usize, thread: &str, end: u64, token: &str) -> Option<String> {
-        let last = self.turns.last().map_or(0, |t| t.id);
-        let mut text = format!("{TITLE}{last}\n");
-        let handle = if let Some(end) = std::num::NonZeroU64::new(end) {
-            format!("\nhandoff_handle={}", signed_handle(thread, end, token))
+    fn package(
+        mut self,
+        limit: usize,
+        thread: &str,
+        boundary: HistoryBoundary,
+        token: &str,
+    ) -> Option<String> {
+        let mut last = self
+            .turns
+            .last()
+            .map_or(self.prior_through.unwrap_or(0), |t| t.id);
+        let handle = if let Some(total) = boundary.user_turns
+            && boundary.end > 0
+            && (total == last || (self.prior_through.is_none() && total > last))
+        {
+            // A V1 or inline compaction can leave just the suffix of the original turns.
+            // Authenticated V2 ordinals already include any omitted prefix.
+            let delta = total - last;
+            if delta > 0 {
+                for turn in &mut self.turns {
+                    turn.id += delta;
+                }
+                last = total;
+            }
+            history_mcp::sign_handoff_handle(thread, &boundary, token)
         } else {
-            String::new()
+            None
         };
+        let mut text = format!("{TITLE}{last}\n");
+        let lookup = if handle.is_some() {
+            "Match the index label tN when listed, or use summary_preview"
+        } else {
+            "Match by summary_preview"
+        };
+        let handle = handle.map_or_else(String::new, |handle| format!("\nhandoff_handle={handle}"));
         let recall = format!(
-            "\nRecall original turns: first call {LIST}(handoff_handle?, cursor?, limit?). Match the index label tN to the listed turn, then pass the turn_id returned by list_turns to {READ}(turn_id, handoff_handle?, cursor?, limit?). When no handle is supplied, use the current host thread."
+            "\nRecall original turns: first call {LIST}(handoff_handle?, cursor?, limit?). {lookup}, then pass the turn_id returned by list_turns to {READ}(turn_id, handoff_handle?, cursor?, limit?). When no handle is supplied, use the current host thread."
         );
         let stats_room = 128 + 10 * last.to_string().len();
         let mut room = limit.checked_sub(
@@ -1349,6 +1327,9 @@ impl Transcript<'_> {
                     sep = ", ";
                 }
                 next = id.saturating_add(1);
+            }
+            if next <= last {
+                write!(text, "{sep}t{next}..t{last}").ok()?;
             }
             write!(text, " ({missing} turns)").ok()?;
         }
@@ -1453,7 +1434,11 @@ mod tests {
                 128_000,
                 16_384,
                 "thread-42",
-                987,
+                HistoryBoundary {
+                    end: 987,
+                    user_turns: Some(31),
+                    ..Default::default()
+                },
                 "fixture-token",
                 "target",
             )
@@ -1500,7 +1485,7 @@ mod tests {
         assert_eq!(parts.len(), 3);
         assert_eq!(parts[0], "v1");
         let payload = URL_SAFE_NO_PAD.decode(parts[1]).unwrap();
-        assert_eq!(payload, br#"{"t":"thread-42","e":987}"#);
+        assert_eq!(payload, br#"{"t":"thread-42","e":987,"n":31}"#);
         let key = hmac::Key::new(
             hmac::HMAC_SHA256,
             &Sha256::digest(b"codey-history-handoff-v1:fixture-token"),
@@ -1508,7 +1493,7 @@ mod tests {
         let tag = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
         hmac::verify(&key, &payload, &tag).unwrap();
         assert!(hmac::verify(&key, parts[1].as_bytes(), &tag).is_err());
-        assert!(hmac::verify(&key, br#"{"t":"thread-43","e":987}"#, &tag).is_err());
+        assert!(hmac::verify(&key, br#"{"t":"thread-43","e":987,"n":31}"#, &tag).is_err());
         let mut next =
             json!({"instructions":body["instructions"],"tools":body["tools"],"input":a["output"]});
         assert!(restore_codey_compaction_summaries(&mut next).unwrap());
@@ -1538,7 +1523,7 @@ mod tests {
             run((fixed + MIN_BODY_TOKENS - 1) as u64)
                 .unwrap_err()
                 .minimum_window_tokens,
-            (fixed + MIN_BODY_TOKENS) as u64
+            Some((fixed + MIN_BODY_TOKENS) as u64)
         );
         assert!(decoded(&run((fixed + MIN_BODY_TOKENS) as u64).unwrap()).len() <= MIN_BODY_TOKENS);
         assert!(run(350).is_err());
@@ -1636,6 +1621,21 @@ mod tests {
     }
 
     #[test]
+    fn additional_tools_with_different_host_ids_replay_once() {
+        let first = json!({"type":"additional_tools","id":"at_1","role":"developer","status":"completed",
+            "tools":[{"type":"function","name":"list"}]});
+        let mut second = first.clone();
+        second["id"] = "at_2".into();
+        let body = json!({"input":[first,second,{"role":"user","content":"begin"}]});
+        let response = select(&body, 8192, 2048, "t", 0, "key", "m").unwrap();
+        let output = response["output"].as_array().unwrap();
+        assert_eq!(output.len(), 2);
+        let mut expected = first;
+        expected["id"] = "item_codey_0".into();
+        assert_eq!(output[0], expected);
+    }
+
+    #[test]
     fn codex_0173_host_declarations_use_the_exact_fixed_budget_without_source_ciphertext() {
         let namespace = |name: &str| {
             json!({
@@ -1688,7 +1688,7 @@ mod tests {
         let run = |limit| select(&body, limit, 8192, "t", 0, "key", "m");
         let rejection = run(minimum - 1).unwrap_err();
         assert_eq!(rejection.reason, "insufficient_budget");
-        assert_eq!(rejection.minimum_window_tokens, minimum);
+        assert_eq!(rejection.minimum_window_tokens, Some(minimum));
         let response = run(minimum).unwrap();
         assert_eq!(
             response["output"].as_array().unwrap()[..expected.len()],
@@ -1748,6 +1748,53 @@ mod tests {
     }
 
     #[test]
+    fn handoff_selection_count_mismatch_uses_previews_and_keeps_authenticated_ordinals() {
+        let run = |input: Value, total| {
+            select(
+                &json!({"input":input}),
+                32768,
+                4096,
+                "t",
+                HistoryBoundary {
+                    end: 100,
+                    user_turns: Some(total),
+                    ..Default::default()
+                },
+                "key",
+                "m",
+            )
+            .unwrap()
+        };
+        let user = |s| json!({"role":"user","content":s});
+        let c = user("C");
+        let d = user("D");
+        let first = run(json!([c]), 3);
+        let mut next = first["output"].as_array().unwrap().clone();
+        next.push(d.clone());
+        for (summary, last) in [
+            (run(json!([c, d]), 1), 2),
+            (run(json!(next), 3), 4),
+            (run(json!(next), 5), 4),
+        ] {
+            let text = decoded(&summary);
+            assert!(text.starts_with(&format!("{TITLE}{last}\n")));
+            assert!(!text.contains("\nhandoff_handle=") && !text.contains("Match the index label"));
+            assert!(text.contains("summary_preview"));
+        }
+
+        // A V1-only request can represent an entirely omitted prefix before a new user turn.
+        let v1 = json!({"type":"compaction","encrypted_content":format!("{CODEY_SUMMARY_PREFIX}{}",URL_SAFE_NO_PAD.encode("prior context"))});
+        let prior = run(json!([v1]), 2);
+        let text = decoded(&prior);
+        assert!(
+            text.starts_with(&format!("{TITLE}2\n")) && text.contains("omitted from index: t1..t2")
+        );
+        let next = run(json!([prior["output"][0], c]), 3);
+        let text = decoded(&next);
+        assert!(text.contains("\nt3\n") && text.contains("\nhandoff_handle="));
+    }
+
+    #[test]
     fn earlier_index_has_utf8_byte_cap_and_only_evidenced_paths() {
         let body = json!({"input":[{"role":"user","content":format!("{} Node.js **src/main.rs:42** \x60src/x.rs\x60","中".repeat(98))}]});
         let row = Transcript::read(&body, "t", "k").unwrap().index_row(0);
@@ -1801,7 +1848,11 @@ mod tests {
             16_384,
             4096,
             "t",
-            10,
+            HistoryBoundary {
+                end: 10,
+                user_turns: Some(1),
+                ..Default::default()
+            },
             "key",
             "b",
         )

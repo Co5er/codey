@@ -654,22 +654,29 @@ pub(super) fn rewrite_title_generation_request(
         params.insert("model".into(), model.into());
         changed = true;
     }
-    // Desktop 用 {enabled:false} 禁用 MCP。CLI 注入的 FastCtx 传输字段在
-    // 此覆盖层缺失时会使配置解析失败；补齐禁用条目的 command，不启动服务。
-    if let Some(server) = params
+    // Desktop 禁用 MCP 时仍需一个有效传输。标题配置只需要 command 或 url。
+    if let Some(servers) = params
         .get_mut("config")
         .and_then(|config| config.get_mut("mcp_servers"))
-        .and_then(|servers| servers.get_mut("codey_fastctx"))
         .and_then(serde_json::Value::as_object_mut)
-        && server.get("enabled").and_then(serde_json::Value::as_bool) == Some(false)
-        && !server.contains_key("command")
-        && !server.contains_key("url")
-        && let Some(command) =
-            super::runtime_override_string(runtime_overrides, "mcp_servers.codey_fastctx.command")
-                .filter(|command| !command.trim().is_empty())
     {
-        server.insert("command".into(), command.into());
-        changed = true;
+        for (name, field) in [("codey_fastctx", "command"), ("codey_history", "url")] {
+            if let Some(server) = servers
+                .get_mut(name)
+                .and_then(serde_json::Value::as_object_mut)
+                && server.get("enabled").and_then(serde_json::Value::as_bool) == Some(false)
+                && !server.contains_key("command")
+                && !server.contains_key("url")
+                && let Some(value) = super::runtime_override_string(
+                    runtime_overrides,
+                    &format!("mcp_servers.{name}.{field}"),
+                )
+                .filter(|value| !value.trim().is_empty())
+            {
+                server.insert(field.into(), value.into());
+                changed = true;
+            }
+        }
     }
     changed
 }
@@ -908,6 +915,41 @@ pub(super) fn resolve_resume_model(
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn title_generation_restores_only_the_disabled_history_transport() {
+        use serde_json::json;
+        let url = "http://127.0.0.1:4321/mcp/history";
+        let overrides = [
+            format!("mcp_servers.codey_history.url=\"{url}\""),
+            r#"mcp_servers.codey_history.http_headers.Authorization="Bearer title-test""#.into(),
+        ];
+        for method in ["thread/start", "thread/fork"] {
+            for (server, expected) in [
+                (json!({"enabled":false}), json!({"enabled":false,"url":url})),
+                (json!({"enabled":true}), json!({"enabled":true})),
+                (
+                    json!({"enabled":false,"url":"custom"}),
+                    json!({"enabled":false,"url":"custom"}),
+                ),
+                (
+                    json!({"enabled":false,"command":"custom"}),
+                    json!({"enabled":false,"command":"custom"}),
+                ),
+            ] {
+                let mut request = json!({"method":method,"params":{"threadSource":"thread_title",
+                    "ephemeral":true,"config":{"mcp_servers":{"codey_history":server}}}});
+                assert_eq!(
+                    rewrite_title_generation_request(&mut request, &overrides, None),
+                    server != expected
+                );
+                assert_eq!(
+                    request["params"]["config"]["mcp_servers"]["codey_history"],
+                    expected
+                );
+            }
+        }
+    }
 
     #[test]
     fn oversized_output_line_streams_before_one_megabyte_and_preserves_bytes() {

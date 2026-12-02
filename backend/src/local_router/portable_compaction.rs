@@ -61,7 +61,7 @@ fn retry_identity(
 
 #[derive(Clone, Debug)]
 pub(crate) struct PortableTicket {
-    rollout_end: u64,
+    rollout_boundary: rollout_recovery::HistoryBoundary,
     plain_inputs: Option<handoff_selection::PlainHandoffInputs>,
     local_rejection: Option<handoff_selection::Rejection>,
     confirmed: bool,
@@ -224,7 +224,6 @@ impl LocalRouter {
         };
         let restore_source = native_source.flatten();
         let hint = probe.hint;
-        let rollout_end = probe.end;
         for ticket in bindings.portable_tickets.values_mut() {
             ticket.expire();
         }
@@ -438,7 +437,7 @@ impl LocalRouter {
             bindings.portable_tickets.insert(
                 key,
                 PortableTicket {
-                    rollout_end,
+                    rollout_boundary: probe.boundary,
                     plain_inputs: long_plain.then_some(plain_inputs),
                     local_rejection: None,
                     confirmed: false,
@@ -562,7 +561,7 @@ pub(super) struct LocalHandoff<'a> {
 }
 
 pub(crate) struct PortableAttempt {
-    rollout_end: u64,
+    rollout_boundary: rollout_recovery::HistoryBoundary,
     pub(super) plain_only: bool,
     bindings: Arc<Mutex<RouteBindings>>,
     key: String,
@@ -693,7 +692,7 @@ impl PortableAttempt {
                             )
                 });
         let attempt = Self {
-            rollout_end: ticket.rollout_end,
+            rollout_boundary: ticket.rollout_boundary.clone(),
             plain_only: ticket.plain_inputs.is_some(),
             bindings: Arc::clone(bindings_arc),
             key,
@@ -875,7 +874,7 @@ impl PortableAttempt {
             self.key
                 .strip_prefix("thread-id:")
                 .ok_or(handoff_selection::Rejection::new("unknown_thread", 0))?,
-            self.rollout_end,
+            self.rollout_boundary.clone(),
             local.token,
             &self.target_model,
         )
@@ -2735,7 +2734,7 @@ mod tests {
             .state = "running";
         assert!(router.portable_compaction("cancel", &handle).is_err());
         let attempt = PortableAttempt {
-            rollout_end: 0,
+            rollout_boundary: Default::default(),
             plain_only: false,
             bindings: Arc::clone(&router.bindings),
             key: "thread-id:parent".into(),
@@ -4109,9 +4108,11 @@ mod tests {
             json!({"type":"event_msg","payload":{"note":"x".repeat(16*1024*1024+128)}}),
         ] {
             let home = cold_native_history("a/m", "b/m");
+            let rolled_back = extra["payload"].get("num_turns").is_some();
             let mut file = std::fs::File::create(home.path().join("rollout-parent.jsonl")).unwrap();
             for record in [
                 json!({"type":"session_meta","payload":{"id":"parent"}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"user","content":"first"}}),
                 json!({"type":"response_item","payload":{"type":"message","role":"user","content":"turn"}}),
                 extra,
             ] {
@@ -4122,17 +4123,20 @@ mod tests {
             file.write_all(b"{\"partial\":\"\xe4").unwrap();
             drop(file);
             for inspect in [true, false, true] {
-                let end = router
+                let probed = router
                     .handoff_rollouts
                     .inspect(home.path(), "parent", inspect)
-                    .end;
-                assert_eq!(end, boundary);
+                    .boundary;
+                let expected_turns = if rolled_back { 1 } else { 2 };
+                assert_eq!(probed.end, boundary);
+                assert_eq!(probed.user_turns, Some(expected_turns));
+                let prefix = probed.prefix.clone().unwrap();
                 let response = handoff_selection::select(
-                    &json!({"input":"task"}),
+                    &json!({"input":if rolled_back { "first" } else { "turn" }}),
                     4096,
                     2048,
                     "parent",
-                    end,
+                    probed,
                     "key",
                     "b",
                 )
@@ -4156,23 +4160,23 @@ mod tests {
                             .decode(payload)
                             .unwrap()
                     )
-                    .unwrap()["e"],
-                    boundary
+                    .unwrap(),
+                    json!({"t":"parent","e":boundary,"n":expected_turns,"p":prefix})
                 );
             }
         }
         let missing = tempfile::tempdir().unwrap();
-        let end = router
+        let boundary = router
             .handoff_rollouts
             .inspect(missing.path(), "parent", true)
-            .end;
-        assert_eq!(end, 0);
+            .boundary;
+        assert_eq!(boundary, rollout_recovery::HistoryBoundary::default());
         let response = handoff_selection::select(
             &json!({"input":"task"}),
             4096,
             2048,
             "parent",
-            end,
+            boundary,
             "key",
             "b",
         )
@@ -4359,9 +4363,12 @@ mod tests {
                     .unwrap();
                 assert_eq!(status["state"], "failed");
                 assert_eq!(status["rejection"]["reason"], reason);
-                assert_eq!(status["rejection"]["minimumBudgetTokens"], 1024);
-                if case == "small_window" {
+                if reason == "insufficient_budget" {
+                    assert_eq!(status["rejection"]["minimumBudgetTokens"], 1024);
                     assert!(status["rejection"]["minimumWindowTokens"].as_u64().unwrap() > 8192);
+                } else {
+                    assert!(status["rejection"].get("minimumWindowTokens").is_none());
+                    assert!(status["rejection"].get("minimumBudgetTokens").is_none());
                 }
                 let prepare = |provider: &str, model: &str| {
                     router.portable_compaction_from_home("prepare",
@@ -4419,6 +4426,8 @@ mod tests {
         );
         let complete: String = records.iter().map(|v| format!("{v}\n")).collect();
         let end = complete.len();
+        let prefix = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(Sha256::digest(complete.as_bytes()));
         std::fs::write(
             home.path().join("rollout-parent.jsonl"),
             complete + "{\"partial\":",
@@ -4468,7 +4477,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&payload).unwrap(),
-            json!({"t":"parent","e":end})
+            json!({"t":"parent","e":end,"n":2,"p":prefix})
         );
         let handle = json!({"threadId":"parent","token":ticket["token"]});
         router.portable_compaction("confirm", &handle).unwrap();
@@ -4534,7 +4543,7 @@ mod tests {
                 selectable
             );
             assert_eq!(
-                handoff_selection::select(&body, 8192, 2048, "parent", probe.end, "key", "m")
+                handoff_selection::select(&body, 8192, 2048, "parent", probe.boundary, "key", "m")
                     .is_ok(),
                 selectable
             );
@@ -4639,7 +4648,7 @@ mod tests {
             let probe = router
                 .handoff_rollouts
                 .inspect(home.path(), "parent", false);
-            assert_eq!(probe.end, complete_end);
+            assert_eq!(probe.boundary.end, complete_end);
             assert_eq!(probe.history_end, history_end);
             assert_eq!(
                 prepare()["required"],

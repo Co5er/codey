@@ -3226,6 +3226,8 @@ fn root_reads_stay_open_while_children_run_but_other_tools_wait() {
         "mcp__codey_fastctx__inspect_local_file",
         "mcp__codey_fastctx__grep",
         "mcp__codey_fastctx__glob",
+        "mcp__codey_history__list_turns",
+        "mcp__codey_history__read_turn",
         "functions.view_image",
     ] {
         assert_eq!(

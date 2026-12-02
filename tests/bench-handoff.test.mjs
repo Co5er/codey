@@ -1,12 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { createServer } from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import {
-  callId, ciphertext, countCiphertext, deadline, estimateTokens, findSentinel, fixtureBody, historyShape,
+  callId, ciphertext, countCiphertext, deadline, estimateTokens, findSentinel, fixtureBody, historyRecallItem, historyShape,
   measureHttpRawStream, measureStream, metricNames, pairedStats, parseArgs, parsePidSample, percentile,
   resourceSummary, startMock, waitForProcessExit, withWorkspace, wsRequest,
 } from "../scripts/bench-backend.mjs";
@@ -23,6 +24,11 @@ test("CLI selects isolated/legacy/native modes and rejects invalid arguments wit
   assert.equal(parseHandoffArgs([]).handoffV2, undefined);
   assert.equal(parseHandoffArgs(["--handoff-v2"]).handoffV2, true);
   assert.equal(parseHandoffArgs(["--codex-bin","fixture-bin","--handoff-v2"]).handoffV2, true);
+  const joint = parseHandoffArgs(["--verify-history-mcp"]);
+  assert.equal(joint.mode, "codex");
+  assert.equal(joint.handoffV2, true);
+  assert.throws(() => parseHandoffArgs(["--mode","router","--verify-history-mcp"]));
+  assert.throws(() => parseArgs(["--verify-history-mcp"]));
   assert.throws(() => parseArgs(["--handoff-v2"]));
   for (const args of [["--samples","0"],["--samples","NaN"],["--protocols","toString"],["--samples","1","--samples","2"],
     ["--long-tokens","149999"],["--protocols","chat,chat"],["--legacy"],["--legacy","private/value"],["--isolated","filter"]]) {
@@ -42,6 +48,56 @@ test("CLI selects isolated/legacy/native modes and rejects invalid arguments wit
   assert.equal(missing.status, 1);
   assert.match(missing.stderr, /native Codex binary unavailable/);
   assert.doesNotMatch(missing.stdout + missing.stderr, /private-missing-binary/);
+});
+
+test("joint recall reads the assistant reply immediately after t1 and verifies its chunk", () => {
+  const handle = "v1.abc.def";
+  const summary = "Codey portable handoff v2\nThrough turn t2\nt1 user: Early error\nhandoff_handle=" + handle;
+  const body = { input: [{ role: "user", content: [{ type: "input_text", text: summary }] }],
+    tools: [{ name: "mcp__codey_history", tools: [{ name: "list_turns" }, { name: "read_turn" }] }] };
+  const list = historyRecallItem(body, 0);
+  assert.equal(list.namespace, "mcp__codey_history");
+  assert.equal(list.name, "list_turns");
+  assert.deepEqual(JSON.parse(list.arguments), { handoff_handle: handle });
+  assert.throws(() => historyRecallItem(body, 1), /missing MCP turns/);
+  const output = (call, value) => ({ type: "function_call_output", call_id: call.call_id,
+    output: "Elapsed time: 0.1s\nOutput:\n" + JSON.stringify([{ type: "text", text: JSON.stringify(value) }]) });
+  const turns = [
+    { turn_id: "m_earlier_reply", role: "assistant" },
+    { turn_label: "t1", turn_id: "m_first_user", role: "user", summary_preview: "Early\n  error from the log" },
+    { turn_id: "m_first_reply", role: "assistant" },
+    { turn_label: "t2", turn_id: "m_second_user", role: "user", summary_preview: "Next task" },
+    { turn_id: "m_second_reply", role: "assistant" },
+  ];
+  for (const change of [{ summary_preview: "Different early error" }, { turn_label: "t9" }]) {
+    const mismatched = output(list, { turns: turns.map(row => row.turn_label === "t1" ? { ...row, ...change } : row) });
+    assert.throws(() => historyRecallItem({ ...body, input: [...body.input, mismatched] }, 1), /index preview for t1/);
+  }
+  const annotated = { role: "user", content: summary.replace("Early error", "Early error [src/log.rs]") };
+  const withPaths = turns.map(row => row.turn_label === "t1" ? { ...row, file_paths: ["src/log.rs"] } : row);
+  assert.equal(historyRecallItem({ ...body, input: [annotated, output(list, { turns: withPaths })] }, 1).name, "read_turn");
+  const literalBrackets = { role: "user", content: summary.replace("Early error", "Early error [unrelated]") };
+  assert.throws(() => historyRecallItem({ ...body, input: [literalBrackets, output(list, { turns })] }, 1), /index preview/);
+  const laterSummary = { role: "user", content: summary.replace("t1 user: Early error", "t2 user: Next task") };
+  const laterRead = historyRecallItem({ ...body, input: [laterSummary, output(list, { turns })] }, 1);
+  assert.equal(JSON.parse(laterRead.arguments).turn_id, "m_second_reply");
+  const missingReply = output(list, { turns: turns.filter(row => row.turn_id !== "m_first_reply") });
+  assert.throws(() => historyRecallItem({ ...body, input: [...body.input, missingReply] }, 1), /assistant reply/);
+  body.input.push(output(list, { turns }));
+  const read = historyRecallItem(body, 1);
+  assert.equal(read.name, "read_turn");
+  assert.deepEqual(JSON.parse(read.arguments), { handoff_handle: handle, turn_id: "m_first_reply" });
+  const chunk = "Exact error CODEY_HANDOFF_SENTINEL_ERR_recovered";
+  body.input.push({ role: "user", content: "CODEY_HANDOFF_SENTINEL_ERR_wrong" });
+  assert.throws(() => historyRecallItem(body, 2), /missing MCP chunk/);
+  const data = { turn_id: "m_first_reply", role: "assistant", complete: true, char_offset: 0, chunk,
+    chunk_bytes: Buffer.byteLength(chunk), chunk_sha256: createHash("sha256").update(chunk).digest("hex") };
+  body.input.push(output(read, data));
+  assert.equal(historyRecallItem(body, 2).content[0].text, "CODEY_HANDOFF_SENTINEL_ERR_recovered");
+  for (const invalid of [{ turn_id: "m_second_reply" }, { role: "user" }, { chunk_sha256: "0".repeat(64) }]) {
+    body.input[body.input.length - 1] = output(read, { ...data, ...invalid });
+    assert.throws(() => historyRecallItem(body, 2), /invalid read_turn/);
+  }
 });
 
 test("nearest-rank percentiles use per-pair differences, including negative values", () => {

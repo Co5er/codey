@@ -402,23 +402,54 @@ fn read_resolved_tail_alias_unlocked(
 }
 
 fn read_delete_tombstones_unlocked(home: &Path) -> Result<PendingDeleteTombstones> {
-    let directory = tombstone_directory(home);
-    let entries = match fs::read_dir(&directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("读取消息删除墓碑目录失败：{}", directory.display()));
+    let mut pending = PendingDeleteTombstones::new();
+    visit_delete_tombstones(home, u64::MAX, |tombstone, path| {
+        let (message_ids, paths) = pending.entry(tombstone.session_id).or_default();
+        message_ids.insert(tombstone.message_id);
+        paths.push(path);
+        false
+    })?;
+    Ok(pending)
+}
+
+/// A history reader must not create the deletion lock file or replay any intent.
+pub(crate) fn has_pending_delete_tombstones(home: &Path, thread: &str) -> Result<bool> {
+    visit_delete_tombstones(home, 64 * 1024, |tombstone, _| {
+        tombstone.session_id.eq_ignore_ascii_case(thread)
+    })
+}
+
+fn visit_delete_tombstones(
+    home: &Path,
+    max_record_bytes: u64,
+    mut matches: impl FnMut(MessageDeleteTombstone, PathBuf) -> bool,
+) -> Result<bool> {
+    let home = home.canonicalize()?;
+    let directory = tombstone_directory(&home);
+    match fs::symlink_metadata(&directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        result => {
+            anyhow::ensure!(
+                result?.is_dir()
+                    && crate::session_model::checked_path(&home, &directory)? == directory,
+                "无效的消息删除墓碑目录"
+            );
         }
-    };
-    let mut pending = BTreeMap::<String, (BTreeSet<String>, Vec<PathBuf>)>::new();
+    }
+    let entries = fs::read_dir(&directory)
+        .with_context(|| format!("读取消息删除墓碑目录失败：{}", directory.display()))?;
     for entry in entries {
         let path = entry?.path();
         if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
             continue;
         }
-        let tombstone: MessageDeleteTombstone = serde_json::from_slice(&fs::read(&path)?)
-            .with_context(|| format!("解析消息删除墓碑失败：{}", path.display()))?;
+        anyhow::ensure!(
+            crate::session_model::checked_path(&home, &path)? == path,
+            "无效的消息删除墓碑路径"
+        );
+        let mut tombstone: MessageDeleteTombstone =
+            serde_json::from_slice(&crate::fs_util::read_bounded(&path, max_record_bytes)?)
+                .with_context(|| format!("解析消息删除墓碑失败：{}", path.display()))?;
         if tombstone.version != TOMBSTONE_VERSION
             || tombstone.session_id.trim().is_empty()
             || tombstone.message_id.trim().is_empty()
@@ -429,11 +460,12 @@ fn read_delete_tombstones_unlocked(home: &Path) -> Result<PendingDeleteTombstone
         if message_id.is_empty() {
             anyhow::bail!("无效的消息删除墓碑：{}", path.display());
         }
-        let (message_ids, paths) = pending.entry(tombstone.session_id).or_default();
-        message_ids.insert(message_id);
-        paths.push(path);
+        tombstone.message_id = message_id;
+        if matches(tombstone, path) {
+            return Ok(true);
+        }
     }
-    Ok(pending)
+    Ok(false)
 }
 
 fn remove_delete_tombstones(paths: &[PathBuf]) -> Result<()> {

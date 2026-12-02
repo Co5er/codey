@@ -584,6 +584,19 @@ mod tests {
     }
 
     #[test]
+    fn history_mcp_tools_pass_pre_tool_use() {
+        for tool in [
+            "mcp__codey_history__list_turns",
+            "mcp__codey_history__read_turn",
+        ] {
+            assert_eq!(
+                handle_hook(&tool_hook_input(tool, json!({"turn_id":"t1"}))),
+                json!({})
+            );
+        }
+    }
+
+    #[test]
     fn routes_only_semantically_portable_file_commands() {
         for (command, expected) in [
             ("rg -n needle src", FastctxRoute::Search),

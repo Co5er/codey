@@ -539,6 +539,8 @@ pub(crate) fn classify_tool(tool_name: &str) -> ToolClass {
             | "inspect_local_file"
             | "grep"
             | "glob"
+            | "mcp__codey_history__list_turns"
+            | "mcp__codey_history__read_turn"
             | "tool_search"
             | "read_mcp_resource"
             | "list_mcp_resources"
@@ -609,6 +611,8 @@ pub(crate) fn normalize_tool_name(tool_name: &str) -> String {
         }
         "grep" | "mcp__codey_fastctx__grep" => Some("grep"),
         "glob" | "mcp__codey_fastctx__glob" => Some("glob"),
+        "mcp__codey_history.list_turns" => Some("mcp__codey_history__list_turns"),
+        "mcp__codey_history.read_turn" => Some("mcp__codey_history__read_turn"),
         "tool_search" => Some("tool_search"),
         "read_mcp_resource" | "functions.read_mcp_resource" => Some("read_mcp_resource"),
         "list_mcp_resources" | "functions.list_mcp_resources" => Some("list_mcp_resources"),
@@ -970,6 +974,18 @@ mod tests {
 
     #[test]
     fn trusted_tool_aliases_share_canonical_classification() {
+        for name in ["list_turns", "read_turn"] {
+            let qualified = format!("mcp__codey_history__{name}");
+            assert_eq!(classify_tool(&qualified), ToolClass::Read);
+            assert_eq!(
+                normalize_tool_name(&format!("mcp__codey_history.{name}")),
+                qualified
+            );
+            assert_eq!(
+                classify_tool(&format!("mcp__other__{name}")),
+                ToolClass::Unknown
+            );
+        }
         assert_eq!(
             classify_tool("mcp__codey_fastctx__replace"),
             ToolClass::Write

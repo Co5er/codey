@@ -1138,6 +1138,7 @@ async fn prepare_codex_startup_state(
     let runtime_model_contexts = config.runtime_enabled_model_contexts();
     let remote_compaction_models = config.runtime_remote_compaction_model_aliases();
     let fast_context_tools = config.fast_context_tools;
+    let portable_handoff_v2 = config.portable_handoff_v2;
     let scope_guard = config.scope_guard;
     let config_for_blocking = config.clone();
     let mut runtime_subagent_config = config.clone();
@@ -1167,6 +1168,7 @@ async fn prepare_codex_startup_state(
                 required_catalog_models: &required_catalog_models,
                 default_model: runtime_default_model.as_deref(),
                 fast_context_tools,
+                portable_handoff_v2,
                 subagent_optimization,
                 subagent_model: &subagent_model,
                 subagent_reasoning_effort: &subagent_reasoning_effort,
@@ -2141,6 +2143,7 @@ async fn prepare_native_runtime_state(
 ) -> Result<PreparedProviderState> {
     let runtime_config_home = home.to_path_buf();
     let fast_context_tools = config.fast_context_tools;
+    let portable_handoff_v2 = config.portable_handoff_v2;
     let subagent_optimization = config.subagent_optimization;
     let scope_guard = config.scope_guard;
     let stream_max_retries = config.stream_max_retries;
@@ -2161,6 +2164,7 @@ async fn prepare_native_runtime_state(
                     required_catalog_models: &Default::default(),
                     default_model: None,
                     fast_context_tools,
+                    portable_handoff_v2,
                     subagent_optimization,
                     subagent_model: &native_subagent_config.subagent_model,
                     subagent_reasoning_effort: &native_subagent_config.subagent_reasoning_effort,
@@ -2550,6 +2554,8 @@ impl CodeyRuntime {
             && config.subagent_optimization
             && self.applied_config.local_router_enabled == config.local_router_enabled
             && self.applied_config.fast_context_tools == config.fast_context_tools
+            && (!config.local_router_enabled
+                || self.applied_config.portable_handoff_v2 == config.portable_handoff_v2)
     }
 
     pub(crate) fn subagent_reconcile_config(&self, config: &CodeyConfig) -> Result<CodeyConfig> {

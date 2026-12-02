@@ -877,6 +877,27 @@ fn speed_declarations_hot_reload_the_picker_and_keep_existing_threads_pending() 
 }
 
 #[test]
+fn config_requires_restart_for_history_toggle_on_a_local_router() {
+    for router in [false, true] {
+        let off = CodeyConfig {
+            local_router_enabled: router,
+            ..Default::default()
+        };
+        let on = CodeyConfig {
+            portable_handoff_v2: true,
+            ..off.clone()
+        };
+        for (applied, current) in [(&off, &on), (&on, &off)] {
+            assert_eq!(
+                config_requires_restart_with_route_status(false, applied, current),
+                router
+            );
+        }
+        assert!(!config_requires_restart_with_route_status(false, &on, &on));
+    }
+}
+
+#[test]
 fn restart_sensitive_config_changes_are_detected() {
     let applied = CodeyConfig::default();
 

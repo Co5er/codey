@@ -5,6 +5,462 @@ use crate::codex_config_guidance::{
 };
 const LEGACY_GLOBAL_PROVIDER_ID: &str = "codey_global";
 
+#[cfg(windows)]
+mod history_mcp_cli {
+    use super::*;
+    use serde_json::{Value as Json, json};
+    use sha2::{Digest, Sha256};
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+    use tokio::net::TcpListener;
+    use tokio::process::{ChildStdin, ChildStdout, Command};
+
+    const NS: &str = "mcp__codey_history";
+
+    // Read the MCP text blocks actually returned to the model by Codex.
+    fn tool_data(value: &Json, field: &str) -> Option<Json> {
+        if value.get(field).is_some() {
+            return Some(value.clone());
+        }
+        match value {
+            Json::String(s) => {
+                let text = s
+                    .split_once("\nOutput:\n")
+                    .map_or(s.as_str(), |(_, text)| text);
+                tool_data(&serde_json::from_str(text).ok()?, field)
+            }
+            Json::Array(a) => a.iter().find_map(|v| tool_data(v, field)),
+            Json::Object(obj) => obj.values().find_map(|v| tool_data(v, field)),
+            _ => None,
+        }
+    }
+
+    fn function(body: &Json, name: &str, args: Json, call: &str) -> Result<Json> {
+        let tools = body["tools"]
+            .as_array()
+            .context("model did not receive tools")?;
+        let qualified = format!("{NS}__{name}");
+        let mut item = json!({"type":"function_call","id":format!("fc_{call}"),"call_id":call,"name":name,
+            "arguments":args.to_string(),"status":"completed"});
+        if tools.iter().any(|t| {
+            t["name"] == NS
+                && t["tools"]
+                    .as_array()
+                    .is_some_and(|ts| ts.iter().any(|t| t["name"] == name))
+        }) {
+            item["namespace"] = NS.into();
+        } else {
+            anyhow::ensure!(
+                tools.iter().any(|t| t["name"] == qualified),
+                "model did not receive {qualified}"
+            );
+            item["name"] = qualified.into();
+        }
+        Ok(item)
+    }
+
+    async fn model(listener: TcpListener, original: &str) -> Result<()> {
+        let mut recalled = String::new();
+        for step in 0..5 {
+            let (mut stream, _) = listener.accept().await?;
+            let request = local_router::read_http_request(&mut stream).await?;
+            anyhow::ensure!(
+                request.path.ends_with("/responses"),
+                "unexpected mock request"
+            );
+            let body: Json = serde_json::from_slice(&request.body)?;
+            let output = |call_id: &str, field| -> Result<Json> {
+                let item = body["input"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|v| v["type"] == "function_call_output" && v["call_id"] == call_id)
+                    .with_context(|| format!("missing model tool output for {call_id}"))?;
+                tool_data(&item["output"], field).with_context(|| {
+                    format!(
+                        "unexpected fixture tool output for {call_id}: {}",
+                        item["output"]
+                            .to_string()
+                            .chars()
+                            .take(1000)
+                            .collect::<String>()
+                    )
+                })
+            };
+            let ack = || {
+                json!({"type":"message","id":format!("msg_{step}"),"role":"assistant","status":"completed",
+                "content":[{"type":"output_text","text":"OK","annotations":[]}]})
+            };
+            let item = match step {
+                0 => ack(),
+                1 => function(&body, "list_turns", json!({}), "history_list")?,
+                2 => {
+                    let list = output("history_list", "turns")?;
+                    let entry = list["turns"]
+                        .as_array()
+                        .context("missing turns")?
+                        .iter()
+                        .find(|t| {
+                            t["summary_preview"]
+                                .as_str()
+                                .is_some_and(|s| s.starts_with("HISTORY-E2E "))
+                        })
+                        .context("early message not listed")?;
+                    function(
+                        &body,
+                        "read_turn",
+                        json!({"turn_id":entry["turn_id"]}),
+                        "history_read",
+                    )?
+                }
+                3 | 4 => {
+                    let read = output(
+                        if step == 3 {
+                            "history_read"
+                        } else {
+                            "history_next"
+                        },
+                        "chunk",
+                    )?;
+                    let chunk = read["chunk"].as_str().context("missing recalled text")?;
+                    anyhow::ensure!(
+                        read["char_offset"] == recalled.chars().count()
+                            && read["total_chars"] == original.chars().count()
+                            && read["chunk_bytes"] == chunk.len()
+                            && chunk.len() <= 8192
+                            && read["chunk_sha256"]
+                                == format!("{:x}", Sha256::digest(chunk.as_bytes())),
+                        "model received a truncated or corrupted page"
+                    );
+                    recalled.push_str(chunk);
+                    eprintln!(
+                        "history model page {}: {} UTF-8 bytes, SHA-256 verified",
+                        step - 2,
+                        chunk.len()
+                    );
+                    if step == 3 {
+                        anyhow::ensure!(
+                            read["complete"] == false && read["next_cursor"].is_string()
+                        );
+                        function(
+                            &body,
+                            "read_turn",
+                            json!({"turn_id":read["turn_id"],"cursor":read["next_cursor"]}),
+                            "history_next",
+                        )?
+                    } else {
+                        anyhow::ensure!(
+                            read["complete"] == true && recalled == original,
+                            "early message did not round-trip"
+                        );
+                        ack()
+                    }
+                }
+                _ => unreachable!(),
+            };
+            let response = json!({"id":format!("resp_{step}"),"object":"response","created_at":1,"model":"gpt-5.5",
+                "status":"completed","output":[item],"usage":{"input_tokens":40,"output_tokens":4,"total_tokens":44}});
+            let events = [
+                json!({"type":"response.created","response":{"id":response["id"],"status":"in_progress","output":[]}}),
+                json!({"type":"response.output_item.added","output_index":0,"item":item}),
+                json!({"type":"response.output_item.done","output_index":0,"item":item}),
+                json!({"type":"response.completed","response":response}),
+            ];
+            let data = events
+                .iter()
+                .map(|v| format!("data: {v}\n\n"))
+                .collect::<String>();
+            stream.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{data}",data.len()).as_bytes()).await?;
+        }
+        Ok(())
+    }
+
+    async fn send(stdin: &mut ChildStdin, value: Json) -> Result<()> {
+        stdin.write_all(format!("{value}\n").as_bytes()).await?;
+        Ok(())
+    }
+
+    async fn receive(
+        lines: &mut Lines<BufReader<ChildStdout>>,
+        key: &str,
+        expected: Json,
+    ) -> Result<Json> {
+        while let Some(line) = lines.next_line().await? {
+            let event: Json = serde_json::from_str(&line)?;
+            if event[key] == expected {
+                anyhow::ensure!(
+                    event.get("error").is_none(),
+                    "app-server error: {}",
+                    event["error"]
+                );
+                return Ok(event);
+            }
+            if event["method"] == "error" {
+                anyhow::bail!(
+                    "app-server turn error: {}",
+                    event["params"]["error"]["message"]
+                );
+            }
+        }
+        anyhow::bail!("unexpected app-server EOF")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "set CODEY_TEST_CODEX_CLI to codex-cli 0.172.0 or 0.173.0"]
+    async fn history_mcp_real_codex_model_recall() -> Result<()> {
+        let cli =
+            std::env::var_os("CODEY_TEST_CODEX_CLI").context("missing CODEY_TEST_CODEX_CLI")?;
+        let version = Command::new(&cli).arg("--version").output().await?;
+        let version_text = String::from_utf8(version.stdout)?;
+        let version_text = version_text.trim();
+        anyhow::ensure!(
+            version.status.success()
+                && matches!(version_text, "codex-cli 0.172.0" | "codex-cli 0.173.0"),
+            "expected codex-cli 0.172.0 or 0.173.0, got {version_text:?}"
+        );
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().join("home");
+        let cwd = temp.path().join("project");
+        fs::create_dir_all(&home)?;
+        fs::create_dir_all(&cwd)?;
+        let original = "HISTORY-E2E ".to_owned() + &"原文🦀 ".repeat(1100) + "tail beyond preview";
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let mut profile = crate::config::ProviderProfile::new("history-fixture");
+        profile.id = "history-fixture".into();
+        profile.api_key = "offline-fixture".into();
+        profile.base_url = format!("http://{}/v1", listener.local_addr()?);
+        let mut config = CodeyConfig {
+            portable_handoff_v2: true,
+            active_profile_id: profile.id.clone(),
+            profiles: vec![profile],
+            ..Default::default()
+        }
+        .normalize();
+        config
+            .selected_models_by_provider
+            .insert("history-fixture".into(), vec!["gpt-5.5".into()]);
+        let router = local_router::LocalRouter::start(&config).await?;
+        router.set_history_mcp_test_home(&home);
+        let overrides = history_mcp_overrides(&home, Some(&router.endpoint), true, false, false);
+        let url = format!(
+            "{}/mcp/history",
+            router.endpoint.base_url.trim_end_matches("/v1")
+        );
+        let mut command = Command::new(cli);
+        command.arg("app-server");
+        for item in overrides {
+            command.arg("-c").arg(item);
+        }
+        let mut child = command
+            .env("CODEX_HOME", &home)
+            .env("CODEY_APP_STATE_DIR", temp.path().join("state"))
+            .current_dir(&cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdin = child.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let drive = async {
+            send(&mut stdin,json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"codey_e2e","version":"1"},
+                "capabilities":{"experimentalApi":true}}})).await?;
+            receive(&mut lines, "id", json!(1)).await?;
+            send(&mut stdin, json!({"method":"initialized"})).await?;
+            send(&mut stdin,json!({"id":2,"method":"thread/start","params":{"model":"gpt-5.5","modelProvider":"codey_router","cwd":cwd,
+                "approvalPolicy":"never","sandbox":"read-only"}})).await?;
+            let started = receive(&mut lines, "id", json!(2)).await?;
+            let thread = started["result"]["thread"]["id"]
+                .as_str()
+                .context("no thread ID")?;
+            send(&mut stdin,json!({"id":3,"method":"mcpServerStatus/list","params":{"threadId":thread,"serverName":"codey_history"}})).await?;
+            let inventory = receive(&mut lines, "id", json!(3)).await?;
+            let inventory = &inventory["result"]["data"][0];
+            anyhow::ensure!(
+                inventory["name"] == "codey_history"
+                    && inventory["tools"].as_object().is_some_and(|t| t.len() == 2),
+                "history inventory unavailable: {inventory}"
+            );
+            for (id, prompt) in [
+                (4, original.as_str()),
+                (5, "Recall the early message using the history tools."),
+            ] {
+                send(&mut stdin,json!({"id":id,"method":"turn/start","params":{"threadId":thread,"input":[{"type":"text","text":prompt}]}})).await?;
+                receive(&mut lines, "id", json!(id)).await?;
+                let completed = receive(&mut lines, "method", json!("turn/completed")).await?;
+                anyhow::ensure!(
+                    completed["params"]["turn"]["status"] == "completed",
+                    "turn failed: {}",
+                    completed["params"]["turn"]["error"]
+                );
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let run = tokio::time::timeout(std::time::Duration::from_secs(90), async {
+            tokio::try_join!(drive, model(listener, &original))
+        })
+        .await;
+        child.kill().await?;
+        child.wait().await?;
+        router.stop().await?;
+        run??;
+        eprintln!(
+            "{version_text} {url}: 2 discovered tools, 2 Codex turns, 5 model requests, list_turns + 2 read_turn pages, {} chars / {} UTF-8 bytes identical",
+            original.chars().count(),
+            original.len()
+        );
+        temp.close()?;
+        Ok(())
+    }
+}
+
+fn history_mcp_overrides(
+    home: &Path,
+    router: Option<&RuntimeRouterEndpoint>,
+    enabled: bool,
+    fastctx: bool,
+    agents: bool,
+) -> Vec<String> {
+    apply_isolated_runtime_router_config_with_history(
+        home,
+        RouterApplyOptions {
+            local_router: router,
+            remote_compaction_models: None,
+            stream_max_retries: 5,
+            use_official_catalog: false,
+            model_contexts: None,
+            required_catalog_models: &Default::default(),
+            default_model: None,
+            fastctx_command: fastctx.then_some(Path::new("history-test-fastctx")),
+            subagent_optimization: agents,
+            subagent_model: DEFAULT_SUBAGENT_MODEL,
+            subagent_reasoning_effort: DEFAULT_SUBAGENT_REASONING_EFFORT,
+            subagent_roles: None,
+            scope_guard: false,
+            marker: &home.join("state/lease.json"),
+            backup_root: &home.join("state/backups"),
+        },
+        enabled,
+    )
+    .unwrap()
+    .runtime_config_overrides
+}
+
+#[test]
+#[ignore = "used by the isolated bench-handoff --verify-history-mcp driver"]
+fn history_mcp_benchmark_overrides() -> Result<()> {
+    let (base_url, token) = serde_json::from_str(&std::env::var("CODEY_BENCH_HISTORY_ENDPOINT")?)?;
+    let endpoint = RuntimeRouterEndpoint {
+        base_url,
+        token,
+        ..test_runtime_router_endpoint().clone()
+    };
+    let temp = tempfile::tempdir()?;
+    let overrides: Vec<_> = history_mcp_overrides(temp.path(), Some(&endpoint), true, false, false)
+        .into_iter()
+        .filter(|s| {
+            s.starts_with("mcp_servers.codey_history.")
+                || s.starts_with("features.code_mode.direct_only_tool_namespaces=")
+        })
+        .collect();
+    println!("\nHISTORY_OVERRIDES {}", serde_json::to_string(&overrides)?);
+    Ok(())
+}
+
+#[test]
+fn history_mcp_overlays_respect_user_config_and_merge_namespaces_once() {
+    let endpoint = test_runtime_router_endpoint();
+    for (enabled, router, user_server, fastctx, agents) in [
+        (false, true, false, false, false),
+        (true, false, false, false, false),
+        (true, true, true, false, false),
+        (true, true, false, false, false),
+        (true, true, false, true, false),
+        (true, true, false, false, true),
+        (true, true, false, true, true),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut original =
+            String::from("[features.code_mode]\ndirect_only_tool_namespaces = ['mcp__user']\n");
+        if user_server {
+            original.push_str("\n[mcp_servers.codey_history]\nurl='http://localhost:1/custom'\n");
+        }
+        let file = temp.path().join("config.toml");
+        fs::write(&file, &original).unwrap();
+        let overrides = history_mcp_overrides(
+            temp.path(),
+            router.then_some(endpoint),
+            enabled,
+            fastctx,
+            agents,
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+        let injected = enabled && router && !user_server;
+        let keys = overrides
+            .iter()
+            .filter(|v| v.starts_with("mcp_servers.codey_history."))
+            .collect::<Vec<_>>();
+        assert_eq!(keys.len(), if injected { 4 } else { 0 });
+        let namespaces = overrides
+            .iter()
+            .filter_map(|v| v.strip_prefix("features.code_mode.direct_only_tool_namespaces="))
+            .collect::<Vec<_>>();
+        assert_eq!(namespaces.len(), usize::from(injected || fastctx || agents));
+        if injected {
+            assert!(keys.iter().any(|v| v.contains(&format!(
+                "{}/mcp/history",
+                endpoint.base_url.trim_end_matches("/v1")
+            ))));
+            assert!(keys.iter().any(|v| v.contains(&format!(
+                "http_headers.Authorization=\"Bearer {}\"",
+                history_mcp::bearer_token(&endpoint.token)
+            ))));
+            assert!(!keys.iter().any(|v| v.contains(&endpoint.token)));
+            let ns = namespaces[0];
+            assert_eq!(ns.matches("mcp__codey_history").count(), 1);
+            assert!(ns.contains("mcp__user"));
+            assert_eq!(ns.contains("mcp__codey_fastctx"), fastctx);
+        }
+    }
+}
+
+#[test]
+fn history_mcp_config_defaults_and_clamps() {
+    let defaults = serde_json::from_str::<CodeyConfig>("{}").unwrap();
+    assert!(!defaults.portable_handoff_v2);
+    assert_eq!(
+        (
+            defaults.portable_handoff_threshold_tokens,
+            defaults.portable_handoff_budget_tokens
+        ),
+        (32_768, 16_384)
+    );
+    for (threshold, budget, want_threshold, want_budget) in
+        [(1, 99, 4_096, 1_024), (300_000, 100_000, 262_144, 65_536)]
+    {
+        let config =
+            serde_json::from_value::<CodeyConfig>(serde_json::json!({"portableHandoffV2":true,
+            "portableHandoffThresholdTokens":threshold,"portableHandoffBudgetTokens":budget}))
+            .unwrap();
+        assert_eq!(
+            (
+                config.portable_handoff_threshold_tokens,
+                config.portable_handoff_budget_tokens
+            ),
+            (want_threshold, want_budget)
+        );
+        let snapshot = local_router::RouterSnapshot::from_config(&config);
+        assert!(snapshot.portable_handoff_v2);
+        assert_eq!(
+            (
+                snapshot.portable_handoff_threshold_tokens,
+                snapshot.portable_handoff_budget_tokens
+            ),
+            (want_threshold, want_budget)
+        );
+    }
+}
+
 fn assert_resume_shim(document: &DocumentMut, base_url: &str, requires_openai_auth: bool) {
     for id in local_router::ROUTER_PROVIDER_IDS {
         let router = document["model_providers"][id]

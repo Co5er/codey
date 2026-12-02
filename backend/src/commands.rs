@@ -3261,6 +3261,8 @@ pub(super) fn config_requires_restart_with_route_status(
         || applied.gpu_launch_mode != current.gpu_launch_mode
         || applied.codex_launch_proxy != current.codex_launch_proxy
         || applied.fast_context_tools != current.fast_context_tools
+        || (current.local_router_enabled
+            && applied.portable_handoff_v2 != current.portable_handoff_v2)
         || applied.subagent_optimization != current.subagent_optimization
         || applied.scope_guard != current.scope_guard
         || route_speed_change_requires_restart(applied, current)

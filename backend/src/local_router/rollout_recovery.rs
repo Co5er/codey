@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::time::SystemTime;
 
 use anyhow::ensure;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Serialize;
 
 use super::portable_history::{
@@ -70,6 +71,7 @@ fn file_identity(file: &File) -> Result<(u64, u64)> {
 struct RollbackPoint {
     offset: u64,
     history: Fingerprint,
+    user_turns: usize,
     output_order: Option<u64>,
 }
 
@@ -106,6 +108,7 @@ impl RollbackBoundaries {
         metadata: &Value,
         offsets: &Range<u64>,
         history: Fingerprint,
+        user_turns: usize,
     ) {
         let kind = if !metadata.is_null() && !valid_rollback_metadata(metadata) {
             RollbackItem::Unknown
@@ -125,14 +128,21 @@ impl RollbackBoundaries {
                 kind
             }
         };
-        self.observe(kind, offsets, history);
+        self.observe(kind, offsets, history, user_turns);
         self.output_order = self.output_order.max(Self::output_order(item, metadata));
     }
 
-    fn observe(&mut self, kind: RollbackItem, offsets: &Range<u64>, history: Fingerprint) {
+    fn observe(
+        &mut self,
+        kind: RollbackItem,
+        offsets: &Range<u64>,
+        history: Fingerprint,
+        user_turns: usize,
+    ) {
         let point = RollbackPoint {
             offset: offsets.start,
             history,
+            user_turns,
             output_order: self.output_order,
         };
         match kind {
@@ -329,6 +339,9 @@ fn cipher(item: &Value) -> Result<Fingerprint> {
 pub(super) struct RolloutIndex {
     signature: FileSignature,
     complete_end: u64,
+    complete_prefix: Fingerprint,
+    // Original user turns in the surviving spans through complete_end.
+    user_turns: usize,
     // Physical end of the last history mutation, including a rollback that removed all spans.
     pub(super) history_end: u64,
     spans: Vec<Range<u64>>,
@@ -337,7 +350,9 @@ pub(super) struct RolloutIndex {
 }
 
 impl RolloutIndex {
-    fn truncate(&mut self, offset: u64) {
+    fn truncate(&mut self, point: RollbackPoint) {
+        let offset = point.offset;
+        self.user_turns = point.user_turns;
         self.spans
             .truncate(self.spans.partition_point(|s| s.start < offset));
         if let Some(last) = self.spans.last_mut() {
@@ -494,6 +509,8 @@ fn build_index(
     let mut index = RolloutIndex {
         signature,
         complete_end: end,
+        complete_prefix: Fingerprint::default(),
+        user_turns: 0,
         history_end: 0,
         spans: Vec::new(),
         anchors: Vec::new(),
@@ -539,7 +556,7 @@ fn build_index(
             }
             let point = cut.unwrap_or_default();
             history = point.history;
-            index.truncate(point.offset);
+            index.truncate(point);
             let base = index
                 .anchors
                 .iter()
@@ -562,7 +579,8 @@ fn build_index(
             "response_item" => {
                 index.history_end = offsets.end;
                 ensure!(p.is_object(), "无效的历史项");
-                boundaries.response(p, &record["metadata"], &offsets, history);
+                boundaries.response(p, &record["metadata"], &offsets, history, index.user_turns);
+                index.user_turns += usize::from(is_handoff_user_turn(p));
                 history = response_digest(history, p);
             }
             "compacted" => {
@@ -626,7 +644,7 @@ fn build_index(
                 // A cipher-only checkpoint adds no message boundaries. A retained
                 // window may reorder or inject items with no individual file offset.
                 if !valid || items.iter().any(|item| !is_opaque_compaction(item)) {
-                    boundaries.observe(RollbackItem::Unknown, &offsets, history);
+                    boundaries.observe(RollbackItem::Unknown, &offsets, history, index.user_turns);
                     if valid
                         && items.last().is_some_and(|item| {
                             !matches!(
@@ -652,7 +670,7 @@ fn build_index(
                 index.anchors.push(anchor);
             }
             "inter_agent_communication" => {
-                boundaries.observe(RollbackItem::Unknown, &offsets, history)
+                boundaries.observe(RollbackItem::Unknown, &offsets, history, index.user_turns)
             }
             _ => {}
         }
@@ -669,6 +687,7 @@ fn build_index(
     index.signature.check()?;
     index.spans.shrink_to_fit();
     index.anchors.shrink_to_fit();
+    index.complete_prefix = prefix.finalize().into();
     Ok(index)
 }
 
@@ -813,18 +832,222 @@ impl IndexedRollout {
         self.index.signature.check()?;
         Ok(self.index.complete_end)
     }
+
+    pub(super) fn history_boundary(&self) -> Result<HistoryBoundary> {
+        Ok(HistoryBoundary {
+            end: self.complete_end()?,
+            user_turns: Some(self.index.user_turns),
+            prefix: Some(URL_SAFE_NO_PAD.encode(self.index.complete_prefix)),
+        })
+    }
 }
 
-pub(super) fn open_indexed_rollout(
+// A read-only SQLite connection can still create WAL/SHM sidecars. Native rollouts
+// carry the thread in their filename and first record; ambiguous copies fail closed.
+fn history_rollout_path(
     home: &Path,
-    cache: &Mutex<RolloutIndexCache>,
     thread: &str,
-    request_bytes: usize,
     cancelled: &impl Fn() -> bool,
-) -> Result<IndexedRollout> {
-    let path = resolve_rollout_path(home, thread)
-        .map_err(RecoveryUnavailableReason::rollout_path_error)?
-        .context(RecoveryUnavailableReason::RolloutNotFound)?;
+) -> Result<PathBuf> {
+    use std::fs;
+    let home = home.canonicalize()?;
+    let suffix = format!("-{thread}.jsonl");
+    let mut found = None;
+    for dirname in ["sessions", "archived_sessions"] {
+        let root = home.join(dirname);
+        if !root.try_exists()? {
+            continue;
+        }
+        ensure!(
+            crate::session_model::checked_path(&home, &root)? == root,
+            RecoveryUnavailableReason::Ownership
+        );
+        let mut stack = vec![fs::read_dir(root)?];
+        while let Some(entries) = stack.last_mut() {
+            ensure!(!cancelled(), RecoveryUnavailableReason::Cancelled);
+            let Some(entry) = entries.next() else {
+                stack.pop();
+                continue;
+            };
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            if kind.is_dir() && !kind.is_symlink() {
+                if crate::session_model::checked_path(&home, &path)? == path {
+                    stack.push(fs::read_dir(path)?);
+                }
+            } else if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|s| s.starts_with("rollout-") && s.ends_with(&suffix))
+            {
+                ensure!(
+                    kind.is_file() && !kind.is_symlink() && found.is_none(),
+                    RecoveryUnavailableReason::Ownership
+                );
+                ensure!(
+                    crate::session_model::checked_path(&home, &path)? == path,
+                    RecoveryUnavailableReason::Ownership
+                );
+                found = Some(path);
+            }
+        }
+    }
+    found.context(RecoveryUnavailableReason::RolloutNotFound)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum HistoryReadIssue {
+    Unavailable(&'static str),
+    PendingDeletion,
+    ExpiredHandle,
+    TailAppended,
+}
+
+impl HistoryReadIssue {
+    pub(super) fn message(&self) -> &'static str {
+        match self {
+            Self::Unavailable(message) => message,
+            Self::PendingDeletion => "History unavailable while message deletion is pending",
+            Self::ExpiredHandle => {
+                "Handoff boundary expired. Start a new page without handoff_handle."
+            }
+            Self::TailAppended => "Rollout still growing. Retry the history request.",
+        }
+    }
+}
+
+impl std::fmt::Display for HistoryReadIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for HistoryReadIssue {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct HistoryBoundary {
+    pub(super) end: u64,
+    pub(super) user_turns: Option<usize>,
+    pub(super) prefix: Option<String>,
+}
+
+impl From<u64> for HistoryBoundary {
+    fn from(end: u64) -> Self {
+        Self {
+            end,
+            ..Default::default()
+        }
+    }
+}
+
+/// Visit only original messages in the surviving spans. The signed handoff ceiling
+/// limits disclosure, never the ownership and rollback scan of the current file.
+/// Report whether the visited ordinals still match the signed snapshot.
+pub(super) fn visit_history_messages(
+    home: &Path,
+    thread: &str,
+    boundary: &HistoryBoundary,
+    cancelled: &impl Fn() -> bool,
+    mut visit: impl FnMut(Fingerprint, &str, Option<usize>, &Value),
+) -> Result<bool> {
+    // Recall serves plaintext without a compaction anchor to verify a cached prefix.
+    // Rebuild the small offset index so even a same-size rewrite is reclassified.
+    let check_deletions = || -> Result<()> {
+        ensure!(
+            !crate::message_delete::has_pending_delete_tombstones(home, thread)?,
+            HistoryReadIssue::PendingDeletion
+        );
+        Ok(())
+    };
+    check_deletions()?;
+    let path = history_rollout_path(home, thread, cancelled)?;
+    let (mut file, signature) = open_rollout_file(path, thread)?;
+    // A nonzero ceiling is an exclusive rollout byte offset including the record's newline.
+    let ceiling = boundary.end;
+    // Counted handles can still list the surviving prefix after a physical truncation.
+    ensure!(
+        ceiling <= signature.len || boundary.user_turns.is_some(),
+        HistoryReadIssue::ExpiredHandle
+    );
+    let index = build_index(&mut file, signature, thread, cancelled)?;
+    let signature = &index.signature;
+    let mut scope = Sha256::new();
+    scope.update(thread.as_bytes());
+    scope.update(signature.identity.0.to_le_bytes());
+    scope.update(signature.identity.1.to_le_bytes());
+    let mut spans = index.spans.iter().peekable();
+    let mut prefix = Sha256::new();
+    let mut prefix_matches = boundary.prefix.is_none();
+    let mut ordinal = 0;
+    read_records(
+        &mut file,
+        0..index.complete_end,
+        cancelled,
+        |offsets, line| {
+            prefix.update(line.as_bytes());
+            if offsets.end == ceiling
+                && let Some(expected) = &boundary.prefix
+            {
+                // A later turn can move inside the old ceiling and mask a deletion in the count.
+                prefix_matches = URL_SAFE_NO_PAD.encode(prefix.clone().finalize()) == *expected;
+            }
+            while spans.next_if(|span| span.end <= offsets.start).is_some() {}
+            if spans.peek().is_none_or(|span| offsets.start < span.start)
+                || (ceiling != 0 && offsets.end > ceiling)
+            {
+                return Ok(());
+            }
+            let record = parse_record(line)?;
+            let item = &record["payload"];
+            if record["type"] != "response_item" {
+                return Ok(());
+            }
+            let user_turn = is_handoff_user_turn(item);
+            ordinal += usize::from(user_turn);
+            if (item["type"] == "message" || item.get("type").is_none())
+                && let Some(role @ ("user" | "assistant")) = item["role"].as_str()
+                && (role == "assistant" || user_turn)
+            {
+                // Physical deletion can renumber messages. Bind IDs to the file,
+                // position and contents so a stale ID cannot read a replacement.
+                let mut hash = scope.clone();
+                hash.update(offsets.start.to_le_bytes());
+                hash.update(line.as_bytes());
+                visit(
+                    hash.finalize().into(),
+                    role,
+                    user_turn.then_some(ordinal),
+                    &item["content"],
+                );
+            }
+            Ok(())
+        },
+    )?;
+    let observed_prefix: Fingerprint = prefix.finalize().into();
+    ensure!(
+        observed_prefix == index.complete_prefix,
+        RecoveryUnavailableReason::FileChanged
+    );
+    ensure!(
+        history_rollout_path(home, thread, cancelled)? == signature.path,
+        RecoveryUnavailableReason::FileChanged
+    );
+    check_deletions()?;
+    signature.check()?;
+    let current = file.metadata()?;
+    ensure!(
+        current.len() <= signature.len,
+        HistoryReadIssue::TailAppended
+    );
+    ensure!(
+        current.len() == signature.len && current.modified()? == signature.modified,
+        RecoveryUnavailableReason::FileChanged
+    );
+    Ok(prefix_matches && boundary.user_turns.is_none_or(|n| n == ordinal))
+}
+
+fn open_rollout_file(path: PathBuf, thread: &str) -> Result<(File, FileSignature)> {
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -836,7 +1059,7 @@ pub(super) fn open_indexed_rollout(
                 .is_none_or(|id| id.eq_ignore_ascii_case(thread)),
         RecoveryUnavailableReason::Ownership
     );
-    let mut file = File::open(&path)
+    let file = File::open(&path)
         .map_err(|error| RecoveryUnavailableReason::rollout_path_error(error.into()))?;
     let metadata = file.metadata()?;
     ensure!(metadata.is_file(), "无效的会话文件");
@@ -850,6 +1073,20 @@ pub(super) fn open_indexed_rollout(
         len: metadata.len(),
         modified: metadata.modified()?,
     };
+    Ok((file, signature))
+}
+
+pub(super) fn open_indexed_rollout(
+    home: &Path,
+    cache: &Mutex<RolloutIndexCache>,
+    thread: &str,
+    request_bytes: usize,
+    cancelled: &impl Fn() -> bool,
+) -> Result<IndexedRollout> {
+    let path = resolve_rollout_path(home, thread)
+        .map_err(RecoveryUnavailableReason::rollout_path_error)?
+        .context(RecoveryUnavailableReason::RolloutNotFound)?;
+    let (mut file, signature) = open_rollout_file(path, thread)?;
     let mut allocation = RetainedMemoryBudget::default();
     allocation
         .resize(
@@ -1061,7 +1298,7 @@ fn starts_ignore_ascii_case(text: &str, prefix: &str) -> bool {
         .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
 }
 
-const CODEX_SUMMARY_PREFIX: &str = concat!(
+pub(super) const CODEX_SUMMARY_PREFIX: &str = concat!(
     "Another language model started to solve this problem and produced a summary of its thinking process. ",
     "You also have access to the state of the tools that were used by that language model. ",
     "Use this to build on the work that has already been done and avoid duplicating work. ",
@@ -1069,7 +1306,10 @@ const CODEX_SUMMARY_PREFIX: &str = concat!(
 );
 
 fn rollback_user_text(text: &str) -> RollbackItem {
-    if text.starts_with(CODEY_SUMMARY_PREFIX) || text.starts_with(CODEX_SUMMARY_PREFIX) {
+    if text.starts_with(CODEY_SUMMARY_PREFIX)
+        || text.starts_with(CODEX_SUMMARY_PREFIX)
+        || text.starts_with(handoff_selection::TITLE)
+    {
         return RollbackItem::Other;
     }
     let text = text.trim();
@@ -1104,6 +1344,15 @@ fn rollback_user_text(text: &str) -> RollbackItem {
         return RollbackItem::Unknown;
     }
     RollbackItem::Boundary
+}
+
+/// Handoff summaries and history recall number exactly the surviving native user boundaries.
+pub(super) fn is_handoff_user_turn(item: &Value) -> bool {
+    if let Some(text) = item.as_str() {
+        return rollback_user_text(text) == RollbackItem::Boundary;
+    }
+    (item["role"] == "user" || item["type"] == "agent_message")
+        && rollback_item(item) == RollbackItem::Boundary
 }
 
 // Older Codex versions encode an inter-agent instruction as an assistant message.
@@ -2246,6 +2495,8 @@ mod tests {
         fn index(capacity: usize) -> Arc<RolloutIndex> {
             Arc::new(RolloutIndex {
                 complete_end: 100,
+                complete_prefix: Fingerprint::default(),
+                user_turns: 0,
                 history_end: 100,
                 signature: FileSignature {
                     path: "rollout.jsonl".into(),

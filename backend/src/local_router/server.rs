@@ -220,6 +220,16 @@ pub(crate) struct LocalRouter {
 
 impl LocalRouter {
     #[cfg(test)]
+    pub(crate) fn set_history_mcp_test_home(&self, home: &Path) {
+        self.portable_history_cache
+            .upgrade()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .rollout_home_override = Some(home.to_path_buf());
+    }
+
+    #[cfg(test)]
     pub(crate) async fn start(config: &CodeyConfig) -> Result<Self> {
         Self::start_with_logger(config, Arc::new(RouteRequestLogController::new())).await
     }

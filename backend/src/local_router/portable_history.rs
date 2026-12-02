@@ -619,13 +619,39 @@ fn completed_item(item: &Value) -> bool {
 }
 
 pub(super) fn contains_encrypted(value: &Value) -> bool {
-    match value {
-        Value::Object(map) => {
-            map.contains_key("encrypted_content") || map.values().any(contains_encrypted)
+    fn visit(value: &Value, schema: bool) -> bool {
+        match value {
+            Value::Object(map) => map.iter().any(|(key, child)| {
+                if schema
+                    && matches!(
+                        key.as_str(),
+                        "properties" | "patternProperties" | "$defs" | "definitions"
+                    )
+                    && let Some(schemas) = child.as_object()
+                {
+                    // The member names are identifiers. Each value must still be scanned.
+                    return schemas.iter().any(|(name, definition)| {
+                        (name == "encrypted_content"
+                            && !(definition.is_object() || definition.is_boolean()))
+                            || visit(definition, true)
+                    });
+                }
+                let tool_schema = map.contains_key("type")
+                    && matches!(
+                        key.as_str(),
+                        "parameters"
+                            | "inputSchema"
+                            | "outputSchema"
+                            | "input_schema"
+                            | "output_schema"
+                    );
+                key == "encrypted_content" || visit(child, schema || tool_schema)
+            }),
+            Value::Array(parts) => parts.iter().any(|part| visit(part, schema)),
+            _ => false,
         }
-        Value::Array(parts) => parts.iter().any(contains_encrypted),
-        _ => false,
     }
+    visit(value, false)
 }
 
 pub(super) const ADDITIONAL_TOOLS_FIELDS: &[&str] = &["type", "id", "role", "tools", "status"];
@@ -911,6 +937,18 @@ mod tests {
             "future_metadata":{"version":2}
         });
         let check = |item: &Value| validate_cross_route_history_items(&json!({"input":[item]}));
+        for keyword in ["properties", "patternProperties", "$defs", "definitions"] {
+            let mut tool = json!({"type":"additional_tools","role":"developer","tools":[
+                {"type":"function","name":"inspect","parameters":{"type":"object",keyword:{"encrypted_content":{"type":"string"}}}}
+            ]});
+            assert!(check(&tool).is_ok(), "{keyword}");
+            assert!(validate_additional_tools(&tool).is_some());
+            tool["tools"][0]["parameters"][keyword]["encrypted_content"]["encrypted_content"] =
+                "cipher".into();
+            assert!(check(&tool).is_err(), "{keyword}");
+            tool["tools"][0]["parameters"][keyword]["encrypted_content"] = "cipher".into();
+            assert!(check(&tool).is_err(), "{keyword}");
+        }
         assert!(check(&declaration).is_ok());
         assert!(validate_additional_tools(&declaration).is_none());
         for (field, value) in [

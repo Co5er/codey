@@ -54,6 +54,9 @@ export function parseArgs(args, handoff = false) {
       check(["router", "codex"].includes(options.mode), "invalid handoff mode");
     } else if (handoff && flag === "--handoff-v2") {
       options.handoffV2 = true;
+    } else if (handoff && flag === "--verify-history-mcp") {
+      options.verifyHistoryMcp = true;
+      options.handoffV2 = true;
     } else if (handoff && flag === "--codex-bin") {
       options.codexBin = args[++i];
       check(options.codexBin && !options.codexBin.startsWith("-"), "missing Codex binary");
@@ -67,7 +70,7 @@ export function parseArgs(args, handoff = false) {
       throw new Error("unknown benchmark option");
     }
   }
-  if (options.codexBin) {
+  if (options.codexBin || options.verifyHistoryMcp) {
     check(!seen.has("--mode") || options.mode === "codex", "conflicting driver options");
     options.mode = "codex";
   }
@@ -180,13 +183,14 @@ export async function withWorkspace(work, { signal: externalSignal } = {}) {
 }
 
 // A single reader per child preserves messages that arrive between commands.
-export function childLines(child) {
+export function childLines(child, observeLine) {
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
   return async (prefix, ms = 15000) => deadline((async () => {
     for (;;) {
       const line = await lines.next();
       check(!line.done, "benchmark child exited before reply");
       if (line.value.startsWith(prefix)) return JSON.parse(line.value.slice(prefix.length));
+      observeLine?.(line.value);
     }
   })(), ms, "benchmark child reply timed out");
 }
@@ -272,12 +276,16 @@ export function routerConfig(routes) {
   };
 }
 
-export async function startRouter(scope, binary, config, port = 0) {
+export async function startRouter(scope, binary, config, port = 0, observeHistory = false) {
   const path = join(scope.directory, "router.json");
   await writeFile(path, JSON.stringify(config), { mode: 0o600 });
   const child = scope.spawn(binary, ["--exact","local_router::latency_bench::isolated_router_server","--ignored","--nocapture"],
-    { env: { ...scope.env, CODEY_BENCH_ROUTER_CONFIG: path, CODEY_BENCH_ROUTER_PORT: String(port) } });
-  const next = childLines(child);
+    { env: { ...scope.env, CODEY_BENCH_ROUTER_CONFIG: path, CODEY_BENCH_ROUTER_PORT: String(port),
+      ...(observeHistory && { CODEY_BENCH_HISTORY_CALLS: "1" }) } });
+  const historyCalls = [];
+  const next = childLines(child, line => {
+    if (observeHistory && line.startsWith("HISTORY_CALL ")) historyCalls.push(JSON.parse(line.slice("HISTORY_CALL ".length)));
+  });
   const ready = await next("ROUTER_READY ");
   check(ready.pid === child.pid && new URL(ready.baseUrl).hostname === "127.0.0.1" && ready.token, "invalid gateway identity");
   async function control(op, operation, payload) {
@@ -286,7 +294,7 @@ export async function startRouter(scope, binary, config, port = 0) {
     check(reply.ok, "gateway control rejected");
     return reply.value;
   }
-  return { ...ready, control, async stop() {
+  return { ...ready, control, historyCalls, async stop() {
     await control("stop");
     check(await waitForProcessExit(child) && child.exitCode === 0, "gateway did not exit cleanly");
   } };
@@ -316,23 +324,27 @@ const messageItem = text => ({ type: "message", id: "msg_fixture", role: "assist
 const responseBody = (output, usage) => ({ id: "resp_fixture", object: "response", created_at: 1, model: "bench-model",
   status: "completed", output, usage });
 
+function responseEvents(output, usage) {
+  const response = responseBody(output, usage);
+  const first = [{ type: "response.created", response: { ...response, status: "in_progress", output: [] } }];
+  const item = output[0];
+  if (item.type === "message") first.push(
+    { type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress", content: [] } },
+    { type: "response.content_part.added", item_id: item.id, output_index: 0, content_index: 0, part: { type: "output_text", text: "", annotations: [] } },
+    { type: "response.output_text.delta", item_id: item.id, output_index: 0, content_index: 0, delta: item.content[0].text },
+  );
+  if (item.type === "function_call") first.push({ type: "response.output_item.added", output_index: 0, item });
+  const last = output.map((item, output_index) => ({ type: "response.output_item.done", output_index, item }));
+  last.push({ type: "response.completed", response });
+  return [first, last];
+}
+
 // The mock emits native wire events for each upstream protocol. The reader below observes their semantic equivalents.
 export function fixtureEvents(protocol, text, usage, includeCall = true, compact = false, account = "a") {
   const call = { type: "function_call", id: "fc_fixture", call_id: replyCall, name: "read_log", arguments: "{}", status: "completed" };
   const output = compact ? [{ type: "compaction", id: "cmp_fixture", encrypted_content: account === "a" ? ciphertext : "fixture:account-b:opaque-v2" }]
     : [messageItem(text), ...(includeCall ? [call] : [])];
-  const response = responseBody(output, usage);
-  if (protocol === "responses") {
-    const first = [{ type: "response.created", response: { ...response, status: "in_progress", output: [] } }];
-    if (!compact) first.push(
-      { type: "response.output_item.added", output_index: 0, item: { ...output[0], status: "in_progress", content: [] } },
-      { type: "response.content_part.added", item_id: "msg_fixture", output_index: 0, content_index: 0, part: { type: "output_text", text: "", annotations: [] } },
-      { type: "response.output_text.delta", item_id: "msg_fixture", output_index: 0, content_index: 0, delta: text },
-    );
-    const last = output.map((item, output_index) => ({ type: "response.output_item.done", output_index, item }));
-    last.push({ type: "response.completed", response });
-    return [first, last];
-  }
+  if (protocol === "responses") return responseEvents(output, usage);
   if (protocol === "chat") {
     const chunk = (delta, finish_reason = null) => ({ id: "chatcmpl_fixture", object: "chat.completion.chunk", model: "bench-model",
       choices: [{ index: 0, delta, finish_reason }] });
@@ -498,6 +510,79 @@ export function historyShape(body, protocol) {
     output: Array.isArray(result?.content) ? result.content.map(x => x.text).join("") : result?.content };
 }
 
+export function historyHandoff(input) {
+  const text = input.filter(item => item.role === "user").flatMap(item => item.content)
+    .map(part => typeof part === "string" ? part : part?.text)
+    .find(text => text?.startsWith("Codey portable handoff v2\n"));
+  const handle = text?.match(/^handoff_handle=(v1\.[\w-]+\.[\w-]+)$/m)?.[1];
+  const index = text?.match(/^(t[1-9]\d*) user: ([^\r\n]+)$/m);
+  check(handle && index?.[2].trim(), "missing signed V2 summary or earlier user-turn index preview");
+  return { text, handle, indexedTurn: index[1], indexPreview: index[2] };
+}
+
+function matchesIndexPreview(row, indexPreview) {
+  if (typeof row?.summary_preview !== "string") return false;
+  const normalize = text => text.trim().replace(/\s+/gu, " ");
+  const listed = normalize(row.summary_preview);
+  const indexed = normalize(indexPreview);
+  if (listed.startsWith(indexed)) return true;
+  // An index row may append a file list after its 96-byte user excerpt.
+  const files = indexed.match(/^(.+) \[([^\]]+)\]$/u);
+  return files && (Buffer.byteLength(indexed) > 96 || files[2].split(", ").every(path => row.file_paths?.includes(path))) &&
+    listed.startsWith(files[1]);
+}
+
+// Codex serializes MCP text blocks into the model's function_call_output.
+function mcpOutput(input, callId, field) {
+  const item = input.find(i => i.type === "function_call_output" && i.call_id === callId);
+  function unpack(value) {
+    if (typeof value === "string") {
+      try { return unpack(JSON.parse(value.split("\nOutput:\n").at(-1))); }
+      catch { return undefined; }
+    }
+    if (!value || typeof value !== "object") return undefined;
+    if (Object.hasOwn(value, field)) return value;
+    for (const part of Object.values(value)) {
+      const data = unpack(part);
+      if (data) return data;
+    }
+  }
+  const data = unpack(item?.output);
+  check(data, "missing MCP " + field + " in the model output for " + callId);
+  return data;
+}
+
+// The target only receives the model request. In particular it has no fixture answer or rollout access.
+export function historyRecallItem(body, step) {
+  const { handle, indexedTurn, indexPreview } = historyHandoff(body.input);
+  function toolCall(tool, args, id) {
+    const namespace = "mcp__codey_history";
+    const tools = [...(body.tools ?? []), ...body.input.filter(i => i.type === "additional_tools").flatMap(i => i.tools)];
+    const grouped = tools.some(t => t.name === namespace && t.tools?.some(f => f.name === tool));
+    const name = grouped ? tool : namespace + "__" + tool;
+    check(grouped || tools.some(t => t.name === name), "Codex did not advertise " + tool);
+    return { type: "function_call", id: "fc_" + id, call_id: id, name, ...(grouped && { namespace }),
+      arguments: JSON.stringify(args), status: "completed" };
+  }
+  if (step === 0) return toolCall("list_turns", { handoff_handle: handle }, "history_list");
+  const { turns } = mcpOutput(body.input, "history_list", "turns");
+  const userIndex = turns.findIndex(row => row.turn_label === indexedTurn && row.role === "user");
+  check(matchesIndexPreview(turns[userIndex], indexPreview),
+    "list_turns did not match the V2 index preview for " + indexedTurn);
+  const reply = turns[userIndex + 1];
+  check(reply?.role === "assistant" && typeof reply.turn_id === "string",
+    "list_turns did not return the assistant reply immediately after " + indexedTurn);
+  if (step === 1) return toolCall("read_turn", { handoff_handle: handle, turn_id: reply.turn_id }, "history_read");
+  check(step === 2, "unexpected extra recall request at B");
+  const read = mcpOutput(body.input, "history_read", "chunk");
+  check(read.turn_id === reply.turn_id && read.role === "assistant" && read.complete && read.char_offset === 0 &&
+    read.chunk_bytes === Buffer.byteLength(read.chunk) &&
+    read.chunk_sha256 === createHash("sha256").update(read.chunk).digest("hex"), "invalid read_turn result for " + indexedTurn);
+  const answer = findSentinel(read.chunk);
+  check(answer, "read_turn did not recover a verbatim error");
+  return messageItem(answer);
+}
+
 async function mockServer(account) {
   let settings = {}, records = [], capture = false, wire = null, closedEarly = 0, upgrades = 0;
   const sockets = new Set();
@@ -512,13 +597,21 @@ async function mockServer(account) {
     const expectedAccount = settings.officialAccount;
     const wrongAccount = expectedAccount && (headers["chatgpt-account-id"] !== expectedAccount ||
       headers.authorization !== "Bearer fixture-" + expectedAccount);
-    const status = wrongAccount ? 401 : settings.deny ? 429 : account === "b" && leaks ? 400 : 200;
-    const text = !settings.handoff ? "fixture reply" : settings.probe ? (found ?? "No exact error available.") : "History recorded.";
-    const groups = fixtureEvents(protocol, text, usage, !settings.handoff, compact, account);
+    let status = wrongAccount ? 401 : settings.deny ? 429 : account === "b" && leaks ? 400 : 200;
+    const text = !settings.handoff ? "fixture reply" : settings.probe ? (found ?? "No exact error available.") : settings.nextReply ?? "History recorded.";
+    delete settings.nextReply;
+    let groups, recallError;
+    if (settings.historyRecall && status === 200) {
+      try { groups = responseEvents([historyRecallItem(body, records.length)], usage); }
+      catch (e) { status = 400; recallError = e.message; }
+    } else {
+      groups = fixtureEvents(protocol, text, usage, !settings.handoff, compact, account);
+    }
     const error = { code: wrongAccount ? "invalid_fixture_account" : status === 429 ? "insufficient_quota" : "invalid_encrypted_content",
-      message: "synthetic account refusal" };
+      message: recallError ?? "synthetic account refusal" };
     if (capture) { wire = raw.toString("utf8"); capture = false; }
     records.push({ bytes: raw.length, transport, protocol, status, ciphertext: leaks, sentinel: found, compact,
+      ...(recallError && { recallError }),
       inputCall: shape.call, outputCall: shape.outputId, outputBytes: typeof shape.output === "string" ? Buffer.byteLength(shape.output) : 0,
       outputDigest: typeof shape.output === "string" ? createHash("sha256").update(shape.output).digest("hex") : null,
       digest: createHash("sha256").update(raw).digest("hex"), simulatedUsage: status === 200 ? usage : null });
