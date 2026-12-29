@@ -10,18 +10,17 @@ const shellSource = await readFile(new URL("./fixtures/codex-26.1021-banner-shel
 const shellMarker = "/*codey-local-quota-banner-props*/";
 const shellUrl = "app://-/assets/composer-content-c7bc546f156e.js";
 
-// Codex 26.1120+ CodexComposerAdapter: usage-limit 与 reserve-limit 合并进共享
-// 额度原子 nQ，经 React Compiler 缓存汇总为 submitDisabledReasons。
+// 两个输入框都在模型切换状态之后计算发送限制，最后一项是共享的额度原因。
 const composerFixture = `function createRender(){
 const e7=Array(200).fill(Symbol.for("react.memo_cache_sentinel"));
 return function render(model,host,quotaReason,otherDisabled=false){
 let nK=host,ty=otherDisabled,nG=false,nH=false,ok=false,nz=false,nN=false,nE=false,n1=false,oc=false,on=false,og=null;
-let nQ=quotaReason;
+let nQ=quotaReason,pending=false,extension=null;
 const{activeMode:n8,modelSettings:n9}={activeMode:{settings:{model}},modelSettings:null};
 let{agentMode:ov}={agentMode:"default"};
 const submission={activeCollaborationMode:n8,agentMode:ov,resolvedHostId:nK,useAsbDirect:false};
 let e2;
-let oF=void 0!==ty&&ty&&"caller-disabled",oW=nG&&"read-only-ssh-chat",oV=nH&&"provider-blocked",oK=ok&&"model-selection-unavailable",oG=nz&&"environment-busy",oH=nN&&nE&&"draft-tabs-restoring",oz=n1&&"policy-violation",oX=oc&&on&&"collaboration-mode-loading",oQ=og?.isLoading&&"service-tier-loading";e7[170]!==oF||e7[171]!==oW||e7[172]!==oV||e7[173]!==oK||e7[174]!==oG||e7[175]!==oH||e7[176]!==oz||e7[177]!==oX||e7[178]!==oQ||e7[179]!==nQ?(e2=[oF,oW,oV,oK,oG,oH,oz,oX,oQ,nQ].filter(Boolean),e7[170]=oF,e7[171]=oW,e7[172]=oV,e7[173]=oK,e7[174]=oG,e7[175]=oH,e7[176]=oz,e7[177]=oX,e7[178]=oQ,e7[179]=nQ,e7[180]=e2):e2=e7[180];let oJ=e2.join(",");
+let rn=pending||extension?.pending,oF=ty&&"caller-disabled",rb=extension?.disabledReason,oW=nG&&"read-only-ssh-chat",oV=nH&&"provider-blocked",oK=ok&&"model-selection-unavailable",oG=nz&&"environment-busy",oH=nN&&nE&&"draft-tabs-restoring",oz=n1&&"policy-violation",oX=oc&&on&&"collaboration-mode-loading",oQ=og?.isLoading&&"service-tier-loading";e7[169]!==rb||e7[170]!==oF||e7[171]!==oW||e7[172]!==oV||e7[173]!==oK||e7[174]!==oG||e7[175]!==oH||e7[176]!==oz||e7[177]!==oX||e7[178]!==oQ||e7[179]!==nQ?(e2=[oF,rb,oW,oV,oK,oG,oH,oz,oX,oQ,nQ].filter(Boolean),e7[169]=rb,e7[170]=oF,e7[171]=oW,e7[172]=oV,e7[173]=oK,e7[174]=oG,e7[175]=oH,e7[176]=oz,e7[177]=oX,e7[178]=oQ,e7[179]=nQ,e7[180]=e2):e2=e7[180];let oJ=e2.join(",");
 const view={submitDisabledReasons:oJ,onSubmitLocal:null};
 return view.submitDisabledReasons;
 };
@@ -82,6 +81,9 @@ test("only confirmed local third-party quota clears usage-limit and reserve-limi
 
   vm.runInContext(patched, h.context);
   const render = h.context.createRender();
+  assert.equal(h.context.__codeyComposerQuotaReady, undefined);
+  assert.equal(render("gpt-official", "local", ""), "");
+  assert.equal(h.context.__codeyComposerQuotaReady, true);
   assert.equal(render("third-party", "local", "usage-limit", false), "");
   assert.equal(render("third-party", "local", "reserve-limit", false), "");
   assert.equal(render("third-party", "local", "reserve-limit,usage-limit", false), "");
@@ -144,10 +146,23 @@ test("renamed minified variables still match the semantic anchors exactly once",
   assert.deepEqual(h.failures, []);
 });
 
+test("modern and legacy quota controllers in the same asset each receive their own patch", () => {
+  for (const source of [usageBannerFixture + bannerFixture, bannerFixture + usageBannerFixture]) {
+    const h = harness(independentRouteHelper);
+    const asset = "app://-/assets/async/220331.ab050e1e0c.js";
+    const patched = h.patch(source, asset);
+    assert.equal(patched.split("/*codey-composer-usage-banner-skip*/").length - 1, 1);
+    assert.equal(patched.split(bannerMarker).length - 1, 1);
+    assert.equal(h.patch(patched, asset), patched);
+    assert.deepEqual(h.failures, []);
+  }
+});
+
 test("duplicate or drifted quota gates are left unchanged and reported", () => {
   for (const [source, count] of [
     [composerFixture + composerFixture, 2],
     [composerFixture.replace("caller-disabled", "caller-other"), 0],
+    [composerFixture.replace("extension?.disabledReason", "other?.disabledReason"), 0],
     [composerFixture.replace(".filter(Boolean)", ".map(Boolean)"), 0],
   ]) {
     const h = harness({ allowsLocalSend: () => true });
@@ -486,4 +501,132 @@ return view.submitDisabledReasons;
     vm.runInContext(fallback.patch(submitReasonsFixture, chunkUrl), fallback.context);
     assert.equal(fallback.context.render("third-party", "local", true, false, true), "reserve-limit,usage-limit");
   }
+});
+
+const usageBannerFixture = `function createUsageBannerModule(){
+const memo=() => Array(40).fill(Symbol.for("react.memo_cache_sentinel"));
+const warningId="codex.upsellBanner.enterprise.warning.title";
+const hooks=[];
+function useAuth(){hooks.push("auth");return{accountId:"acc-1",userId:"usr-1"}}
+function useAtom(name){hooks.push(name);return{data:null}}
+function useRef(init){hooks.push("ref");return{current:init}}
+function B(e){
+  let t,n,o,l=memo(),i={active:!0,hardBlocked:!0},s={account_id:"acc-1",rate_limit_upsell:{banner_type:"plus_rate_limit_reached",ctas:[{action:"reset_usage"}]}},c=!0,d=s?.rate_limit_upsell;
+  t=d?.banner_type==="workspace_member_usage_limit_reached";
+  let u=t;
+  n=null!=s&&(!e||u||c)&&(i.active||i.hardBlocked||c||null!=s.rate_limit_upsell);
+  let m=i.hardBlocked||c;
+  return l[9]!==s||l[10]!==n||l[11]!==m?(o={canShowUsageBanners:n,imageGenerationLimit:null,onDismissImageGenerationLimit:null,rateLimit:s,sendBlocked:m},l[9]=s,l[10]=n,l[11]=m,l[12]=o):o=l[12],o;
+}
+function L(e,t){
+  let n,s,c,d,u,m,p=memo(),{canShowUsageBanners:f,imageGenerationLimit:h,providerUsageNotice:q,rateLimit:g,selectedModel:y,sendBlocked:v}=e,_=e.hostId??"local",{accountId:S,userId:w}=useAuth(),A=useAtom("imgFailure"),E=useRef(null);
+  n=null!=h&&null!=A?"img-key":void 0;
+  let I=n;
+  s={accountId:S,userId:w,selectedModel:y};
+  let T=f&&null!=h;
+  c={enabled:T};
+  let{data:M}=useAtom(c.enabled?"imgQuery:on":"imgQuery:off"),D=null==h||v?g:M??g,R=D?.rate_limit_upsell,N=R?.banner_type==="image_generation_limit_reached",B2=useAtom("luna");
+  d=f&&null!=g&&null!=e.rateLimitWarningThreshold?{type:"enterprise-warning",warningId}:e.lowerPriorityContent??null;
+  let U=d;
+  u=null!=D&&null!=R?{banner:R,fallbackContent:"unified"===t?null:U,hostId:_,mode:t,status:D,props:e}:null;
+  let P=u;
+  return m={backend:P,hostId:_,status:D,render:n=>!f||null==P||"legacy"!==t&&null==n?U:{type:"upsell-banner",banner:N?P.banner:n}},m;
+}
+return{yw:B,qs:L,hooks};
+}`;
+
+test("suppresses composer usage and upsell banners at the hCPT controller while preserving lowerPriorityContent and hooks", () => {
+  const h = harness();
+  const assetUrl = "app://-/assets/async/220329.ab050e1e0c.js";
+  const patched = h.patch(usageBannerFixture, assetUrl);
+  assert.ok(patched.includes("/*codey-composer-usage-banner-state*/"));
+  assert.ok(patched.includes("/*codey-composer-usage-banner-skip*/"));
+  assert.equal(h.patch(patched, assetUrl), patched);
+  assert.deepEqual(h.failures, []);
+
+  vm.runInContext(patched, h.context);
+  const mod = h.context.createUsageBannerModule();
+  const state = mod.yw(false);
+  assert.equal(state.canShowUsageBanners, false);
+  assert.equal(state.rateLimit, null);
+  assert.equal(state.sendBlocked, true);
+
+  const safetyFallback = { type: "safety-banner" };
+  const legacy = mod.qs({
+    canShowUsageBanners: true,
+    imageGenerationLimit: { resetsAt: 9999999999 },
+    rateLimit: {
+      account_id: "acc-1",
+      rate_limit_upsell: { title: "You’re out of Codex and Work usage" },
+    },
+    rateLimitWarningThreshold: 85,
+    selectedModel: "[plus] gpt-6.2-astra",
+    sendBlocked: true,
+    lowerPriorityContent: safetyFallback,
+  }, "legacy");
+  assert.equal(legacy.backend, null);
+  assert.equal(legacy.status, null);
+  assert.equal(legacy.render({ type: "rendered-upsell" }), safetyFallback);
+  assert.deepEqual([...mod.hooks], ["auth", "imgFailure", "ref", "imgQuery:off", "luna"]);
+
+  const unified = mod.qs({
+    canShowUsageBanners: true,
+    imageGenerationLimit: null,
+    rateLimit: {
+      account_id: "acc-1",
+      rate_limit_upsell: { title: "You’re out of Codex and Work usage" },
+    },
+    rateLimitWarningThreshold: 90,
+    selectedModel: "[plus] gpt-6.2-astra",
+    sendBlocked: true,
+  }, "unified");
+  assert.equal(unified.backend, null);
+  assert.equal(unified.status, null);
+  assert.equal(unified.render({ type: "rendered-upsell" }), null);
+
+  // Reordered destructuring keys and optional rspack temp var declarations still match.
+  const reordered = usageBannerFixture.replace(
+    "let n,s,c,d,u,m,p=memo(),{canShowUsageBanners:f,imageGenerationLimit:h,providerUsageNotice:q,rateLimit:g,selectedModel:y,sendBlocked:v}=e,",
+    "var tmp;let n,s,c,d,u,m,p=memo(),{selectedModel:y,providerUsageNotice:q,rateLimit:g,sendBlocked:v,imageGenerationLimit:h,canShowUsageBanners:f}=e,",
+  );
+  const reorderedPatched = h.patch(reordered, "app://-/assets/async/220330.ab050e1e0c.js");
+  assert.ok(reorderedPatched.includes("/*codey-composer-usage-banner-skip*/f=!1,h=null,g=null;"));
+  assert.deepEqual(h.failures, []);
+});
+
+test("pending model changes and extension blockers coexist with the current composer quota reason", () => {
+  const padA = `/*${"a".repeat(5500)}*/`;
+  const padB = `/*${"b".repeat(4200)}*/`;
+  const composer = `function createRenderWithPendingChange(){
+const tL=Array(240).fill(Symbol.for("react.memo_cache_sentinel"));
+return function render(model,host,quotaReason,otherDisabled=false,extension){
+let nd=host,tB=otherDisabled,nc=false,nm=quotaReason,pending=false;
+const{activeMode:nx,modelSettings:nI}={activeMode:{settings:{model}},modelSettings:null};
+let{agentMode:ov}={agentMode:"default"};
+${padA}
+const submission={activeCollaborationMode:nx,agentMode:ov,resolvedHostId:nd,useAsbDirect:false};
+${padB}
+let tw;
+let rk=pending||extension?.pending,ru=tB&&"caller-disabled",rb=extension?.disabledReason,r_=nc&&"read-only-ssh-chat";tL[210]!==ru||tL[211]!==rb||tL[212]!==r_||tL[220]!==nm?(tw=[ru,rb,!1,r_,nm].filter(Boolean),tL[210]=ru,tL[211]=rb,tL[212]=r_,tL[220]=nm,tL[221]=tw):tw=tL[221];let rh=tw.join(",");
+const view={modelChangePending:rk,submitDisabledReasons:rh,onSubmitLocal:null};
+return view.submitDisabledReasons;
+};
+}
+// CodexComposerAdapter
+`;
+  const helper = { allowsLocalSend: ({ hostId, model }) => hostId === "local" && model === "third-party" };
+  const h = harness(helper);
+  const patched = h.patch(composer, "app://-/assets/async/389536.20acb53619.js");
+  assert.equal(patched.split(marker).length - 1, 1);
+  assert.equal(h.patch(patched, "app://-/assets/async/389536.20acb53619.js"), patched);
+  assert.deepEqual(h.failures, []);
+
+  vm.runInContext(patched, h.context);
+  const render = h.context.createRenderWithPendingChange();
+  assert.equal(render("third-party", "local", "usage-limit", false, { pending: true, disabledReason: "extension-disabled" }), "extension-disabled");
+  assert.equal(render("third-party", "local", "policy-violation"), "policy-violation");
+  assert.equal(render("third-party", "local", "usage-limit", false), "");
+  assert.equal(render("third-party", "local", "usage-limit", true), "caller-disabled");
+  assert.equal(render("gpt-official", "local", "usage-limit", false), "usage-limit");
+  assert.equal(render("third-party", "remote", "usage-limit", false), "usage-limit");
 });

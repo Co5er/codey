@@ -121,8 +121,7 @@ function modelSectionProps(overrides = {}) {
       codexAppPath: "",
       declaredOfficialModelsByProvider: {},
       defaultModel: "route-a/k3",
-      disableTraceLogWrites: false,
-      fastContextTools: false,
+      olemEnabled: false,
       gpuLaunchMode: "off",
       hideFullAccessWarning: false,
       initialRouteImportCompleted: true,
@@ -152,7 +151,6 @@ function modelSectionProps(overrides = {}) {
         },
       ],
       promptOptimization: {},
-      protectCrashpadPending: false,
       routeRequestLog: { enabled: false },
       selectedModelsByProvider: { "route-a": ["k3", "kimi-for-coding", "k3-256k"] },
       settingsRevision: 1,
@@ -343,3 +341,75 @@ test("保存官方连接设置时省略上下文更新，保留已有模型预�
   assert.deepEqual(calls[0][1], [model]);
   assert.equal(calls[0][4], undefined);
 });
+
+test("多条线路默认折叠模型明细，点击可展开与收起，搜索筛选时暂停拖拽排序", () => {
+  const { props } = modelSectionProps();
+  const routeB = {
+    ...props.config.profiles[0],
+    id: "route-b",
+    name: "线路 B",
+    baseUrl: "https://b.example.com/v1",
+  };
+  props.config.profiles = [props.config.profiles[0], routeB];
+  props.config.selectedModelsByProvider = {
+    "route-a": ["k3", "kimi-for-coding"],
+    "route-b": ["claude-opus"],
+  };
+  props.config.upstreamModelsByProvider = {
+    "route-a": ["k3", "kimi-for-coding"],
+    "route-b": ["claude-opus"],
+  };
+
+  modelSection.reset();
+  let tree = modelSection.exports.ModelSection(props);
+  // 多条线路默认折叠，首屏不堆叠所有模型芯片
+  assert.equal(modelHandles(tree).length, 0);
+  assert.equal(routeHandles(tree).length, 2);
+
+  // 点击第一条线路的模型展开按钮后展开该线路模型与排序手柄
+  const toggleA = collectElements(tree, (element) =>
+    elementProps(element)["aria-label"] === "查看 线路 A 的 2 个模型")[0];
+  assert.ok(toggleA);
+  elementProps(toggleA).onClick();
+  modelSection.restart();
+  tree = modelSection.exports.ModelSection(props);
+  assert.equal(modelHandles(tree).length, 2);
+
+  // 输入筛选关键词后命中对应线路并暂停拖拽排序
+  const searchInput = collectElements(tree, (element) =>
+    elementProps(element)["aria-label"] === "搜索线路或模型")[0];
+  assert.ok(searchInput);
+  elementProps(searchInput).onChange({ target: { value: "claude" } });
+  modelSection.restart();
+  tree = modelSection.exports.ModelSection(props);
+  assert.match(textContent(tree), /匹配 1 条线路，筛选时排序已暂停/);
+  const filteredRouteHandles = routeHandles(tree);
+  assert.equal(filteredRouteHandles.length, 1);
+  assert.equal(elementProps(filteredRouteHandles[0]).disabled, true);
+  assert.equal(elementProps(filteredRouteHandles[0]).draggable, false);
+});
+
+test("顶部身份条展示全局默认模型并可打开快速选择弹窗切换默认模型", () => {
+  const defaultChanges = [];
+  const { props } = modelSectionProps({
+    onSetDefaultModel: (routeId, model) => defaultChanges.push([routeId, model]),
+  });
+  modelSection.reset();
+  let tree = modelSection.exports.ModelSection(props);
+  const pickerTrigger = collectElements(tree, (element) =>
+    String(elementProps(element)["aria-label"] ?? "").startsWith("切换全局默认模型"))[0];
+  assert.ok(pickerTrigger);
+  assert.match(textContent(pickerTrigger), /k3/);
+
+  elementProps(pickerTrigger).onClick();
+  modelSection.restart();
+  tree = modelSection.exports.ModelSection(props);
+  assert.match(textContent(tree), /切换全局默认模型/);
+  const pickTarget = collectElements(tree, (element) =>
+    String(elementProps(element).className ?? "").includes("route-default-picker-option")
+    && textContent(element).includes("kimi-for-coding"))[0];
+  assert.ok(pickTarget);
+  elementProps(pickTarget).onClick();
+  assert.deepEqual(defaultChanges, [["route-a", "kimi-for-coding"]]);
+});
+

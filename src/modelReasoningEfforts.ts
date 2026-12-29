@@ -1,5 +1,7 @@
 import type { ModelReasoningEffort } from "./App.types";
 
+export const DEFAULT_THIRD_PARTY_REASONING_EFFORTS = ["low", "medium", "high", "xhigh"];
+
 /// 与后端 MODEL_REASONING_EFFORT_LEVELS 保持一致。
 export const MODEL_REASONING_EFFORT_LEVELS: readonly string[] = [
   "low",
@@ -8,6 +10,7 @@ export const MODEL_REASONING_EFFORT_LEVELS: readonly string[] = [
   "xhigh",
   "max",
   "ultra",
+  "persistent",
 ];
 
 const MAX_MODEL_REASONING_EFFORT_VALUE_BYTES = 32;
@@ -32,7 +35,7 @@ export function normalizeReasoningEfforts(
     const level = effort.level.trim();
     if (!isReasoningEffortLevel(level) || byLevel.has(level)) continue;
     const value = reasoningEffortValue(effort);
-    if (!value || valueEncoder.encode(value).byteLength > MAX_MODEL_REASONING_EFFORT_VALUE_BYTES) {
+    if (value !== level && valueEncoder.encode(value).byteLength > MAX_MODEL_REASONING_EFFORT_VALUE_BYTES) {
       continue;
     }
     byLevel.set(level, { level, value });
@@ -79,11 +82,11 @@ export function resolveModelReasoningEfforts(
   const bounded: ModelReasoningEffort[] = [];
   for (const effort of normalized) {
     if (allowed.has(effort.level)) {
-      const value = ["max", "ultra"].includes(effort.value) && !allowed.has(effort.value)
+      const value = ["max", "ultra", "persistent"].includes(effort.value) && !allowed.has(effort.value)
         ? effort.level
         : effort.value;
       bounded.push({ level: effort.level, value });
-    } else if (["max", "ultra"].includes(effort.level) && allowed.has("xhigh")) {
+    } else if (["max", "ultra", "persistent"].includes(effort.level) && allowed.has("xhigh")) {
       bounded.push({ level: "xhigh", value: "xhigh" });
     }
   }

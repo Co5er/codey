@@ -76,11 +76,11 @@ fn unix_codey_root_process_ids(
     executable_path: &Path,
     current_pid: u32,
 ) -> HashSet<u32> {
+    let matcher = crate::process_tree::CanonicalPathMatcher::new(executable_path);
     processes
         .iter()
         .filter(|process| {
-            process.process_id != current_pid
-                && crate::process_tree::command_uses_path(&process.command, executable_path)
+            process.process_id != current_pid && matcher.matches_command(&process.command)
         })
         .map(|process| process.process_id)
         .collect()
@@ -111,6 +111,7 @@ async fn terminate_other_windows_codey_processes(shutdown_started_at: SystemTime
         .collect::<HashSet<_>>();
     let process_identities = processes
         .iter()
+        .filter(|process| !process.exe_file.eq_ignore_ascii_case("olem.exe"))
         .filter_map(|process| {
             Some((
                 process.process_id,
@@ -222,6 +223,23 @@ mod tests {
                 100,
             ),
             HashSet::from([300])
+        );
+    }
+
+    #[test]
+    fn unix_cleanup_leaves_shared_olem_daemons_and_their_checks_running() {
+        let processes = parse_unix_process_snapshot(
+            b"100 1 100 Thu Jul 23 19:23:12 2026 /Codey App/codey\n\
+              200 100 100 Thu Jul 23 19:23:13 2026 /Codey App/olem mcp --global --host codex\n\
+              300 200 300 Thu Jul 23 19:23:14 2026 /Codey App/olem daemon --root /repo --socket /tmp/daemon.sock\n\
+              400 300 300 Thu Jul 23 19:23:15 2026 cargo test\n\
+              500 1 500 Thu Jul 23 19:23:16 2026 /Codey App/olem mcp --global\n",
+        );
+        let roots = unix_codey_root_process_ids(&processes, Path::new("/Codey App/codey"), 999);
+        assert_eq!(roots, HashSet::from([100]));
+        assert_eq!(
+            crate::process_tree::process_ids_with_descendants(&processes, roots, 999),
+            HashSet::from([100, 200])
         );
     }
 

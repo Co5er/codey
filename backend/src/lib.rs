@@ -1,3 +1,5 @@
+pub(crate) use codey_runtime_core::std_ext::{arc_swap, chrono, directories, semver, sha2, uuid};
+
 mod account_usage;
 mod appserver_call;
 mod cdp;
@@ -8,15 +10,11 @@ mod codex_provider;
 mod codex_startup_patch;
 mod codey_plugins;
 mod commands;
-mod computer_use;
 mod config;
 mod conversation_stats;
-mod crashpad_pending_guard;
 #[cfg(windows)]
 mod desktop_instance;
 mod error_log;
-pub mod fastctx;
-mod fastctx_route_gate;
 mod fs_util;
 mod hook_io;
 mod http_response;
@@ -32,6 +30,7 @@ mod model_list;
 mod native_update_ui;
 mod notifications;
 mod official_accounts;
+mod olem_manager;
 mod pending_approval;
 mod pet_slim_patch;
 mod plugin_log_terminal;
@@ -48,9 +47,11 @@ mod scope_guard;
 mod session_index_cleanup;
 mod session_metadata;
 mod session_model;
+mod session_sources;
 mod session_transfer;
 mod sqlite_util;
 mod startup_update;
+mod storage_cleanup;
 mod subagent;
 mod subagent_gate;
 mod subagent_orchestrator;
@@ -58,8 +59,6 @@ mod subagent_policy;
 mod system_proxy_client;
 mod target_prefetch;
 mod task_activity;
-mod trace_log_guard;
-mod trace_log_stats;
 mod update_helper;
 #[cfg(any(windows, test))]
 mod windows_session;
@@ -70,14 +69,38 @@ mod windows_session;
 // 正式二进制都不包含这段代码。
 #[cfg(test)]
 mod test_state_isolation {
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    static TEST_STATE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+    extern "C" fn cleanup_test_state_dir() {
+        let _ = codey_runtime_core::diagnostic_log::flush_diagnostic_log();
+        if let Some(dir) = TEST_STATE_DIR.get() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[cfg(windows)]
+    unsafe extern "C" {
+        fn atexit(cb: extern "C" fn()) -> std::ffi::c_int;
+    }
+
     extern "C" fn isolate_app_state_dir() {
         const KEY: &str = "CODEY_APP_STATE_DIR";
         if std::env::var_os(KEY).is_some_and(|value| !value.is_empty()) {
             return;
         }
         let dir = std::env::temp_dir().join(format!("codey-test-state-{}", std::process::id()));
+        let _ = TEST_STATE_DIR.set(dir.clone());
         // SAFETY: runs as a pre-main initializer before any other thread exists.
-        unsafe { std::env::set_var(KEY, dir) };
+        unsafe {
+            std::env::set_var(KEY, dir);
+            #[cfg(unix)]
+            let _ = libc::atexit(cleanup_test_state_dir);
+            #[cfg(windows)]
+            let _ = atexit(cleanup_test_state_dir);
+        }
     }
 
     #[used]
@@ -226,10 +249,6 @@ pub fn run_subagent_gate_hook_if_requested() -> Result<bool> {
     subagent_gate::run_hook_if_requested()
 }
 
-pub fn run_fastctx_route_hook_if_requested() -> Result<bool> {
-    fastctx_route_gate::run_hook_if_requested()
-}
-
 pub fn run_scope_guard_hook_if_requested() -> Result<bool> {
     scope_guard::run_hook_if_requested()
 }
@@ -247,6 +266,15 @@ pub fn run_desktop_application() -> Result<()> {
     let result = run_desktop_application_inner(lifecycle);
     exit_guard.success = result.is_ok();
     result
+}
+
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub fn __test_only_run_macos_application<F>(run: F) -> Result<()>
+where
+    F: FnOnce() -> Result<()> + Send + 'static,
+{
+    native_update_ui::run_macos_application(move |_ui| run())
 }
 
 fn run_desktop_application_inner(lifecycle: Arc<DesktopLifecycle>) -> Result<()> {

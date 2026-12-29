@@ -51,6 +51,70 @@ async fn start_ephemeral_router(config: &CodeyConfig) -> LocalRouter {
     .unwrap()
 }
 
+#[tokio::test]
+async fn native_resume_url_only_authorizes_inference_on_its_own_router() {
+    let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let (config, provider, model) =
+        router_config(format!("http://{}/v1", upstream.local_addr().unwrap()));
+    let router = start_ephemeral_router(&config).await;
+    let base = &router.native_resume_url;
+    let client = test_http_client();
+    let wrong = format!("{}/native/wrong/responses", router.endpoint.base_url);
+    for url in [&wrong, &format!("{base}/codey/api/load_codey_config")] {
+        let response = client.post(url).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+    let error = connect_async_with_config(wrong.replace("http://", "ws://"), None, false)
+        .await
+        .unwrap_err();
+    let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
+        panic!("expected a handshake rejection");
+    };
+    assert_eq!(response.status(), WebSocketStatusCode::UNAUTHORIZED);
+
+    let serve = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut socket, _) = upstream.accept().await.unwrap();
+            let request = read_http_request(&mut socket).await.unwrap();
+            assert_eq!(request.path, "/v1/responses");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&request.body).unwrap()["model"],
+                "provider-model"
+            );
+            assert_ne!(
+                incoming_header(&request, "authorization"),
+                Some("Bearer native-login")
+            );
+            socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n").await.unwrap();
+            socket.write_all(TERMINAL).await.unwrap();
+        }
+    });
+    let selector = model_alias(&provider, &model);
+    let url = format!("{base}/responses");
+    let response = client
+        .post(&url)
+        .bearer_auth("native-login")
+        .json(&json!({"model":selector, "input":"http", "stream":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("response.completed")
+    );
+    let (mut socket, _) = connect_async_with_config(url.replace("http://", "ws://"), None, false)
+        .await
+        .unwrap();
+    let events = super::tests::send_router_websocket_request(&mut socket, &selector, "ws").await;
+    assert_eq!(events.last().unwrap()["type"], "response.completed");
+    serve.await.unwrap();
+    router.stop().await.unwrap();
+}
+
 fn listener_worker(router: &LocalRouter) -> tokio::task::AbortHandle {
     router.listener_worker.lock().unwrap().clone().unwrap()
 }
@@ -552,22 +616,44 @@ async fn tcp_pair() -> (TcpStream, TcpStream) {
 #[test]
 fn native_sse_completion_handles_fragmentation_and_rejects_false_completion() {
     for size in 1..=TERMINAL.len() {
-        let mut tracker = NativeSseTerminal::default();
+        let mut rewriter = ResponsesSseRewriter::new(None, true, None).with_terminal_validation();
+        let mut forwarded = Vec::new();
         for chunk in TERMINAL.chunks(size) {
-            tracker.observe(chunk).unwrap();
+            if let Some(bytes) = rewriter.push_bytes(Bytes::copy_from_slice(chunk)).unwrap() {
+                forwarded.extend_from_slice(&bytes);
+            }
         }
-        tracker.finish().unwrap();
+        forwarded.extend_from_slice(&rewriter.finish_tail().unwrap());
+        rewriter.ensure_terminal().unwrap();
+        assert!(rewriter.terminal());
+        assert_eq!(forwarded, TERMINAL);
     }
-    for incomplete in [
-        b"data: {\"type\":\"response.created\"}\n\n".as_slice(),
-        b"data: [DONE]\n\n",
+    for (incomplete, expected_error) in [
+        (
+            b"data: {\"type\":\"response.created\"}\n\n".as_slice(),
+            "终态事件前断开",
+        ),
+        (b"data: [DONE]\n\n".as_slice(), "终态事件前结束"),
     ] {
-        let mut tracker = NativeSseTerminal::default();
-        assert!(tracker.observe(incomplete).is_err() || tracker.finish().is_err());
+        let mut rewriter = ResponsesSseRewriter::new(None, true, None).with_terminal_validation();
+        let outcome = rewriter
+            .push_bytes(Bytes::copy_from_slice(incomplete))
+            .and_then(|_| rewriter.finish_tail())
+            .and_then(|_| rewriter.ensure_terminal());
+        let error = outcome.unwrap_err();
+        assert!(format!("{error:#}").contains(expected_error), "{error:#}");
     }
-    let mut tracker = NativeSseTerminal::default();
-    tracker.observe(&TERMINAL[..TERMINAL.len() - 2]).unwrap();
-    tracker.finish().unwrap();
+    let trimmed = &TERMINAL[..TERMINAL.len() - 2];
+    let mut rewriter = ResponsesSseRewriter::new(None, true, None).with_terminal_validation();
+    assert!(
+        rewriter
+            .push_bytes(Bytes::copy_from_slice(trimmed))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(rewriter.finish_tail().unwrap(), trimmed);
+    rewriter.ensure_terminal().unwrap();
+    assert!(rewriter.terminal());
 
     // Native completed events can include the full response, larger than the
     // adapted stream's per-frame limit. Fragmentation must remain linear.
@@ -575,11 +661,23 @@ fn native_sse_completion_handles_fragmentation_and_rejects_false_completion() {
         "data: {{\"type\":\"response.completed\",\"payload\":\"{}\"}}\n\n",
         "x".repeat(MAX_UPSTREAM_SSE_BUFFER_BYTES + 1)
     );
-    let mut tracker = NativeSseTerminal::default();
+    let mut rewriter = ResponsesSseRewriter::new(None, true, None).with_terminal_validation();
+    let mut forwarded = Vec::new();
     for chunk in large.as_bytes().chunks(4096) {
-        tracker.observe(chunk).unwrap();
+        if let Some(bytes) = rewriter.push_bytes(Bytes::copy_from_slice(chunk)).unwrap() {
+            forwarded.extend_from_slice(&bytes);
+        }
     }
-    tracker.finish().unwrap();
+    forwarded.extend_from_slice(&rewriter.finish_tail().unwrap());
+    rewriter.ensure_terminal().unwrap();
+    assert!(rewriter.terminal());
+    assert_eq!(forwarded, large.as_bytes());
+
+    let mut oversized = ResponsesSseRewriter::new(None, true, None).with_terminal_validation();
+    let error = oversized
+        .push(&vec![b'x'; MAX_UPSTREAM_RESPONSE_BYTES + 1])
+        .unwrap_err();
+    assert!(error.to_string().contains("单帧超过上限"), "{error:#}");
 }
 
 #[tokio::test]
@@ -692,15 +790,24 @@ async fn idle_reclamation_preserves_stateful_continuations() {
         .adapted_history
         .remember("resp_codey_saved", &[])
         .unwrap();
-    let waiting = tokio::spawn(async move { downstream.next_message().await });
-    tokio::task::yield_now().await;
+    // 先让读操作注册空闲期限，再推进虚拟时钟。真实 TCP 读写时恢复计时，
+    // 避免运行时在等待系统交付数据时自动跳到有状态连接的超时点。
+    let waiting = downstream.next_message();
+    tokio::pin!(waiting);
+    assert!(futures_util::poll!(&mut waiting).is_pending());
     tokio::time::advance(DOWNSTREAM_WEBSOCKET_IDLE_TIMEOUT + Duration::from_secs(1)).await;
-    assert!(!waiting.is_finished());
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    tokio::time::resume();
     client
         .send(WebSocketMessage::Text("continue".into()))
         .await
         .unwrap();
-    assert!(waiting.await.unwrap().unwrap().is_some());
+    let received = tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("有历史的连接应收到续接消息");
+    assert_eq!(received.message, WebSocketMessage::Text("continue".into()));
 }
 
 #[test]

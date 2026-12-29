@@ -148,6 +148,28 @@ async fn startup_animation_resumes_the_page_before_registering_the_player() {
         .reply(&script, json!({ "identifier": "startup" }))
         .await;
 
+    service
+        .attach_page(
+            "restore-session",
+            "restore-main",
+            "app://-/index.html?restoreLastRoute=1",
+            true,
+        )
+        .await;
+    let restore_resume = service.expect("Runtime.runIfWaitingForDebugger").await;
+    assert_eq!(restore_resume["sessionId"], "restore-session");
+    let restore_page_enable = service.expect("Page.enable").await;
+    assert_eq!(restore_page_enable["sessionId"], "restore-session");
+    service.reply(&restore_page_enable, json!({})).await;
+    let restore_script = service
+        .expect("Page.addScriptToEvaluateOnNewDocument")
+        .await;
+    assert_eq!(restore_script["sessionId"], "restore-session");
+    assert_eq!(restore_script["params"]["worldName"], "codey-startup");
+    service
+        .reply(&restore_script, json!({ "identifier": "startup-restore" }))
+        .await;
+
     service.finish().await;
 }
 
@@ -173,7 +195,7 @@ async fn stalled_startup_page_enable_never_blocks_fetch_source_gate_patching() {
     service
         .reply(
             &body,
-            json!({ "body": "codex-message-from-view old.sendMessageFromView Failed to send message from view" }),
+            json!({ "body": "Desktop host did not provide its AppServerManager service" }),
         )
         .await;
     let evaluate = service.expect("Runtime.evaluate").await;
@@ -187,7 +209,7 @@ async fn stalled_startup_page_enable_never_blocks_fetch_source_gate_patching() {
     service
         .reply(
             &call_fn,
-            json!({ "result": { "value": { "installed": true, "patched": "patchedGate()", "logs": [] } } }),
+            json!({ "result": { "value": { "installed": true, "cachedFailures": 0, "patched": "patchedGate()", "logs": [] } } }),
         )
         .await;
     let fulfill = service.expect("Fetch.fulfillRequest").await;
@@ -290,8 +312,7 @@ async fn misses_patch_in_the_page_and_hits_fulfill_from_cache() {
         .await;
 
     let url = "app://-/assets/348410.f0081c7d18.js";
-    let asset_body =
-        "codex-message-from-view old.sendMessageFromView Failed to send message from view";
+    let asset_body = "Desktop host did not provide its AppServerManager service";
     service.send(paused("s1", "r1", url, false)).await;
     let intercept = service.expect("Fetch.continueRequest").await;
     assert_eq!(intercept["params"]["interceptResponse"], true);
@@ -326,7 +347,7 @@ async fn misses_patch_in_the_page_and_hits_fulfill_from_cache() {
     service
         .reply(
             &call_fn,
-            json!({ "result": { "value": { "installed": true, "patched": "new()", "logs": [] } } }),
+            json!({ "result": { "value": { "installed": true, "cachedFailures": 0, "patched": "new()", "logs": [] } } }),
         )
         .await;
     let fulfill = service.expect("Fetch.fulfillRequest").await;
@@ -382,7 +403,7 @@ async fn failed_evaluation_passes_the_original_response_through_uncached() {
     service
         .reply(
             &body,
-            json!({ "body": "codex-message-from-view old.sendMessageFromView Failed to send message from view" }),
+            json!({ "body": "Desktop host did not provide its AppServerManager service" }),
         )
         .await;
     let evaluate = service.expect("Runtime.evaluate").await;
@@ -396,7 +417,7 @@ async fn failed_evaluation_passes_the_original_response_through_uncached() {
     service
         .reply(
             &call_fn,
-            json!({ "result": { "value": { "installed": false, "logs": [] } } }),
+            json!({ "result": { "value": { "installed": false, "cachedFailures": 0, "logs": [] } } }),
         )
         .await;
     let pass = service.expect("Fetch.continueRequest").await;
@@ -415,8 +436,7 @@ async fn second_miss_reuses_installed_patch_entry_and_recovers_from_stale_object
     service.attach_page("s1", "main", "", true).await;
     let _ = service.expect("Runtime.runIfWaitingForDebugger").await;
 
-    let body_text =
-        "codex-message-from-view old.sendMessageFromView Failed to send message from view";
+    let body_text = "Desktop host did not provide its AppServerManager service";
     let url1 = "app://-/assets/async/111111.aaaaaaaa.js";
     service.send(paused("s1", "r1", url1, true)).await;
     let b1 = service.expect("Fetch.getResponseBody").await;
@@ -433,13 +453,13 @@ async fn second_miss_reuses_installed_patch_entry_and_recovers_from_stale_object
     service
         .reply(
             &call1,
-            json!({ "result": { "value": { "installed": true, "patched": "p1()", "logs": [] } } }),
+            json!({ "result": { "value": { "installed": true, "cachedFailures": 0, "patched": "p1()", "logs": [] } } }),
         )
         .await;
     let fulfill1 = service.expect("Fetch.fulfillRequest").await;
     service.reply(&fulfill1, json!({})).await;
 
-    // 第二个未命中 chunk 直接复用 objectId，不再发送 Runtime.evaluate。
+    // 第二个分包复用 objectId。页面已记住失配，不重复产生日志，仍须禁止缓存。
     let url2 = "app://-/assets/async/222222.bbbbbbbb.js";
     service.send(paused("s1", "r2", url2, true)).await;
     let b2 = service.expect("Fetch.getResponseBody").await;
@@ -449,7 +469,7 @@ async fn second_miss_reuses_installed_patch_entry_and_recovers_from_stale_object
     service
         .reply(
             &call2,
-            json!({ "result": { "value": { "installed": true, "patched": "p2()", "logs": [] } } }),
+            json!({ "result": { "value": { "installed": true, "cachedFailures": 1, "patched": "p2()", "logs": [] } } }),
         )
         .await;
     let fulfill2 = service.expect("Fetch.fulfillRequest").await;
@@ -481,11 +501,13 @@ async fn second_miss_reuses_installed_patch_entry_and_recovers_from_stale_object
     service
         .reply(
             &retry_call,
-            json!({ "result": { "value": { "installed": true, "patched": "p3()", "logs": [] } } }),
+            json!({ "result": { "value": { "installed": true, "cachedFailures": 0, "patched": "p3()", "logs": [] } } }),
         )
         .await;
     let fulfill3 = service.expect("Fetch.fulfillRequest").await;
     service.reply(&fulfill3, json!({})).await;
+    assert_eq!(service.context.page_stats("main").unwrap().failed_gates, 1);
+    assert!(service.context.cache.load(url2).await.is_none());
     service.finish().await;
 }
 
@@ -576,7 +598,7 @@ async fn cold_responses_and_cached_requests_share_slots_without_holding_idle_per
     service
         .reply(
             &body,
-            json!({ "body": "codex-message-from-view old.sendMessageFromView Failed to send message from view" }),
+            json!({ "body": "Desktop host did not provide its AppServerManager service" }),
         )
         .await;
     let evaluate = service.expect("Runtime.evaluate").await;
@@ -590,7 +612,7 @@ async fn cold_responses_and_cached_requests_share_slots_without_holding_idle_per
     service
         .reply(
             &call_fn,
-            json!({ "result": { "value": { "installed": true, "patched": "new()", "logs": [] } } }),
+            json!({ "result": { "value": { "installed": true, "cachedFailures": 0, "patched": "new()", "logs": [] } } }),
         )
         .await;
     let fulfilled = service.expect("Fetch.fulfillRequest").await;
@@ -708,6 +730,14 @@ fn compound_rule_matcher_requires_all_literals_and_splits_js_from_css() {
         )
     );
 
+    // 线程工具和错误文案在不同分包，定位实际的档位校验。
+    assert!(!matcher.matches("m.serviceTiers?.find("));
+    assert!(!matcher.matches("does not advertise the requested speed"));
+    assert!(!matcher.matches("errors.tierUnavailable(c)"));
+    assert!(matcher.matches("m.serviceTiers?.find( errors.tierUnavailable(c)"));
+    assert!(!matcher.matches("x={serviceTierAccess:a,isLoading:b}"));
+    assert!(matcher.matches("isPending:p x={serviceTierAccess:a,isLoading:b}"));
+
     // 性能规则必须同时命中全部前置字面量。
     assert!(!matcher.matches("durationThreshold:16 PerformanceEventTiming"));
     assert!(matcher.matches("durationThreshold:16 PerformanceEventTiming eventsSupported:"));
@@ -717,20 +747,83 @@ fn compound_rule_matcher_requires_all_literals_and_splits_js_from_css() {
     // Orbit preload 始终生效。
     assert!(matcher.matches("allow-same-origin \"orbit-character-preloaded\""));
 
-    // Statsig 启动收敛规则需同时命中 bootstrap deadline 与 fetch timeout 两个字面量。
+    // 总期限和单次超时各自位于独立函数，可单独命中。
     assert!(!matcher.matches("Reached the post-login Statsig bootstrap deadline"));
-    assert!(matcher.matches(
-        "Reached the post-login Statsig bootstrap deadline Timed out while fetching post-login Statsig bootstrap"
-    ));
+    assert!(matcher.matches("a.abort( Reached the post-login Statsig bootstrap deadline"));
+    assert!(matcher.matches("b.abort( Timed out while fetching post-login Statsig bootstrap"));
 
-    // 26.1120.50957 新增性能/体验规则前置字面量校验。
+    // 性能与体验补丁的前置规则。
     assert!(matcher.matches("tokenizeTimeLimit:0 tokenizeMaxLineLength: cssVariablePrefix:"));
-    assert!(matcher.matches("huD:()=>5e3"));
+    assert!(!matcher.matches("\"data-pierre-editor-surface\" disableWorkerPool:!0"));
+    assert!(matcher.matches(
+        "\"data-pierre-editor-surface\" disableWorkerPool:!0 .fileOptions,diffStyle: useTokenTransformer:!"
+    ));
+    assert!(!matcher.matches("forkConversationActions. .getThreadExecutionState("));
+    assert!(matcher.matches(
+        "forkConversationActions. sourceWorkspaceRoot: .getThreadExecutionState( reasoningEffort: ?.latestReasoningEffort??null"
+    ));
+    assert!(!matcher.matches("KO:()=>5e3 tR:()=>25e3"));
+    assert!(matcher.matches("KO:()=>5e3 tR:()=>25e3 I2:()=>\"wsl\""));
+    assert!(!matcher.matches("setAppServices:function(e){}"));
+    assert!(matcher.matches("setAppHost:function(e){} setAppServices:function(e){}"));
+    assert!(!matcher.matches("isWaitingForFallback: catalogDefaultModel:"));
+    assert!(matcher.matches("isWaitingForFallback: catalogDefaultModel: catalogModels:"));
+    assert!(!matcher.matches(
+        "defaultModel?.defaultReasoningEffort??\"medium\" supportedReasoningEfforts?.map("
+    ));
+    assert!(matcher.matches(
+        "defaultModel?.defaultReasoningEffort??\"medium\" supportedReasoningEfforts?.map( userSavedReasoningEffort:"
+    ));
     assert!(matcher.matches(
         "operationSource:\"turn_diff_analytics\" turn-diff-capture-start turn-diff-capture-complete visualizationSnapshot:"
     ));
     assert!(matcher.matches(".appServices.customAvatars.load() \"custom-avatars\""));
     assert!(matcher.matches("bluetooth_signal_ready hands_free Microphone input ended"));
+
+    // 面包屑锚点与 Issue 规则（#65144 / #65908 / #67514 / #67317）前置字面量校验。
+    assert!(!matcher.matches("review.fileSource.breadcrumb.ariaLabel currentCSSZoom"));
+    assert!(
+        matcher.matches("review.fileSource.breadcrumb.ariaLabel currentCSSZoom \"--path-width\"")
+    );
+    assert!(!matcher.matches("\"lsp-configured-languages\" .configuredLanguageIds("));
+    assert!(
+        matcher.matches("\"lsp-configured-languages\" .configuredLanguageIds( \"login-required\"")
+    );
+    assert!(!matcher.matches("workedCompletedAtMs: finalAssistantStartedAtMs:"));
+    assert!(matcher.matches("workedCompletedAtMs: finalAssistantStartedAtMs: \"worked-for\""));
+    assert!(!matcher.matches("{isTurnInProgress: .requestUserInputAsync"));
+    assert!(matcher.matches("{isTurnInProgress: assistantItem: .requestUserInputAsync"));
+    assert!(matcher.matches("CheckoutPersonalWebviewHost isPrewarm:!0"));
+    assert!(matcher.matches("\"renderer_workload_snapshot\" .collectAppStateSnapshot("));
+    assert!(matcher.matches("desktopApplication?.setFeatures( browserUseTinysky: nodeReplEnforceModelCheck: deferCuaTools:"));
+    assert!(!matcher.matches("\"transcript.flushMeasuredHeights\" new ResizeObserver("));
+    assert!(matcher.matches("\"transcript.flushMeasuredHeights\" case\"latest-turn-follow-content\": new ResizeObserver("));
+    assert!(!matcher.matches("\"subscribe-live-query\" \"git-live-query-failed\""));
+    assert!(
+        matcher.matches(
+            "\"subscribe-live-query\" \"git-live-query-updated\" \"git-live-query-failed\""
+        )
+    );
+    assert!(!matcher.matches(
+        "\"sidebarElectron.workspaceOptions\" \"sidebarElectron.remoteProjectOptions\" workspaceRootLabels:"
+    ));
+    assert!(
+        !matcher.matches("previousViewportHeightPx: threadScroll.initialRead threadScroll.restore")
+    );
+    assert!(matcher.matches(
+        "routeBookmark:{scrollTop: ?.hasSaved() data-content-search-unit-key threadScroll.restore"
+    ));
+    assert!(matcher.matches(
+        "request-user-input-auto-resolution-changed request-user-input-auto-resolution-snapshot n.requestId,resolutionState:n.resolutionState"
+    ));
+
+    // 模型目录规则、#66663 前台会话已读规则及 CSS 模态规则校验。
+    assert!(!matcher.matches("includeUltraReasoningEffort: teamCatalog:"));
+    assert!(matcher.matches("includeUltraReasoningEffort: teamCatalog: 1186680773"));
+    assert!(!matcher.matches("chatGptConversationQueryById$ isTranscriptVisible:"));
+    assert!(
+        matcher.matches("chatGptConversationQueryById$ isTranscriptVisible: ?.dismissCurrent()")
+    );
 
     // JS 与 CSS 规则互不误命中。
     assert!(!matcher.matches_asset(
@@ -740,6 +833,30 @@ fn compound_rule_matcher_requires_all_literals_and_splits_js_from_css() {
     assert!(matcher.matches_asset(
         "app://-/assets/e77f816560c6.css",
         ".g:has([data-state=open]){}"
+    ));
+    assert!(matcher.matches_asset(
+        "app://-/assets/edfeaecba0db.css",
+        "body:has(dialog:modal,[aria-modal=true]:not([data-state=closed])){}"
+    ));
+    assert!(!matcher.matches_asset(
+        "app://-/assets/a1b2c3d4e5f6.css",
+        "[data-codex-window-type=browser] .btn{opacity:1}"
+    ));
+    assert!(matcher.matches_asset(
+        "app://-/assets/a1b2c3d4e5f6.css",
+        "[data-codex-window-type=browser] .btn:hover{opacity:1}"
+    ));
+    assert!(!matcher.matches_asset(
+        "app://-/assets/a1b2c3d4e5f6.css",
+        ".a:hover{opacity:1}[data-codex-window-type=browser] .b{margin:0}.c:hover{color:red}"
+    ));
+    assert!(matcher.matches_asset(
+        "app://-/assets/a1b2c3d4e5f6.css",
+        "[data-codex-window-type=browser] .a{}.b:hover:where([data-codex-window-type=browser] .b){}"
+    ));
+    assert!(matcher.matches_asset(
+        "app://-/assets/8d63f1a3628f.css",
+        ":has(div:not([role=group]))~.sep{display:block}"
     ));
     assert!(!matcher.matches_asset(
         "app://-/assets/e77f816560c6.css",

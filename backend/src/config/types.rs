@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
+use crate::uuid::Uuid;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use super::WebhookConfig;
 use super::normalize::*;
@@ -620,6 +620,15 @@ impl CodeyUpdatePolicy {
     }
 }
 
+/// 用户明确选中并通过 MCP 检查的本地程序。文件变化后须重新验证。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalOlem {
+    pub path: std::path::PathBuf,
+    pub version: String,
+    pub sha256: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CodeyConfig {
@@ -703,12 +712,6 @@ pub struct CodeyConfig {
     #[serde(default)]
     pub default_model: String,
     #[serde(default = "default_true")]
-    pub disable_trace_log_writes: bool,
-    /// Keeps Codex/ChatGPT Crashpad pending reports below a bounded disk
-    /// budget. The guard only manages validated report files on macOS.
-    #[serde(default = "default_true")]
-    pub protect_crashpad_pending: bool,
-    #[serde(default = "default_true")]
     pub slim_codex_pet: bool,
     /// Selects at most one Chromium GPU diagnostic argument for the next
     /// Codey-managed Codex launch. Disabled by default and ignored on macOS.
@@ -721,10 +724,11 @@ pub struct CodeyConfig {
     /// relay so Chromium never receives credentials.
     #[serde(default)]
     pub codex_launch_proxy: String,
-    /// Publishes Codey's embedded FastCtx file tools to Codex for the next
-    /// runtime. Disabled by default so existing tool behavior is unchanged.
+    /// 下次启动时加载 Olem。未选择本地程序时由 Codey 独立管理。
     #[serde(default)]
-    pub fast_context_tools: bool,
+    pub olem_enabled: bool,
+    #[serde(default)]
+    pub olem_local: Option<LocalOlem>,
     /// Temporarily enables Codey's opinionated Codex multi-agent V2 setup for
     /// the next runtime. Disabled by default and restored on shutdown.
     #[serde(default)]
@@ -831,16 +835,34 @@ impl ModelContextConfig {
 
 /// Selectable thinking levels for third-party models. The level identifies the
 /// user's intent; `value` is what Codex declares and sends upstream.
-pub(crate) const MODEL_REASONING_EFFORT_LEVELS: [&str; 6] =
-    ["low", "medium", "high", "xhigh", "max", "ultra"];
+pub(crate) const MODEL_REASONING_EFFORT_LEVELS: [&str; 7] = [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
 pub(crate) const MAX_MODEL_REASONING_EFFORT_VALUE_BYTES: usize = 32;
-pub(crate) const MAX_MODEL_REASONING_EFFORTS: usize = 6;
+pub(crate) const MAX_MODEL_REASONING_EFFORTS: usize = 7;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelReasoningEffort {
     pub level: String,
     pub value: String,
+}
+
+impl CodeyConfig {
+    pub(crate) fn managed_olem_enabled(&self) -> bool {
+        self.olem_enabled && self.olem_local.is_none()
+    }
+
+    pub(crate) fn same_olem_runtime(&self, other: &Self) -> bool {
+        self.olem_enabled == other.olem_enabled
+            && (!self.olem_enabled || self.olem_local == other.olem_local)
+    }
 }
 
 impl Default for CodeyConfig {
@@ -871,12 +893,11 @@ impl Default for CodeyConfig {
             model_ultrafast_by_provider: BTreeMap::new(),
             model_alias_history: BTreeMap::new(),
             default_model: String::new(),
-            disable_trace_log_writes: true,
-            protect_crashpad_pending: true,
             slim_codex_pet: true,
             gpu_launch_mode: GpuLaunchMode::Off,
             codex_launch_proxy: String::new(),
-            fast_context_tools: false,
+            olem_enabled: false,
+            olem_local: None,
             subagent_optimization: false,
             scope_guard: false,
             subagent_model: default_subagent_model(),
@@ -938,8 +959,15 @@ pub const UPSTREAM_PROTOCOL_OPENAI_CHAT_COMPLETIONS: &str = "openaiChatCompletio
 pub const UPSTREAM_PROTOCOL_ANTHROPIC_MESSAGES: &str = "anthropicMessages";
 pub const AUTH_MODE_OFFICIAL_ACCOUNT: &str = "officialAccount";
 pub const AUTH_MODE_API_KEY: &str = "apiKey";
-pub const SUBAGENT_REASONING_EFFORTS: [&str; 6] =
-    ["low", "medium", "high", "xhigh", "max", "ultra"];
+pub const SUBAGENT_REASONING_EFFORTS: [&str; 7] = [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
 pub const SUBAGENT_ROLE_EXPLORER: &str = "codey_explorer";
 pub const SUBAGENT_ROLE_WORKER: &str = "codey_worker";
 pub const SUBAGENT_ROLE_REVIEWER: &str = "codey_reviewer";

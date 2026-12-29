@@ -35,7 +35,7 @@ use crate::error_log;
 pub(crate) use anchors::PatchAnchorMatcher;
 use cache::{CACHE_DIR_NAME, CachedAsset, PatchCache, StoredPatch};
 
-/// 补丁脚本注入页面后暴露的纯函数入口：`(url, source) => patched | null`。
+/// 补丁入口返回改写后的文本或 null，并在本次求值结果中记录已知的失配数。
 const RENDERER_ASSET_PATCH_SCRIPT: &str = include_str!("renderer_asset_patch.js");
 /// CDP Fetch 的通配符不支持字符类；数字 chunk 先宽匹配，再在请求处理时严格筛选。
 const NUMERIC_ASSET_URL_PATTERN: &str = "app://*/assets/?*.js*";
@@ -159,6 +159,8 @@ pub(crate) struct PageStats {
     pub(crate) patched: u64,
     pub(crate) cache_hits: u64,
     pub(crate) skipped: u64,
+    /// 补丁执行期上报失配/失败门禁的次数（含部分成功块，禁止写入持久化缓存）。
+    pub(crate) failed_gates: u64,
     /// 关闭宠物时拦下的未选中宠物精灵图。
     pub(crate) blocked: u64,
 }
@@ -328,6 +330,84 @@ impl ServiceContext {
 
 fn default_cache_dir() -> PathBuf {
     codey_runtime_core::paths::default_app_state_dir().join(CACHE_DIR_NAME)
+}
+
+pub(crate) const PATCH_CACHE_SUBDIR: &str = CACHE_DIR_NAME;
+pub(crate) const PATCH_CACHE_TEMP_GRACE: Duration = cache::IN_FLIGHT_TEMP_GRACE;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ActivePatchCacheSnapshot {
+    pub active_scan_file: Option<PathBuf>,
+}
+
+pub(crate) fn active_patch_cache_snapshot(cache_dir: &std::path::Path) -> ActivePatchCacheSnapshot {
+    let slot = service_slot().lock().expect("patch service slot poisoned");
+    let Some(service) = slot.as_ref() else {
+        return ActivePatchCacheSnapshot::default();
+    };
+    if service.context.cache.dir != cache_dir {
+        return ActivePatchCacheSnapshot::default();
+    }
+    let scan_running = service
+        .context
+        .pending_scan
+        .lock()
+        .expect("asset scan slot poisoned")
+        .as_ref()
+        .is_some_and(|handle| !handle.is_finished());
+    ActivePatchCacheSnapshot {
+        active_scan_file: scan_running.then(|| {
+            service
+                .context
+                .cache
+                .dir
+                .join(format!("{}-asset-scan.json", service.context.cache.tag))
+        }),
+    }
+}
+
+pub(crate) fn is_recognized_cache_file(file_name: &str) -> Option<String> {
+    cache::recognized_patch_cache_entry_base(file_name)
+}
+
+pub(crate) fn is_recognized_cache_temp_file(file_name: &str) -> bool {
+    cache::is_recognized_patch_cache_temp(file_name)
+}
+
+/// 在与运行期 `PatchCache` 协调互斥下执行文件清理回调，并同步淘汰内存 `unchanged_entries`。
+pub(crate) fn with_coordinated_patch_cache_cleanup<R>(
+    cache_dir: &std::path::Path,
+    run: impl FnOnce(Option<&std::path::Path>) -> (R, Vec<String>),
+) -> Result<R, String> {
+    let context = {
+        let slot = service_slot().lock().expect("patch service slot poisoned");
+        slot.as_ref()
+            .filter(|service| service.context.cache.dir == cache_dir)
+            .map(|service| Arc::clone(&service.context))
+    };
+    if let Some(context) = context {
+        let Some(_guard) = context.cache.acquire_cleanup_guard() else {
+            return Err("页面补丁缓存正在后台整理，请稍后重试".to_string());
+        };
+        let scan_running = context
+            .pending_scan
+            .lock()
+            .expect("asset scan slot poisoned")
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished());
+        let active_scan = scan_running.then(|| {
+            context
+                .cache
+                .dir
+                .join(format!("{}-asset-scan.json", context.cache.tag))
+        });
+        let (result, removed_bases) = run(active_scan.as_deref());
+        context.cache.remove_unchanged_keys(&removed_bases);
+        Ok(result)
+    } else {
+        let (result, _removed_bases) = run(None);
+        Ok(result)
+    }
 }
 
 /// 只在请求阶段拦截可改写的数字 chunk 与带哈希样式表；有扫描结果时只拦截精确候选地址，
@@ -1181,12 +1261,18 @@ async fn on_request_paused(
             .unwrap_or_default(),
     );
     match patch_response(&connection, &context, &session_id, request_id, url).await {
-        Ok(Some(body_base64)) => {
+        Ok(PatchResponseResult {
+            patched: Some(body_base64),
+            failed_gates,
+        }) => {
+            if failed_gates > 0 {
+                context.update_page(&session_id, |stats| stats.failed_gates += failed_gates);
+            }
             let mut params = json!({
                 "requestId": request_id,
                 "responseCode": status,
-                "responseHeaders": headers,
             });
+            params["responseHeaders"] = Value::Array(headers);
             params["body"] = Value::String(body_base64);
             let fulfilled = connection
                 .call_ref("Fetch.fulfillRequest", &mut params, session)
@@ -1200,20 +1286,35 @@ async fn on_request_paused(
                 return;
             }
             context.update_page(&session_id, |stats| stats.patched += 1);
-            let Value::String(body_base64) = params["body"].take() else {
-                unreachable!("fulfillRequest body is a base64 string");
-            };
-            let patch = StoredPatch {
-                status,
-                headers,
-                body_base64,
-            };
-            context.cache.store_background(url, Some(patch));
+            // 只要该资源内存在任意失配门禁，禁止持久化写入 PatchCache，防止下次启动直接把破损块当绿色命中放行；
+            // 且直接从 params 移出 20 MB body_base64 字符串，消灭一次整包克隆。
+            if failed_gates == 0 {
+                let Value::String(body_base64) = params["body"].take() else {
+                    unreachable!("fulfillRequest body is a base64 string");
+                };
+                let Value::Array(headers) = params["responseHeaders"].take() else {
+                    unreachable!("fulfillRequest responseHeaders is an array");
+                };
+                let patch = StoredPatch {
+                    status,
+                    headers,
+                    body_base64,
+                };
+                context.cache.store_background(url, Some(patch));
+            }
         }
-        Ok(None) => {
+        Ok(PatchResponseResult {
+            patched: None,
+            failed_gates,
+        }) => {
+            if failed_gates > 0 {
+                context.update_page(&session_id, |stats| stats.failed_gates += failed_gates);
+            }
             drop(permit);
             pass_through().await;
-            context.cache.store_background(url, None);
+            if failed_gates == 0 {
+                context.cache.store_background(url, None);
+            }
         }
         Err(error) => {
             drop(permit);
@@ -1224,14 +1325,24 @@ async fn on_request_paused(
     }
 }
 
-const PATCH_CALL_FUNCTION: &str = "function(url,source){\
-const logs=[];const previous=globalThis.__codeyPatchLog;\
-globalThis.__codeyPatchLog=(record)=>{logs.push(String(record))};\
-try{const entry=globalThis.__codeyRendererPatchEntry;\
-if(typeof entry!==\"function\")return{installed:false,logs};\
-return{installed:true,patched:entry(url,source),logs}}\
-catch(error){logs.push(String(error));return{installed:false,logs}}\
-finally{if(previous===undefined)delete globalThis.__codeyPatchLog;else globalThis.__codeyPatchLog=previous}}";
+const PATCH_CALL_FUNCTION: &str = r#"function(url,source){
+    const outcome = {installed:false, logs:[], cachedFailures:0};
+    const previous = globalThis.__codeyPatchLog;
+    globalThis.__codeyPatchLog = record => outcome.logs.push(String(record));
+    try {
+        const entry = globalThis.__codeyRendererPatchEntry;
+        if (typeof entry === "function") {
+            outcome.patched = entry(url, source, outcome);
+            outcome.installed = true;
+        }
+    } catch (error) {
+        outcome.logs.push(String(error));
+    } finally {
+        if (previous === undefined) delete globalThis.__codeyPatchLog;
+        else globalThis.__codeyPatchLog = previous;
+    }
+    return outcome;
+}"#;
 
 async fn install_patch_entry_object(
     connection: &BrowserConnection,
@@ -1301,13 +1412,18 @@ fn parse_patch_outcome(mut response: Value) -> Result<PatchOutcome> {
 
 /// 读取暂停响应的正文并在请求它的页面里跑补丁入口。`Ok(None)` 表示补丁确认
 /// 不需要改写；页面里没装上入口或求值失败返回错误，结果不进缓存。
+struct PatchResponseResult {
+    patched: Option<String>,
+    failed_gates: u64,
+}
+
 async fn patch_response(
     connection: &BrowserConnection,
     context: &ServiceContext,
     session_id: &str,
     request_id: &str,
     url: &str,
-) -> Result<Option<String>> {
+) -> Result<PatchResponseResult> {
     let session = Some(session_id);
     let body = connection
         .call(
@@ -1327,7 +1443,10 @@ async fn patch_response(
     };
     // 数字 chunk 大多与补丁无关：先按预编译复合前置规则预筛，免得把源码送进页面求值。
     if !context.matcher.matches_asset(url, &source) {
-        return Ok(None);
+        return Ok(PatchResponseResult {
+            patched: None,
+            failed_gates: 0,
+        });
     }
     let (object_id, reused) = ensure_patch_object_id(connection, context, session_id, None).await?;
     let mut call_params = json!({
@@ -1383,22 +1502,30 @@ async fn patch_response(
         }
         Err(error) => return Err(error),
     };
+    // 同页重试会复用失配记录且不重复写日志，仍不得把部分成功的资源写进磁盘缓存。
+    let failed_gates = outcome.cached_failures + outcome.logs.len() as u64;
     for record in &outcome.logs {
         record_patch_log(record).await;
     }
     if !outcome.installed {
         bail!("页面未能装上补丁入口");
     }
-    let Some(patched) = outcome.patched else {
-        return Ok(None);
+    let patched = match outcome.patched {
+        Some(patched) => {
+            let offload = patched.len() >= BASE64_OFFLOAD_BYTES;
+            let encode = move || base64::engine::general_purpose::STANDARD.encode(patched);
+            Some(if offload {
+                tokio::task::spawn_blocking(encode).await?
+            } else {
+                encode()
+            })
+        }
+        None => None,
     };
-    let offload = patched.len() >= BASE64_OFFLOAD_BYTES;
-    let encode = move || base64::engine::general_purpose::STANDARD.encode(patched);
-    Ok(Some(if offload {
-        tokio::task::spawn_blocking(encode).await?
-    } else {
-        encode()
-    }))
+    Ok(PatchResponseResult {
+        patched,
+        failed_gates,
+    })
 }
 
 fn take_response_source(mut body: Value) -> Result<String> {
@@ -1427,8 +1554,10 @@ fn take_response_source(mut body: Value) -> Result<String> {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct PatchOutcome {
     installed: bool,
+    cached_failures: u64,
     #[serde(default)]
     patched: Option<String>,
     #[serde(default)]
@@ -1497,4 +1626,73 @@ fn fresh_response_headers(headers: &[Value]) -> Vec<Value> {
         })
         .cloned()
         .collect()
+}
+
+#[cfg(test)]
+mod codex26_patch_rule_tests {
+    use super::*;
+
+    #[test]
+    fn anchor_matcher_targets_browser_sidebar_controller_without_evict_conversation() {
+        let matcher = PatchAnchorMatcher::for_script(RENDERER_ASSET_PATCH_SCRIPT)
+            .expect("内置复合前置规则表应解析成功");
+
+        let sidebar_only = concat!(
+            "removeConversationBrowserStateIfEmpty(id);",
+            "this.ownerRoutePathsByConversation.delete(id);",
+            "s.O1.subscribe(\"browser-sidebar-destroy-webview\", cb);"
+        );
+        assert!(
+            matcher.matches_asset("app://-/assets/async/400187.b2bf646938.js", sidebar_only),
+            "含 browser-sidebar-destroy-webview 的浏览器边栏模块无需 evictConversation 也应命中预筛"
+        );
+
+        let missing_destroy_subscribe = concat!(
+            "removeConversationBrowserStateIfEmpty(id);",
+            "this.ownerRoutePathsByConversation.delete(id);",
+            "evictConversation(id,{reason:\"delete\"});"
+        );
+        assert!(
+            !matcher.matches_asset(
+                "app://-/assets/async/400187.b2bf646938.js",
+                missing_destroy_subscribe
+            ),
+            "已移除的 evictConversation 字面量不应再单独触发浏览器边栏补丁预筛"
+        );
+    }
+
+    #[test]
+    fn codex26_patch_script_contains_updated_gate_markers_and_drops_dead_evict_gate() {
+        let matcher = PatchAnchorMatcher::for_script(RENDERER_ASSET_PATCH_SCRIPT)
+            .expect("内置复合前置规则表应解析成功");
+        for (url, sample) in [
+            (
+                "app://-/assets/async/400187.b2bf646938.js",
+                "if(e.rendererHangDetectionEnabled){/* EventLoopBlockRenderer */}",
+            ),
+            (
+                "app://-/assets/async/400187.b2bf646938.js",
+                "chatgpt-work-flat-project-sidebar-mode-v2 SIDEBAR_PROJECT_THREAD_ORDERS manualThreadIds:",
+            ),
+            (
+                "app://-/assets/async/992791.40802be9c4.js",
+                "bluetooth_signal_ready hands_free Microphone input ended",
+            ),
+        ] {
+            assert!(matcher.matches_asset(url, sample), "{sample}");
+        }
+
+        assert!(RENDERER_ASSET_PATCH_SCRIPT.contains("/*codey-hang-detect-skip*/!1"));
+        assert!(RENDERER_ASSET_PATCH_SCRIPT.contains("/*codey-project-groups-updated-sort*/"));
+        assert!(RENDERER_ASSET_PATCH_SCRIPT.contains("/*codey-bluetooth-clock-stopped-guard*/"));
+        assert!(
+            RENDERER_ASSET_PATCH_SCRIPT.contains(r#""unavailable"===${curr}||"running"===${curr}"#)
+        );
+        assert!(RENDERER_ASSET_PATCH_SCRIPT.contains(
+            "/*codey-browser-sidebar-dispose*/globalThis.__codeyDisposeBrowserSidebarConversation="
+        ));
+        assert!(RENDERER_ASSET_PATCH_SCRIPT.contains("/*codey-active-chat-mark-read*/"));
+        assert!(!RENDERER_ASSET_PATCH_SCRIPT.contains("/*codey-scroll-pinned-top*/"));
+        assert!(!RENDERER_ASSET_PATCH_SCRIPT.contains("evictConversation("));
+    }
 }

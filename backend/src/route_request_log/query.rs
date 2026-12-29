@@ -4,9 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use rusqlite::{
     Connection, OpenFlags, functions::FunctionFlags, params_from_iter, types::Value as SqlValue,
 };
@@ -179,7 +179,7 @@ impl RouteRequestLogQuery {
         }
         normalize_query_value(&mut self.search, MAX_QUERY_SEARCH_BYTES, "搜索内容")?;
         normalize_query_value(&mut self.provider, MAX_QUERY_FILTER_BYTES, "供应商筛选")?;
-        normalize_query_value(&mut self.model, MAX_QUERY_FILTER_BYTES, "模型筛选")?;
+        normalize_query_value(&mut self.model, MAX_LOG_STRING_BYTES, "模型筛选")?;
         normalize_query_value(&mut self.status, MAX_QUERY_FILTER_BYTES, "状态筛选")?;
         normalize_query_value(&mut self.protocol, MAX_QUERY_FILTER_BYTES, "协议筛选")?;
         normalize_query_value(&mut self.request_id, MAX_LOG_STRING_BYTES, "请求 ID")?;
@@ -279,37 +279,90 @@ fn append_runtime_history_boundary(
     }
 }
 
+/// 启动后尚未建立内存绑定时，按会话索引查最近一次成功的主会话生成请求。
+pub(crate) fn last_session_usage_provider(root: &Path, session_id: &str) -> Option<String> {
+    let connection = open_query_connection(&root.join(SQLITE_FILE_NAME)).ok()?;
+    connection
+        .query_row(
+            "SELECT provider FROM route_request_logs INDEXED BY idx_route_request_logs_session_time
+             WHERE codex_session_id IN (?1, ?2) AND request_kind = 'responses' AND status = 'succeeded'
+               AND subagent = 0 AND COALESCE(codex_session_is_parent, 0) = 0
+             ORDER BY timestamp_unix_ms DESC, request_id DESC LIMIT 1",
+            rusqlite::params![session_id, format!("local:{session_id}")],
+            |row| row.get(0),
+        )
+        .ok()
+        .flatten()
+}
+
+fn log_file_size(path: &Path) -> anyhow::Result<Option<u64>> {
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(Some(meta.len())),
+        Ok(_) => anyhow::bail!("请求日志路径不是普通文件，{}", path.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => {
+            Err(error).with_context(|| format!("无法读取请求日志文件属性，{}", path.display()))
+        }
+    }
+}
+
 /// 最近一轮只查询明确时间窗，沿用会话时间索引，不扫描其他会话或旧轮次。
 pub(crate) fn last_turn_recorded_stats(
     root: &Path,
     session_id: &str,
     window: &crate::conversation_stats::TurnWindow,
     boundary: Option<&crate::conversation_stats::RuntimeHistoryBoundary>,
-) -> Option<crate::conversation_stats::TurnRequestTotals> {
+) -> anyhow::Result<Option<crate::conversation_stats::TurnRequestTotals>> {
     let path = root.join(SQLITE_FILE_NAME);
-    if !path.is_file() {
-        return None;
+    if log_file_size(&path)?.is_none() {
+        return Ok(None);
     }
-    let connection = open_query_connection(&path).ok()?;
+    let connection = open_query_connection(&path)?;
     let (sql, values) = last_turn_stats_query(session_id, window, boundary);
-    connection
-        .query_row(&sql, params_from_iter(values), |row| {
-            Ok(crate::conversation_stats::TurnRequestTotals {
-                requests: row.get(0)?,
-                model_duration_ms: row.get::<_, Option<u64>>(1)?.unwrap_or(0),
-                model_samples: row.get(2)?,
-                ttft_total_ms: row.get::<_, Option<f64>>(3)?.unwrap_or(0.0),
-                ttft_samples: row.get(4)?,
-                generation: SessionGenerationTotals {
-                    output_tokens: row.get::<_, Option<f64>>(5)?.unwrap_or(0.0),
-                    generation_ms: row.get::<_, Option<f64>>(6)?.unwrap_or(0.0),
-                    requests: row.get(7)?,
-                },
-                excluded_boundary_requests: row.get(8)?,
-            })
+    let mut statement = match connection.prepare(&sql) {
+        Ok(statement) => statement,
+        Err(error) => {
+            // 旧版本没有会话时间索引或计时列。保留按会话查询的边界，避免退化为全表扫描。
+            let columns = table_columns(&connection, "route_request_logs")?;
+            let indexed: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='idx_route_request_logs_session_time' AND type='index')",
+                [], |row| row.get(0))?;
+            if !indexed
+                || ![
+                    "codex_session_id",
+                    "codex_session_is_parent",
+                    "timestamp_unix_ms",
+                    "request_kind",
+                    "total_duration_ms",
+                    "router_pre_upstream_ms",
+                    "upstream_first_byte_ms",
+                    "downstream_first_content_ms",
+                    "output_tokens",
+                ]
+                .iter()
+                .all(|key| columns.contains(*key))
+            {
+                return Ok(None);
+            }
+            return Err(error.into());
+        }
+    };
+    let totals = statement.query_row(params_from_iter(values), |row| {
+        Ok(crate::conversation_stats::TurnRequestTotals {
+            requests: row.get(0)?,
+            model_duration_ms: row.get::<_, Option<u64>>(1)?.unwrap_or(0),
+            model_samples: row.get(2)?,
+            ttft_total_ms: row.get::<_, Option<f64>>(3)?.unwrap_or(0.0),
+            ttft_samples: row.get(4)?,
+            generation: SessionGenerationTotals {
+                output_tokens: row.get::<_, Option<f64>>(5)?.unwrap_or(0.0),
+                generation_ms: row.get::<_, Option<f64>>(6)?.unwrap_or(0.0),
+                requests: row.get(7)?,
+            },
+            excluded_boundary_requests: row.get(8)?,
         })
-        .ok()
-        .filter(|totals| totals.requests > 0 || totals.excluded_boundary_requests > 0)
+    })?;
+    Ok((totals.requests > 0 || totals.excluded_boundary_requests > 0).then_some(totals))
 }
 
 fn last_turn_stats_query(
@@ -392,7 +445,7 @@ pub(crate) fn query_route_request_logs(
     }
 
     let path = root.join(SQLITE_FILE_NAME);
-    if !path.is_file() {
+    if log_file_size(&path)?.is_none() {
         return Ok(empty_query_page(query.page, query.page_size));
     }
     query_sqlite_route_request_logs(&path, &query)
@@ -404,7 +457,10 @@ fn query_sqlite_route_request_logs(
 ) -> anyhow::Result<RouteRequestLogQueryPage> {
     let mut connection = open_query_connection(path)?;
     let transaction = connection.transaction()?;
-    let optional_columns = sqlite_optional_columns(&transaction, path)?;
+    let optional_columns = sqlite_optional_columns(&transaction)?;
+    if query.official_account_id.is_some() && !optional_columns.official_account {
+        return Ok(empty_query_page(query.page, query.page_size));
+    }
     let (mut where_clause, mut filter_params) =
         sqlite_query_filters(query, optional_columns.official_account);
     // Legacy page-number callers still receive a precise count. The UI uses cursors.
@@ -548,9 +604,9 @@ fn empty_query_page(page: u64, page_size: u64) -> RouteRequestLogQueryPage {
     }
 }
 
-/// `has_official_account_column` keeps queries working against a database the
-/// writer has not migrated yet; the account filter and search fall back to the
-/// columns every version ships.
+/// `has_official_account_column` keeps unfiltered queries and search working
+/// against a database the writer has not migrated yet; an explicit official
+/// account filter matches no legacy rows.
 fn sqlite_query_filters(
     query: &RouteRequestLogQuery,
     has_official_account_column: bool,
@@ -601,22 +657,11 @@ fn sqlite_query_filters(
         clauses.push(search_clause);
     }
     if let Some(provider) = &query.provider {
-        if query.cursor_mode {
-            clauses.push("provider = ? COLLATE NOCASE".into());
-        } else {
-            clauses
-                .push("(provider = ? COLLATE NOCASE OR provider_name = ? COLLATE NOCASE)".into());
-            values.push(SqlValue::Text(provider.clone()));
-        }
+        clauses.push("provider = ? COLLATE NOCASE".into());
         values.push(SqlValue::Text(provider.clone()));
     }
     if let Some(model) = &query.model {
-        if query.cursor_mode {
-            clauses.push("COALESCE(model, requested_model) = ? COLLATE NOCASE".into());
-        } else {
-            clauses.push("(model = ? COLLATE NOCASE OR requested_model = ? COLLATE NOCASE)".into());
-            values.push(SqlValue::Text(model.clone()));
-        }
+        clauses.push("COALESCE(model, requested_model) = ? COLLATE NOCASE".into());
         values.push(SqlValue::Text(model.clone()));
     }
     if let Some(status) = &query.status {
@@ -627,11 +672,13 @@ fn sqlite_query_filters(
         clauses.push("upstream_transport = ?".into());
         values.push(SqlValue::Text(protocol.clone()));
     }
-    if let Some(account_id) = &query.official_account_id
-        && has_official_account_column
-    {
-        clauses.push("official_account_id = ?".into());
-        values.push(SqlValue::Text(account_id.clone()));
+    if let Some(account_id) = &query.official_account_id {
+        if has_official_account_column {
+            clauses.push("official_account_id = ?".into());
+            values.push(SqlValue::Text(account_id.clone()));
+        } else {
+            clauses.push("1 = 0".into());
+        }
     }
     if clauses.is_empty() {
         (String::new(), values)
@@ -853,32 +900,70 @@ pub(crate) fn query_route_request_log_models(
         next_cursor: None,
     };
     let path = root.join(SQLITE_FILE_NAME);
-    if !result.queryable || !path.is_file() {
+    if !result.queryable || log_file_size(&path)?.is_none() {
         return Ok(result);
     }
     let mut connection = open_query_connection(&path)?;
     let transaction = connection.transaction()?;
-    let columns = sqlite_optional_columns(&transaction, &path)?;
-    let (mut filter, mut values) = sqlite_query_filters(&query, columns.official_account);
-    if query.official_account_id.is_some() && !columns.official_account {
+    let account_filter = query.official_account_id.is_some();
+    if account_filter && !sqlite_optional_columns(&transaction)?.official_account {
         return Ok(result);
     }
-    filter.push_str(if filter.is_empty() {
-        " WHERE "
+    const PAGE_SIZE: usize = 200;
+    // 命中行数少时，遍历全库模型逐个核对时间范围的成本可能超过直接去重。
+    const SEEK_THRESHOLD: usize = PAGE_SIZE * 3;
+    let (mut filter, mut values) = sqlite_query_filters(&query, account_filter);
+    // 旧库、渠道筛选和短时间范围走普通去重。其余查询直接跳到索引里的下一个模型，
+    // 避免为少量高频模型读完全部历史记录。
+    let seek = query.provider.is_none()
+        && !account_filter
+        && transaction.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_route_request_logs_model_cursor')
+                AND EXISTS(SELECT 1 FROM route_request_logs{filter} LIMIT 1 OFFSET {SEEK_THRESHOLD})"),
+            params_from_iter(values.iter()), |row| row.get::<_, bool>(0))?;
+    let sql = if seek {
+        values.insert(0, SqlValue::Text(after_model.unwrap_or_default()));
+        // 先按名称跳到下一个模型，再用同一索引的第二列定位时间段。
+        // 直接混用两个范围条件会从每个模型的最早一条记录扫到查询起点。
+        format!(
+            "WITH RECURSIVE names(model_key) AS (
+                VALUES(?1)
+                UNION ALL
+                SELECT (SELECT COALESCE(model, requested_model)
+                        FROM route_request_logs INDEXED BY idx_route_request_logs_model_cursor
+                        WHERE COALESCE(model, requested_model) > names.model_key COLLATE BINARY
+                        ORDER BY COALESCE(model, requested_model) LIMIT 1)
+                FROM names WHERE model_key IS NOT NULL
+             ), page AS MATERIALIZED (
+                SELECT model_key FROM names
+                WHERE model_key > ?1 AND TRIM(model_key) <> '' AND EXISTS (
+                    SELECT 1 FROM route_request_logs INDEXED BY idx_route_request_logs_model_cursor
+                    {filter} AND COALESCE(model, requested_model) = names.model_key COLLATE BINARY
+                ) LIMIT {}
+             )
+             SELECT model_key FROM page ORDER BY model_key COLLATE BINARY",
+            PAGE_SIZE + 1
+        )
     } else {
-        " AND "
-    });
-    filter.push_str("TRIM(COALESCE(model, requested_model)) <> ''");
-    if let Some(after) = after_model {
-        filter.push_str(" AND COALESCE(model, requested_model) COLLATE BINARY > ?");
-        values.push(SqlValue::Text(after));
-    }
-    result.models = transaction.prepare(&format!(
-        "SELECT DISTINCT COALESCE(model, requested_model) AS model_key FROM route_request_logs{filter} ORDER BY model_key COLLATE BINARY LIMIT 201"
-    ))?.query_map(params_from_iter(values.iter()), |row| row.get(0))?
+        filter.push_str(" AND TRIM(COALESCE(model, requested_model)) <> ''");
+        if let Some(after) = after_model {
+            // SQLite 的一元 + 保留值，排除该表达式作为索引查找条件。
+            // 后续页仍先按时间或线路筛选，避免按游标扫描时间段外的全部模型。
+            filter.push_str(" AND +COALESCE(model, requested_model) > ? COLLATE BINARY");
+            values.push(SqlValue::Text(after));
+        }
+        format!(
+            "SELECT DISTINCT COALESCE(model, requested_model) AS model_key
+             FROM route_request_logs{filter} ORDER BY model_key COLLATE BINARY LIMIT {}",
+            PAGE_SIZE + 1
+        )
+    };
+    result.models = transaction
+        .prepare(&sql)?
+        .query_map(params_from_iter(values.iter()), |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<String>>>()?;
-    if result.models.len() > 200 {
-        result.models.truncate(200);
+    if result.models.len() > PAGE_SIZE {
+        result.models.truncate(PAGE_SIZE);
         result.next_cursor = result.models.last().cloned();
     }
     Ok(result)
@@ -925,6 +1010,8 @@ pub(crate) fn query_route_request_log_stats_with_model_aliases(
     } else {
         DAY_MS
     };
+    let path = root.join(SQLITE_FILE_NAME);
+    let db_size = log_file_size(&path)?;
     let mut result = RouteRequestLogAnalytics {
         status: if queryable { "ok" } else { "unavailable" },
         backend: if queryable { "sqlite" } else { "ndjson" },
@@ -938,13 +1025,10 @@ pub(crate) fn query_route_request_log_stats_with_model_aliases(
         trend: Vec::new(),
         daily_trend: Vec::new(),
         bucket_ms,
-        database_bytes: fs::metadata(root.join(SQLITE_FILE_NAME))
-            .map_or(0, |metadata| metadata.len()),
-        wal_bytes: fs::metadata(root.join(format!("{SQLITE_FILE_NAME}-wal")))
-            .map_or(0, |metadata| metadata.len()),
+        database_bytes: db_size.unwrap_or(0),
+        wal_bytes: log_file_size(&root.join(format!("{SQLITE_FILE_NAME}-wal")))?.unwrap_or(0),
     };
-    let path = root.join(SQLITE_FILE_NAME);
-    if !queryable || !path.is_file() {
+    if !queryable || db_size.is_none() {
         return Ok(result);
     }
     let mut connection = open_query_connection(&path)?;
@@ -952,7 +1036,10 @@ pub(crate) fn query_route_request_log_stats_with_model_aliases(
         model_aliases.register(&connection)?;
     }
     let transaction = connection.transaction()?;
-    let optional_columns = sqlite_optional_columns(&transaction, &path)?;
+    let optional_columns = sqlite_optional_columns(&transaction)?;
+    if query.official_account_id.is_some() && !optional_columns.official_account {
+        return Ok(result);
+    }
     if query.all_time {
         // Use the same filters and snapshot as the aggregates, excluding future timestamps.
         query.cursor_mode = true;
@@ -1108,65 +1195,23 @@ struct RouteRequestLogOptionalColumns {
     concurrency_wait: bool,
 }
 
-impl RouteRequestLogOptionalColumns {
-    fn all_known(self) -> bool {
-        self.diagnostics
-            && self.tiers
-            && self.official_account
-            && self.request_shape
-            && self.response_headers
-            && self.response_model
-            && self.concurrency_wait
-    }
-
-    fn merge(&mut self, detected: Self) {
-        self.diagnostics |= detected.diagnostics;
-        self.tiers |= detected.tiers;
-        self.official_account |= detected.official_account;
-        self.request_shape |= detected.request_shape;
-        self.response_headers |= detected.response_headers;
-        self.response_model |= detected.response_model;
-        self.concurrency_wait |= detected.concurrency_wait;
-    }
-}
-
-/// These columns are added by the writer at open time and never dropped, so a
-/// positive probe can be remembered per database path. Negative results keep
-/// probing: the writer may add the columns while this process is running.
+// 同一路径可能恢复成旧版备份，按本次查询事务内的实际表结构选择字段。
 fn sqlite_optional_columns(
     connection: &Connection,
-    path: &Path,
 ) -> rusqlite::Result<RouteRequestLogOptionalColumns> {
-    static OPTIONAL_COLUMNS_BY_PATH: OnceLock<
-        RwLock<HashMap<PathBuf, RouteRequestLogOptionalColumns>>,
-    > = OnceLock::new();
-    let cache = OPTIONAL_COLUMNS_BY_PATH.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Some(known) = cache
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(path)
-        .copied()
-        && known.all_known()
-    {
-        return Ok(known);
-    }
-    let columns = table_columns(connection, "route_request_logs")?;
-    let detected = RouteRequestLogOptionalColumns {
+    let table = connection.prepare("SELECT * FROM route_request_logs LIMIT 0")?;
+    let has = |name| table.column_index(name).is_ok();
+    Ok(RouteRequestLogOptionalColumns {
         diagnostics: ["route_decision", "upstream_attempts", "attempts_omitted"]
-            .iter()
-            .all(|column| columns.contains(*column)),
-        concurrency_wait: columns.contains("concurrency_wait_ms"),
-        tiers: columns.contains("service_tier"),
-        official_account: columns.contains("official_account_id"),
-        request_shape: columns.contains("request_bytes"),
-        response_headers: columns.contains("upstream_response_headers"),
-        response_model: columns.contains("upstream_response_model"),
-    };
-    let mut guard = cache
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.entry(path.to_path_buf()).or_default().merge(detected);
-    Ok(detected)
+            .into_iter()
+            .all(has),
+        concurrency_wait: has("concurrency_wait_ms"),
+        tiers: has("service_tier") && has("requested_service_tier"),
+        official_account: has("official_account_id"),
+        request_shape: has("request_bytes") && has("upstream_bytes"),
+        response_headers: has("upstream_response_headers"),
+        response_model: has("upstream_response_model"),
+    })
 }
 
 fn open_query_connection(path: &Path) -> rusqlite::Result<Connection> {
@@ -1317,11 +1362,133 @@ fn row_optional_u16(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<O
         .map(|value| value.map(|value| u16::try_from(value).unwrap_or_default()))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RouteRequestLogFileStat {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RouteRequestLogInspection {
+    pub files: Vec<RouteRequestLogFileStat>,
+    pub linked_paths: Vec<PathBuf>,
+    pub has_records: bool,
+}
+
+fn candidate_route_request_log_names(root: &Path) -> Result<Vec<OsString>, String> {
+    let mut targets = vec![
+        OsString::from(SQLITE_FILE_NAME),
+        OsString::from(format!("{SQLITE_FILE_NAME}-wal")),
+        OsString::from(format!("{SQLITE_FILE_NAME}-shm")),
+        OsString::from(format!("{SQLITE_FILE_NAME}-journal")),
+        OsString::from(NDJSON_FILE_NAME),
+    ];
+    match fs::read_dir(root) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|error| format!("读取请求日志目录项失败：{error}"))?;
+                if is_ndjson_rotated_file_name(&entry.file_name()) {
+                    targets.push(entry.file_name());
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("读取请求日志目录失败：{error}")),
+    }
+    targets.sort();
+    targets.dedup();
+    Ok(targets)
+}
+
+pub(crate) fn inspect_route_request_log_files(
+    root: &Path,
+) -> Result<RouteRequestLogInspection, String> {
+    match fs::metadata(root) {
+        Ok(meta) if !meta.is_dir() => {
+            return Err("请求日志根路径不是目录".to_string());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RouteRequestLogInspection::default());
+        }
+        Err(error) => return Err(format!("读取请求日志目录失败：{error}")),
+    }
+    let names = candidate_route_request_log_names(root)?;
+    let mut inspection = RouteRequestLogInspection::default();
+    let mut ndjson_non_empty = false;
+    let mut sqlite_present = false;
+    for name in names {
+        let path = root.join(&name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if crate::fs_util::is_symlink_or_reparse_point(&meta) || !meta.is_file() => {
+                inspection.linked_paths.push(path);
+            }
+            Ok(meta) => {
+                let len = meta.len();
+                let name_lossy = name.to_string_lossy();
+                if (name_lossy == NDJSON_FILE_NAME || is_ndjson_rotated_file_name(&name)) && len > 0
+                {
+                    ndjson_non_empty = true;
+                }
+                if name_lossy == SQLITE_FILE_NAME && len > 0 {
+                    sqlite_present = true;
+                }
+                inspection.files.push(RouteRequestLogFileStat {
+                    path,
+                    size_bytes: len,
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "读取请求日志文件 {} 失败：{error}",
+                    name.to_string_lossy()
+                ));
+            }
+        }
+    }
+    inspection.has_records = ndjson_non_empty
+        || (sqlite_present && sqlite_has_any_logged_row(&root.join(SQLITE_FILE_NAME)));
+    Ok(inspection)
+}
+
+fn sqlite_has_any_logged_row(path: &Path) -> bool {
+    let Ok(connection) = open_query_connection(path) else {
+        // 数据库损坏或被独占锁定时保守视为存在待清理内容，不隐藏文件占用。
+        return true;
+    };
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM route_request_logs LIMIT 1)",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|exists| exists != 0)
+        .unwrap_or(false)
+}
+
 pub(crate) fn clear_route_request_log_files(
     root: &Path,
     recording_enabled: bool,
 ) -> RouteRequestLogClearResult {
     let mut result = RouteRequestLogClearResult::empty(recording_enabled);
+    match fs::metadata(root) {
+        Ok(meta) if !meta.is_dir() => {
+            append_clear_error(&mut result.error, "请求日志根路径不是目录".to_string());
+            result.refresh_status();
+            return result;
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            result.refresh_status();
+            return result;
+        }
+        Err(error) => {
+            append_clear_error(&mut result.error, format!("读取请求日志目录失败：{error}"));
+            result.refresh_status();
+            return result;
+        }
+    }
     let mut targets = vec![
         OsString::from(SQLITE_FILE_NAME),
         OsString::from(format!("{SQLITE_FILE_NAME}-wal")),
@@ -1355,9 +1522,31 @@ pub(crate) fn clear_route_request_log_files(
     targets.dedup();
     for file_name in targets {
         let path = root.join(&file_name);
+        let size_before = match fs::symlink_metadata(&path) {
+            Ok(meta) if crate::fs_util::is_symlink_or_reparse_point(&meta) || !meta.is_file() => {
+                append_clear_error(
+                    &mut result.error,
+                    format!("拒绝删除非普通请求日志文件 {}", file_name.to_string_lossy()),
+                );
+                continue;
+            }
+            Ok(meta) => meta.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                append_clear_error(
+                    &mut result.error,
+                    format!(
+                        "读取请求日志文件 {} 元数据失败：{error}",
+                        file_name.to_string_lossy()
+                    ),
+                );
+                continue;
+            }
+        };
         match fs::remove_file(&path) {
             Ok(()) => {
                 result.removed_file_count += 1;
+                result.removed_bytes = result.removed_bytes.saturating_add(size_before);
                 result
                     .removed_files
                     .push(file_name.to_string_lossy().into_owned());
@@ -1371,6 +1560,9 @@ pub(crate) fn clear_route_request_log_files(
                 ),
             ),
         }
+    }
+    if result.error.is_none() {
+        crate::conversation_stats::clear_turn_cache();
     }
     result.refresh_status();
     result
@@ -1397,7 +1589,9 @@ fn append_clear_error(target: &mut Option<String>, error: String) {
 
 #[path = "query_quota.rs"]
 mod quota;
-pub(crate) use quota::{RouteRequestLogQuotaQuery, query_route_request_log_quota_usage};
+pub(crate) use quota::{
+    RouteRequestLogQuotaQuery, query_native_quota_usage, query_route_request_log_quota_usage,
+};
 
 #[cfg(test)]
 #[path = "query_tests.rs"]

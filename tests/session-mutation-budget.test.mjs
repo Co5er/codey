@@ -62,9 +62,9 @@ function withSessionMutationTestHooks(runtimeSource) {
     },`);
 }
 
-function fixture({ replacements = {}, sourceTransform = null } = {}) {
+function fixture({ replacements = {}, sourceTransform = null, now = () => 1_000 } = {}) {
   let sequence = 0;
-  let now = 1_800_000_000_000;
+  let wallTime = 1_800_000_000_000;
   const timeouts = new Map();
   const intervals = new Map();
   const idleCallbacks = new Map();
@@ -137,7 +137,7 @@ function fixture({ replacements = {}, sourceTransform = null } = {}) {
     atob: (value) => Buffer.from(value, "base64").toString("binary"),
     btoa: (value) => Buffer.from(value, "binary").toString("base64"),
     console,
-    Date: class extends Date { static now() { return now; } },
+    Date: class extends Date { static now() { return wallTime; } },
     document,
     Element: FakeElement,
     HTMLElement: FakeElement,
@@ -160,7 +160,7 @@ function fixture({ replacements = {}, sourceTransform = null } = {}) {
       }
     },
     Node: { TEXT_NODE: 3 },
-    performance: { now: () => 1_000 },
+    performance: { now },
     TextEncoder,
     URL,
     URLSearchParams,
@@ -168,7 +168,7 @@ function fixture({ replacements = {}, sourceTransform = null } = {}) {
   });
 
   return {
-    advanceNow(ms) { now += ms; },
+    advanceNow(ms) { wallTime += ms; },
     animationFrames,
     document,
     emit: (mutations) => observers[0]?.callback(mutations),
@@ -223,6 +223,28 @@ function orderedTarget(label, events) {
   };
   return target;
 }
+
+test("many project rows share one navigation subtree check for class observation", () => {
+  const runtime = fixture();
+  runtime.window.__codeyMutationDispatcher = {
+    subscribe: () => () => {}, snapshot: () => ({ observerInstalled: true }),
+  };
+  const nav = runtime.document.body.appendChild(new FakeElement("nav"));
+  for (let i = 0; i < 300; i += 1) {
+    nav.appendChild(new FakeElement("div", { "data-app-action-sidebar-thread-row": "" }));
+  }
+  let subtreeChecks = 0;
+  const query = nav.querySelector.bind(nav);
+  nav.querySelector = (selector) => {
+    if (selector === "[data-turn-key]") subtreeChecks += 1;
+    return query(selector);
+  };
+  runtime.load();
+  assert.equal(subtreeChecks, 1);
+  assert.equal(runtime.observers.length, 1);
+  assert.deepEqual([...runtime.observers[0].options.attributeFilter], ["class"]);
+  runtime.window.__codeySessionToolsInstall.dispose();
+});
 
 test("incremental scans retain overflow beyond the root budget", () => {
   const runtime = fixture({
@@ -289,6 +311,23 @@ test("a mutation larger than the node budget is split without losing deferred no
   stats = runtime.window.__codeyObserverStats["codey-inject.sessionToolMutations"];
   assert.equal(stats.pending, 0);
   assert.equal(stats.pendingNodes, 0);
+  runtime.window.__codeySessionToolsInstall.dispose();
+});
+
+test("deferred text and comment nodes do not interrupt a later sidebar update", () => {
+  const runtime = fixture();
+  runtime.load();
+  const row = new FakeElement("div", { "data-app-action-sidebar-thread-row": "" });
+  runtime.document.body.appendChild(row);
+  const addedNodes = Array.from({ length: 256 }, () => new FakeElement());
+  addedNodes.push({ nodeType: 3 }, { nodeType: 8 }, row);
+  runtime.emit([mutation(runtime.document.body, { addedNodes })]);
+  drainDeferredMutations(runtime);
+  runtime.runTimeout(60);
+  const stats = runtime.window.__codeyObserverStats["codey-inject.sessionToolMutations"];
+  assert.equal(stats.scannedRoots, 1);
+  assert.equal(stats.pendingNodes, 0);
+  assert.equal(stats.nodes, 259);
   runtime.window.__codeySessionToolsInstall.dispose();
 });
 
@@ -719,11 +758,8 @@ test("the mutation observer watches identity attributes and excludes display-onl
   for (const attribute of [
     "class",
     "data-turn-key",
-    "data-message-id",
-    "data-message-author-role",
     "data-testid",
     "data-above-composer-conversation-id",
-    "data-conversation-id",
     "data-app-action-sidebar-thread-id",
   ]) {
     assert.equal(filter.includes(attribute), true, `missing ${attribute}`);
@@ -734,6 +770,8 @@ test("the mutation observer watches identity attributes and excludes display-onl
     "aria-hidden",
     "disabled",
     "hidden",
+    "data-message-id",
+    "data-message-author-role",
     "data-session-id",
     "data-thread-id",
     "data-request-user-input-auto-resolution-conversation-id",
@@ -764,7 +802,7 @@ test("turn-internal attributes use no deferred or completion budget while row id
   assert.equal(otherProbes, 0);
   assert.equal(runtime.microtasks.length + runtime.animationFrames.size + runtime.timeouts.size, 0);
 
-  for (const [name, id] of [["data-message-id", "hydrated-message"], ["data-turn-key", "stable-turn"]]) {
+  for (const [name, id] of [["data-id", "hydrated-message"], ["data-turn-key", "stable-turn"]]) {
     row.setAttribute(name, id);
     runtime.emit([attributeMutation(child, name), attributeMutation(row, name)]);
     assert.equal(stats().pending, 1);
@@ -858,7 +896,7 @@ test("Enter searches near focus, revalidates its dictation cache and never sweep
   const queryDocument = document.querySelectorAll.bind(document);
   document.querySelectorAll = selector => {
     globalQueries.push(selector);
-    assert.ok(selector.split(", ").every(part => /^\[aria-label="[^"]+"(?: i)?\]$/.test(part)), selector);
+    assert.ok(selector.split(", ").every(part => part === "[data-dictation-recording-controls]" || /^\[aria-label="[^"]+"(?: i)?\]$/.test(part)), selector);
     return queryDocument(selector);
   };
   document.body.querySelectorAll = document.documentElement.querySelectorAll = () => assert.fail("rescanned document roots");
@@ -946,12 +984,13 @@ test("window focus staggers session work once per cooldown and disposal cancels 
 });
 
 test("telemetry cumulatively counts immediate and deferred flush work", () => {
+  let time = 0;
   const runtime = fixture({
-    replacements: { maxIncrementalNodesPerBatch: 2 },
+    replacements: { maxIncrementalNodesPerBatch: 2 }, now: () => time++,
   });
   runtime.load();
   runtime.emit([mutation(runtime.document.body)]);
-  const first = runtime.window.__codeyObserverStats["codey-inject.sessionToolMutations"];
+  const first = { ...runtime.window.__codeyObserverStats["codey-inject.sessionToolMutations"] };
   assert.equal(first.mutations, 1);
   assert.equal(first.calls, 1);
   assert.equal(first.items, 1);
@@ -964,20 +1003,22 @@ test("telemetry cumulatively counts immediate and deferred flush work", () => {
   assert.equal(stats.nodes, 5);
   assert.equal(stats.skipped, 1);
   assert.ok(stats.pendingNodes > 0);
-  assert.equal(stats.calls, 1);
-  assert.equal(stats.items, 1);
+  assert.equal(stats.calls, 2);
+  assert.equal(stats.items, 2);
 
   drainDeferredMutations(runtime);
   stats = runtime.window.__codeyObserverStats["codey-inject.sessionToolMutations"];
   assert.equal(stats.mutations, 2);
   assert.equal(stats.nodes, 5);
-  assert.equal(stats.calls, 1);
-  assert.equal(stats.items, 1);
-  assert.ok(stats.totalMs >= first.totalMs);
+  // Two original deliveries and two deferred slices of the second record.
+  assert.equal(stats.calls, 4);
+  assert.equal(stats.items, 4);
+  assert.ok(stats.totalMs > first.totalMs);
   assert.ok(stats.maxMs >= first.maxMs);
-  assert.ok(stats.timing.handleMs >= 0);
-  assert.ok(stats.timing.flushMs >= 0);
-  assert.ok(stats.timing.scanMs >= 0);
+  assert.ok(stats.timing.handleMs > 0);
+  assert.ok(stats.timing.flushMs > 0);
+  assert.equal(stats.totalMs, stats.timing.handleMs + stats.timing.flushMs);
+  assert.equal(stats.timing.scanMs, 0);
   assert.equal(stats.pending, 0);
   assert.equal(stats.pendingNodes, 0);
   runtime.window.__codeySessionToolsInstall.dispose();

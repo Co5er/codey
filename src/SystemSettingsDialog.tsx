@@ -2,33 +2,37 @@ import { memo, useEffect, useRef, useState } from "react";
 import { Tabs } from "@heroui/react";
 import {
   IconCheck,
+  IconCircleArrowUp,
   IconCopy,
-  IconFolder,
+  IconDeviceDesktop,
   IconHelpCircle,
   IconLoader2 as LoaderCircle,
+  IconPalette,
+  IconRefresh,
   IconSettings,
   IconTool,
 } from "@tabler/icons-react";
 
 import {
+  Badge,
   Button,
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-  Tooltip,
   Select,
+  Tooltip,
 } from "./components/ui";
+import { SettingsPageHeader } from "./SettingsPageHeader";
 import type { Config } from "./App.types";
 import { useAppearance } from "./AppearanceProvider";
-import { CONSOLE_FONTS, DEFAULT_APPEARANCE, MIN_FONT_SIZE, MAX_FONT_SIZE } from "./appearance";
+import {
+  CONSOLE_ACCENTS,
+  CONSOLE_FONTS,
+  DEFAULT_ACCENT,
+  DEFAULT_APPEARANCE,
+  MAX_FONT_SIZE,
+  MIN_FONT_SIZE,
+} from "./appearance";
 
-export type SystemSettingsDialogProps = {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  container: HTMLElement | null;
+export type SystemSettingsPageProps = {
+  active?: boolean;
   appVersion?: string;
   codexAppVersion?: string;
   codexAppPath?: string;
@@ -38,12 +42,21 @@ export type SystemSettingsDialogProps = {
   configRepairNotice?: { tone: "info" | "success" | "error"; text: string } | null;
   codeyUpdatePolicy: Config["codeyUpdatePolicy"];
   onCodeyUpdatePolicyChange: (policy: Config["codeyUpdatePolicy"]) => void;
+  hasUpdate?: boolean;
+  downloadedUpdate?: boolean;
+  latestVersion?: string;
+  updateStatusText?: string;
+  isCheckingUpdate?: boolean;
+  isDownloadingUpdate?: boolean;
+  isInstallingUpdate?: boolean;
+  onCheckForUpdates?: () => void;
+  highlightUpdatesSeq?: number;
 };
 
-function SystemSettingsDialogComponent({
-  open,
-  onOpenChange,
-  container,
+export type SystemSettingsDialogProps = SystemSettingsPageProps;
+
+function SystemSettingsPageComponent({
+  active = true,
   appVersion,
   codexAppVersion,
   codexAppPath,
@@ -53,18 +66,44 @@ function SystemSettingsDialogComponent({
   configRepairNotice,
   codeyUpdatePolicy,
   onCodeyUpdatePolicyChange,
-}: SystemSettingsDialogProps) {
+  hasUpdate = false,
+  downloadedUpdate = false,
+  latestVersion,
+  updateStatusText,
+  isCheckingUpdate = false,
+  isDownloadingUpdate = false,
+  isInstallingUpdate = false,
+  onCheckForUpdates,
+  highlightUpdatesSeq = 0,
+}: SystemSettingsPageProps) {
   const [copied, setCopied] = useState(false);
-  const { preferences, setPreferences, saved } = useAppearance();
+  const [highlightUpdates, setHighlightUpdates] = useState(false);
+  const { preferences, setPreferences, saved, accent = DEFAULT_ACCENT, setAccent } = useAppearance();
   const pathCopyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const highlightTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const updatesSectionRef = useRef<HTMLElement | null>(null);
+
   useEffect(() => () => {
     if (pathCopyTimer.current !== null) clearTimeout(pathCopyTimer.current);
+    if (highlightTimer.current !== null) clearTimeout(highlightTimer.current);
   }, []);
+
+  useEffect(() => {
+    if (!active || highlightUpdatesSeq <= 0) return;
+    setHighlightUpdates(true);
+    updatesSectionRef.current?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+    if (highlightTimer.current !== null) clearTimeout(highlightTimer.current);
+    highlightTimer.current = setTimeout(() => {
+      highlightTimer.current = null;
+      setHighlightUpdates(false);
+    }, 1800);
+  }, [active, highlightUpdatesSeq]);
 
   const resolvedCodexPath = codexAppPath || "/Applications/ChatGPT.app";
   const formattedCodexVersion = codexAppVersion?.trim()
     ? `v${codexAppVersion.trim().replace(/^v/, "")}`
-    : "未运行 / 未检测到";
+    : "未检测到";
+  const updateBusy = isCheckingUpdate || isDownloadingUpdate || isInstallingUpdate;
 
   const handleCopyPath = async () => {
     try {
@@ -80,116 +119,280 @@ function SystemSettingsDialogComponent({
     }
   };
 
+  const handleResetAppearance = () => {
+    setPreferences(DEFAULT_APPEARANCE);
+    setAccent?.(DEFAULT_ACCENT);
+  };
+
+  const updateActionLabel = isInstallingUpdate
+    ? "安装中…"
+    : isDownloadingUpdate
+      ? "下载中…"
+      : isCheckingUpdate
+        ? "检查中…"
+        : downloadedUpdate
+          ? "检查并安装"
+          : hasUpdate
+            ? "检查并更新"
+            : "检查更新";
+
+  const updateSummary = updateStatusText
+    || (downloadedUpdate && latestVersion
+      ? `新版本 v${latestVersion} 已下载，可随时安装。`
+      : hasUpdate && latestVersion
+        ? `发现新版本 v${latestVersion}，可立即检查并更新。`
+        : codeyUpdatePolicy === "off"
+          ? "自动检查已关闭，仍可手动检查稳定版。"
+          : "按所选更新策略自动检查公开版本。");
+
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent
-        className="system-settings-dialog sm:w-[500px]"
-        container={container}
-      >
-        <DialogHeader>
-          <div className="flex items-center gap-3">
-            <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-[var(--codey-blue-soft)] text-[var(--codey-blue)]">
-              <IconSettings size={18} aria-hidden="true" />
+    <div className="system-settings-page" aria-labelledby="system-title">
+      <SettingsPageHeader
+        id="system-title"
+        title="系统设置"
+        icon={<IconSettings size={15} />}
+        description="调整界面字体与主题色，查看版本和路径，管理配置维护与更新策略。"
+      />
+
+      <div className="system-settings-grid">
+        <section className="system-settings-card" aria-label="界面外观">
+          <div className="system-settings-card-head">
+            <div className="system-settings-card-title">
+              <IconPalette size={16} className="system-settings-card-icon" aria-hidden="true" />
+              <h3>界面外观</h3>
             </div>
-            <div className="min-w-0 flex-1">
-              <DialogTitle>系统设置与偏好</DialogTitle>
-              <DialogDescription>
-                调整界面字体与字号，查看版本和路径，管理维护与更新。
-              </DialogDescription>
+            <Button variant="ghost" size="sm" onClick={handleResetAppearance}>
+              恢复默认
+            </Button>
+          </div>
+
+          <div className="system-settings-option">
+            <div className="system-settings-option-text">
+              <label className="system-settings-option-label" htmlFor="codey-console-font">字体</label>
+              <p className="system-settings-option-desc">字体使用本机已安装字体，缺少时使用替代字体。</p>
+            </div>
+            <div className="system-settings-option-control system-settings-select-font">
+              <Select
+                id="codey-console-font"
+                aria-label="控制台字体"
+                value={preferences.font}
+                optionList={[...CONSOLE_FONTS]}
+                onChange={(font) => {
+                  if (typeof font === "string") setPreferences({ ...preferences, font });
+                }}
+              />
             </div>
           </div>
-        </DialogHeader>
 
-        <div className="flex flex-col gap-2.5 py-1 text-sm">
-          <section className="flex flex-col gap-2.5 rounded-xl border border-[var(--codey-border-subtle)] bg-[var(--codey-surface-muted)] p-3" aria-label="界面外观">
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-xs font-semibold">界面外观</span>
-              <Button variant="ghost" size="sm" onClick={() => setPreferences(DEFAULT_APPEARANCE)}>恢复默认</Button>
+          <div className="system-settings-option">
+            <div className="system-settings-option-text">
+              <label className="system-settings-option-label" htmlFor="codey-console-size">基准字号</label>
+              <p className="system-settings-option-desc">Ctrl＋鼠标滚轮调整大小；标题、正文与控件按比例缩放。</p>
             </div>
-            <div className="grid grid-cols-[minmax(0,1fr)_110px] gap-3">
-              <div className="flex min-w-0 flex-col gap-1.5">
-                <label className="text-xs text-[var(--codey-muted)]" htmlFor="codey-console-font">字体</label>
-                <Select id="codey-console-font" aria-label="控制台字体" value={preferences.font}
-                  optionList={[...CONSOLE_FONTS]} onChange={(font) => {
-                    if (typeof font === "string") setPreferences({ ...preferences, font });
-                  }} />
-              </div>
-              <div className="flex min-w-0 flex-col gap-1.5">
-                <label className="text-xs text-[var(--codey-muted)]" htmlFor="codey-console-size">基准字号</label>
-                <Select id="codey-console-size" aria-label="控制台字号" value={preferences.fontSize}
-                  optionList={Array.from({ length: MAX_FONT_SIZE - MIN_FONT_SIZE + 1 }, (_, i) => ({ value: MIN_FONT_SIZE + i, label: String(MIN_FONT_SIZE + i) }))}
-                  onChange={(fontSize) => {
-                    if (typeof fontSize === "number") setPreferences({ ...preferences, fontSize });
-                  }} />
-              </div>
+            <div className="system-settings-option-control system-settings-select-size">
+              <Select
+                id="codey-console-size"
+                aria-label="控制台字号"
+                value={preferences.fontSize}
+                optionList={Array.from(
+                  { length: MAX_FONT_SIZE - MIN_FONT_SIZE + 1 },
+                  (_, i) => ({ value: MIN_FONT_SIZE + i, label: `${MIN_FONT_SIZE + i} px` }),
+                )}
+                onChange={(fontSize) => {
+                  if (typeof fontSize === "number") setPreferences({ ...preferences, fontSize });
+                }}
+              />
             </div>
-            <p className="m-0 text-xs leading-relaxed text-[var(--codey-muted)]">Ctrl＋鼠标滚轮调整大小；标题、正文与控件按比例缩放。字体使用本机已安装字体，缺少时使用替代字体。</p>
-            <p className="m-0 text-xs text-[var(--codey-muted)]" role="status">{saved ? "已自动保存，仅影响 Codey 控制台及其弹窗。" : "当前无法保存偏好，本次调整仍然生效。"}</p>
-          </section>
+          </div>
 
-          {/* 版本与目录信息 */}
-          <div className="flex flex-col rounded-xl border border-[var(--codey-border-subtle)] bg-[var(--codey-surface-muted)] p-3">
-            {/* 上半部分：Codey 与 Codex 版本并排 */}
-            <div className="grid grid-cols-2 divide-x divide-[var(--codey-border-subtle)] pb-2.5 border-b border-[var(--codey-border-subtle)]">
-              <div className="flex items-center justify-between pr-3 min-w-0">
-                <span className="text-xs font-medium text-[var(--codey-muted)] shrink-0">Codey 版本</span>
-                <span className="font-mono text-xs font-semibold tracking-tight text-[var(--codey-text)] truncate">
-                  v{appVersion || "0.0.1"}
-                </span>
+          {setAccent && (
+            <div className="system-settings-option">
+              <div className="system-settings-option-text">
+                <span className="system-settings-option-label">主题强调色</span>
+                <p className="system-settings-option-desc">浅色与深色模式跟随 Codex 宿主自动切换。</p>
               </div>
-              <div className="flex items-center justify-between pl-3 min-w-0">
-                <span className="text-xs font-medium text-[var(--codey-muted)] shrink-0">Codex 版本</span>
-                <span className="font-mono text-xs font-semibold tracking-tight text-[var(--codey-text)] truncate">
-                  {formattedCodexVersion}
-                </span>
+              <div className="system-settings-accent-group" role="group" aria-label="主题强调色">
+                {CONSOLE_ACCENTS.map((item) => {
+                  const selected = accent === item.value;
+                  return (
+                    <button
+                      key={item.value}
+                      type="button"
+                      className={`system-settings-accent-btn${selected ? " is-selected" : ""}`}
+                      aria-pressed={selected}
+                      aria-label={`强调色：${item.label}`}
+                      onClick={() => setAccent(item.value)}
+                    >
+                      <span
+                        className="system-settings-accent-swatch"
+                        style={{ backgroundColor: item.swatch }}
+                        aria-hidden="true"
+                      />
+                      <span>{item.label}</span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
+          )}
 
-            <div className="flex flex-col gap-1 border-b border-[var(--codey-border-subtle)] py-2.5">
-              <span className="text-xs font-medium">设备联网：已关闭</span>
-              <p className="m-0 text-xs text-[var(--codey-muted)]">不登记设备、不上报状态、不接收定向更新；保留公开版本检查。</p>
+          <p className="system-settings-footnote" role="status">
+            {saved ? "已自动保存，仅影响 Codey 控制台及其弹窗。" : "当前无法保存偏好，本次调整仍然生效。"}
+          </p>
+        </section>
+
+        <section
+          ref={updatesSectionRef}
+          id="codey-system-updates"
+          className={`system-settings-card${highlightUpdates ? " is-highlighted" : ""}`}
+          aria-label="版本与更新"
+        >
+          <div className="system-settings-card-head">
+            <div className="system-settings-card-title">
+              <IconCircleArrowUp size={16} className="system-settings-card-icon" aria-hidden="true" />
+              <h3>版本与更新</h3>
             </div>
+          </div>
 
-            {/* Codex 目录支持长路径换行与一键复制 */}
-            <div className="pt-2.5 flex flex-col gap-1.5">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--codey-muted)]">
-                  <IconFolder size={14} className="shrink-0 text-[var(--codey-muted)]" aria-hidden="true" />
-                  <span>Codex 目录</span>
-                </div>
-                <Tooltip content={copied ? "已复制到剪贴板" : "复制路径"}>
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    className="size-6 min-w-6 shrink-0 text-[var(--codey-muted)] hover:text-[var(--codey-text)]"
-                    aria-label="复制 Codex 路径"
-                    onClick={handleCopyPath}
+          <div className="system-settings-option">
+            <div className="system-settings-option-text">
+              <div className="system-settings-option-title-row">
+                <span className="system-settings-option-label">Codey 版本</span>
+                <code className="system-settings-version-code">v{appVersion || "0.0.1"}</code>
+                {downloadedUpdate ? (
+                  <Badge variant="success">待安装</Badge>
+                ) : hasUpdate ? (
+                  <Badge variant="brand">有更新</Badge>
+                ) : null}
+              </div>
+              <p className="system-settings-option-desc">{updateSummary}</p>
+            </div>
+            {onCheckForUpdates && (
+              <div className="system-settings-option-control">
+                <Button
+                  variant={hasUpdate || downloadedUpdate ? "default" : "outline"}
+                  size="sm"
+                  disabled={isBusy && !isCheckingUpdate}
+                  onClick={onCheckForUpdates}
+                >
+                  {updateBusy ? (
+                    <LoaderCircle className="animate-spin" size={14} aria-hidden="true" />
+                  ) : (
+                    <IconRefresh size={14} aria-hidden="true" />
+                  )}
+                  <span>{updateActionLabel}</span>
+                </Button>
+              </div>
+            )}
+          </div>
+
+          <div className="system-settings-option">
+            <div className="system-settings-option-text">
+              <div className="system-settings-option-title-row">
+                <span className="system-settings-option-label">Codey 更新策略</span>
+                <Tooltip content="保存后生效。不检查仅关闭自动检查，仍可手动检查稳定版。" position="top">
+                  <span
+                    className="inline-flex shrink-0 cursor-help items-center text-[var(--codey-muted)] transition-colors hover:text-[var(--codey-text)]"
+                    aria-label="Codey 更新策略说明"
                   >
-                    {copied ? (
-                      <IconCheck size={13} className="text-success" aria-hidden="true" />
-                    ) : (
-                      <IconCopy size={13} aria-hidden="true" />
-                    )}
-                  </Button>
+                    <IconHelpCircle size={14} aria-hidden="true" />
+                  </span>
                 </Tooltip>
               </div>
-              <div className="rounded-lg border border-[var(--codey-border-subtle)] bg-[var(--codey-surface,#fff)] px-2.5 py-1.5">
-                <code
-                  className="block font-mono text-[11px] text-[var(--codey-text)] break-all select-all leading-relaxed max-h-20 overflow-y-auto"
-                  title={resolvedCodexPath}
-                >
-                  {resolvedCodexPath}
-                </code>
-              </div>
+              <p className="system-settings-option-desc">
+                {codeyUpdatePolicy === "experimental"
+                  ? "实验版可能存在兼容问题，保存后生效。"
+                  : "保存后生效。不检查仅关闭自动检查，仍可手动检查稳定版。"}
+              </p>
+            </div>
+            <div className="system-settings-option-control">
+              <Tabs
+                selectedKey={codeyUpdatePolicy}
+                onSelectionChange={(key) => onCodeyUpdatePolicyChange(String(key) as Config["codeyUpdatePolicy"])}
+                className="shrink-0"
+              >
+                <Tabs.ListContainer>
+                  <Tabs.List aria-label="Codey 更新策略">
+                    <Tabs.Tab id="off" isDisabled={isBusy} className="text-xs">不检查<Tabs.Indicator /></Tabs.Tab>
+                    <Tabs.Tab id="stable" isDisabled={isBusy} className="text-xs">稳定版<Tabs.Indicator /></Tabs.Tab>
+                    <Tabs.Tab id="experimental" isDisabled={isBusy} className="text-xs">实验版<Tabs.Indicator /></Tabs.Tab>
+                  </Tabs.List>
+                </Tabs.ListContainer>
+              </Tabs>
+            </div>
+          </div>
+        </section>
+
+        <section className="system-settings-card" aria-label="运行环境">
+          <div className="system-settings-card-head">
+            <div className="system-settings-card-title">
+              <IconDeviceDesktop size={16} className="system-settings-card-icon" aria-hidden="true" />
+              <h3>运行环境</h3>
             </div>
           </div>
 
-          {/* Codex 配置维护 */}
-          <div className="flex flex-col gap-2 rounded-xl border border-[var(--codey-border-subtle)] bg-[var(--codey-surface-muted)] p-3">
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-xs font-semibold text-[var(--codey-text)]">
-                修复 Codex 配置
-              </span>
+          <div className="system-settings-option">
+            <div className="system-settings-option-text">
+              <span className="system-settings-option-label">Codex 版本</span>
+            </div>
+            <div className="system-settings-option-control">
+              <code className="system-settings-version-code">{formattedCodexVersion}</code>
+            </div>
+          </div>
+
+          <div className="system-settings-option">
+            <div className="system-settings-option-text">
+              <span className="system-settings-option-label">Codex 目录</span>
+              <code className="system-settings-path-code" title={resolvedCodexPath}>
+                {resolvedCodexPath}
+              </code>
+            </div>
+            <div className="system-settings-option-control">
+              <Tooltip content={copied ? "已复制到剪贴板" : "复制路径"}>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  aria-label="复制 Codex 路径"
+                  onClick={() => void handleCopyPath()}
+                >
+                  {copied ? (
+                    <IconCheck size={14} className="text-success" aria-hidden="true" />
+                  ) : (
+                    <IconCopy size={14} aria-hidden="true" />
+                  )}
+                  <span>{copied ? "已复制" : "复制目录"}</span>
+                </Button>
+              </Tooltip>
+            </div>
+          </div>
+
+          <div className="system-settings-option">
+            <div className="system-settings-option-text">
+              <span className="system-settings-option-label">设备联网：已关闭</span>
+              <p className="system-settings-option-desc">
+                不登记设备、不上报状态、不接收定向更新；保留公开版本检查。
+              </p>
+            </div>
+            <div className="system-settings-option-control">
+              <Badge variant="secondary">已关闭</Badge>
+            </div>
+          </div>
+        </section>
+
+        <section className="system-settings-card" aria-label="配置维护">
+          <div className="system-settings-card-head">
+            <div className="system-settings-card-title">
+              <IconTool size={16} className="system-settings-card-icon" aria-hidden="true" />
+              <h3>配置维护</h3>
+            </div>
+          </div>
+
+          <div className="system-settings-option">
+            <div className="system-settings-option-text">
+              <span className="system-settings-option-label">修复 Codex 配置</span>
+              <p className="system-settings-option-desc">检查配置格式并修复可恢复的问题。</p>
+            </div>
+            <div className="system-settings-option-control">
               <Button
                 variant="outline"
                 size="sm"
@@ -205,56 +408,23 @@ function SystemSettingsDialogComponent({
                 <span>{busy === "repair-codex-config" ? "修复中…" : "修复"}</span>
               </Button>
             </div>
-            {configRepairNotice && (
-              <div
-                role="status"
-                className={`mt-1 rounded-lg px-2.5 py-1.5 text-xs whitespace-pre-line break-words ${
-                  configRepairNotice.tone === "error"
-                    ? "bg-danger/10 text-danger"
-                    : "bg-success/10 text-success"
-                }`}
-              >
-                {configRepairNotice.text}
-              </div>
-            )}
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--codey-border-subtle)] bg-[var(--codey-surface-muted)] p-3">
-            <div className="flex items-center gap-1.5 min-w-0">
-              <span className="text-xs font-semibold text-[var(--codey-text)]">Codey 更新策略</span>
-              <Tooltip content="保存后生效。不检查仅关闭自动检查，仍可手动检查稳定版。" position="top">
-                <span
-                  className="inline-flex shrink-0 cursor-help items-center text-[var(--codey-muted)] transition-colors hover:text-[var(--codey-text)]"
-                  aria-label="Codey 更新策略说明"
-                >
-                  <IconHelpCircle size={14} aria-hidden="true" />
-                </span>
-              </Tooltip>
-            </div>
-            <Tabs
-              selectedKey={codeyUpdatePolicy}
-              onSelectionChange={(key) => onCodeyUpdatePolicyChange(String(key) as Config["codeyUpdatePolicy"])}
-              className="shrink-0"
+          {configRepairNotice && (
+            <div
+              role="status"
+              className={`system-settings-repair-notice ${
+                configRepairNotice.tone === "error" ? "is-error" : "is-success"
+              }`}
             >
-              <Tabs.ListContainer>
-                <Tabs.List aria-label="Codey 更新策略">
-                  <Tabs.Tab id="off" isDisabled={isBusy} className="text-xs">不检查<Tabs.Indicator /></Tabs.Tab>
-                  <Tabs.Tab id="stable" isDisabled={isBusy} className="text-xs">稳定版<Tabs.Indicator /></Tabs.Tab>
-                  <Tabs.Tab id="experimental" isDisabled={isBusy} className="text-xs">实验版<Tabs.Indicator /></Tabs.Tab>
-                </Tabs.List>
-              </Tabs.ListContainer>
-            </Tabs>
-          </div>
-        </div>
-
-        <DialogFooter>
-          <Button variant="default" onClick={() => onOpenChange(false)}>
-            完成
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+              {configRepairNotice.text}
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
   );
 }
 
-export const SystemSettingsDialog = memo(SystemSettingsDialogComponent);
+export const SystemSettingsPage = memo(SystemSettingsPageComponent);
+export const SystemSettingsDialog = SystemSettingsPage;

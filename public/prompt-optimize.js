@@ -24,7 +24,6 @@
   const scanDelayMs = 250;
   const repositionDelayMs = 100;
   const composerAnchorSelector = "[data-above-composer-conversation-id]";
-  const conversationFallbackAttribute = "data-conversation-id";
   const prosemirrorSelector = ".ProseMirror";
   const composerCandidateSelector =
     ".ProseMirror[contenteditable='true'], [contenteditable='true'], [role='textbox']";
@@ -280,10 +279,21 @@
   const isVisible = (element, cache = null) =>
     measureInput(element, cache)?.visible === true;
 
-  const controlLooksLikeComposerAction = (control) =>
-    /(^|[^a-z])(model|send|submit|attach|upload|microphone|mic|voice|full access|permissions?|approvals?)([^a-z]|$)|模型|发送|提交|附件|上传|语音|麦克风|完全访问|权限|审批|只读/i.test(
+  const isComposerNavigationControl = (control) =>
+    Boolean(
+      control?.getAttribute?.("data-composer-navigation-target") ||
+        control?.hasAttribute?.("data-model-picker-view-toggle") ||
+        control?.matches?.(
+          "[data-composer-navigation-target], [data-model-picker-view-toggle]",
+        ),
+    );
+
+  const controlLooksLikeComposerAction = (control) => {
+    if (isComposerNavigationControl(control)) return true;
+    return /(^|[^a-z])(model|send|submit|attach|upload|microphone|mic|voice|full access|permissions?|approvals?|approve)([^a-z]|$)|模型|发送|提交|附件|上传|语音|麦克风|完全访问|完全存取|权限|權限|存取權|审批|批准|核准|只读|唯讀/i.test(
       controlDescriptor(control),
     );
+  };
 
   const measureVisibleControl = (control, cache = null) => {
     if (!control || control === button) return null;
@@ -413,22 +423,17 @@
     if (!controlIsNearInput(control, inputRect, measured)) {
       return Number.NEGATIVE_INFINITY;
     }
-    const descriptor = controlDescriptor(control);
-    const visibleText = (typeof control.textContent === "string" ? control.textContent : "")
-      .replace(/\s+/g, " ")
-      .trim();
-    const hasAccessHint =
-      /(^|[^a-z])(permissions?|approvals?|full access|read.only)([^a-z]|$)|权限|审批|完全访问|只读/i.test(descriptor);
-    const hasDefaultLabel = /^(default|默认)$/i.test(visibleText);
-    if (!hasAccessHint && !hasDefaultLabel) {
-      return Number.NEGATIVE_INFINITY;
-    }
-    return (
-      (hasAccessHint ? 1_000_000 : 0) +
+    const proximityScore =
       (control.getAttribute?.("aria-haspopup") ? 100_000 : 0) +
       Math.max(0, inputRect.right - rect.left) * 10 +
-      Math.min(rect.width, 500)
+      Math.min(rect.width, 500);
+    const navigationTarget = control.getAttribute?.(
+      "data-composer-navigation-target",
     );
+    if (navigationTarget === "permissions") {
+      return 10_000_000 + proximityScore;
+    }
+    return Number.NEGATIVE_INFINITY;
   };
 
   const findAccessInsertionTarget = (
@@ -464,7 +469,7 @@
           bestScore = score;
         }
       }
-      if (bestScore >= 1_000_000) break;
+      if (bestScore >= 10_000_000) break;
       scope = scope.parentElement;
       depth += 1;
     }
@@ -548,10 +553,11 @@
     }
     button.style.top = "";
     button.style.left = "";
+    const shouldSyncState = buttonHiddenWithoutTarget;
     buttonHiddenWithoutTarget = false;
     button.style.display = "inline-flex";
     button.dataset.codeyPromptOptimizeLayout = "access-picker";
-    updateButtonState();
+    if (shouldSyncState) updateButtonState();
   };
 
   const extractProseMirrorView = (node) => {
@@ -646,9 +652,7 @@
           : null;
       }
     }
-    const fallbackOwner = element.closest?.(`[${conversationFallbackAttribute}]`);
-    const fallbackId = fallbackOwner?.getAttribute?.(conversationFallbackAttribute);
-    return typeof fallbackId === "string" && fallbackId ? fallbackId : null;
+    return null;
   };
 
   const currentLocationKey = () =>
@@ -778,12 +782,15 @@
   };
 
   const applyPendingOptimization = (element) => {
-    if (!element || !pendingOptimizations.size) return false;
-    const context = captureComposerContext(element);
-    const pending = pendingOptimizations.get(context.key);
+    if (!element || pendingOptimizations.size === 0) return false;
+    const key = composerContextKey(
+      findComposerConversationId(element),
+      currentLocationKey(),
+    );
+    const pending = pendingOptimizations.get(key);
     if (!pending) return false;
-    pendingOptimizations.delete(context.key);
-    if (context.text !== pending.text) return false;
+    pendingOptimizations.delete(key);
+    if (readComposerText(element) !== pending.text) return false;
     replaceComposerText(pending.optimized, element);
     return true;
   };
@@ -874,7 +881,10 @@
     if (!button) {
       button = createButton();
     }
-    if (inputChanged) updateButtonState();
+    if (inputChanged) {
+      buttonHiddenWithoutTarget = false;
+      updateButtonState();
+    }
     updateButtonPosition(geometryCache);
     syncScopedComposerObserver();
   };
@@ -996,8 +1006,7 @@
     if (nodeInsideComposerRegion(mutation?.target)) return true;
     if (
       mutation?.type === "attributes" &&
-      (mutation.attributeName === "data-above-composer-conversation-id" ||
-        mutation.attributeName === conversationFallbackAttribute)
+      mutation.attributeName === "data-above-composer-conversation-id"
     ) {
       return true;
     }
@@ -1086,8 +1095,7 @@
       }
       if (
         mutation.type === "attributes" &&
-        (mutation.attributeName === "data-above-composer-conversation-id" ||
-          mutation.attributeName === conversationFallbackAttribute)
+        mutation.attributeName === "data-above-composer-conversation-id"
       ) {
         conversationChanged = true;
         continue;
@@ -1110,7 +1118,6 @@
       "class",
       "contenteditable",
       "data-above-composer-conversation-id",
-      conversationFallbackAttribute,
       "disabled",
       "hidden",
       "readonly",
@@ -1129,7 +1136,6 @@
       "aria-hidden",
       "contenteditable",
       "data-above-composer-conversation-id",
-      conversationFallbackAttribute,
       "disabled",
       "hidden",
       "readonly",

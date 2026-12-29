@@ -18,8 +18,7 @@ import {
 } from "@tabler/icons-react";
 
 import type {
-  FastContextToolsStatus,
-  Notice,
+  OlemStatus,
   PluginMarketplaceStatus,
   RuntimeStatus,
 } from "./App.types";
@@ -47,8 +46,7 @@ const OPTIMIZATION_FEATURE_ICONS: Record<
   typeof Activity
 > = {
   code: Code,
-  database: IconDatabase,
-  fastctx: Zap,
+  olem: Zap,
   notifications: PlugZap,
   subagent: Cpu,
 };
@@ -62,36 +60,31 @@ type OperationsRuntimeStatus = Pick<
   | "restartInProgress"
   | "maintenance"
   | "injectionScripts"
-  | "fastContextToolsActive"
+  | "olemActive"
+  | "olemLocalActive"
   | "subagentOptimizationActive"
   | "notificationChannelsActive"
   | "activeNotificationChannelCount"
-  | "traceLogWriteProtectionActive"
-  | "crashpadDiskProtectionActive"
 >;
 
 type OperationsPanelProps = {
   active?: boolean;
-  fastContextToolsStatus: FastContextToolsStatus;
+  olemStatus: OlemStatus;
   status: OperationsRuntimeStatus;
   busy: string | null;
   isBusy: boolean;
   pluginMarketplaceStatus: PluginMarketplaceStatus | null;
   onRepairPluginMarketplace: () => void;
-  onPrepareComputerUse: () => void;
-  computerUseNotice?: Notice | null;
   configRepairNotice?: { tone: "info" | "success" | "error"; text: string } | null;
 };
 
 function OperationsPanelComponent({
-  fastContextToolsStatus,
+  olemStatus,
   status,
   busy,
   isBusy,
   pluginMarketplaceStatus,
   onRepairPluginMarketplace,
-  onPrepareComputerUse,
-  computerUseNotice,
   configRepairNotice,
 }: OperationsPanelProps) {
   const [activeCardTitle, setActiveCardTitle] = useState<string | null>(null);
@@ -114,8 +107,6 @@ function OperationsPanelComponent({
   const pluginOk = pluginMarketplaceStatus?.status === "ready";
   const pluginStatusError = pluginMarketplaceStatus?.status === "error";
   const pluginRepairing = busy === "repair-plugin-marketplace";
-  const computerUse = pluginMarketplaceStatus?.computerUse;
-  const computerUsePreparing = busy === "prepare-computer-use";
   const pluginStatusKnown = Boolean(
     pluginMarketplaceStatus && !pluginStatusError,
   );
@@ -156,21 +147,23 @@ function OperationsPanelComponent({
     () =>
       buildEnabledOptimizationFeatures(
         { ...status, injectionScripts },
-        fastContextToolsStatus,
+        olemStatus,
       ).map((feature) => ({
         ...feature,
         icon: OPTIMIZATION_FEATURE_ICONS[feature.icon],
       })),
     [
-      fastContextToolsStatus.serverId,
-      fastContextToolsStatus.userConfigured,
+      olemStatus.serverId,
+      olemStatus.userConfigured,
+      olemStatus.externalServerEnabled,
+      olemStatus.detectionFailed,
+      olemStatus.available,
       status.activeNotificationChannelCount,
-      status.crashpadDiskProtectionActive,
-      status.fastContextToolsActive,
+      status.olemActive,
+      status.olemLocalActive,
       status.notificationChannelsActive,
       status.running,
       status.subagentOptimizationActive,
-      status.traceLogWriteProtectionActive,
       injectionScripts,
     ],
   );
@@ -420,13 +413,15 @@ function OperationsPanelComponent({
                 aria-label={`${item.title}（${item.label}），点击${isExpanded ? "收起" : "展开"}`}
               >
                 <span className="status-strip-head">
-                  <StatusIcon size={15} className="status-strip-icon" aria-hidden="true" />
-                  <strong>{item.title}</strong>
+                  <span className="status-strip-icon" aria-hidden="true">
+                    <StatusIcon size={16} />
+                  </span>
                   <span className="status-strip-state">
                     <span className="status-strip-dot" aria-hidden="true" />
                     {item.label}
                   </span>
                 </span>
+                <strong className="status-strip-title">{item.title}</strong>
                 <span className="status-strip-description">{item.description}</span>
                 <span className="status-strip-toggle">
                   {isExpanded ? "收起诊断" : "查看诊断"}
@@ -482,44 +477,6 @@ function OperationsPanelComponent({
                         );
                       })}
                     </div>
-                  )}
-
-                  {expandedStatusCard.title === "插件市场" && computerUse?.supported && (
-                    <section
-                      className="injection-status-section injection-mode-panel"
-                      aria-labelledby="computer-use-title"
-                    >
-                      <div className="injection-mode-copy">
-                        <div className="injection-mode-heading">
-                          <h4 id="computer-use-title">桌面操作插件</h4>
-                          <Badge variant={computerUse.ready ? "success" : "secondary"}>
-                            {computerUsePreparing ? "准备中" : computerUse.ready ? "已准备" : "待准备"}
-                          </Badge>
-                        </div>
-                        <p className="injection-mode-description">
-                          点击后准备本地资源，再到 Codex 插件页面安装或更新 Codey Computer Use；启停也在该页面管理。
-                        </p>
-                        {computerUseNotice && (
-                          <p
-                            role={computerUseNotice.tone === "error" ? "alert" : "status"}
-                            className={`mt-2 break-words text-xs ${computerUseNotice.tone === "error" ? "text-danger" : "text-success"}`}
-                          >
-                            {computerUseNotice.text}
-                          </p>
-                        )}
-                      </div>
-                      <div className="injection-mode-action">
-                        <Button
-                          variant="outline"
-                          size="xs"
-                          disabled={isBusy}
-                          onClick={onPrepareComputerUse}
-                        >
-                          {computerUsePreparing && <LoaderCircle className="animate-spin" aria-hidden="true" />}
-                          {computerUsePreparing ? "准备中" : computerUse.ready ? "重新准备" : "准备桌面插件"}
-                        </Button>
-                      </div>
-                    </section>
                   )}
 
                   {expandedStatusCard.showInjectionScripts && (
@@ -636,14 +593,12 @@ export const OperationsPanel = memo(OperationsPanelComponent, (prev, next) => {
   if (prev.active === false && next.active === false) return true;
   if (prev.active !== next.active) return false;
   return (
-    prev.fastContextToolsStatus === next.fastContextToolsStatus &&
+    prev.olemStatus === next.olemStatus &&
     prev.status === next.status &&
     prev.busy === next.busy &&
     prev.isBusy === next.isBusy &&
     prev.pluginMarketplaceStatus === next.pluginMarketplaceStatus &&
     prev.onRepairPluginMarketplace === next.onRepairPluginMarketplace &&
-    prev.onPrepareComputerUse === next.onPrepareComputerUse &&
-    prev.computerUseNotice === next.computerUseNotice &&
     prev.configRepairNotice === next.configRepairNotice
   );
 });

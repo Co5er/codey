@@ -1,10 +1,14 @@
-import { useId, useState, type ReactNode, type RefObject } from "react";
+import { useEffect, useId, useState, type ReactNode, type RefObject } from "react";
 import {
   IconBook2,
+  IconDatabaseExport,
   IconLayoutDashboard,
+  IconLayoutSidebarLeftCollapse,
+  IconLayoutSidebarLeftExpand,
   IconPlugConnected,
   IconRoute,
   IconServer,
+  IconSettings,
   IconSparkles,
   IconUsersGroup,
 } from "@tabler/icons-react";
@@ -18,9 +22,11 @@ const SETTINGS_PAGES = [
   { id: "plugins", title: "Codey 插件", icon: IconPlugConnected, group: "扩展生态" },
   { id: "mcp", title: "MCP 管理", icon: IconServer, group: "扩展生态" },
   { id: "skills", title: "Skill 管理", icon: IconBook2, group: "扩展生态" },
+  { id: "storageCleanup", title: "存储清理", icon: IconDatabaseExport, group: "系统维护" },
+  { id: "system", title: "系统设置", icon: IconSettings, group: "系统维护" },
 ] as const;
 
-const SETTINGS_GROUPS = ["核心配置", "扩展生态"] as const;
+const SETTINGS_GROUPS = ["核心配置", "扩展生态", "系统维护"] as const;
 const SETTINGS_GROUP_ENTRIES = SETTINGS_GROUPS.map(
   (group) => [group, SETTINGS_PAGES.filter((page) => page.group === group)] as const,
 );
@@ -34,7 +40,7 @@ const MENU_NAVIGATION_KEYS = new Set([
   "End",
 ]);
 
-type SettingsPageId = (typeof SETTINGS_PAGES)[number]["id"];
+export type SettingsPageId = (typeof SETTINGS_PAGES)[number]["id"];
 type SettingsSection = ReactNode | ((active: boolean) => ReactNode);
 
 type SettingsLayoutProps = {
@@ -43,7 +49,11 @@ type SettingsLayoutProps = {
   hidden?: boolean;
   sections: Record<SettingsPageId, SettingsSection>;
   sidebarFooter?: ReactNode;
+  contentHeader?: ReactNode;
+  /** 浮在内容区底部的操作条，例如未保存更改提示。 */
+  contentFooter?: ReactNode;
   contentRef?: RefObject<HTMLDivElement | null>;
+  navigationRequest?: { page: SettingsPageId; seq: number } | null;
 };
 
 function SettingsPageContent({ children, contentRef, labelledBy }: {
@@ -68,17 +78,23 @@ function SettingsPageContent({ children, contentRef, labelledBy }: {
   );
 }
 
-export function SettingsLayout({ active: layoutActive = true, brand, sections, sidebarFooter, contentRef, hidden = false }: SettingsLayoutProps) {
+export function SettingsLayout({ active: layoutActive = true, brand, sections, sidebarFooter, contentHeader, contentFooter, contentRef, hidden = false, navigationRequest }: SettingsLayoutProps) {
   const [activePage, setActivePage] = useState<SettingsPageId>("overview");
   const [visitedPages, setVisitedPages] = useState<ReadonlySet<SettingsPageId>>(
     () => new Set(["overview"]),
   );
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const id = useId();
 
   function selectPage(page: SettingsPageId) {
     setVisitedPages((visited) => visited.has(page) ? visited : new Set([...visited, page]));
     setActivePage(page);
   }
+
+  useEffect(() => {
+    if (!navigationRequest) return;
+    selectPage(navigationRequest.page);
+  }, [navigationRequest]);
 
   function handleMenuKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
     if (!MENU_NAVIGATION_KEYS.has(event.key)) return;
@@ -106,9 +122,27 @@ export function SettingsLayout({ active: layoutActive = true, brand, sections, s
   }
 
   return (
-    <div className="settings-layout" hidden={hidden}>
+    <div className={`settings-layout${sidebarCollapsed ? " is-sidebar-collapsed" : ""}`} hidden={hidden}>
       <nav className="settings-sidebar" aria-label="配置功能菜单">
-        {brand && <div className="settings-sidebar-header">{brand}</div>}
+        {brand && (
+          <div className="settings-sidebar-header">
+            {brand}
+            <button
+              type="button"
+              className="settings-sidebar-collapse-btn"
+              aria-label={sidebarCollapsed ? "展开侧栏" : "收起侧栏"}
+              title={sidebarCollapsed ? "展开侧栏" : "收起侧栏"}
+              aria-pressed={sidebarCollapsed}
+              onClick={() => setSidebarCollapsed((value) => !value)}
+            >
+              {sidebarCollapsed ? (
+                <IconLayoutSidebarLeftExpand size={15} stroke={1.8} aria-hidden="true" />
+              ) : (
+                <IconLayoutSidebarLeftCollapse size={15} stroke={1.8} aria-hidden="true" />
+              )}
+            </button>
+          </div>
+        )}
         <div className="settings-sidebar-menu" onKeyDown={handleMenuKeyDown}>
           {SETTINGS_GROUP_ENTRIES.map(([group, pages]) => (
             <div key={group} className="settings-nav-group">
@@ -121,12 +155,15 @@ export function SettingsLayout({ active: layoutActive = true, brand, sections, s
                     id={`${id}-menu-${page.id}`}
                     type="button"
                     className="settings-nav-item"
+                    title={sidebarCollapsed ? page.title : undefined}
                     aria-current={activePage === page.id ? "page" : undefined}
                     aria-controls={`${id}-page-${page.id}`}
                     onClick={() => selectPage(page.id)}
                   >
-                    <Icon size={18} stroke={1.85} aria-hidden="true" />
-                    <span>{page.title}</span>
+                    <span className="settings-nav-icon" aria-hidden="true">
+                      <Icon size={16} stroke={1.85} />
+                    </span>
+                    <span className="settings-nav-label">{page.title}</span>
                   </button>
                 );
               })}
@@ -137,6 +174,7 @@ export function SettingsLayout({ active: layoutActive = true, brand, sections, s
       </nav>
 
       <div className="settings-content" id="codey-settings-content" tabIndex={-1}>
+        {contentHeader}
         {/* 首次访问时挂载模块，之后保留草稿、展开状态和异步加载结果。 */}
         {SETTINGS_PAGES.map((page) => {
           const active = layoutActive && !hidden && activePage === page.id;
@@ -160,6 +198,7 @@ export function SettingsLayout({ active: layoutActive = true, brand, sections, s
             </section>
           );
         })}
+        {contentFooter}
       </div>
     </div>
   );

@@ -1089,6 +1089,15 @@ impl PendingNativeCompactionBinding {
         self.commit(true, None, None, false);
     }
 
+    // Keep the generation guards from before the first attempt, even if a 429 changed
+    // the destination while a different request for the same thread was in flight.
+    pub(super) fn complete_on(mut self, target: Option<RouteSelection>) {
+        if let Some(target) = target {
+            self.resolved = target;
+        }
+        self.complete();
+    }
+
     pub(super) fn commit(
         self,
         native: bool,

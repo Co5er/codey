@@ -11,14 +11,15 @@ use std::time::Duration;
 
 mod config_apply;
 mod config_repair;
-mod diagnostics;
 mod extensions;
 mod models;
 mod native_plugins;
 mod official_accounts;
 mod plugins;
 mod prompt_optimization;
+mod quota_pricing;
 mod runtime;
+mod storage_cleanup;
 mod updates;
 mod webhooks;
 mod wechat_claw;
@@ -28,10 +29,13 @@ use codey_runtime_core::app_paths::{
     build_codex_executable, normalize_codex_app_path_checked,
     resolve_validated_codex_app_dir_with_saved_checked,
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, Notify, RwLock, oneshot, watch};
 
+pub(crate) use models::{
+    config_requires_codey_catalog_on_disk, native_subagent_model_state, native_upstream_model,
+};
 #[cfg(test)]
 use models::{
     config_with_current_provider_models, config_with_launch_pinned_transport,
@@ -43,13 +47,11 @@ use models::{
 };
 use models::{
     current_model_state_async, current_provider_status_async,
-    native_web_search_capability_requires_restart, official_route_snapshots_for_runtime,
-    reconcile_subagent_models_for_mode, runtime_renderer_model_catalog,
-    runtime_supports_current_routes_for_hot_reload, sync_current_third_party_provider_state,
-    sync_provider_models_for_launch, websocket_transport_requires_restart,
+    native_web_search_capability_requires_restart, reconcile_subagent_models_for_mode,
+    runtime_renderer_model_catalog, runtime_supports_current_routes_for_hot_reload,
+    sync_current_third_party_provider_state, sync_provider_models_for_launch,
+    websocket_transport_requires_restart,
 };
-pub(crate) use models::{native_subagent_model_state, native_upstream_model};
-use plugins::{plugin_marketplace_status, prepare_computer_use, repair_plugin_marketplace};
 use prompt_optimization::{
     fetch_prompt_optimization_models_command, optimize_prompt_command,
     test_prompt_optimization_command,
@@ -65,10 +67,10 @@ pub use runtime::{
 };
 use updates::current_update_platform;
 #[cfg(test)]
-pub(crate) use updates::{UpdateAssetInfo, UpdateCheck};
+pub(crate) use updates::{UpdateAssetInfo, UpdateCheck, mark_update_downloading_for_test};
 pub(crate) use updates::{
     UpdateCandidate, UpdateDownload, check_for_update_candidate, download_update_candidate,
-    start_downloaded_update,
+    is_update_path_actively_downloading, start_downloaded_update,
 };
 #[cfg(test)]
 use updates::{UpdateManifest, assess_update_manifest, current_update_arch};
@@ -83,18 +85,13 @@ use wechat_claw::{
 
 use crate::account_usage;
 use crate::cdp;
-use crate::codex_config::{
-    FastContextToolsStatus, codex_home, fast_context_tools_status, reconcile_runtime_subagent_roles,
-};
+use crate::codex_config::{OlemStatus, codex_home, olem_status, reconcile_runtime_subagent_roles};
 use crate::codex_provider;
 use crate::codex_provider::OfficialAccountProfileStatus;
 use crate::config::{
     CodeyConfig, ConfigStore, LaunchOfficialAccountStatus, MAX_ROUTE_NAME_CHARS,
     PromptOptimizationConfig, ProviderProfile, SUBAGENT_ROLE_DEFAULT, SUBAGENT_ROLE_IDS,
     SubagentRoleConfig, validate_provider_profiles,
-};
-use crate::crashpad_pending_guard::{
-    self, CrashpadPendingStatsHandle, CrashpadPendingStatsSnapshot,
 };
 use crate::error_log;
 #[cfg(windows)]
@@ -106,12 +103,10 @@ use crate::model_id;
 use crate::notifications::NotificationChannelConfig;
 use crate::official_accounts::OfficialAccountStore;
 use crate::pending_approval;
-use crate::plugin_marketplace;
 use crate::route_request_log::RouteRequestLogQuery;
 use crate::route_request_log::RouteRequestLogReconfigure;
 use crate::session_metadata;
 use crate::session_transfer;
-use crate::trace_log_guard;
 
 const STARTUP_PROVIDER_MODEL_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_VISIBLE_SESSION_TIMESTAMPS: usize = 200;
@@ -119,6 +114,7 @@ const MAX_VISIBLE_SESSION_TIMESTAMPS: usize = 200;
 pub struct AppState {
     pub store: ConfigStore,
     pub config: RwLock<CodeyConfig>,
+    pub(crate) olem: crate::olem_manager::Manager,
     config_write_lock: Mutex<()>,
     provider_model_sync_lock: Mutex<()>,
     config_apply: BlockingMutex<config_apply::ApplyQueue>,
@@ -150,12 +146,8 @@ pub struct AppState {
     pub runtime: Mutex<Option<Arc<CodeyRuntime>>>,
     pub(crate) failed_runtime_start: Mutex<Option<Arc<crate::launcher::PendingRuntimeCleanup>>>,
     runtime_operation: Mutex<()>,
-    diagnostic_storage_operation: Mutex<()>,
-    trace_log_write_protection_active: AtomicBool,
-    trace_log_guard_state: Arc<trace_log_guard::TraceLogGuardState>,
     #[cfg(test)]
     slow_apply_test: slow_apply_tests::TestHooks,
-    pub crashpad_pending_stats: CrashpadPendingStatsHandle,
     pub startup_error: RwLock<Option<String>>,
     /// Kept apart from `startup_error`, which each launch overwrites and hot
     /// reloads treat as an untrusted runtime.
@@ -166,7 +158,7 @@ pub struct AppState {
     restart_in_progress: AtomicBool,
     shutting_down: AtomicBool,
     restart_task: Mutex<Option<ScheduledRestart>>,
-    runtime_generation: AtomicU64,
+    pub(crate) runtime_generation: AtomicU64,
     runtime_intent: watch::Sender<u64>,
     #[cfg(any(windows, test))]
     codex_crash_recovery: Mutex<runtime::CrashRecoveryBudget>,
@@ -193,6 +185,8 @@ pub struct AppState {
     #[cfg(test)]
     restart_operation_pending: Notify,
     shutdown_reason: watch::Sender<Option<AppShutdownReason>>,
+    storage_cleanup_scan: Mutex<Option<storage_cleanup::ActiveStorageScan>>,
+    storage_cleanup_snapshot: Mutex<Option<crate::storage_cleanup::ScanSnapshot>>,
 }
 
 struct OfficialAccountProbePrewarm {
@@ -263,18 +257,34 @@ fn shared_http_client_builder() -> reqwest::ClientBuilder {
 
 impl Default for AppState {
     fn default() -> Self {
-        Self::with_store(ConfigStore::default())
+        let store = ConfigStore::default();
+        #[cfg(not(test))]
+        {
+            static LOAD_COOLDOWN_SETTINGS: std::sync::Once = std::sync::Once::new();
+            LOAD_COOLDOWN_SETTINGS.call_once(|| {
+                let accounts = OfficialAccountStore::for_config_path(store.path());
+                if let Ok((mode, disabled)) = accounts.failover_settings() {
+                    crate::local_router::account_cooldown::initialize(store.path(), mode, disabled);
+                }
+            });
+        }
+        Self::with_store(store)
     }
 }
 
 impl AppState {
+    #[cfg(test)]
+    pub(crate) fn with_test_store(directory: &Path) -> Self {
+        Self::with_store(ConfigStore::new(directory.join("config.json")))
+    }
+
     fn with_store(store: ConfigStore) -> Self {
         let (config, config_load_error) = load_config_or_defaults(&store);
-        let protect_crashpad_pending = config.protect_crashpad_pending;
         let (shutdown_reason, _) = watch::channel(None);
         Self {
             store,
             config: RwLock::new(config),
+            olem: crate::olem_manager::Manager::default(),
             config_write_lock: Mutex::new(()),
             provider_model_sync_lock: Mutex::new(()),
             config_apply: BlockingMutex::new(config_apply::ApplyQueue::default()),
@@ -294,12 +304,8 @@ impl AppState {
             runtime: Mutex::new(None),
             failed_runtime_start: Mutex::new(None),
             runtime_operation: Mutex::new(()),
-            diagnostic_storage_operation: Mutex::new(()),
-            trace_log_write_protection_active: AtomicBool::new(false),
-            trace_log_guard_state: Arc::new(trace_log_guard::TraceLogGuardState::default()),
             #[cfg(test)]
             slow_apply_test: slow_apply_tests::TestHooks::default(),
-            crashpad_pending_stats: CrashpadPendingStatsHandle::idle(protect_crashpad_pending),
             startup_error: RwLock::new(None),
             config_load_error,
             available_update: RwLock::new(None),
@@ -339,6 +345,8 @@ impl AppState {
             #[cfg(test)]
             restart_operation_pending: Notify::new(),
             shutdown_reason,
+            storage_cleanup_scan: Mutex::new(None),
+            storage_cleanup_snapshot: Mutex::new(None),
         }
     }
 
@@ -484,7 +492,7 @@ impl AppState {
                 value
             }
             "/backend/health" => json!({"status":"ok"}),
-            "/account/usage" => account_usage_snapshot(self).await,
+            "/account/usage" => account_usage_snapshot(self, &payload).await,
             "/session/wake-watcher" => {
                 self.session_scan_wake.notify_one();
                 json!({"status":"ok"})
@@ -512,31 +520,60 @@ impl AppState {
                 })
                 .await
             }
+            _ => self.session_request(&path, payload).await.unwrap_or_else(|message| json!({
+                "status":"failed","code":"invalid_argument","message":format!("{path} 参数错误：{message}")
+            })),
+        }
+    }
+
+    async fn session_request(
+        self: &Arc<Self>,
+        path: &str,
+        mut payload: Value,
+    ) -> Result<Value, String> {
+        Ok(match path {
             "/session/stats" => {
+                if payload.get("sessionId").is_none() && payload.get("threadId").is_some() {
+                    return Err("需要字段 \"sessionId\"，检测到误传了 \"threadId\"".into());
+                }
+                if let Some(raw) = payload.get("sessionId")
+                    && !raw.is_null()
+                    && !raw.is_string()
+                {
+                    return Err("\"sessionId\" 必须是字符串".into());
+                }
                 let session_id = bridge_string(&payload, "sessionId");
                 if session_id.is_empty() {
-                    return json!({"status":"ok", "stats": null});
+                    return Ok(json!({"status":"ok", "stats": null}));
                 }
                 let runtime = self.runtime.lock().await.clone();
+                let usage_provider = runtime
+                    .as_ref()
+                    .and_then(|runtime| runtime.session_usage_provider(&session_id));
                 let runtime_stats =
                     runtime.and_then(|runtime| runtime.conversation_stats_registry());
-                let stats = crate::conversation_stats::snapshot_with_history(
-                    codex_home().to_path_buf(),
-                    session_id,
-                    runtime_stats,
-                )
-                .await;
-                json!({"status":"ok", "stats": stats})
+                blocking_value("读取会话统计", move || {
+                    let stats = crate::conversation_stats::snapshot_with_history(
+                        codex_home(),
+                        &session_id,
+                        runtime_stats,
+                    )?;
+                    Ok(json!({"status":"ok", "stats": stats, "usageProvider": usage_provider}))
+                })
+                .await
             }
             "/session/model" => {
-                let thread_id = bridge_string(&payload, "threadId");
+                if payload.get("threadId").is_none() && payload.get("sessionId").is_some() {
+                    return Err("需要字段 \"threadId\"，检测到误传了 \"sessionId\"".into());
+                }
+                let thread_id = string_argument(&payload, "threadId")?;
                 let home = codex_home();
                 blocking_value("读取会话模型", move || {
                     crate::session_model::read(home, &thread_id)
                 })
                 .await
             }
-            "/session/titles" => cache_session_titles(self, &payload).await,
+            "/session/titles" => cache_session_titles(self, &payload).await?,
             "/session/timestamps" => {
                 let session_ids =
                     bridge_string_array(&payload, "sessionIds", MAX_VISIBLE_SESSION_TIMESTAMPS);
@@ -553,7 +590,7 @@ impl AppState {
                 }
             }
             "/session/export/start" => {
-                let session_id = bridge_string(&payload, "sessionId");
+                let session_id = string_argument(&payload, "sessionId")?;
                 let home = codex_home();
                 blocking_value("准备会话导出", move || {
                     session_transfer::start_export_transfer(home, &session_id)
@@ -561,10 +598,8 @@ impl AppState {
                 .await
             }
             "/session/export/chunk" => {
-                let transfer_id = bridge_string(&payload, "transferId");
-                let Some(offset) = bridge_u64(&payload, "offset") else {
-                    return api_error_message("缺少会话导出分块偏移");
-                };
+                let transfer_id = string_argument(&payload, "transferId")?;
+                let offset = bridge_u64(&payload, "offset").ok_or("offset 必须是非负整数")?;
                 let home = codex_home();
                 blocking_value("读取会话导出分块", move || {
                     session_transfer::read_export_transfer_chunk(home, &transfer_id, offset)
@@ -572,7 +607,7 @@ impl AppState {
                 .await
             }
             "/session/export/finish" | "/session/export/abort" => {
-                let transfer_id = bridge_string(&payload, "transferId");
+                let transfer_id = string_argument(&payload, "transferId")?;
                 let home = codex_home();
                 blocking_value("清理会话导出", move || {
                     session_transfer::finish_export_transfer(home, &transfer_id)?;
@@ -588,11 +623,12 @@ impl AppState {
                 .await
             }
             "/session/import/chunk" => {
-                let transfer_id = bridge_string(&payload, "transferId");
-                let data = bridge_string(&payload, "data");
-                let Some(offset) = bridge_u64(&payload, "offset") else {
-                    return api_error_message("缺少会话导入分块偏移");
+                let transfer_id = string_argument(&payload, "transferId")?;
+                let data = match payload.get_mut("data").map(Value::take) {
+                    Some(Value::String(data)) if !data.is_empty() => data,
+                    _ => return Err("data 必须是非空 Base64 字符串".into()),
                 };
+                let offset = bridge_u64(&payload, "offset").ok_or("offset 必须是非负整数")?;
                 let home = codex_home();
                 blocking_value("写入会话导入分块", move || {
                     session_transfer::append_import_transfer_chunk(
@@ -605,8 +641,10 @@ impl AppState {
                 .await
             }
             "/session/import/finish" => {
-                let transfer_id = bridge_string(&payload, "transferId");
-                let project_path = bridge_string(&payload, "projectPath");
+                let transfer_id = string_argument(&payload, "transferId")?;
+                let project_path = optional_argument::<Option<String>>(&payload, "projectPath")?
+                    .flatten()
+                    .unwrap_or_default();
                 let home = codex_home();
                 blocking_value("完成会话导入", move || {
                     session_transfer::finish_import_transfer(home, &project_path, &transfer_id)
@@ -614,7 +652,7 @@ impl AppState {
                 .await
             }
             "/session/import/abort" => {
-                let transfer_id = bridge_string(&payload, "transferId");
+                let transfer_id = string_argument(&payload, "transferId")?;
                 let home = codex_home();
                 blocking_value("清理会话导入", move || {
                     session_transfer::abort_import_transfer(home, &transfer_id)?;
@@ -623,60 +661,14 @@ impl AppState {
                 .await
             }
             "/session/delete-messages" => {
-                let session_id = bridge_string(&payload, "sessionId");
-                let message_ids = payload
-                    .get("messageIds")
-                    .and_then(Value::as_array)
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                delete_selected_messages(session_id, message_ids)
-                    .await
-                    .unwrap_or_else(api_error_message)
-            }
-            "/plugins/list" => {
-                let home = codex_home();
-                let plugins_home = home;
-                match tokio::task::spawn_blocking(move || {
-                    plugin_marketplace::list_plugins(plugins_home)
+                let (session_id, message_ids) = deletion_arguments(&payload)?;
+                blocking_value("删除会话消息", move || {
+                    delete_messages_persistently(codex_home(), &session_id, &message_ids)
                 })
                 .await
-                {
-                    Ok(Ok(result)) => result,
-                    Ok(Err(error)) => {
-                        error_log::record_failure_async(
-                            "patch_status_failed",
-                            "list_plugins",
-                            format!("{error:#}"),
-                            json!({
-                                "codexHome": home,
-                            }),
-                        )
-                        .await;
-                        api_error_message(error.to_string())
-                    }
-                    Err(error) => {
-                        error_log::record_failure_async(
-                            "patch_status_failed",
-                            "list_plugins",
-                            error.to_string(),
-                            json!({
-                                "codexHome": home,
-                                "taskJoinFailed": true,
-                            }),
-                        )
-                        .await;
-                        api_error_message(format!("插件列表任务异常退出：{error}"))
-                    }
-                }
             }
             _ => json!({"status":"failed","message":format!("未知 Codey 路由：{path}")}),
-        }
+        })
     }
 }
 
@@ -1220,12 +1212,63 @@ fn persisted_config_changed(previous: &CodeyConfig, next: &CodeyConfig) -> bool 
 }
 
 pub async fn invoke_api(state: &Arc<AppState>, command: &str, args: Value) -> Value {
-    let result = match command {
+    invoke_command(state, command, args)
+        .await
+        .unwrap_or_else(api_error_message)
+}
+
+async fn invoke_command(
+    state: &Arc<AppState>,
+    command: &str,
+    args: Value,
+) -> Result<Value, String> {
+    use crate::olem_manager::{self, Action};
+    let component_result = |result: anyhow::Result<OlemStatus>| {
+        result
+            .map(|status| json!(status))
+            .map_err(|error| format!("{error:#}"))
+    };
+    match command {
         "load_codey_config" => load_codey_config(state).await,
-        "save_codey_config" => match codey_config_save_input(&args) {
-            Ok(input) => save_codey_config_input(state, input).await,
-            Err(error) => Err(error),
-        },
+        "get_olem_status" => component_result(olem_manager::status(state).await),
+        "discover_local_olem" => {
+            olem_manager::local::discover(state, optional_argument(&args, "selected")?)
+                .await
+                .map(|v| json!(v))
+                .map_err(|e| format!("{e:#}"))
+        }
+        "pick_local_olem" => olem_manager::local::pick(state)
+            .await
+            .map(|v| json!(v))
+            .map_err(|e| format!("{e:#}")),
+        "check_local_olem_version" => {
+            olem_manager::local::check_version(state, argument(&args, "path")?)
+                .await
+                .map(|v| json!(v))
+                .map_err(|e| format!("{e:#}"))
+        }
+        "verify_local_olem" => olem_manager::local::verify(state, argument(&args, "path")?)
+            .await
+            .map(|v| json!(v))
+            .map_err(|e| format!("{e:#}")),
+        "check_olem_update" => component_result(olem_manager::start(state, Action::Check).await),
+        "install_olem" => {
+            let version = optional_argument(&args, "version")?;
+            component_result(olem_manager::start(state, Action::Install(version)).await)
+        }
+        "query_olem_gain" => tokio::task::spawn_blocking(|| {
+            let gain = crate::codex_config::query_olem_gain(codex_home())?;
+            serde_json::to_value(gain).map_err(anyhow::Error::from)
+        })
+        .await
+        .map_err(|error| format!("Olem 收益统计任务异常退出：{error}"))?
+        .map_err(|error| format!("无法读取 Olem 收益：{error:#}")),
+        "open_olem_repository" => {
+            open_browser_page("https://github.com/SuperGness/olem".into()).await
+        }
+        "save_codey_config" => {
+            save_codey_config_input(state, codey_config_save_input(&args)?).await
+        }
         "sync_current_provider"
         | "set_route_enabled"
         | "reorder_route_models"
@@ -1235,48 +1278,51 @@ pub async fn invoke_api(state: &Arc<AppState>, command: &str, args: Value) -> Va
         | "save_default_model"
         | "save_official_route_models" => models::invoke(state, command, &args).await,
         "runtime_status" => {
-            let refresh_injection_status = args
-                .get("refreshInjectionStatus")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            runtime_status_with_options(state, refresh_injection_status).await
+            let refresh = optional_argument(&args, "refreshInjectionStatus")?.unwrap_or(false);
+            runtime_status_with_options(state, refresh).await
         }
         "open_route_request_logs" => {
             open_route_request_logs(state, args.get("theme").and_then(Value::as_str)).await
         }
         "query_route_request_logs" => {
-            match serde_json::from_value::<RouteRequestLogQuery>(args.clone()) {
-                Ok(query) => query_route_request_logs(state, query).await,
-                Err(error) => Err(format!("请求日志查询参数无效：{error}")),
-            }
+            let query = serde_json::from_value(args)
+                .map_err(|error| format!("请求日志查询参数无效：{error}"))?;
+            query_route_request_logs(state, query).await
         }
         "query_route_request_log_models" => {
-            match serde_json::from_value::<crate::route_request_log::RouteRequestLogModelQuery>(
-                args.clone(),
-            ) {
-                Ok(query) => {
-                    let backend = state.config.read().await.route_request_log.backend;
-                    let root = codey_runtime_core::paths::default_app_state_dir();
-                    tokio::task::spawn_blocking(move || {
-                        crate::route_request_log::query_route_request_log_models(
-                            &root, backend, query,
-                        )
-                        .and_then(|page| serde_json::to_value(page).map_err(Into::into))
-                    })
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(|result| {
-                        result.map_err(|error| format!("查询模型候选失败：{error:#}"))
-                    })
-                }
-                Err(error) => Err(format!("模型候选查询参数无效：{error}")),
-            }
+            let query = serde_json::from_value(args)
+                .map_err(|error| format!("模型候选查询参数无效：{error}"))?;
+            let backend = state.config.read().await.route_request_log.backend;
+            let root = codey_runtime_core::paths::default_app_state_dir();
+            tokio::task::spawn_blocking(move || {
+                let page = crate::route_request_log::query_route_request_log_models(
+                    &root, backend, query,
+                )?;
+                serde_json::to_value(page).map_err(anyhow::Error::from)
+            })
+            .await
+            .map_err(|error| format!("查询模型候选任务异常退出：{error}"))?
+            .map_err(|error| format!("查询模型候选失败：{error:#}"))
         }
         "query_route_request_log_stats" => {
-            match serde_json::from_value::<RouteRequestLogQuery>(args.clone()) {
-                Ok(query) => query_route_request_log_stats(state, query).await,
-                Err(error) => Err(format!("请求日志统计参数无效：{error}")),
-            }
+            let query = serde_json::from_value(args)
+                .map_err(|error| format!("请求日志统计参数无效：{error}"))?;
+            query_route_request_log_stats(state, query).await
+        }
+        "query_quota_pricing" => {
+            Ok(quota_pricing::query(args["force"].as_bool().unwrap_or(false)).await)
+        }
+        "query_native_quota_usage" => {
+            let root = codey_runtime_core::paths::default_app_state_dir();
+            let accounts = state.official_accounts();
+            tokio::task::spawn_blocking(move || {
+                serde_json::to_value(crate::route_request_log::query_native_quota_usage(
+                    &root, &accounts, None,
+                ))
+            })
+            .await
+            .map_err(|_| "原生用量查询任务失败".to_string())
+            .and_then(|value| value.map_err(|_| "原生用量序列化失败".to_string()))
         }
         "query_route_request_log_quota_usage" => {
             match serde_json::from_value::<crate::route_request_log::RouteRequestLogQuotaQuery>(
@@ -1288,16 +1334,20 @@ pub async fn invoke_api(state: &Arc<AppState>, command: &str, args: Value) -> Va
         }
         "clear_route_request_logs" => clear_route_request_logs(state).await,
         "restart_codey" => schedule_restart_codey_runtime(state).await,
-        "clear_diagnostic_storage" | "repair_codex_config" => {
-            diagnostics::invoke(state, command, &args).await
-        }
+        "repair_codex_config" => config_repair::repair_codex_config(state).await,
         "test_notification_channel" => {
-            match argument::<NotificationChannelConfig>(&args, "channel") {
-                Ok(channel) => test_notification_channel(state, channel).await,
-                Err(error) => Err(error),
-            }
+            test_notification_channel(
+                state,
+                argument::<NotificationChannelConfig>(&args, "channel")?,
+            )
+            .await
         }
         "query_official_account_usage"
+        | "query_official_account_cooldowns"
+        | "set_official_account_failover_mode"
+        | "set_official_account_failover_enabled"
+        | "clear_official_account_cooldown"
+        | "query_official_account_subscription"
         | "store_official_account_usage"
         | "list_official_accounts"
         | "refresh_official_account_routes"
@@ -1316,35 +1366,31 @@ pub async fn invoke_api(state: &Arc<AppState>, command: &str, args: Value) -> Va
         | "submit_official_account_siwc_callback"
         | "remove_official_account_siwc" => official_accounts::invoke(state, command, &args).await,
         "start_wechat_claw_login" => start_wechat_claw_login(state).await,
-        "poll_wechat_claw_login" => match string_argument(&args, "loginId") {
-            Ok(login_id) => poll_wechat_claw_login(state, login_id).await,
-            Err(error) => Err(error),
-        },
-        "optimize_prompt" => match string_argument(&args, "text") {
-            Ok(text) => optimize_prompt_command(state, text).await,
-            Err(error) => Err(error),
-        },
+        "poll_wechat_claw_login" => {
+            poll_wechat_claw_login(state, string_argument(&args, "loginId")?).await
+        }
+        "optimize_prompt" => optimize_prompt_command(state, string_argument(&args, "text")?).await,
         "test_prompt_optimization" => {
-            match optional_argument::<PromptOptimizationConfig>(&args, "config") {
-                Ok(draft) => test_prompt_optimization_command(state, draft).await,
-                Err(error) => Err(error),
-            }
+            test_prompt_optimization_command(
+                state,
+                optional_argument::<PromptOptimizationConfig>(&args, "config")?,
+            )
+            .await
         }
         "fetch_prompt_optimization_models" => {
-            match optional_argument::<PromptOptimizationConfig>(&args, "config") {
-                Ok(draft) => fetch_prompt_optimization_models_command(state, draft).await,
-                Err(error) => Err(error),
-            }
+            fetch_prompt_optimization_models_command(
+                state,
+                optional_argument::<PromptOptimizationConfig>(&args, "config")?,
+            )
+            .await
         }
         "check_for_updates"
         | "get_device_machine_no"
         | "download_update"
         | "update_install_report"
         | "install_downloaded_update" => updates::invoke(state, command, &args).await,
-        "plugin_marketplace_status" => plugin_marketplace_status().await,
+        "plugin_marketplace_status" | "repair_plugin_marketplace" => plugins::invoke(command).await,
         "codex_extensions" => extensions::invoke(state, &args).await,
-        "repair_plugin_marketplace" => repair_plugin_marketplace().await,
-        "prepare_computer_use" => prepare_computer_use().await,
         "get_codey_plugin_host_info"
         | "validate_codey_plugin_config"
         | "list_codey_plugins"
@@ -1359,9 +1405,13 @@ pub async fn invoke_api(state: &Arc<AppState>, command: &str, args: Value) -> Va
         | "open_codey_plugin_logs"
         | "clear_codey_plugin_logs"
         | "invoke_codey_plugin" => native_plugins::invoke(command, &args).await,
+        "scan_storage_cleanup"
+        | "cancel_storage_cleanup_scan"
+        | "get_storage_cleanup_scan_progress"
+        | "execute_storage_cleanup"
+        | "reveal_storage_cleanup_path" => storage_cleanup::invoke(state, command, &args).await,
         _ => Err(format!("未知 Codey API 命令：{command}")),
-    };
-    result.unwrap_or_else(api_error_message)
+    }
 }
 
 pub async fn open_route_request_logs(
@@ -1375,7 +1425,10 @@ pub async fn open_route_request_logs(
         .as_ref()
         .and_then(|runtime| runtime.local_router_endpoint())
         .ok_or_else(|| "本地路由尚未运行，无法打开请求日志".to_string())?;
-    let url = endpoint.request_log_url(theme);
+    open_browser_page(endpoint.request_log_url(theme)).await
+}
+
+async fn open_browser_page(url: String) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || open_system_browser(&url))
         .await
         .map_err(|error| format!("打开系统浏览器任务异常退出：{error}"))??;
@@ -1534,14 +1587,39 @@ async fn query_route_request_log_quota_usage(
 ) -> Result<Value, String> {
     let backend = state.config.read().await.route_request_log.backend;
     let root = codey_runtime_core::paths::default_app_state_dir();
-    let usage = tokio::task::spawn_blocking(move || {
-        crate::route_request_log::query_route_request_log_quota_usage(&root, backend, query)
+    let accounts = state.official_accounts();
+    let mut value = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        let mut usage = crate::route_request_log::query_route_request_log_quota_usage(
+            &root,
+            backend,
+            query.clone(),
+        )?;
+        let mut native_calls = 0;
+        let mut partial = false;
+        if let Some(id) = query.official_account_id.as_deref()
+            && !id.trim().is_empty()
+            && query.provider.is_none()
+        {
+            let native = crate::route_request_log::query_native_quota_usage(
+                &root,
+                &accounts,
+                Some((id.trim(), query.from_unix_ms, query.to_unix_ms)),
+            );
+            native_calls = native.groups.iter().map(|g| g.calls).sum::<u64>();
+            partial = native.partial;
+            usage.groups.extend(native.groups);
+            usage.total_calls += native_calls;
+            // NDJSON 不能按窗口查询，原生记录仍然可以独立展示。
+            usage.queryable = true;
+        }
+        let mut value = serde_json::to_value(usage)?;
+        value["nativeCalls"] = json!(native_calls);
+        value["nativePartial"] = json!(partial);
+        Ok(value)
     })
     .await
     .map_err(|error| format!("额度窗口用量查询任务异常退出：{error}"))?
     .map_err(|error| format!("查询额度窗口用量失败：{error:#}"))?;
-    let mut value =
-        serde_json::to_value(usage).map_err(|error| format!("额度窗口用量序列化失败：{error}"))?;
     let runtime = state.runtime.lock().await.clone();
     if let Some(runtime) = runtime {
         value["recordingHealth"] = serde_json::to_value(runtime.request_log_health().await)
@@ -1550,7 +1628,9 @@ async fn query_route_request_log_quota_usage(
     Ok(value)
 }
 
-pub async fn clear_route_request_logs(state: &Arc<AppState>) -> Result<Value, String> {
+pub(crate) async fn clear_route_request_logs_raw(
+    state: &Arc<AppState>,
+) -> crate::route_request_log::RouteRequestLogClearResult {
     // Keep the runtime decision stable while the controller serializes the
     // writer shutdown/delete/restart sequence. This does not stop or lock the
     // request forwarding task itself.
@@ -1580,6 +1660,14 @@ pub async fn clear_route_request_logs(state: &Arc<AppState>) -> Result<Value, St
             ),
         }
     };
+    if result.error.is_none() {
+        crate::conversation_stats::clear_turn_cache();
+    }
+    result
+}
+
+pub async fn clear_route_request_logs(state: &Arc<AppState>) -> Result<Value, String> {
+    let result = clear_route_request_logs_raw(state).await;
     serde_json::to_value(result).map_err(|error| format!("请求日志清理结果序列化失败：{error}"))
 }
 
@@ -1610,12 +1698,8 @@ pub async fn load_codey_config(state: &Arc<AppState>) -> Result<Value, String> {
     timings.mark("providerStatusMs");
     let model_state = current_model_state_async(&config).await?;
     timings.mark("modelStateMs");
-    let fast_context_tools_status = current_fast_context_tools_status();
-    let mut public_config = redacted_config(&config);
-    public_config.fast_context_tools = embedded_fast_context_tools_enabled(
-        public_config.fast_context_tools,
-        &fast_context_tools_status,
-    );
+    let olem_status = current_olem_status(state);
+    let public_config = redacted_config(&config);
     timings.mark("publicConfigMs");
     Ok(json!({
         "config": public_config,
@@ -1626,7 +1710,7 @@ pub async fn load_codey_config(state: &Arc<AppState>) -> Result<Value, String> {
         "officialAccountStatus": config.official_account_status_this_launch,
         "providerStatus": provider_status,
         "modelState": model_state,
-        "fastContextToolsStatus": fast_context_tools_status,
+        "olemStatus": olem_status,
     }))
 }
 
@@ -1737,6 +1821,51 @@ fn validate_codex_app_path(path: &str) -> Result<PathBuf, String> {
     Ok(app_dir)
 }
 
+#[cfg(any(windows, test))]
+fn refreshed_store_codex_app_path_to_persist(
+    configured_app_path: &str,
+    resolved_app_dir: &Path,
+) -> Option<String> {
+    let configured = configured_app_path.trim();
+    if configured.is_empty() {
+        return None;
+    }
+    let configured_package =
+        codey_runtime_core::app_paths::packaged_selection_full_name(Path::new(configured))?;
+    let resolved_package = codey_runtime_core::app_paths::packaged_app_full_name(resolved_app_dir)?;
+    if configured_package.eq_ignore_ascii_case(&resolved_package)
+        && Path::new(configured).try_exists().unwrap_or(false)
+    {
+        return None;
+    }
+    let updated = resolved_app_dir.to_string_lossy().to_string();
+    (updated != configured).then_some(updated)
+}
+
+#[cfg(windows)]
+async fn persist_refreshed_windows_codex_app_path(
+    state: &Arc<AppState>,
+    expected_configured_path: &str,
+    updated_app_path: String,
+) {
+    let _config_write_guard = state.config_write_lock.lock().await;
+    let previous = state.config.read().await.clone();
+    if previous.codex_app_path.trim() != expected_configured_path {
+        return;
+    }
+    let mut next = previous;
+    next.codex_app_path = updated_app_path;
+    next.settings_revision = next.settings_revision.saturating_add(1);
+    match save_config_to_store(state, next).await {
+        Ok(saved) => {
+            *state.config.write().await = saved;
+        }
+        Err(error) => {
+            eprintln!("保存刷新后的 Windows Store Codex 应用路径失败，继续本次启动：{error}");
+        }
+    }
+}
+
 #[cfg(windows)]
 async fn ensure_windows_codex_app_path(state: &Arc<AppState>) -> Result<(), String> {
     let configured_app_path = state.config.read().await.codex_app_path.trim().to_string();
@@ -1750,7 +1879,12 @@ async fn ensure_windows_codex_app_path(state: &Arc<AppState>) -> Result<(), Stri
     })
     .await
     .map_err(|error| format!("检测 Codex 桌面应用目录的任务异常退出：{error}"))?;
-    if matches!(&resolved, Ok(Some(_))) {
+    if let Ok(Some(app_dir)) = &resolved {
+        if let Some(updated) =
+            refreshed_store_codex_app_path_to_persist(&configured_app_path, app_dir)
+        {
+            persist_refreshed_windows_codex_app_path(state, &configured_app_path, updated).await;
+        }
         return Ok(());
     }
     let diagnostic = resolved.err().map(|error| format!("{error:#}"));
@@ -1792,6 +1926,7 @@ pub async fn save_codey_config(
 struct CodeyConfigSaveInput {
     config: CodeyConfig,
     codey_update_policy_present: bool,
+    olem_local_present: bool,
     model_reasoning_efforts_present: bool,
     model_context_present: bool,
     local_router_enabled_present: bool,
@@ -1809,6 +1944,7 @@ impl CodeyConfigSaveInput {
         Self {
             config,
             codey_update_policy_present: true,
+            olem_local_present: true,
             model_reasoning_efforts_present: true,
             model_context_present: true,
             local_router_enabled_present: true,
@@ -1825,7 +1961,6 @@ impl CodeyConfigSaveInput {
 fn codey_config_save_input(args: &Value) -> Result<CodeyConfigSaveInput, String> {
     let config_value = args
         .get("config")
-        .cloned()
         .ok_or_else(|| "缺少参数：config".to_string())?;
     let fields = config_value
         .as_object()
@@ -1840,10 +1975,11 @@ fn codey_config_save_input(args: &Value) -> Result<CodeyConfigSaveInput, String>
     let subagent_model_present = fields.contains_key("subagentModel");
     let subagent_reasoning_effort_present = fields.contains_key("subagentReasoningEffort");
     let misc_model_present = fields.contains_key("miscModel");
-    let config = serde_json::from_value(config_value)
+    let config = CodeyConfig::deserialize(config_value)
         .map_err(|error| format!("参数 config 无效：{error}"))?;
     Ok(CodeyConfigSaveInput {
         config,
+        olem_local_present: fields.contains_key("olemLocal"),
         codey_update_policy_present,
         model_reasoning_efforts_present,
         model_context_present,
@@ -1874,7 +2010,7 @@ struct SavedCodeyConfig {
     config_apply: Value,
     config: CodeyConfig,
     reconcile_subagent_config: bool,
-    fast_context_tools_status: FastContextToolsStatus,
+    olem_status: OlemStatus,
 }
 
 async fn save_codey_config_locked(
@@ -1883,6 +2019,7 @@ async fn save_codey_config_locked(
 ) -> Result<SavedCodeyConfig, String> {
     let CodeyConfigSaveInput {
         config: mut config_input,
+        olem_local_present,
         codey_update_policy_present,
         model_reasoning_efforts_present,
         model_context_present,
@@ -2024,8 +2161,6 @@ async fn save_codey_config_locked(
     config.prompt_optimization = config_input.prompt_optimization;
     config.codex_app_path = config_input.codex_app_path;
     config.user_scripts = config_input.user_scripts;
-    config.disable_trace_log_writes = config_input.disable_trace_log_writes;
-    config.protect_crashpad_pending = config_input.protect_crashpad_pending;
     config.slim_codex_pet = config_input.slim_codex_pet;
     config.scope_guard = config_input.scope_guard;
     config.gpu_launch_mode = config_input.gpu_launch_mode;
@@ -2034,11 +2169,16 @@ async fn save_codey_config_locked(
         crate::config::validate_codex_launch_proxy(codex_launch_proxy)?;
     }
     config.codex_launch_proxy = codex_launch_proxy.to_string();
-    let fast_context_tools_status = current_fast_context_tools_status();
-    config.fast_context_tools = embedded_fast_context_tools_enabled(
-        config_input.fast_context_tools,
-        &fast_context_tools_status,
-    );
+    let olem_status = current_olem_status(state);
+    if olem_local_present {
+        config.olem_local = config_input.olem_local;
+    }
+    config.olem_enabled = config_input.olem_enabled;
+    state
+        .olem
+        .validate_choice(&previous, &config, &olem_status)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
     config.subagent_optimization = config_input.subagent_optimization;
     let mut explicitly_configured_subagent_models = Vec::new();
     let default_role_supplied = subagent_roles_present
@@ -2118,14 +2258,10 @@ async fn save_codey_config_locked(
     // disabling still requires a restart to register/unregister tools and hooks.
     let reconcile_subagent_config = should_reconcile_runtime_subagent_config(&previous, &config);
     config.settings_revision = previous.settings_revision.saturating_add(1);
-    let trace_guard_changed = config.disable_trace_log_writes != previous.disable_trace_log_writes;
     let config =
         models::save_config_with_route_speed_changes(state, &previous, config, codex_home())
             .await?;
     *state.config.write().await = config.clone();
-    if trace_guard_changed {
-        config_apply::request_trace_apply(state);
-    }
     if previous.codey_update_policy != config.codey_update_policy {
         *state.available_update.write().await = None;
         if let Ok(mut cache) = state.update_candidate_cache.try_lock() {
@@ -2136,7 +2272,7 @@ async fn save_codey_config_locked(
         config_apply: Value::Null,
         config,
         reconcile_subagent_config,
-        fast_context_tools_status,
+        olem_status,
     })
 }
 
@@ -2211,17 +2347,39 @@ fn apply_plugin_route_change(
     let _write_guard = state.config_write_lock.blocking_lock();
     let current = state.config.blocking_read().clone();
     let mut next = current.clone();
+    let mut rebind_transport = false;
     let route_id = match change {
+        crate::codey_plugins::RouteChange::ValidateUpsert {
+            spec,
+            create_if_missing,
+        } => {
+            crate::plugin_routes::upsert(&mut next, plugin_id, *spec, create_if_missing)?;
+            return Ok((None, false));
+        }
         crate::codey_plugins::RouteChange::Upsert {
             spec,
             create_if_missing,
-        } => crate::plugin_routes::upsert(&mut next, plugin_id, *spec, create_if_missing)?,
+            rebind_transport: rebind,
+        } => {
+            rebind_transport = rebind;
+            crate::plugin_routes::upsert(&mut next, plugin_id, *spec, create_if_missing)?
+        }
         crate::codey_plugins::RouteChange::Release => {
             crate::plugin_routes::release(&mut next, plugin_id);
             None
         }
     };
     if next == current {
+        if rebind_transport {
+            if let Ok(guard) = state.runtime.try_lock()
+                && let Some(runtime) = guard.as_ref()
+            {
+                let _ = runtime.sync_local_router_routes(&current);
+            }
+            if state.runtime_handle.is_some() {
+                config_apply::enqueue(state, false);
+            }
+        }
         return Ok((route_id, false));
     }
     // 与手动启停线路一致：子代理不能继续引用已消失的插件模型。
@@ -2232,11 +2390,25 @@ fn apply_plugin_route_change(
         next = next.normalize();
     }
     next.settings_revision = current.settings_revision.saturating_add(1);
-    let stored = state
-        .store
-        .persist(next)
-        .map_err(|error| format!("{error:#}"))?;
-    *state.config.blocking_write() = stored;
+    let catalog_refresh =
+        models::refresh_existing_catalog_for_config_change(&current, &next, codex_home())?;
+    let stored = match state.store.persist(next) {
+        Ok(stored) => stored,
+        Err(error) => {
+            return Err(models::rollback_model_catalog_after_config_save(
+                catalog_refresh,
+                format!("{error:#}"),
+            ));
+        }
+    };
+    *state.config.blocking_write() = stored.clone();
+    if rebind_transport
+        && state.runtime_handle.is_none()
+        && let Ok(guard) = state.runtime.try_lock()
+        && let Some(runtime) = guard.as_ref()
+    {
+        let _ = runtime.sync_local_router_routes(&stored);
+    }
     config_apply::enqueue(state, true);
     Ok((route_id, true))
 }
@@ -2341,33 +2513,17 @@ fn retain_route_scoped_config(config: &mut CodeyConfig) {
         .retain(|provider_id, _| provider_ids.contains(provider_id));
 }
 
-fn current_fast_context_tools_status() -> FastContextToolsStatus {
-    fast_context_tools_status_or_blocked(fast_context_tools_status(codex_home()))
+fn current_olem_status(state: &AppState) -> OlemStatus {
+    state
+        .olem
+        .decorate(olem_status_or_blocked(olem_status(codex_home())))
 }
 
-fn fast_context_tools_status_or_blocked<E>(
-    status: Result<FastContextToolsStatus, E>,
-) -> FastContextToolsStatus {
-    status.unwrap_or(FastContextToolsStatus {
-        user_configured: false,
+fn olem_status_or_blocked<E>(status: Result<OlemStatus, E>) -> OlemStatus {
+    status.unwrap_or(OlemStatus {
         detection_failed: true,
-        server_id: None,
+        ..Default::default()
     })
-}
-
-fn embedded_fast_context_tools_enabled(requested: bool, status: &FastContextToolsStatus) -> bool {
-    requested && !status.user_configured && !status.detection_failed
-}
-
-async fn configure_trace_log_guard(
-    home: PathBuf,
-    disable_writes: bool,
-    guard: Arc<trace_log_guard::TraceLogGuardState>,
-) -> Result<trace_log_guard::TraceLogGuardReport, String> {
-    tokio::task::spawn_blocking(move || guard.configure(&home, disable_writes))
-        .await
-        .map_err(|error| format!("Trace 日志保护切换任务异常退出：{error}"))?
-        .map_err(|error| error.to_string())
 }
 
 async fn finish_codey_config_save(
@@ -2394,7 +2550,7 @@ async fn finish_codey_config_save(
         "config":public_config,
         "providerStatus":provider_status,
         "modelState":model_state,
-        "fastContextToolsStatus":saved.fast_context_tools_status,
+        "olemStatus":saved.olem_status,
         "restartRequired":restart_required,
         "routeRequestLogHotReloaded":route_request_log_hot_reload.reloaded(),
         "routeRequestLogHealth":route_request_log_hot_reload.health(),
@@ -2556,61 +2712,6 @@ async fn hot_reload_runtime_request_log_locked(
     }
 }
 
-fn schedule_crashpad_pending_refresh(state: &Arc<AppState>, protection_enabled: bool) {
-    if !state
-        .crashpad_pending_stats
-        .begin_refresh(protection_enabled)
-    {
-        return;
-    }
-    let stats = state.crashpad_pending_stats.clone();
-    tokio::spawn(async move {
-        let result = tokio::task::spawn_blocking(move || {
-            if protection_enabled {
-                crashpad_pending_guard::enforce_system_limit()
-            } else {
-                crashpad_pending_guard::CrashpadGuardRun {
-                    cleanup: crashpad_pending_guard::CrashpadCleanupReport::default(),
-                    snapshot: crashpad_pending_guard::snapshot_system(false),
-                }
-            }
-        })
-        .await;
-        match result {
-            Ok(run) => {
-                if !run.cleanup.errors.is_empty() || run.cleanup.still_over_limit {
-                    error_log::record_failure_async(
-                        "cleanup_failed",
-                        "refresh_crashpad_pending_protection",
-                        if run.cleanup.still_over_limit {
-                            "Crashpad pending 仍超过安全上限".to_string()
-                        } else {
-                            format!(
-                                "{} 个 Crashpad 待处理文件未能完成收敛",
-                                run.cleanup.errors.len()
-                            )
-                        },
-                        json!({
-                            "errorCount": run.cleanup.errors.len(),
-                            "stillOverLimit": run.cleanup.still_over_limit,
-                            "bytesReclaimed": run.cleanup.bytes_reclaimed,
-                        }),
-                    )
-                    .await;
-                }
-                stats.replace(run.snapshot);
-            }
-            Err(error) => {
-                let mut snapshot = CrashpadPendingStatsSnapshot::idle(protection_enabled);
-                snapshot
-                    .errors
-                    .push(format!("Crashpad 磁盘保护任务异常退出：{error}"));
-                stats.replace(snapshot);
-            }
-        }
-    });
-}
-
 fn subagent_hot_reload_commit_is_current(
     shutting_down: bool,
     restart_in_progress: bool,
@@ -2759,7 +2860,7 @@ async fn hot_reload_runtime_subagent_config_locked(
     let current_config = state.config.read().await.clone();
     let config_matches = current_config.subagent_optimization
         && RuntimeSubagentConfig::from_config(&current_config) == desired_config
-        && current_config.fast_context_tools == config.fast_context_tools;
+        && current_config.same_olem_runtime(config);
     if !config_matches {
         return SubagentHotReloadOutcome::superseded(
             "Codey 设置在子代理配置热更新前已被更新；已跳过过期配置",
@@ -2817,7 +2918,7 @@ async fn hot_reload_runtime_subagent_config_locked(
             let latest_config = state.config.read().await.clone();
             let config_matches = latest_config.subagent_optimization
                 && RuntimeSubagentConfig::from_config(&latest_config) == desired_config
-                && latest_config.fast_context_tools == config.fast_context_tools;
+                && latest_config.same_olem_runtime(config);
             let current_runtime = state.runtime.lock().await.clone();
             let same_runtime = current_runtime
                 .as_ref()
@@ -2906,16 +3007,56 @@ fn redacted_config(config: &CodeyConfig) -> CodeyConfig {
     public
 }
 
-async fn account_usage_snapshot(state: &Arc<AppState>) -> Value {
+async fn session_usage_account(state: &Arc<AppState>, payload: &Value) -> Option<(String, String)> {
+    let session_id =
+        crate::local_router::valid_codex_session_id(payload.get("sessionId")?.as_str()?)?;
+    let config = state.config.read().await;
+    if !config.local_router_enabled {
+        return None;
+    }
+    let can_read_history = config.route_request_log.enabled
+        && config.route_request_log.backend == crate::config::RouteRequestLogBackend::Sqlite;
+    drop(config);
+    let live = state
+        .runtime
+        .lock()
+        .await
+        .as_ref()?
+        .session_usage_provider(session_id);
+    let provider = match live {
+        Some(provider) => provider,
+        None if can_read_history => {
+            let id = session_id.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let root = codey_runtime_core::paths::default_app_state_dir();
+                crate::route_request_log::last_session_usage_provider(&root, &id)
+            })
+            .await
+            .ok()??
+        }
+        None => return None,
+    };
+    let config = state.config.read().await;
+    let profile = config.profiles.iter().find(|profile| {
+        profile.enabled && profile.official_account && profile.provider_id() == provider
+    })?;
+    Some((profile.official_account_id.clone()?, profile.name.clone()))
+}
+
+async fn account_usage_snapshot(state: &Arc<AppState>, payload: &Value) -> Value {
     if !state.config.read().await.show_account_usage_in_header {
         return json!({"status": "disabled"});
+    }
+    if let Some((id, name)) = session_usage_account(state, payload).await {
+        let mut snapshot = query_stored_official_account_usage(state, false, id, false).await;
+        snapshot["sessionAccount"] = json!(name);
+        return snapshot;
     }
     query_official_account_usage(state, false, None).await
 }
 
-/// Reads official usage. Without an account id the header reads the default
-/// account; the account list always passes an id so every stored account
-/// reports its own quota.
+/// When the current conversation has no official route, use the default account.
+/// The account list always passes an explicit id.
 async fn query_official_account_usage(
     state: &Arc<AppState>,
     force_refresh: bool,
@@ -3052,6 +3193,11 @@ async fn query_stored_official_account_usage(
         )
         .await
     };
+    crate::local_router::account_cooldown::reconcile_account_usage(
+        &account_id,
+        record.siwc_active(),
+        &snapshot,
+    );
     // 官方额度接口每次都带当前的套餐类型：降级或升级之后它最先变化，账号
     // 记录跟着更新，卡片和账号列表才不会一直显示历史套餐。页头的定时读取
     // 只负责显示，不带这个参数，避免后台轮询改账号信息。
@@ -3204,7 +3350,12 @@ fn config_requires_restart(applied: &CodeyConfig, current: &CodeyConfig) -> bool
     )
 }
 
-fn misc_model_change_requires_restart(applied: &CodeyConfig, current: &CodeyConfig) -> bool {
+fn misc_model_change_requires_restart_with_catalog(
+    applied: &CodeyConfig,
+    current: &CodeyConfig,
+    olem_active: bool,
+    has_active_catalog: bool,
+) -> bool {
     if applied
         .misc_model
         .trim()
@@ -3212,61 +3363,67 @@ fn misc_model_change_requires_restart(applied: &CodeyConfig, current: &CodeyConf
     {
         return false;
     }
-    let launch_had_input_relay = applied.local_router_enabled
-        || applied.fast_context_tools
-        || applied.misc_model_catalog_id().is_some();
+    let launch_had_input_relay =
+        applied.local_router_enabled || olem_active || applied.misc_model_catalog_id().is_some();
     if !launch_had_input_relay {
         return true;
     }
     // 未安装自定义目录（纯内置官方目录）时，杂事模型若指向带 `/` 的第三方别名则无法免重启识别。
-    applied.uses_builtin_official_model_catalog()
+    !has_active_catalog
         && current
             .misc_model_catalog_id()
             .as_deref()
             .is_some_and(|model| model.contains('/'))
 }
 
-fn route_speed_change_requires_restart(applied: &CodeyConfig, current: &CodeyConfig) -> bool {
-    if !applied.local_router_enabled || !current.local_router_enabled {
-        return false;
-    }
-    if applied.uses_builtin_official_model_catalog()
-        && current.needs_route_speed_catalog()
-        && !applied.needs_route_speed_catalog()
-        && applied.runtime_model_contexts().is_empty()
-    {
-        return true;
-    }
-    let previous = applied.runtime_model_speed_tiers();
-    let baseline = model_catalog::ModelSpeedPolicy::default();
-    current
-        .runtime_model_speed_tiers()
-        .iter()
-        .any(|(key, policy)| {
-            previous.get(key).unwrap_or(&baseline).request_tiers() != policy.request_tiers()
-        })
+fn route_speed_change_requires_restart(_applied: &CodeyConfig, _current: &CodeyConfig) -> bool {
+    // 速度档位（含既有模型与新同步模型）随运行时模型目录指针热更新生效。
+    false
 }
 
 /// 仅比较当前进程无法热更新的配置；尚未送达的目录和角色配置由应用结果处理。
-pub(super) fn config_requires_restart_with_route_status(
+#[cfg(test)]
+fn config_requires_restart_with_route_status(
     provider_route_restart_required: bool,
     applied: &CodeyConfig,
     current: &CodeyConfig,
 ) -> bool {
+    config_requires_restart_with_catalog_status(
+        provider_route_restart_required,
+        applied,
+        current,
+        applied.olem_enabled,
+        !applied.uses_builtin_official_model_catalog(),
+    )
+}
+
+fn config_requires_restart_with_catalog_status(
+    provider_route_restart_required: bool,
+    applied: &CodeyConfig,
+    current: &CodeyConfig,
+    olem_active: bool,
+    has_active_catalog: bool,
+) -> bool {
     provider_route_restart_required
         || applied.codex_app_path != current.codex_app_path
         || applied.user_scripts != current.user_scripts
-        || applied.stream_max_retries != current.stream_max_retries
+        || (applied.stream_max_retries != current.stream_max_retries
+            && (!applied.local_router_enabled || !current.local_router_enabled))
         || applied.slim_codex_pet != current.slim_codex_pet
         || applied.gpu_launch_mode != current.gpu_launch_mode
         || applied.codex_launch_proxy != current.codex_launch_proxy
-        || applied.fast_context_tools != current.fast_context_tools
+        || !applied.same_olem_runtime(current)
         || (current.local_router_enabled
             && applied.portable_handoff_v2 != current.portable_handoff_v2)
         || applied.subagent_optimization != current.subagent_optimization
         || applied.scope_guard != current.scope_guard
         || route_speed_change_requires_restart(applied, current)
-        || misc_model_change_requires_restart(applied, current)
+        || misc_model_change_requires_restart_with_catalog(
+            applied,
+            current,
+            olem_active,
+            has_active_catalog,
+        )
 }
 
 pub(super) fn provider_route_restart_required_for_runtime(
@@ -3274,8 +3431,6 @@ pub(super) fn provider_route_restart_required_for_runtime(
     current: &CodeyConfig,
 ) -> bool {
     !runtime_supports_current_routes_for_hot_reload(applied, current)
-        || official_route_snapshots_for_runtime(applied)
-            != official_route_snapshots_for_runtime(current)
         || websocket_transport_requires_restart(applied, current)
         || native_web_search_capability_requires_restart(applied, current)
 }
@@ -3285,17 +3440,16 @@ fn runtime_requires_restart(
     pending_subagent: Option<&RuntimeSubagentConfig>,
     current: &CodeyConfig,
 ) -> bool {
-    let proxy_websocket_drift = current.local_router_enabled
-        && runtime.router_endpoint().is_some_and(|endpoint| {
-            endpoint.supports_websockets != current.runtime_supports_websockets()
-        });
-    proxy_websocket_drift
-        || runtime.context_budget_requires_restart()
-        || config_requires_restart_with_route_status(
+    runtime.context_budget_requires_restart()
+        || runtime.unleased_global_context_blocks_custom_budgets(current)
+        || runtime.missing_runtime_model_catalog_requires_restart(current)
+        || config_requires_restart_with_catalog_status(
             provider_route_restart_required_for_runtime(&runtime.applied_config, current)
                 || runtime.subagent_routes_require_restart(current),
             &runtime.applied_config,
             current,
+            runtime.olem_active,
+            runtime.has_active_or_launch_model_catalog(),
         )
         || (current.subagent_optimization
             && pending_subagent.is_some_and(|pending| pending.matches(current)))
@@ -3307,94 +3461,108 @@ async fn runtime_config_requires_restart(state: &Arc<AppState>, current: &CodeyC
         return false;
     };
     let pending_subagent = runtime.subagent_restart_config().await;
-    runtime_requires_restart(&runtime, pending_subagent.as_ref(), current)
+    (current.managed_olem_enabled() && state.olem.pending_restart())
+        || runtime_requires_restart(&runtime, pending_subagent.as_ref(), current)
 }
 
 #[cfg(test)]
 mod restart_tests;
 
-async fn cache_session_titles(state: &Arc<AppState>, payload: &Value) -> Value {
-    let Some(titles) = payload.get("titles").and_then(Value::as_array) else {
-        return api_error_message("会话标题同步缺少 titles");
-    };
-    let mut cached = state.session_titles.write().await;
-    for title in titles {
-        let session_id = title
+async fn cache_session_titles(state: &Arc<AppState>, payload: &Value) -> Result<Value, String> {
+    let titles = payload
+        .get("titles")
+        .and_then(Value::as_array)
+        .ok_or("titles 必须是数组")?;
+    const MAX_TITLES: usize = 4096;
+    let mut updates = HashMap::with_capacity(titles.len().min(MAX_TITLES));
+    for (index, item) in titles.iter().enumerate() {
+        let session_id = item
             .get("sessionId")
             .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim()
-            .trim_start_matches("local:");
-        let session_name = title
+            .map(|s| s.trim().trim_start_matches("local:").trim())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("titles[{index}].sessionId 必须是非空字符串"))?;
+        let title = item
             .get("title")
             .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim();
-        if session_id.is_empty() || session_name.is_empty() {
-            continue;
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("titles[{index}].title 必须是非空字符串"))?;
+        updates.insert(session_id, title);
+        if updates.len() > MAX_TITLES {
+            return Err(format!("titles 一次最多同步 {MAX_TITLES} 个会话"));
         }
-        if cached.len() >= 4096 && !cached.contains_key(session_id) {
-            cached.clear();
-        }
-        cached.insert(session_id.to_string(), session_name.to_string());
     }
-    json!({"status":"ok"})
+    let mut cached = state.session_titles.write().await;
+    if cached.len()
+        + updates
+            .keys()
+            .filter(|id| !cached.contains_key(**id))
+            .count()
+        > MAX_TITLES
+    {
+        cached.clear();
+    }
+    cached.extend(
+        updates
+            .into_iter()
+            .map(|(id, name)| (id.to_owned(), name.to_owned())),
+    );
+    Ok(json!({"status":"ok"}))
 }
 
-pub async fn delete_selected_messages(
-    session_id: String,
-    message_ids: Vec<String>,
-) -> Result<Value, String> {
-    let home = codex_home();
-    let result = tokio::task::spawn_blocking(move || {
-        delete_messages_persistently(home, &session_id, &message_ids)
-    })
-    .await
-    .map_err(|error| format!("消息删除任务异常退出：{error}"))?
-    .map_err(|error| error.to_string())?;
-    serde_json::to_value(result).map_err(|error| error.to_string())
+fn deletion_arguments(payload: &Value) -> Result<(String, Vec<String>), String> {
+    let session_id = string_argument(payload, "sessionId")?;
+    let items = payload
+        .get("messageIds")
+        .and_then(Value::as_array)
+        .filter(|items| !items.is_empty())
+        .ok_or("messageIds 必须是非空字符串数组")?;
+    let ids = items
+        .iter()
+        .enumerate()
+        .map(|(index, id)| {
+            id.as_str()
+                .filter(|id| !id.trim().is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| format!("messageIds[{index}] 必须是非空字符串"))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((session_id, ids))
 }
 
 fn argument<T: DeserializeOwned>(args: &Value, name: &str) -> Result<T, String> {
-    serde_json::from_value(
-        args.get(name)
-            .cloned()
-            .ok_or_else(|| format!("缺少参数：{name}"))?,
-    )
-    .map_err(|error| format!("参数 {name} 无效：{error}"))
+    optional_argument(args, name)?.ok_or_else(|| format!("缺少参数：{name}"))
 }
 
 fn optional_argument<T: DeserializeOwned>(args: &Value, name: &str) -> Result<Option<T>, String> {
     args.get(name)
-        .cloned()
-        .map(serde_json::from_value)
+        .map(T::deserialize)
         .transpose()
         .map_err(|error| format!("参数 {name} 无效：{error}"))
 }
 
 fn string_argument(args: &Value, name: &str) -> Result<String, String> {
-    args.get(name)
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .map(ToString::to_string)
-        .ok_or_else(|| format!("缺少参数：{name}"))
+    match args.get(name) {
+        None | Some(Value::Null) => Err(format!("缺少参数：{name}")),
+        Some(Value::String(value)) if !value.trim().is_empty() => Ok(value.clone()),
+        _ => Err(format!("参数 {name} 无效，必须是非空字符串")),
+    }
 }
 
 fn api_error_message(error: impl ToString) -> Value {
     json!({"status":"failed","message":error.to_string()})
 }
 
-async fn blocking_value<T, F>(operation: &str, task: F) -> Value
+async fn blocking_value<T, F>(operation: &'static str, task: F) -> Value
 where
     T: Serialize + Send + 'static,
     F: FnOnce() -> anyhow::Result<T> + Send + 'static,
 {
-    let operation = operation.to_string();
-    let task_operation = operation.clone();
     match tokio::task::spawn_blocking(move || {
         task().and_then(|result| {
             serde_json::to_value(result)
-                .map_err(|error| anyhow::anyhow!("{task_operation}结果序列化失败：{error}"))
+                .map_err(|error| anyhow::anyhow!("{operation}结果序列化失败：{error}"))
         })
     })
     .await

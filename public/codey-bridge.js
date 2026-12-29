@@ -13,12 +13,12 @@
     && window.__codeySharedRuntime?.isPositionedWarningSurface
     && window.__codeySharedRuntime?.isPrunedWarningTurn
     && window.__codeySharedRuntime?.positionedSurfaceSelector
+    && window.__codeySharedRuntime?.copyLocalFileContents
     && window.__codeySharedRuntime?.publishInjectionStatus
     && window.__codeySharedRuntime?.queryOutsideConversationTurns
     && window.__codeySharedRuntime?.reactFiberFor
     && window.__codeySharedRuntime?.reactInternalGraphIncludes
     && window.__codeySharedRuntime?.reactInternalKeys
-    && window.__codeySharedRuntime?.registerFetchInterceptor
     && window.__codeySharedRuntime?.showRuntimeToast
     && window.__codeySharedRuntime?.statsigClients
     && window.__codeySharedRuntime?.walkElementsBudgeted
@@ -184,63 +184,6 @@
     return false;
   };
 
-  const fetchInterceptors = new Map();
-  let sortedFetchInterceptors = [];
-  let fetchBase = typeof window.fetch === "function" ? window.fetch : null;
-  const rebuildSortedFetchInterceptors = () => {
-    sortedFetchInterceptors = [...fetchInterceptors.values()]
-      .sort((left, right) => right.priority - left.priority);
-  };
-  const dispatchFetch = function dispatchCodeyFetch(...args) {
-    const receiver = this;
-    const interceptors = sortedFetchInterceptors;
-    const invoke = (index, currentArgs) => {
-      const entry = interceptors[index];
-      if (!entry) {
-        return Reflect.apply(fetchBase, receiver, currentArgs);
-      }
-      const next = (...nextArgs) => invoke(
-        index + 1,
-        nextArgs.length ? nextArgs : currentArgs,
-      );
-      return entry.interceptor(next, ...currentArgs);
-    };
-    return invoke(0, args);
-  };
-
-  const syncFetchDispatcher = () => {
-    if (typeof window.fetch !== "function") return;
-    if (fetchInterceptors.size === 0) {
-      if (window.fetch === dispatchFetch && fetchBase) window.fetch = fetchBase;
-      return;
-    }
-    if (window.fetch !== dispatchFetch) {
-      fetchBase = window.fetch;
-      window.fetch = dispatchFetch;
-    }
-  };
-
-  const registerFetchInterceptor = (id, interceptor, priority = 0) => {
-    if (typeof interceptor !== "function" || typeof window.fetch !== "function") {
-      return () => {};
-    }
-    const key = String(id);
-    const entry = { interceptor, priority: Number(priority) || 0 };
-    fetchInterceptors.set(key, entry);
-    rebuildSortedFetchInterceptors();
-    syncFetchDispatcher();
-    let registered = true;
-    return () => {
-      if (!registered) return;
-      registered = false;
-      if (fetchInterceptors.get(key) === entry) {
-        fetchInterceptors.delete(key);
-        rebuildSortedFetchInterceptors();
-      }
-      syncFetchDispatcher();
-    };
-  };
-
   const codeyNow = () =>
     typeof performance === "object" && typeof performance.now === "function"
       ? performance.now()
@@ -278,13 +221,9 @@
   };
 
   const appServerRequestClient = () => {
-    const clients = window.__codeyAppServerRequestClients;
-    if (!clients || typeof clients.get !== "function") return null;
-    const local = clients.get("local");
-    if (local && typeof local.sendRequest === "function") return local;
-    if (typeof clients.values !== "function") return null;
-    const all = [...clients.values()].filter((client) => typeof client?.sendRequest === "function");
-    return all.length === 1 ? all[0] : null;
+    // 额度和 MCP 配置属于本机。重连期间即使只剩一个远程宿主也不能借用。
+    const local = window.__codeyAppServerRequestClients?.get("local");
+    return typeof local?.sendRequest === "function" ? local : null;
   };
 
   const runtimeToastId = "codey-runtime-toast";
@@ -311,6 +250,43 @@
   if (typeof window.__codeyShowRuntimeToast !== "function") {
     window.__codeyShowRuntimeToast = showRuntimeToast;
   }
+
+  // #69588、#56051：原生复制会把整个文件读为字符串，再通过进程间通信写入剪贴板。
+  // 复用预览的文件类型检测。超过上限时宿主只读取元数据，不传输文件正文。
+  const copyLocalFileContents = async (path, copy) => {
+    const files = window.__codeyAppServices?.workspaceFiles;
+    if (!files?.inspect) {
+      showRuntimeToast("Codex 文件检查服务不可用，请改用复制路径", "error");
+      return false;
+    }
+    const maxBytes = 16 * 1024 * 1024;
+    let info;
+    try {
+      info = await files.inspect({
+        hostId: "local", path, bypassCache: true,
+        // 使用宿主预览的采样大小，宿主仅在这一取值下限制底层读取长度。
+        contentSampleByteLimit: 4096, contentSampleMaxFileBytes: maxBytes,
+      });
+    } catch (error) {
+      showRuntimeToast(`无法检查待复制的文件，${error.message}`, "error");
+      return false;
+    }
+    if (!info.isFile) {
+      showRuntimeToast("只能复制普通文件的文本内容，请改用复制路径", "error");
+      return false;
+    }
+    if (info.sizeBytes > maxBytes) {
+      showRuntimeToast("文件超过 16 MiB，请改用复制路径或在外部编辑器中复制所需内容", "error");
+      return false;
+    }
+    // 宿主把文本格式的 SVG 也归为图片。
+    const svg = info.contentKind === "image" && /\.svg$/i.test(path);
+    if (!svg && ["archive", "audio", "video", "binary", "pdf", "image"].includes(info.contentKind)) {
+      showRuntimeToast("无法将二进制文件作为文本复制，请改用复制路径", "error");
+      return false;
+    }
+    return copy();
+  };
 
   const injectionStatusChangedEvent = "codey-injection-status-changed";
   const publishInjectionStatus = (id, status, detail) => {
@@ -397,11 +373,13 @@
     node?.hasAttribute?.("data-turn-key") ?? node?.matches?.(conversationTurnSelector) ?? false
   );
   const positionedSurfaceSelector =
-    "dialog, [role='dialog'], [role='alertdialog'], [aria-modal='true'], [data-radix-portal], [data-portal]";
+    "dialog, [role='dialog'], [role='alertdialog'], [aria-modal='true'], [data-above-composer-portal], [data-radix-popper-content-wrapper], [data-radix-portal], [data-portal]";
   const isPositionedWarningSurface = (node) => {
     if (node?.tagName === "DIALOG") return true;
     const role = node?.getAttribute?.("role");
     return role === "dialog" || role === "alertdialog" || node?.getAttribute?.("aria-modal") === "true"
+      || node?.hasAttribute?.("data-above-composer-portal")
+      || node?.hasAttribute?.("data-radix-popper-content-wrapper")
       || node?.hasAttribute?.("data-radix-portal") || node?.hasAttribute?.("data-portal");
   };
   const isPrunedWarningTurn = (node) => isConversationTurn(node) && !isPositionedWarningSurface(node);
@@ -498,11 +476,8 @@
     appServerRequestClient,
     callBridge,
     codeyTimed,
+    copyLocalFileContents,
     createElementContinuation,
-    fetchSnapshot: () => Object.freeze({
-      installed: window.fetch === dispatchFetch,
-      interceptorCount: fetchInterceptors.size,
-    }),
     hasElementContinuation,
     isConversationTurn,
     isPositionedWarningSurface,
@@ -515,7 +490,6 @@
     reactInternalGraphIncludes,
     reactInternalKeys,
     reactInternals,
-    registerFetchInterceptor,
     showRuntimeToast,
     statsigClients,
     walkElementsBudgeted,
@@ -909,9 +883,14 @@
     if (!node.getAttribute || node.hasAttributes?.() === false) return false;
     const role = node.getAttribute("role");
     return role === "dialog" || role === "alertdialog" || node.getAttribute("aria-modal") === "true"
-      || node.hasAttribute("data-codey-critical-context") || node.hasAttribute("data-radix-portal") || node.hasAttribute("data-portal")
-      || node.hasAttribute("data-above-composer-conversation-id") || node.hasAttribute("data-sidebar")
-      || node.hasAttribute("data-app-action-sidebar-thread-active") || node.hasAttribute("data-app-action-sidebar-thread-id")
+      || node.hasAttribute("data-codey-critical-context")
+      || node.hasAttribute("data-radix-popper-content-wrapper")
+      || node.hasAttribute("data-radix-portal") || node.hasAttribute("data-portal")
+      || node.hasAttribute("data-above-composer-conversation-id")
+      || node.hasAttribute("data-above-composer-portal")
+      || node.hasAttribute("data-sidebar")
+      || node.hasAttribute("data-app-action-sidebar-thread-active")
+      || node.hasAttribute("data-app-action-sidebar-thread-id")
       || criticalSlots.has(node.getAttribute("data-slot"))
       || /sidebar|composer|portal|dialog|modal/.test(node.getAttribute("data-testid") || "");
   };

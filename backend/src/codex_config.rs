@@ -13,9 +13,9 @@ use serde::{Deserialize, Serialize};
 use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, TableLike, Value, value};
 
 use crate::codex_config_guidance::{
-    CODEY_FASTCTX_GUIDANCE, ROOT_AGENT_MULTI_AGENT_MODE_HINT, SUBAGENT_TASK_BOUNDARY_GUARD,
-    append_root_agent_collaboration_usage_hint, remove_codey_fastctx_guidance,
-    root_agent_collaboration_usage_hint, subagent_source_config,
+    CODEY_OLEM_GUIDANCE, ROOT_AGENT_MULTI_AGENT_MODE_HINT, SUBAGENT_TASK_BOUNDARY_GUARD,
+    append_root_agent_collaboration_usage_hint, root_agent_collaboration_usage_hint,
+    subagent_source_config,
 };
 use crate::config::{
     CodeyConfig, SUBAGENT_REASONING_EFFORTS, SUBAGENT_ROLE_DEFAULT, SUBAGENT_ROLE_IDS,
@@ -28,24 +28,21 @@ use crate::local_router::{self, RuntimeRouterEndpoint};
 
 mod context_budget;
 pub(crate) use context_budget::GlobalContextBudget;
-mod fastctx;
 mod fs_io;
 pub(crate) mod history_mcp;
+mod olem;
+mod olem_gain;
 mod repair;
+mod retired_tools;
 mod runtime_role_transaction;
 
 pub(crate) use repair::{ConfigRepairFailure, repair_codex_config};
 
-use fastctx::{
-    apply_fastctx_guidance_to_table, arguments_have_codey_fastctx_marker,
-    disable_fast_context_tools, enable_fast_context_tools, fast_context_tools_status_from_document,
-    remove_guidance_from_table,
-};
-#[cfg(test)]
-use fastctx::{configured_user_fastctx_server_id, direct_only_tool_namespaces, mcp_server_exists};
 use fs_io::{
     atomic_write, create_private_dir_all, read_optional, remove_optional, write_private_file,
 };
+pub(crate) use olem::{OlemStatus, olem_status};
+pub(crate) use olem_gain::query_olem_gain;
 use runtime_role_transaction::refresh_runtime_subagent_roles_at;
 
 pub const CHATGPT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
@@ -60,20 +57,11 @@ pub(crate) const RESERVED_BUILTIN_PROVIDER_IDS: &[&str] = &[
 ];
 const RESERVED_PROVIDER_RENAME_SUFFIX: &str = "-custom";
 const LOCAL_ROUTER_PROVIDER_NAME: &str = "Codey Local Router";
-const CODEY_FASTCTX_SERVER_ID: &str = "codey_fastctx";
-const CODEY_FASTCTX_NAMESPACE: &str = "mcp__codey_fastctx";
-const CODEY_FASTCTX_ARG_MARKER: &str = "--codey-fastctx-mcp";
-const CODEY_FASTCTX_HOST_TOKEN_LIMIT: i64 = 60_000;
-const CODEY_FASTCTX_TOKEN_BUDGET: usize = 54_000;
-const CODEY_FASTCTX_GREP_TOKEN_BUDGET: usize = 10_800;
-const CODEY_FASTCTX_GLOB_TOKEN_BUDGET: usize = 5_400;
-const CODEY_FASTCTX_STARTUP_TIMEOUT_SECONDS: i64 = 120;
-const CODEY_FASTCTX_TOOL_TIMEOUT_SECONDS: i64 = 300;
 const DEFAULT_SUBAGENT_MAX_CONCURRENCY: i64 = 2;
 const APPLIED_HOOKS_JSON_FILE: &str = "applied-hooks.json";
 const CODEY_CONSTRAINTS_DIR: &str = "codex-constraints";
 const CODEY_RETIRED_ROOT_INSTRUCTIONS_FILE: &str = "root-instructions.md";
-const CODEY_FASTCTX_INSTRUCTIONS_FILE: &str = "fastctx-instructions.md";
+const CODEY_OLEM_INSTRUCTIONS_FILE: &str = "olem-instructions.md";
 const CODEY_COLLABORATION_HINT_FILE: &str = "collaboration-hint.md";
 const CODEY_SUBAGENT_SOURCE_FILE: &str = "subagent.toml";
 const CODEY_RUNTIME_DEFAULT_AGENT_FILE: &str = "runtime/default-agent.toml";
@@ -94,7 +82,7 @@ struct RuntimeConfigLease {
     #[serde(default)]
     remote_compaction_models: HashSet<String>,
     #[serde(default)]
-    fastctx_command: Option<PathBuf>,
+    olem_command: Option<PathBuf>,
     #[serde(default)]
     subagent_optimization_applied: bool,
     #[serde(default)]
@@ -212,7 +200,7 @@ impl RuntimeConfigLock {
 
 impl Drop for RuntimeConfigLock {
     fn drop(&mut self) {
-        let _ = fs2::FileExt::unlock(&self.file);
+        let _ = self.file.unlock();
     }
 }
 
@@ -223,7 +211,8 @@ pub(crate) struct RuntimeRouterConfigOptions<'a> {
     pub model_contexts: Option<&'a BTreeMap<String, crate::config::ModelContextConfig>>,
     pub required_catalog_models: &'a crate::model_catalog::RequiredCatalogModels,
     pub default_model: Option<&'a str>,
-    pub fast_context_tools: bool,
+    pub olem_enabled: bool,
+    pub olem_local: Option<&'a crate::config::LocalOlem>,
     pub portable_handoff_v2: bool,
     pub subagent_optimization: bool,
     pub subagent_model: &'a str,
@@ -236,18 +225,10 @@ pub(crate) struct RuntimeRouterConfigOptions<'a> {
 #[derive(Debug)]
 pub(crate) struct AppliedRuntimeRouterConfig {
     pub runtime_config_overrides: Vec<String>,
-    pub fast_context_tools_active: bool,
+    pub olem_active: bool,
     pub model_catalog_path: Option<PathBuf>,
     pub global_context_budget: GlobalContextBudget,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct FastContextToolsStatus {
-    pub user_configured: bool,
-    pub detection_failed: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub server_id: Option<String>,
+    pub context_budget_lease_active: bool,
 }
 
 struct RouterApplyOptions<'a> {
@@ -258,7 +239,7 @@ struct RouterApplyOptions<'a> {
     model_contexts: Option<&'a BTreeMap<String, crate::config::ModelContextConfig>>,
     required_catalog_models: &'a crate::model_catalog::RequiredCatalogModels,
     default_model: Option<&'a str>,
-    fastctx_command: Option<&'a Path>,
+    olem_command: Option<&'a Path>,
     subagent_optimization: bool,
     subagent_model: &'a str,
     subagent_reasoning_effort: &'a str,
@@ -297,7 +278,22 @@ pub(crate) fn apply_runtime_router_config(
     let marker = lease_marker_path();
     let _runtime_config_lock = RuntimeConfigLock::acquire(&marker)?;
     let backup_root = marker.with_file_name("codex-backups");
-    let fastctx_command = resolve_fastctx_command(options.fast_context_tools);
+    let olem_command = if options.olem_enabled {
+        match crate::olem_manager::launch_path(options.olem_local) {
+            Ok(path) => path,
+            Err(error) => {
+                crate::error_log::record_failure(
+                    "olem_binary_invalid",
+                    "apply_runtime_router_config",
+                    format!("Olem 验证失败，本次未启用：{error:#}"),
+                    serde_json::json!({}),
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
     let use_official_catalog = options.use_official_catalog;
     let default_model = options.default_model;
     // The startup patch supplies the runtime gate that makes these generated
@@ -321,7 +317,7 @@ pub(crate) fn apply_runtime_router_config(
             model_contexts: options.model_contexts,
             required_catalog_models: options.required_catalog_models,
             default_model,
-            fastctx_command: fastctx_command.as_deref(),
+            olem_command: olem_command.as_deref(),
             subagent_optimization,
             subagent_model: options.subagent_model,
             subagent_reasoning_effort: options.subagent_reasoning_effort,
@@ -355,46 +351,6 @@ fn persist_runtime_router_disk_provider_or_rollback(
     Ok(())
 }
 
-const FASTCTX_SERVER_BINARY: &str = if cfg!(windows) {
-    "codey-fastctx.exe"
-} else {
-    "codey-fastctx"
-};
-
-/// FastCtx 以 sidecar 程序随 Codey 一起分发，主程序因此不携带内嵌分词器
-/// 常量。启用了 FastCtx 但 sidecar 缺失时降级为本次不注册该工具：损失的是
-/// 可选增强，而中止启动会让 Codex 完全用不了；缺失会记入错误日志便于定位
-/// 打包问题。
-fn resolve_fastctx_command(fast_context_tools: bool) -> Option<PathBuf> {
-    if !fast_context_tools {
-        return None;
-    }
-    match fastctx_server_command() {
-        Ok(command) => Some(command),
-        Err(error) => {
-            eprintln!("Codey 本次未启用 FastCtx：{error:#}");
-            crate::error_log::record_failure(
-                "fastctx_sidecar_missing",
-                "resolve_fastctx_command",
-                format!("{error:#}"),
-                serde_json::json!({}),
-            );
-            None
-        }
-    }
-}
-
-fn fastctx_server_command() -> Result<PathBuf> {
-    let current = std::env::current_exe().context("定位 Codey FastCtx 服务失败")?;
-    current
-        .parent()
-        .map(|dir| dir.join(FASTCTX_SERVER_BINARY))
-        .filter(|path| path.is_file())
-        .ok_or_else(|| {
-            anyhow::anyhow!("未在 Codey 程序目录找到 FastCtx 服务程序 {FASTCTX_SERVER_BINARY}")
-        })
-}
-
 #[cfg(test)]
 fn apply_isolated_runtime_router_config(
     home: &Path,
@@ -416,7 +372,7 @@ fn apply_isolated_runtime_router_config_with_history(
         model_contexts,
         required_catalog_models,
         default_model,
-        fastctx_command,
+        olem_command,
         subagent_optimization,
         subagent_model,
         subagent_reasoning_effort,
@@ -428,23 +384,43 @@ fn apply_isolated_runtime_router_config_with_history(
     fs::create_dir_all(home)?;
     let config_path = home.join("config.toml");
     let hooks_path = home.join("hooks.json");
-    let (original_config, persistent) = if local_router.is_some() {
-        let snapshot = load_or_create_codex_config(&config_path)?;
-        (Some(snapshot.raw().to_vec()), snapshot.document().clone())
+    let mut snapshot = if local_router.is_some() {
+        load_or_create_codex_config(&config_path)?
     } else {
-        let snapshot = ConfigManager::new(&config_path).load()?;
-        if snapshot.exists() {
-            (Some(snapshot.raw().to_vec()), snapshot.document().clone())
-        } else {
-            (None, DocumentMut::new())
-        }
+        ConfigManager::new(&config_path).load()?
     };
+    let mut persistent = snapshot.document().clone();
     if local_router.is_some() && user_owned_router_provider_occupies_id(&persistent) {
         anyhow::bail!(
             "Codex config.toml 已占用 Codey 内部 Provider ID「{}」；请先重命名该自定义 Provider",
             local_router::OWNED_ROUTER_PROVIDER_IDS.join("、")
         );
     }
+    if retired_tools::remove_from(&mut persistent) {
+        snapshot = ConfigManager::new(&config_path).replace_document(
+            Some(snapshot.revision()),
+            persistent.clone(),
+            "remove retired Codey file tools",
+            "codex_config.retired_tools",
+        )?;
+    }
+    let original_config = snapshot.exists().then(|| snapshot.raw().to_vec());
+    // 旧版异常退出时可能只留下 PreToolUse。即使关闭所有功能也要检查遗留项。
+    // 只启用 Olem 时可以跳过不确定的配置。门禁和编程规则所需的钩子不能静默跳过。
+    let (hooks_snapshot, olem_command) = match read_hook_file(&hooks_path) {
+        Ok(contents) => (contents, olem_command),
+        Err(_) if !subagent_optimization && !scope_guard => (None, None),
+        Err(error) => return Err(error),
+    };
+    let migrated_hooks = hooks_snapshot
+        .as_deref()
+        .and_then(retired_tools::clean_hooks);
+    let original_hooks = migrated_hooks.as_deref().or(hooks_snapshot.as_deref());
+    // 保存开关后用户仍可能另行配置服务，以本次启动读到的文件为准。
+    let olem_command = olem_command.filter(|_| {
+        olem::configuration_status(home, &persistent, original_hooks, None)
+            .is_ok_and(|status| status.configuration_allows_registration())
+    });
     // Codex resolves this path from the app-server working directory, which is
     // `/` for the packaged macOS app, rather than from CODEX_HOME.
     let model_catalog_path =
@@ -465,13 +441,13 @@ fn apply_isolated_runtime_router_config_with_history(
             })
     });
     let mut effective_document = persistent.clone();
-    patch_document_with_fastctx_mode(
+    patch_document_with_olem_mode(
         &mut effective_document,
         RouterPatchOptions {
             config_path: &config_path,
             model_catalog_path: model_catalog_path.as_deref(),
             default_model,
-            fastctx_command,
+            olem_command,
             subagent_optimization,
             subagent_model,
             subagent_reasoning_effort,
@@ -486,25 +462,10 @@ fn apply_isolated_runtime_router_config_with_history(
             model_catalog_path.as_deref(),
         );
     }
-    let fastctx_namespace = effective_document
-        .get("mcp_servers")
-        .and_then(Item::as_table)
-        .and_then(|servers| servers.get(CODEY_FASTCTX_SERVER_ID))
-        .and_then(Item::as_table)
-        .is_some_and(fastctx_table_server_is_codey_owned)
-        .then_some(CODEY_FASTCTX_NAMESPACE);
-
     let constraints_dir = marker.with_file_name(CODEY_CONSTRAINTS_DIR);
     create_private_dir_all(&constraints_dir)?;
-    let fastctx_instructions = if fastctx_namespace.is_some() {
-        rebuild_constraint_file(
-            &constraints_dir.join(CODEY_FASTCTX_INSTRUCTIONS_FILE),
-            CODEY_FASTCTX_GUIDANCE,
-        )?;
-        Some(CODEY_FASTCTX_GUIDANCE.to_string())
-    } else {
-        None
-    };
+    crate::fs_util::remove_file_if_exists(&constraints_dir.join("fastctx-instructions.md"))?;
+    let olem_instructions = runtime_olem_instructions(&constraints_dir, olem_command.is_some())?;
     let runtime_roles =
         runtime_subagent_roles(subagent_roles, subagent_model, subagent_reasoning_effort);
     let registered_subagent_roles = if subagent_optimization {
@@ -539,7 +500,7 @@ fn apply_isolated_runtime_router_config_with_history(
         let runtime_agents = prepare_runtime_agent_files(
             &constraints_dir,
             &registration_roles,
-            fastctx_instructions.as_deref(),
+            olem_instructions,
             remote_compaction_models.as_ref(),
         )?;
         (Some(collaboration_hint), runtime_agents)
@@ -548,26 +509,13 @@ fn apply_isolated_runtime_router_config_with_history(
     };
     apply_isolated_prompt_sources(
         &mut effective_document,
-        fastctx_instructions.as_deref(),
+        olem_instructions,
         collaboration_hint.as_deref(),
     )?;
 
-    let runtime_hooks_enabled = subagent_optimization || fastctx_namespace.is_some() || scope_guard;
-    let original_hooks = if runtime_hooks_enabled {
-        read_optional(&hooks_path)?
-    } else {
-        None
-    };
+    let runtime_hooks_enabled = subagent_optimization || olem_command.is_some() || scope_guard;
     let subagent_hook_commands = subagent_optimization
         .then(crate::subagent_gate::hook_commands)
-        .transpose()?;
-    let combined_hook_commands = (subagent_optimization && fastctx_namespace.is_some())
-        .then(|| {
-            crate::subagent_gate::hook_commands_for(crate::subagent_gate::COMBINED_HOOK_ARGUMENT)
-        })
-        .transpose()?;
-    let fastctx_hook_commands = (fastctx_namespace.is_some() && !subagent_optimization)
-        .then(|| crate::subagent_gate::hook_commands_for(crate::fastctx_route_gate::HOOK_ARGUMENT))
         .transpose()?;
     let scope_guard_hook_commands = scope_guard
         .then(|| crate::subagent_gate::hook_commands_for(crate::scope_guard::HOOK_ARGUMENT))
@@ -577,11 +525,10 @@ fn apply_isolated_runtime_router_config_with_history(
             contents,
             trust_entries,
         } = build_runtime_hooks_file(
-            original_hooks.as_deref(),
+            original_hooks,
             &hooks_path,
             subagent_hook_commands.as_ref(),
-            fastctx_hook_commands.as_ref(),
-            combined_hook_commands.as_ref(),
+            olem_command,
             scope_guard_hook_commands.as_ref(),
         )?;
         (Some(contents), trust_entries)
@@ -609,10 +556,13 @@ fn apply_isolated_runtime_router_config_with_history(
     )?;
     let history_endpoint = local_router.filter(|_| {
         portable_handoff_v2
-            && !fastctx::mcp_server_exists(&persistent, history_mcp::CODEY_HISTORY_MCP_SERVER_ID)
+            && persistent
+                .get("mcp_servers")
+                .and_then(|servers| servers.get(history_mcp::CODEY_HISTORY_MCP_SERVER_ID))
+                .is_none()
     });
     if history_endpoint.is_some() {
-        fastctx::ensure_direct_only_tool_namespace(
+        ensure_direct_only_tool_namespace(
             &mut effective_document,
             history_mcp::CODEY_HISTORY_MCP_NAMESPACE,
         )?;
@@ -620,7 +570,7 @@ fn apply_isolated_runtime_router_config_with_history(
     let runtime_config_overrides = build_isolated_runtime_overrides(
         &effective_document,
         &runtime_agents,
-        fastctx_namespace,
+        olem_command.is_some(),
         history_endpoint,
         local_router.map(|_| local_router::ROUTER_PROVIDER_ID),
         &hook_trust_entries,
@@ -632,7 +582,12 @@ fn apply_isolated_runtime_router_config_with_history(
     prune_stale_backup_dirs(backup_root, marker);
     let backup_dir = backup_root.join(format!("{}-{}", timestamp_millis(), std::process::id()));
     create_private_dir_all(&backup_dir)?;
-    if let Some(bytes) = original_hooks.as_deref() {
+    if migrated_hooks.is_some()
+        && let Some(bytes) = hooks_snapshot.as_deref()
+    {
+        write_private_file(&backup_dir.join("hooks-before-migration.json"), bytes)?;
+    }
+    if runtime_hooks_enabled && let Some(bytes) = original_hooks {
         write_private_file(&backup_dir.join("hooks.json"), bytes)?;
     }
     if let Some(bytes) = updated_hooks.as_deref() {
@@ -644,7 +599,7 @@ fn apply_isolated_runtime_router_config_with_history(
         backup_dir: backup_dir.clone(),
         local_router_applied: local_router.is_some(),
         remote_compaction_models: remote_compaction_models.unwrap_or_default(),
-        fastctx_command: fastctx_command.map(Path::to_path_buf),
+        olem_command: olem_command.map(Path::to_path_buf),
         subagent_optimization_applied: subagent_optimization,
         subagent_model: subagent_model.to_string(),
         subagent_reasoning_effort: subagent_reasoning_effort.to_string(),
@@ -658,7 +613,7 @@ fn apply_isolated_runtime_router_config_with_history(
         },
         runtime_agent_hashes,
         runtime_hooks_applied: updated_hooks.is_some(),
-        original_hooks_file_exists: original_hooks.is_some(),
+        original_hooks_file_exists: runtime_hooks_enabled && original_hooks.is_some(),
         context_budget,
     };
     if let Err(error) = write_lease(marker, &state) {
@@ -667,8 +622,8 @@ fn apply_isolated_runtime_router_config_with_history(
     }
 
     let inputs_unchanged = codex_config_matches(&config_path, original_config.as_deref())?
-        && (!runtime_hooks_enabled
-            || optional_file_matches(&hooks_path, original_hooks.as_deref())?);
+        && (!(runtime_hooks_enabled || migrated_hooks.is_some())
+            || optional_file_matches(&hooks_path, hooks_snapshot.as_deref()).unwrap_or(false));
     if !inputs_unchanged {
         discard_runtime_lease(home, marker, &backup_dir).with_context(|| {
             "Codex 配置在 Codey 保存隔离约束快照后发生变化；取消启动时清理租约失败，恢复备份已保留"
@@ -684,7 +639,7 @@ fn apply_isolated_runtime_router_config_with_history(
         return Err(error);
     }
 
-    if let Some(updated_hooks) = updated_hooks.as_deref()
+    if let Some(updated_hooks) = updated_hooks.as_deref().or(migrated_hooks.as_deref())
         && let Err(write_error) =
             atomic_write(&hooks_path, updated_hooks).context("写入 Codey 独立 Hook 文件失败")
     {
@@ -725,9 +680,10 @@ fn apply_isolated_runtime_router_config_with_history(
 
     Ok(AppliedRuntimeRouterConfig {
         runtime_config_overrides,
-        fast_context_tools_active: fastctx_command.is_some(),
+        olem_active: olem_command.is_some(),
         model_catalog_path: resolved_model_catalog_path(&effective_document, home),
         global_context_budget: GlobalContextBudget::from_document(&persistent),
+        context_budget_lease_active: state.context_budget.is_some(),
     })
 }
 
@@ -736,7 +692,7 @@ fn apply_isolated_runtime_router_config_with_history(
 fn apply_isolated_test_runtime_config(
     home: &Path,
     use_official_catalog: bool,
-    fastctx_command: Option<&Path>,
+    olem_command: Option<&Path>,
     subagent_optimization: bool,
     subagent_model: &str,
     subagent_reasoning_effort: &str,
@@ -754,7 +710,7 @@ fn apply_isolated_test_runtime_config(
             model_contexts: None,
             required_catalog_models: &Default::default(),
             default_model: None,
-            fastctx_command,
+            olem_command,
             subagent_optimization,
             subagent_model,
             subagent_reasoning_effort,
@@ -845,13 +801,13 @@ fn registered_roles_for_lease(state: &RuntimeConfigLease) -> Vec<String> {
 fn prepare_runtime_agent_files(
     constraints_dir: &Path,
     roles: &BTreeMap<String, SubagentRoleConfig>,
-    fastctx_instructions: Option<&str>,
+    olem_instructions: Option<&str>,
     remote_compaction_models: Option<&HashSet<String>>,
 ) -> Result<Vec<RuntimeAgentRegistration>> {
     let plans = plan_runtime_agent_files(
         constraints_dir,
         roles,
-        fastctx_instructions,
+        olem_instructions,
         remote_compaction_models,
     )?;
     let mut registrations = Vec::with_capacity(plans.len());
@@ -910,10 +866,12 @@ fn remove_runtime_agent_file(path: &Path) -> Result<()> {
 fn plan_runtime_agent_files(
     constraints_dir: &Path,
     roles: &BTreeMap<String, SubagentRoleConfig>,
-    fastctx_instructions: Option<&str>,
+    olem_instructions: Option<&str>,
     remote_compaction_models: Option<&HashSet<String>>,
 ) -> Result<Vec<RuntimeAgentPlan>> {
-    let mut plans = Vec::with_capacity(roles.len());
+    // 第一步（纯内存零副作用预检）：所有角色模板解析、模型与思考深度校验必须 100% 通过后
+    // 才允许创建目录或写盘，彻底消灭“名叫预检却已落盘半截文件”的副作用。
+    let mut prepared = Vec::with_capacity(roles.len());
     for role in SUBAGENT_ROLE_IDS {
         let Some(selection) = roles.get(role) else {
             continue;
@@ -927,28 +885,38 @@ fn plan_runtime_agent_files(
                 .join(CODEY_SUBAGENT_SOURCES_DIR)
                 .join(format!("{role}.toml"))
         };
-        if let Some(parent) = source_path.parent() {
-            create_private_dir_all(parent)?;
-        }
-        rebuild_constraint_file(&source_path, source)?;
         let runtime_path = runtime_agent_path(constraints_dir, role);
         let (contents, description) = render_runtime_agent(
             source,
             role,
             selection,
-            fastctx_instructions,
+            olem_instructions,
             remote_compaction_models,
         )?;
         let content_sha256 = crate::fs_util::sha256_hex(&contents);
-        plans.push(RuntimeAgentPlan {
-            registration: RuntimeAgentRegistration {
-                role: role.to_string(),
-                description,
-                config_file: runtime_path,
-                content_sha256,
+        prepared.push((
+            source_path,
+            source,
+            RuntimeAgentPlan {
+                registration: RuntimeAgentRegistration {
+                    role: role.to_string(),
+                    description,
+                    config_file: runtime_path,
+                    content_sha256,
+                },
+                contents,
             },
-            contents,
-        });
+        ));
+    }
+
+    // 第二步（全部预检通过后才执行磁盘物化）。
+    let mut plans = Vec::with_capacity(prepared.len());
+    for (source_path, source, plan) in prepared {
+        if let Some(parent) = source_path.parent() {
+            create_private_dir_all(parent)?;
+        }
+        rebuild_constraint_file(&source_path, source)?;
+        plans.push(plan);
     }
     Ok(plans)
 }
@@ -967,7 +935,7 @@ fn render_runtime_agent(
     source: &str,
     role: &str,
     selection: &SubagentRoleConfig,
-    fastctx_instructions: Option<&str>,
+    olem_instructions: Option<&str>,
     remote_compaction_models: Option<&HashSet<String>>,
 ) -> Result<(Vec<u8>, String)> {
     let mut document = parse_document(source).context("解析 Codey 子代理约束文件失败")?;
@@ -985,7 +953,7 @@ fn render_runtime_agent(
         .filter(|description| !description.is_empty())
         .with_context(|| format!("Codey 子代理约束文件缺少非空 description：{role}"))?
         .to_string();
-    if let Some(instructions) = fastctx_instructions {
+    if let Some(instructions) = olem_instructions {
         append_table_constraint_text(
             document.as_table_mut(),
             "developer_instructions",
@@ -1023,15 +991,10 @@ fn runtime_agent_hashes(registrations: &[RuntimeAgentRegistration]) -> BTreeMap<
 
 fn apply_isolated_prompt_sources(
     document: &mut DocumentMut,
-    fastctx_instructions: Option<&str>,
+    olem_instructions: Option<&str>,
     collaboration_hint: Option<&str>,
 ) -> Result<()> {
-    remove_guidance_from_table(
-        document.as_table_mut(),
-        "developer_instructions",
-        remove_codey_fastctx_guidance,
-    );
-    if let Some(instructions) = fastctx_instructions {
+    if let Some(instructions) = olem_instructions {
         append_table_constraint_text(
             document.as_table_mut(),
             "developer_instructions",
@@ -1047,12 +1010,7 @@ fn apply_isolated_prompt_sources(
     else {
         return Ok(());
     };
-    remove_guidance_from_table(
-        multi_agent,
-        "subagent_developer_instructions",
-        remove_codey_fastctx_guidance,
-    );
-    if let Some(instructions) = fastctx_instructions {
+    if let Some(instructions) = olem_instructions {
         append_table_constraint_text(
             multi_agent,
             "subagent_developer_instructions",
@@ -1065,10 +1023,11 @@ fn apply_isolated_prompt_sources(
             .get("root_agent_usage_hint_text")
             .and_then(Item::as_str)
             .unwrap_or_default();
-        multi_agent.insert(
-            "root_agent_usage_hint_text",
-            value(append_constraint_text(existing, collaboration_hint)),
-        );
+        let mut hint = append_constraint_text(existing, collaboration_hint);
+        if let Some(instructions) = olem_instructions {
+            hint = append_constraint_text(&hint, instructions);
+        }
+        multi_agent.insert("root_agent_usage_hint_text", value(hint));
     }
     Ok(())
 }
@@ -1097,7 +1056,7 @@ fn append_table_constraint_text(
 }
 
 fn optional_file_matches(path: &Path, expected: Option<&[u8]>) -> Result<bool> {
-    Ok(read_optional(path)?.as_deref() == expected)
+    Ok(read_hook_file(path)?.as_deref() == expected)
 }
 
 fn discard_runtime_lease(home: &Path, marker: &Path, backup_dir: &Path) -> Result<()> {
@@ -1224,7 +1183,8 @@ fn reconcile_runtime_subagent_roles_with_compaction(
         &config.subagent_reasoning_effort,
     )?;
     let constraints_dir = marker.with_file_name(CODEY_CONSTRAINTS_DIR);
-    let fastctx_instructions = runtime_fastctx_instructions(&constraints_dir, &state)?;
+    let olem_instructions =
+        runtime_olem_instructions(&constraints_dir, state.olem_command.is_some())?;
     // Router enablement belongs to the running process. Pending settings must
     // not add provider overrides to a process launched without the router.
     let remote_compaction_models = state
@@ -1233,7 +1193,7 @@ fn reconcile_runtime_subagent_roles_with_compaction(
     let plans = plan_runtime_agent_files(
         &constraints_dir,
         &registration_roles,
-        fastctx_instructions.as_deref(),
+        olem_instructions,
         remote_compaction_models,
     )
     .context("预检 Codey 子代理运行时配置失败；未写入运行时配置")?;
@@ -1308,17 +1268,16 @@ fn runtime_agent_plan_hashes(plans: &[RuntimeAgentPlan]) -> BTreeMap<String, Str
         .collect()
 }
 
-fn runtime_fastctx_instructions(
+fn runtime_olem_instructions(
     constraints_dir: &Path,
-    state: &RuntimeConfigLease,
-) -> Result<Option<String>> {
-    if state.fastctx_command.is_some() {
-        rebuild_constraint_file(
-            &constraints_dir.join(CODEY_FASTCTX_INSTRUCTIONS_FILE),
-            CODEY_FASTCTX_GUIDANCE,
-        )?;
-        Ok(Some(CODEY_FASTCTX_GUIDANCE.to_string()))
+    enabled: bool,
+) -> Result<Option<&'static str>> {
+    let path = constraints_dir.join(CODEY_OLEM_INSTRUCTIONS_FILE);
+    if enabled {
+        rebuild_constraint_file(&path, CODEY_OLEM_GUIDANCE)?;
+        Ok(Some(CODEY_OLEM_GUIDANCE))
     } else {
+        crate::fs_util::remove_file_if_exists(&path)?;
         Ok(None)
     }
 }
@@ -1874,12 +1833,26 @@ fn is_loopback_http_url(url: &str) -> bool {
         || url.starts_with("https://[::1]:")
 }
 
+// 原子替换符号链接会丢失链接本身。启动、保存前复核和恢复都只操作普通文件。
+fn read_hook_file(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => anyhow::ensure!(
+            meta.is_file() && !crate::fs_util::is_symlink_or_reparse_point(&meta),
+            "Codex 钩子路径不是普通文件，已保留原配置：{}",
+            path.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("无法检查 {}", path.display())),
+    }
+    read_optional(path)
+}
+
 fn restore_runtime_hooks_file(home: &Path, state: &RuntimeConfigLease) -> Result<()> {
     if !state.runtime_hooks_applied {
         return Ok(());
     }
     let hooks_path = home.join("hooks.json");
-    let Some(current) = read_optional(&hooks_path)? else {
+    let Some(current) = read_hook_file(&hooks_path)? else {
         return Ok(());
     };
     let applied = fs::read(state.backup_dir.join(APPLIED_HOOKS_JSON_FILE))
@@ -1892,6 +1865,9 @@ fn restore_runtime_hooks_file(home: &Path, state: &RuntimeConfigLease) -> Result
     } else {
         None
     };
+    if original.as_deref() == Some(current.as_slice()) {
+        return Ok(());
+    }
     if current == applied {
         return restore_optional_bytes(&hooks_path, original.as_deref());
     }
@@ -1908,13 +1884,14 @@ fn restore_runtime_hooks_file(home: &Path, state: &RuntimeConfigLease) -> Result
         .get_mut("hooks")
         .and_then(serde_json::Value::as_object_mut)
     {
-        for groups in hooks.values_mut() {
-            if let Some(groups) = groups.as_array_mut() {
-                groups.retain(|group| !json_hook_group_is_codey_owned(group));
-            }
-        }
-        hooks.retain(|_, groups| !groups.as_array().is_some_and(Vec::is_empty));
-        if hooks.is_empty() && !state.original_hooks_file_exists {
+        let applied = serde_json::from_slice::<serde_json::Value>(&applied)?;
+        let original = original
+            .as_deref()
+            .map(serde_json::from_slice::<serde_json::Value>)
+            .transpose()?
+            .unwrap_or_default();
+        remove_managed_hooks(hooks, Some((&original, &applied)));
+        if hooks.is_empty() && original.get("hooks").is_none() {
             root.remove("hooks");
         }
     }
@@ -1933,16 +1910,11 @@ fn restore_runtime_hooks_file(home: &Path, state: &RuntimeConfigLease) -> Result
     }
 }
 
-fn fastctx_table_server_is_codey_owned(server: &Table) -> bool {
-    server
-        .get("args")
-        .and_then(Item::as_array)
-        .is_some_and(arguments_have_codey_fastctx_marker)
-}
-
 fn ensure_child_table<'a>(parent: &'a mut Table, key: &str) -> Result<&'a mut Table> {
     if parent.get(key).is_none() {
         parent.insert(key, Item::Table(Table::new()));
+    } else if let Some(inline) = parent[key].as_inline_table() {
+        parent[key] = Item::Table(inline.clone().into_table());
     }
     parent
         .get_mut(key)
@@ -1964,34 +1936,28 @@ pub fn current_model_provider(home: &Path) -> Result<String> {
         .to_string())
 }
 
-pub(crate) fn fast_context_tools_status(home: &Path) -> Result<FastContextToolsStatus> {
-    let config_path = home.join("config.toml");
-    let document = read_codex_config_document(&config_path)?;
-    Ok(fast_context_tools_status_from_document(&document))
-}
-
 #[cfg(test)]
 pub fn patch_config(existing: &str, use_official_catalog: bool) -> Result<String> {
     let model_catalog_path =
         use_official_catalog.then(|| Path::new(crate::model_catalog::relative_path()));
-    patch_config_with_fastctx(existing, model_catalog_path, None, None, false)
+    patch_config_with_olem(existing, model_catalog_path, None, None, false)
 }
 
 #[cfg(test)]
-fn patch_config_with_fastctx(
+fn patch_config_with_olem(
     existing: &str,
     model_catalog_path: Option<&Path>,
     default_model: Option<&str>,
-    fastctx_command: Option<&Path>,
+    olem_command: Option<&Path>,
     subagent_optimization: bool,
 ) -> Result<String> {
-    patch_config_with_fastctx_mode(
+    patch_config_with_olem_mode(
         existing,
         RouterPatchOptions {
             config_path: Path::new("config.toml"),
             model_catalog_path,
             default_model,
-            fastctx_command,
+            olem_command,
             subagent_optimization,
             subagent_model: DEFAULT_SUBAGENT_MODEL,
             subagent_reasoning_effort: DEFAULT_SUBAGENT_REASONING_EFFORT,
@@ -2017,7 +1983,7 @@ struct RouterPatchOptions<'a> {
     config_path: &'a Path,
     model_catalog_path: Option<&'a Path>,
     default_model: Option<&'a str>,
-    fastctx_command: Option<&'a Path>,
+    olem_command: Option<&'a Path>,
     subagent_optimization: bool,
     subagent_model: &'a str,
     subagent_reasoning_effort: &'a str,
@@ -2026,16 +1992,20 @@ struct RouterPatchOptions<'a> {
 }
 
 #[cfg(test)]
-fn patch_config_with_fastctx_mode(
+fn patch_config_with_olem_mode(
     existing: &str,
-    options: RouterPatchOptions<'_>,
+    mut options: RouterPatchOptions<'_>,
 ) -> Result<String> {
     let mut doc = parse_document(existing)?;
-    patch_document_with_fastctx_mode(&mut doc, options)?;
+    retired_tools::remove_from(&mut doc);
+    if olem::configured_server(&doc)?.is_some() || olem::has_user_hooks(&doc, None, None)? {
+        options.olem_command = None;
+    }
+    patch_document_with_olem_mode(&mut doc, options)?;
     document_string(&doc)
 }
 
-fn patch_document_with_fastctx_mode(
+fn patch_document_with_olem_mode(
     doc: &mut DocumentMut,
     options: RouterPatchOptions<'_>,
 ) -> Result<()> {
@@ -2043,7 +2013,7 @@ fn patch_document_with_fastctx_mode(
         config_path,
         model_catalog_path,
         default_model,
-        fastctx_command,
+        olem_command,
         subagent_optimization,
         subagent_model,
         subagent_reasoning_effort,
@@ -2063,21 +2033,18 @@ fn patch_document_with_fastctx_mode(
     }
     enable_desktop_reasoning_efforts(doc)?;
     set_runtime_model_defaults(doc);
-    let fastctx_namespace = if let Some(command) = fastctx_command {
-        enable_fast_context_tools(doc, command)?
-    } else {
-        disable_fast_context_tools(doc);
-        None
-    };
+    if let Some(command) = olem_command {
+        olem::register(doc, command)?;
+    }
     if subagent_optimization {
         enable_subagent_optimization(
             doc,
             subagent_model,
             subagent_reasoning_effort,
-            fastctx_namespace.as_deref(),
+            olem_command.is_some(),
         )?;
     }
-    if fastctx_namespace.is_some() || scope_guard {
+    if olem_command.is_some() || scope_guard {
         // Hook definitions live in the runtime hooks.json built by
         // `build_runtime_hooks_file`; the TOML document only carries the
         // feature flag that `build_isolated_runtime_overrides` forwards.
@@ -2090,7 +2057,7 @@ fn enable_subagent_optimization(
     doc: &mut DocumentMut,
     subagent_model: &str,
     subagent_reasoning_effort: &str,
-    fastctx_namespace: Option<&str>,
+    olem_enabled: bool,
 ) -> Result<()> {
     let subagent_model = subagent_model.trim();
     if subagent_model.is_empty() {
@@ -2117,12 +2084,7 @@ fn enable_subagent_optimization(
     agents["default_subagent_model"] = value(subagent_model);
     agents["default_subagent_reasoning_effort"] = value(subagent_reasoning_effort);
     let features = ensure_root_table(doc, "features")?;
-    if features.get("multi_agent_v2").is_none() {
-        features["multi_agent_v2"] = Item::Table(Table::new());
-    }
-    let multi_agent = features["multi_agent_v2"]
-        .as_table_mut()
-        .ok_or_else(|| anyhow::anyhow!("features.multi_agent_v2 必须是 TOML table"))?;
+    let multi_agent = ensure_child_table(features, "multi_agent_v2")?;
     // Keep the v2 flag for current runtime compatibility; the public subagent
     // settings now live under [agents].
     multi_agent["enabled"] = value(true);
@@ -2148,15 +2110,15 @@ fn enable_subagent_optimization(
         existing_root_usage_hint,
     ));
     multi_agent["multi_agent_mode_hint_text"] = value(ROOT_AGENT_MULTI_AGENT_MODE_HINT);
-    if let Some(namespace) = fastctx_namespace {
+    if olem_enabled {
         if multi_agent.get("subagent_developer_instructions").is_none() {
             multi_agent["subagent_developer_instructions"] =
                 value(inherited_developer_instructions);
         }
-        apply_fastctx_guidance_to_table(
+        append_table_constraint_text(
             multi_agent,
             "subagent_developer_instructions",
-            namespace,
+            CODEY_OLEM_GUIDANCE,
             "features.multi_agent_v2.subagent_developer_instructions",
         )?;
     }
@@ -2227,13 +2189,6 @@ const SUBAGENT_GATE_HOOKS: [CodeyHookSpec; 7] = [
     },
 ];
 
-const FASTCTX_ROUTE_HOOKS: [CodeyHookSpec; 1] = [CodeyHookSpec {
-    toml_event: "PreToolUse",
-    event_key: "pre_tool_use",
-    matcher: Some(crate::fastctx_route_gate::HOOK_MATCHER),
-    timeout_seconds: crate::fastctx_route_gate::HOOK_TIMEOUT_SECONDS,
-}];
-
 const SCOPE_GUARD_HOOKS: [CodeyHookSpec; 2] = [
     CodeyHookSpec {
         toml_event: "SessionStart",
@@ -2253,8 +2208,7 @@ fn build_runtime_hooks_file(
     existing: Option<&[u8]>,
     hooks_path: &Path,
     subagent_commands: Option<&crate::subagent_gate::HookCommands>,
-    fastctx_commands: Option<&crate::subagent_gate::HookCommands>,
-    combined_commands: Option<&crate::subagent_gate::HookCommands>,
+    olem_command: Option<&Path>,
     scope_guard_commands: Option<&crate::subagent_gate::HookCommands>,
 ) -> Result<RuntimeHooksFile> {
     let mut root = match existing {
@@ -2275,78 +2229,73 @@ fn build_runtime_hooks_file(
         .get_mut("hooks")
         .and_then(serde_json::Value::as_object_mut)
         .ok_or_else(|| anyhow::anyhow!("Codex hooks.json 的 hooks 必须是 JSON object"))?;
-    for groups in hooks.values_mut() {
-        if let Some(groups) = groups.as_array_mut() {
-            groups.retain(|group| !json_hook_group_is_codey_owned(group));
-        }
-    }
+    remove_managed_hooks(hooks, None);
 
-    let mut hook_plans = Vec::with_capacity(4);
+    let mut hook_plans = Vec::new();
     if let Some(subagent_commands) = subagent_commands {
-        if let Some(combined_commands) = combined_commands {
-            hook_plans.push((&SUBAGENT_GATE_HOOKS[..1], combined_commands));
-            hook_plans.push((&SUBAGENT_GATE_HOOKS[1..], subagent_commands));
-        } else {
-            hook_plans.push((&SUBAGENT_GATE_HOOKS[..], subagent_commands));
-        }
+        hook_plans.extend(
+            SUBAGENT_GATE_HOOKS
+                .iter()
+                .map(|spec| (spec, subagent_commands)),
+        );
     }
-    if let Some(fastctx_commands) = fastctx_commands {
-        hook_plans.push((&FASTCTX_ROUTE_HOOKS[..], fastctx_commands));
+    let olem_hooks = olem_command.map(olem::hook_commands);
+    if let Some(olem_hooks) = &olem_hooks {
+        hook_plans.extend(olem_hooks.iter().map(|(spec, commands)| (spec, commands)));
     }
     if let Some(scope_guard_commands) = scope_guard_commands {
-        hook_plans.push((&SCOPE_GUARD_HOOKS[..], scope_guard_commands));
+        hook_plans.extend(
+            SCOPE_GUARD_HOOKS
+                .iter()
+                .map(|spec| (spec, scope_guard_commands)),
+        );
     }
-    let mut trust_entries =
-        Vec::with_capacity(hook_plans.iter().map(|(specs, _)| specs.len()).sum());
-    for (specs, commands) in hook_plans {
+    let mut trust_entries = Vec::with_capacity(hook_plans.len());
+    for (spec, commands) in hook_plans {
         let selected_command = if cfg!(windows) {
             commands.command_windows.as_str()
         } else {
             commands.command.as_str()
         };
-        for &spec in specs {
-            let groups = hooks
-                .entry(spec.toml_event.to_string())
-                .or_insert_with(|| serde_json::Value::Array(Vec::new()))
-                .as_array_mut()
-                .ok_or_else(|| {
-                    anyhow::anyhow!("hooks.json hooks.{} 必须是数组", spec.toml_event)
-                })?;
-            let group_index = groups.len();
-            let mut group = serde_json::Map::new();
-            if let Some(matcher) = spec.matcher {
-                group.insert(
-                    "matcher".to_string(),
-                    serde_json::Value::String(matcher.to_string()),
-                );
-            }
+        let groups = hooks
+            .entry(spec.toml_event.to_string())
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+            .as_array_mut()
+            .ok_or_else(|| anyhow::anyhow!("hooks.json hooks.{} 必须是数组", spec.toml_event))?;
+        let group_index = groups.len();
+        let mut group = serde_json::Map::new();
+        if let Some(matcher) = spec.matcher {
             group.insert(
-                "hooks".to_string(),
-                serde_json::json!([{
-                    "type": "command",
-                    "command": commands.command,
-                    "commandWindows": commands.command_windows,
-                    "timeout": spec.timeout_seconds,
-                }]),
+                "matcher".to_string(),
+                serde_json::Value::String(matcher.to_string()),
             );
-            groups.push(serde_json::Value::Object(group));
-
-            let state_key = format!(
-                "{}:{}:{group_index}:0",
-                hooks_path.display(),
-                spec.event_key
-            );
-            let trusted_hash = crate::subagent_gate::hook_trust_hash(
-                spec.event_key,
-                spec.matcher,
-                selected_command,
-                spec.timeout_seconds,
-            );
-            trust_entries.push(RuntimeHookTrustEntry {
-                state_key,
-                trusted_hash,
-            });
         }
+        group.insert(
+            "hooks".to_string(),
+            serde_json::json!([{
+                "type": "command",
+                "command": commands.command,
+                "commandWindows": commands.command_windows,
+                "timeout": spec.timeout_seconds,
+            }]),
+        );
+        groups.push(serde_json::Value::Object(group));
+
+        let state_key = format!(
+            "{}:{}:{group_index}:0",
+            hooks_path.display(),
+            spec.event_key
+        );
+        let trusted_hash = crate::subagent_gate::hook_trust_hash(
+            spec.event_key,
+            spec.matcher,
+            selected_command,
+            spec.timeout_seconds,
+        );
+        trust_entries.push(RuntimeHookTrustEntry {
+            state_key,
+            trusted_hash,
+        });
     }
     let mut rendered = serde_json::to_vec_pretty(&serde_json::Value::Object(root.clone()))?;
     rendered.push(b'\n');
@@ -2356,25 +2305,113 @@ fn build_runtime_hooks_file(
     })
 }
 
-fn json_hook_group_is_codey_owned(group: &serde_json::Value) -> bool {
-    group
-        .get("hooks")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|handlers| {
-            handlers.iter().any(|handler| {
-                ["command", "commandWindows", "command_windows"]
-                    .into_iter()
-                    .filter_map(|key| handler.get(key).and_then(serde_json::Value::as_str))
-                    .any(hook_command_is_codey_owned)
-            })
+fn event_handlers<'a>(
+    document: &'a serde_json::Value,
+    event: &str,
+) -> impl Iterator<Item = (Option<&'a serde_json::Value>, &'a serde_json::Value)> {
+    document["hooks"][event]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|group| {
+            group["hooks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(move |handler| (group.get("matcher"), handler))
         })
+}
+
+fn remove_managed_hooks(
+    hooks: &mut serde_json::Map<String, serde_json::Value>,
+    snapshots: Option<(&serde_json::Value, &serde_json::Value)>,
+) {
+    hooks.retain(|event, groups| {
+        let Some(groups) = groups.as_array_mut() else {
+            return true;
+        };
+        let old_len = groups.len();
+        // 运行期间可能新增同名命令、修改超时或调整顺序。只撤销快照里多出的未改动项。
+        let mut inserted = snapshots.map(|(original, applied)| {
+            let mut entries = event_handlers(applied, event).collect::<Vec<_>>();
+            for handler in event_handlers(original, event) {
+                if let Some(index) = entries.iter().position(|&entry| entry == handler) {
+                    entries.swap_remove(index);
+                }
+            }
+            entries
+        });
+        groups.retain_mut(|group| {
+            let matcher = group.get("matcher").cloned();
+            let Some(handlers) = group
+                .get_mut("hooks")
+                .and_then(serde_json::Value::as_array_mut)
+            else {
+                return true;
+            };
+            let count = handlers.len();
+            handlers.retain(|handler| {
+                if let Some(inserted) = &mut inserted {
+                    if let Some(index) = inserted
+                        .iter()
+                        .position(|&entry| entry == (matcher.as_ref(), handler))
+                    {
+                        inserted.swap_remove(index);
+                        return false;
+                    }
+                    return true;
+                }
+                // 首次合并时只剔除旧版 Codey 生成的命令。
+                !is_codey_handler(
+                    handler,
+                    &[
+                        crate::subagent_gate::HOOK_ARGUMENT,
+                        crate::scope_guard::HOOK_ARGUMENT,
+                    ],
+                )
+            });
+            count == 0 || !handlers.is_empty()
+        });
+        old_len == 0
+            || !groups.is_empty()
+            || snapshots.is_some_and(|(original, _)| {
+                original["hooks"][event]
+                    .as_array()
+                    .is_some_and(Vec::is_empty)
+            })
+    });
+}
+
+fn ensure_direct_only_tool_namespace(doc: &mut DocumentMut, namespace: &str) -> Result<()> {
+    // 让 Codex 的工具钩子看到真实工具名和参数，不能把整段代码执行当成读取。
+    let features = ensure_root_table(doc, "features")?;
+    if let Some(enabled) = features.get("code_mode").and_then(Item::as_bool) {
+        let mut mode = Table::new();
+        mode["enabled"] = value(enabled);
+        features["code_mode"] = Item::Table(mode);
+    }
+    let mode = ensure_child_table(features, "code_mode")?;
+    if !mode.contains_key("direct_only_tool_namespaces") {
+        mode["direct_only_tool_namespaces"] = value(Array::new());
+    }
+    let namespaces = mode["direct_only_tool_namespaces"]
+        .as_array_mut()
+        .context("features.code_mode.direct_only_tool_namespaces 必须是数组")?;
+    let mut present = false;
+    namespaces.retain(|entry| {
+        entry.as_str() != Some(namespace) || !std::mem::replace(&mut present, true)
+    });
+    if !present {
+        namespaces.push(namespace);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_isolated_runtime_overrides(
     effective: &DocumentMut,
     runtime_agents: &[RuntimeAgentRegistration],
-    fastctx_namespace: Option<&str>,
+    olem_enabled: bool,
     history_endpoint: Option<&RuntimeRouterEndpoint>,
     provider_id: Option<&str>,
     hook_trust_entries: &[RuntimeHookTrustEntry],
@@ -2501,75 +2538,28 @@ fn build_isolated_runtime_overrides(
         .collect();
     overrides.extend(legacy_overrides);
 
-    if fastctx_namespace.is_some() {
-        for (path, key) in [
-            (
-                &["mcp_servers", CODEY_FASTCTX_SERVER_ID, "command"][..],
-                "mcp_servers.codey_fastctx.command",
-            ),
-            (
-                &["mcp_servers", CODEY_FASTCTX_SERVER_ID, "args"][..],
-                "mcp_servers.codey_fastctx.args",
-            ),
-            (
-                &[
-                    "mcp_servers",
-                    CODEY_FASTCTX_SERVER_ID,
-                    "startup_timeout_sec",
-                ][..],
-                "mcp_servers.codey_fastctx.startup_timeout_sec",
-            ),
-            (
-                &["mcp_servers", CODEY_FASTCTX_SERVER_ID, "tool_timeout_sec"][..],
-                "mcp_servers.codey_fastctx.tool_timeout_sec",
-            ),
-            (
-                &[
-                    "mcp_servers",
-                    CODEY_FASTCTX_SERVER_ID,
-                    "env",
-                    "FASTCTX_TOKEN_BUDGET",
-                ][..],
-                "mcp_servers.codey_fastctx.env.FASTCTX_TOKEN_BUDGET",
-            ),
-            (
-                &[
-                    "mcp_servers",
-                    CODEY_FASTCTX_SERVER_ID,
-                    "env",
-                    "FASTCTX_GREP_TOKEN_BUDGET",
-                ][..],
-                "mcp_servers.codey_fastctx.env.FASTCTX_GREP_TOKEN_BUDGET",
-            ),
-            (
-                &[
-                    "mcp_servers",
-                    CODEY_FASTCTX_SERVER_ID,
-                    "env",
-                    "FASTCTX_GLOB_TOKEN_BUDGET",
-                ][..],
-                "mcp_servers.codey_fastctx.env.FASTCTX_GLOB_TOKEN_BUDGET",
-            ),
-            (&["tool_output_token_limit"][..], "tool_output_token_limit"),
-        ] {
-            push_required_document_override(&mut overrides, effective, path, key)?;
+    if olem_enabled {
+        for field in ["command", "args", "startup_timeout_sec", "tool_timeout_sec"] {
+            push_required_document_override(
+                &mut overrides,
+                effective,
+                &["mcp_servers", "olem", field],
+                &format!("mcp_servers.olem.{field}"),
+            )?;
         }
     }
     if let Some(endpoint) = history_endpoint {
         history_mcp::push_overrides(&mut overrides, endpoint);
     }
-    if history_endpoint.is_some() || fastctx_namespace.is_some() || !runtime_agents.is_empty() {
-        push_document_override(
+    if history_endpoint.is_some() || olem_enabled {
+        push_required_document_override(
             &mut overrides,
             effective,
             &["features", "code_mode", "direct_only_tool_namespaces"],
             "features.code_mode.direct_only_tool_namespaces",
         )?;
     }
-
-    // Keep the cleaned value authoritative over historical Codey guidance
-    // that may still sit in the user's `developer_instructions`.
-    if fastctx_namespace.is_some() || !runtime_agents.is_empty() {
+    if olem_enabled || !runtime_agents.is_empty() {
         push_document_override(
             &mut overrides,
             effective,
@@ -2579,6 +2569,14 @@ fn build_isolated_runtime_overrides(
     }
 
     if !runtime_agents.is_empty() {
+        if !olem_enabled && history_endpoint.is_none() {
+            push_document_override(
+                &mut overrides,
+                effective,
+                &["features", "code_mode", "direct_only_tool_namespaces"],
+                "features.code_mode.direct_only_tool_namespaces",
+            )?;
+        }
         for (path, key) in [
             (&["agents", "enabled"][..], "agents.enabled"),
             (
@@ -2640,7 +2638,7 @@ fn build_isolated_runtime_overrides(
         ] {
             push_required_document_override(&mut overrides, effective, path, key)?;
         }
-        if fastctx_namespace.is_some() {
+        if olem_enabled {
             push_required_document_override(
                 &mut overrides,
                 effective,
@@ -2665,6 +2663,13 @@ fn build_isolated_runtime_overrides(
             );
         }
     }
+    let expected_hook_count = usize::from(!runtime_agents.is_empty()) * SUBAGENT_GATE_HOOKS.len()
+        + usize::from(olem_enabled) * olem::HOOK_COUNT
+        + usize::from(scope_guard) * SCOPE_GUARD_HOOKS.len();
+    anyhow::ensure!(
+        hook_trust_entries.len() == expected_hook_count,
+        "Codey Hook 信任项不完整"
+    );
     if !hook_trust_entries.is_empty() {
         push_required_document_override(
             &mut overrides,
@@ -2672,15 +2677,6 @@ fn build_isolated_runtime_overrides(
             &["features", "hooks"],
             "features.hooks",
         )?;
-        let expected_hook_count = if runtime_agents.is_empty() {
-            usize::from(fastctx_namespace.is_some())
-        } else {
-            SUBAGENT_GATE_HOOKS.len()
-        } + usize::from(scope_guard) * SCOPE_GUARD_HOOKS.len();
-        anyhow::ensure!(
-            hook_trust_entries.len() == expected_hook_count,
-            "Codey Hook 信任项不完整"
-        );
         push_runtime_hook_trust_override(&mut overrides, hook_trust_entries);
     }
     if provider_id.is_some() {
@@ -2845,10 +2841,50 @@ fn enable_hooks_feature(doc: &mut DocumentMut) -> Result<()> {
     Ok(())
 }
 
-fn hook_command_is_codey_owned(command: &str) -> bool {
-    command.contains(crate::subagent_gate::HOOK_ARGUMENT)
-        || command.contains(crate::fastctx_route_gate::HOOK_ARGUMENT)
-        || command.contains(crate::scope_guard::HOOK_ARGUMENT)
+// 命令行只作静态识别，不执行用户的 shell。保留 Windows 盘符路径的分隔符。
+fn command_words(command: &str) -> Option<Vec<String>> {
+    if command.contains(":\\") || command.starts_with(r"\\") {
+        shlex::split(&command.replace('\\', "/"))
+    } else {
+        shlex::split(command)
+    }
+}
+
+fn matches_codey_hook(command: &str, flags: &[&str]) -> bool {
+    if !flags.iter().any(|flag| command.trim_end().ends_with(flag)) {
+        return false;
+    }
+    let Some(words) = command_words(command) else {
+        return false;
+    };
+    let (program, flag) = match words.as_slice() {
+        [program, flag] => (program, flag),
+        [invoke, program, flag] if invoke == "&" => (program, flag),
+        _ => return false,
+    };
+    let file = program.rsplit(['/', '\\']).next().unwrap_or_default();
+    (file.eq_ignore_ascii_case("codey") || file.eq_ignore_ascii_case("codey.exe"))
+        && flags.contains(&flag.as_str())
+}
+
+// 任一平台的命令已被用户改写时保留整个处理项。
+fn is_codey_handler(handler: &serde_json::Value, flags: &[&str]) -> bool {
+    if handler["type"] != "command" {
+        return false;
+    }
+    let mut matched = false;
+    for field in ["command", "commandWindows", "command_windows"] {
+        if let Some(value) = handler.get(field) {
+            if !value
+                .as_str()
+                .is_some_and(|command| matches_codey_hook(command, flags))
+            {
+                return false;
+            }
+            matched = true;
+        }
+    }
+    matched
 }
 
 fn local_router_provider_table(endpoint: &RuntimeRouterEndpoint) -> Table {
@@ -3075,12 +3111,7 @@ fn ensure_provider_table(doc: &mut DocumentMut) -> Result<()> {
 }
 
 fn ensure_root_table<'a>(doc: &'a mut DocumentMut, key: &str) -> Result<&'a mut Table> {
-    if doc.get(key).is_none() {
-        doc[key] = Item::Table(Table::new());
-    }
-    doc[key]
-        .as_table_mut()
-        .ok_or_else(|| anyhow::anyhow!("{key} 必须是 TOML table"))
+    ensure_child_table(doc.as_table_mut(), key)
 }
 
 fn document_string(doc: &DocumentMut) -> Result<String> {
@@ -3099,7 +3130,15 @@ fn enable_desktop_reasoning_efforts(doc: &mut DocumentMut) -> Result<()> {
         .as_table_mut()
         .ok_or_else(|| anyhow::anyhow!("desktop 必须是 TOML table"))?;
     let mut efforts = Array::new();
-    for effort in ["low", "medium", "high", "xhigh", "max", "ultra"] {
+    for effort in [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra",
+        "persistent",
+    ] {
         efforts.push(effort);
     }
     desktop["enabled-reasoning-efforts"] = value(efforts);
@@ -3143,6 +3182,494 @@ fn root_key_string(contents: &str, key: &str) -> Option<String> {
 
 const BACKUP_RETENTION_COUNT: usize = 5;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StartupBackupDirState {
+    Cleanable {
+        timestamp_ms: u128,
+        files: Vec<(PathBuf, crate::fs_util::FileFingerprint)>,
+        size_bytes: u64,
+    },
+    Protected {
+        reason: String,
+        size_bytes: u64,
+        /// 仅受保留策略保护、用户确认后可以删除；恢复流程引用、锁占用或链接等情况为 false。
+        overridable: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StartupBackupScannedEntry {
+    pub path: PathBuf,
+    pub dir_name: String,
+    pub state: StartupBackupDirState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StartupBackupDeleteOutcome {
+    Cleaned {
+        freed_bytes: u64,
+        removed_files: usize,
+    },
+    Skipped(String),
+}
+
+fn parse_startup_backup_dir_timestamp(path: &Path) -> Option<u128> {
+    let name = path.file_name()?.to_str()?;
+    let (timestamp, pid) = name.split_once('-')?;
+    if pid.is_empty() || !pid.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    timestamp.parse::<u128>().ok()
+}
+
+fn runtime_config_lock_contended(config_dir: &Path) -> bool {
+    let lock_path = config_dir.join(CODEY_RUNTIME_CONFIG_LOCK_FILE);
+    let Ok(meta) = fs::symlink_metadata(&lock_path) else {
+        return false;
+    };
+    if crate::fs_util::is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+        return true;
+    }
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(false)
+        .open(&lock_path)
+    {
+        Ok(file) => match file.try_lock() {
+            Ok(()) => {
+                let _ = file.unlock();
+                false
+            }
+            Err(_) => true,
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
+fn collect_backup_tree_files(
+    root: &Path,
+    dir: &Path,
+    files: &mut Vec<(PathBuf, crate::fs_util::FileFingerprint)>,
+    total_bytes: &mut u64,
+) -> Result<(), String> {
+    let meta = crate::fs_util::ensure_managed_non_symlink_path(root, dir)
+        .map_err(|error| format!("备份目录核验未通过：{error}"))?;
+    if !meta.is_dir() {
+        return Err("备份目标不是普通目录".to_string());
+    }
+    for entry in fs::read_dir(dir).map_err(|error| format!("读取备份子目录失败：{error}"))?
+    {
+        let entry = entry.map_err(|error| format!("读取备份目录项失败：{error}"))?;
+        let path = entry.path();
+        let entry_meta = fs::symlink_metadata(&path)
+            .map_err(|error| format!("读取备份文件元数据失败：{error}"))?;
+        if crate::fs_util::is_symlink_or_reparse_point(&entry_meta) {
+            return Err(format!("备份目录包含符号链接：{}", path.display()));
+        }
+        if entry_meta.is_dir() {
+            collect_backup_tree_files(root, &path, files, total_bytes)?;
+        } else if entry_meta.is_file() {
+            *total_bytes = total_bytes.saturating_add(entry_meta.len());
+            files.push((
+                path,
+                crate::fs_util::FileFingerprint::from_metadata(&entry_meta),
+            ));
+        } else {
+            return Err(format!("备份目录包含特殊文件：{}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+/// 纯只读扫描 `<config_dir>/codex-backups/`，核对最近 5 份保留策略与 `codex-lease.json` 引用。
+pub(crate) fn inspect_startup_backups_at(
+    config_dir: &Path,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<Vec<StartupBackupScannedEntry>> {
+    use std::sync::atomic::Ordering;
+
+    let backup_root = config_dir.join("codex-backups");
+    match fs::symlink_metadata(&backup_root) {
+        Ok(meta) if crate::fs_util::is_symlink_or_reparse_point(&meta) => {
+            return Ok(vec![StartupBackupScannedEntry {
+                dir_name: "codex-backups".to_string(),
+                path: backup_root,
+                state: StartupBackupDirState::Protected {
+                    reason: "启动备份根目录为符号链接，已拒绝跟随".to_string(),
+                    size_bytes: 0,
+                    overridable: false,
+                },
+            }]);
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Ok(vec![StartupBackupScannedEntry {
+                dir_name: "codex-backups".to_string(),
+                path: backup_root,
+                state: StartupBackupDirState::Protected {
+                    reason: "启动备份路径不是普通目录".to_string(),
+                    size_bytes: meta.len(),
+                    overridable: false,
+                },
+            }]);
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    }
+
+    let marker = config_dir.join("codex-lease.json");
+    let lock_busy = runtime_config_lock_contended(config_dir);
+    let mut lease_unreadable = false;
+    let mut referenced_backup: Option<PathBuf> = None;
+    match fs::symlink_metadata(&marker) {
+        Ok(meta) if crate::fs_util::is_symlink_or_reparse_point(&meta) || !meta.is_file() => {
+            lease_unreadable = true;
+        }
+        Ok(_) => match fs::read(&marker) {
+            Ok(bytes) => match serde_json::from_slice::<RuntimeConfigLease>(&bytes) {
+                Ok(lease) => {
+                    referenced_backup = Some(lease.backup_dir);
+                }
+                Err(_) => {
+                    lease_unreadable = true;
+                }
+            },
+            Err(_) => {
+                lease_unreadable = true;
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            lease_unreadable = true;
+        }
+    }
+    let canonical_referenced = referenced_backup
+        .as_ref()
+        .and_then(|path| path.canonicalize().ok());
+
+    struct ValidBackup {
+        timestamp_ms: u128,
+        dir_name: String,
+        path: PathBuf,
+        files: Vec<(PathBuf, crate::fs_util::FileFingerprint)>,
+        size_bytes: u64,
+    }
+
+    let mut valid_backups = Vec::<ValidBackup>::new();
+    let mut results = Vec::<StartupBackupScannedEntry>::new();
+
+    for entry in fs::read_dir(&backup_root)? {
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
+        let entry = entry?;
+        let path = entry.path();
+        let dir_name = entry.file_name().to_string_lossy().into_owned();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if crate::fs_util::is_symlink_or_reparse_point(&meta) {
+            results.push(StartupBackupScannedEntry {
+                path,
+                dir_name,
+                state: StartupBackupDirState::Protected {
+                    reason: "目录项为符号链接，已拒绝跟随".to_string(),
+                    size_bytes: 0,
+                    overridable: false,
+                },
+            });
+            continue;
+        }
+        if !meta.is_dir() {
+            results.push(StartupBackupScannedEntry {
+                path,
+                dir_name,
+                state: StartupBackupDirState::Protected {
+                    reason: "非启动配置备份目录，保留原状".to_string(),
+                    size_bytes: meta.len(),
+                    overridable: true,
+                },
+            });
+            continue;
+        }
+        let Some(timestamp_ms) = parse_startup_backup_dir_timestamp(&path) else {
+            results.push(StartupBackupScannedEntry {
+                path,
+                dir_name,
+                state: StartupBackupDirState::Protected {
+                    reason: "目录命名不属于已知启动配置备份格式".to_string(),
+                    size_bytes: 0,
+                    overridable: true,
+                },
+            });
+            continue;
+        };
+        let mut files = Vec::new();
+        let mut size_bytes = 0u64;
+        match collect_backup_tree_files(config_dir, &path, &mut files, &mut size_bytes) {
+            Ok(()) => {
+                files.sort_by(|a, b| a.0.cmp(&b.0));
+                valid_backups.push(ValidBackup {
+                    timestamp_ms,
+                    dir_name,
+                    path,
+                    files,
+                    size_bytes,
+                });
+            }
+            Err(reason) => {
+                results.push(StartupBackupScannedEntry {
+                    path,
+                    dir_name,
+                    state: StartupBackupDirState::Protected {
+                        reason,
+                        size_bytes,
+                        overridable: false,
+                    },
+                });
+            }
+        }
+    }
+
+    valid_backups.sort_by(|a, b| {
+        b.timestamp_ms
+            .cmp(&a.timestamp_ms)
+            .then_with(|| b.dir_name.cmp(&a.dir_name))
+    });
+
+    for (index, backup) in valid_backups.into_iter().enumerate() {
+        let is_referenced = referenced_backup.as_deref() == Some(backup.path.as_path())
+            || (canonical_referenced.is_some()
+                && backup.path.canonicalize().ok() == canonical_referenced);
+        let state = if lock_busy {
+            StartupBackupDirState::Protected {
+                reason: "运行时配置锁正在被占用，等待启动或修复任务结束".to_string(),
+                size_bytes: backup.size_bytes,
+                overridable: false,
+            }
+        } else if lease_unreadable {
+            StartupBackupDirState::Protected {
+                reason: "运行时租约文件无法解析，暂停清理以保护配置恢复能力".to_string(),
+                size_bytes: backup.size_bytes,
+                overridable: false,
+            }
+        } else if is_referenced {
+            StartupBackupDirState::Protected {
+                reason: "当前启动配置恢复流程仍依赖该副本".to_string(),
+                size_bytes: backup.size_bytes,
+                overridable: false,
+            }
+        } else if index < BACKUP_RETENTION_COUNT {
+            StartupBackupDirState::Protected {
+                reason: format!(
+                    "属于最近保留的 {} 份启动配置备份（第 {} 新）",
+                    BACKUP_RETENTION_COUNT,
+                    index + 1
+                ),
+                size_bytes: backup.size_bytes,
+                overridable: true,
+            }
+        } else {
+            StartupBackupDirState::Cleanable {
+                timestamp_ms: backup.timestamp_ms,
+                files: backup.files,
+                size_bytes: backup.size_bytes,
+            }
+        };
+        results.push(StartupBackupScannedEntry {
+            path: backup.path,
+            dir_name: backup.dir_name,
+            state,
+        });
+    }
+    Ok(results)
+}
+
+fn remove_empty_dirs_bottom_up(dir: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if !crate::fs_util::is_symlink_or_reparse_point(&meta) && meta.is_dir() {
+            remove_empty_dirs_bottom_up(&path)?;
+        }
+    }
+    fs::remove_dir(dir)
+}
+
+/// 在持有运行时配置锁、且租约没有引用 `target` 时执行 `action`；用于手动删除受保留策略保护的备份。
+pub(crate) fn with_startup_backup_unreferenced<T>(
+    config_dir: &Path,
+    target: &Path,
+    action: impl FnOnce() -> T,
+) -> Result<T, String> {
+    let marker = config_dir.join("codex-lease.json");
+    let _lock = RuntimeConfigLock::acquire_with_timeout(&marker, Duration::from_millis(500))
+        .map_err(|_| "运行时配置锁正在使用中，已跳过".to_string())?;
+    match fs::symlink_metadata(&marker) {
+        Ok(meta) if crate::fs_util::is_symlink_or_reparse_point(&meta) || !meta.is_file() => {
+            return Err("运行时租约文件状态异常，已跳过".to_string());
+        }
+        Ok(_) => {
+            let lease = fs::read(&marker)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<RuntimeConfigLease>(&bytes).ok())
+                .ok_or_else(|| "运行时租约文件无法解析，已跳过".to_string())?;
+            let canonical = target.canonicalize().ok();
+            if lease.backup_dir == target
+                || (canonical.is_some() && lease.backup_dir.canonicalize().ok() == canonical)
+            {
+                return Err("该启动配置备份已被恢复流程引用".to_string());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("无法读取运行时租约文件，已跳过".to_string()),
+    }
+    Ok(action())
+}
+
+/// 在持有 `RuntimeConfigLock` 下重新核对租约引用、最近 5 份保留集与全部文件指纹后删除旧启动配置备份。
+pub(crate) fn delete_verified_startup_backup_at(
+    config_dir: &Path,
+    backup_dir: &Path,
+    expected_files: &[(PathBuf, crate::fs_util::FileFingerprint)],
+) -> std::io::Result<StartupBackupDeleteOutcome> {
+    let marker = config_dir.join("codex-lease.json");
+    let _lock = match RuntimeConfigLock::acquire_with_timeout(&marker, Duration::from_millis(500)) {
+        Ok(lock) => lock,
+        Err(_) => {
+            return Ok(StartupBackupDeleteOutcome::Skipped(
+                "运行时配置锁正在使用中，已跳过该备份".to_string(),
+            ));
+        }
+    };
+
+    let backup_root = config_dir.join("codex-backups");
+    if backup_dir.parent() != Some(backup_root.as_path())
+        || parse_startup_backup_dir_timestamp(backup_dir).is_none()
+    {
+        return Ok(StartupBackupDeleteOutcome::Skipped(
+            "目标不在受管启动配置备份目录内".to_string(),
+        ));
+    }
+    match crate::fs_util::ensure_managed_non_symlink_path(config_dir, backup_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => {
+            return Ok(StartupBackupDeleteOutcome::Skipped(
+                "备份路径已不再是普通目录".to_string(),
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(StartupBackupDeleteOutcome::Skipped(
+                "该启动配置备份已不存在".to_string(),
+            ));
+        }
+        Err(error) => {
+            return Ok(StartupBackupDeleteOutcome::Skipped(format!(
+                "路径核验未通过：{error}"
+            )));
+        }
+    }
+
+    match fs::symlink_metadata(&marker) {
+        Ok(meta) if crate::fs_util::is_symlink_or_reparse_point(&meta) || !meta.is_file() => {
+            return Ok(StartupBackupDeleteOutcome::Skipped(
+                "运行时租约文件状态异常，已跳过清理".to_string(),
+            ));
+        }
+        Ok(_) => match fs::read(&marker)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<RuntimeConfigLease>(&bytes).ok())
+        {
+            Some(lease) => {
+                let same = lease.backup_dir == backup_dir
+                    || (lease.backup_dir.canonicalize().ok() == backup_dir.canonicalize().ok()
+                        && backup_dir.canonicalize().is_ok());
+                if same {
+                    return Ok(StartupBackupDeleteOutcome::Skipped(
+                        "该启动配置备份已被恢复流程引用".to_string(),
+                    ));
+                }
+            }
+            None => {
+                return Ok(StartupBackupDeleteOutcome::Skipped(
+                    "运行时租约文件无法解析，已保护启动备份".to_string(),
+                ));
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            return Ok(StartupBackupDeleteOutcome::Skipped(
+                "无法读取运行时租约文件，已跳过清理".to_string(),
+            ));
+        }
+    }
+
+    let mut current_valid = Vec::<(u128, String, PathBuf)>::new();
+    for entry in fs::read_dir(&backup_root)? {
+        let entry = entry?;
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if crate::fs_util::is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
+            continue;
+        }
+        if let Some(ts) = parse_startup_backup_dir_timestamp(&path) {
+            current_valid.push((ts, entry.file_name().to_string_lossy().into_owned(), path));
+        }
+    }
+    current_valid.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    if current_valid
+        .iter()
+        .take(BACKUP_RETENTION_COUNT)
+        .any(|(_, _, path)| path == backup_dir)
+    {
+        return Ok(StartupBackupDeleteOutcome::Skipped(
+            "该副本当前位于最近 5 份保留窗口内，已跳过".to_string(),
+        ));
+    }
+
+    let mut actual_files = Vec::new();
+    let mut _total = 0u64;
+    if let Err(reason) =
+        collect_backup_tree_files(config_dir, backup_dir, &mut actual_files, &mut _total)
+    {
+        return Ok(StartupBackupDeleteOutcome::Skipped(reason));
+    }
+    actual_files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut expected_sorted = expected_files.to_vec();
+    expected_sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    if actual_files != expected_sorted {
+        return Ok(StartupBackupDeleteOutcome::Skipped(
+            "扫描后该启动配置备份内容已发生变化".to_string(),
+        ));
+    }
+
+    let mut freed_bytes = 0u64;
+    let mut removed_files = 0usize;
+    for (file_path, expected_fp) in &expected_sorted {
+        let meta = crate::fs_util::ensure_managed_non_symlink_path(config_dir, file_path)?;
+        if crate::fs_util::FileFingerprint::from_metadata(&meta) != *expected_fp {
+            return Ok(StartupBackupDeleteOutcome::Skipped(
+                "删除前复核发现备份文件已变化".to_string(),
+            ));
+        }
+        fs::remove_file(file_path)?;
+        freed_bytes = freed_bytes.saturating_add(meta.len());
+        removed_files += 1;
+    }
+    remove_empty_dirs_bottom_up(backup_dir)?;
+    Ok(StartupBackupDeleteOutcome::Cleaned {
+        freed_bytes,
+        removed_files,
+    })
+}
+
 /// Best-effort retention for the launch backup root: keeps the newest few
 /// `{timestamp}-{pid}` run directories plus any directory a live lease still
 /// references, so crash recovery always finds its snapshot while stale runs
@@ -3169,3 +3696,6 @@ fn prune_stale_backup_dirs(backup_root: &Path, marker: &Path) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod olem_tests;

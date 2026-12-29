@@ -5,7 +5,10 @@ import {
   IconArchive,
   IconBolt,
   IconChartDonut,
+  IconChevronDown,
+  IconChevronRight,
   IconClipboard,
+  IconClock,
   IconCpu,
   IconEdit as Edit,
   IconEye,
@@ -17,16 +20,21 @@ import {
   IconPlus as Plus,
   IconRefresh as RefreshCw,
   IconRoute,
+  IconSearch,
   IconServer as Server,
   IconShieldCheck,
   IconSparkles,
+  IconStarFilled,
   IconTrash as Trash,
+  IconUserCheck,
   IconUserCircle,
   IconWorld,
+  IconX,
 } from "@tabler/icons-react";
 
 import type { Confirmation, Config, ModelContextConfig, ModelState, OfficialAccount, OfficialAccountsResult, Profile, ProviderStatus, RuntimeStatus } from "./App.types";
-import { OfficialAccountsPanel } from "./OfficialAccountsPanel";
+import { OfficialAccountsPanel, type AccountUsageSnapshot, type OfficialAccountFailoverBrief } from "./OfficialAccountsPanel";
+import { isAccountFailoverEnabled } from "./officialAccountCooldown";
 import { SettingsPageHeader } from "./SettingsPageHeader";
 import { ModelCombobox } from "./components/ModelCombobox";
 import { ModelSettingsFields } from "./components/ModelSettingsFields";
@@ -49,14 +57,14 @@ import {
   TextArea,
   Tooltip,
 } from "./components/ui";
-import { modelIdsEqual, modelKey, moveModelId, uniqueModelIds } from "./modelIds";
+import { indexModelSettings, modelIdsEqual, modelKey, modelSetting, moveModelId, uniqueModelIds } from "./modelIds";
 import {
   MAX_ROUTE_NAME_CHARACTERS,
   validateOfficialRouteSettings,
   type OfficialRouteSettingsDraft,
 } from "./officialRouteSettings";
 import { headersTextFromMap, parseHeadersText } from "./requestHeaders";
-import { globalDefaultForRoute, routeProviderId, sortRoutesByEnabled } from "./modelRoutes";
+import { enabledModelsForRoute, globalDefaultForRoute, routeProviderId, sortRoutesByEnabled } from "./modelRoutes";
 import { maskEmail, maskUrl } from "./sensitiveText";
 import {
   MAX_ROUTE_SHORT_NAME_CHARACTERS,
@@ -222,12 +230,74 @@ const routeProtocolOptions: Array<{
 const REQUIRED_FIELD_MARKER = <span aria-hidden="true" className="text-[var(--codey-red,#d70015)]">*</span>;
 
 type RouteTab = "accounts" | "routes" | "advanced";
+type RouteFilterKind = "all" | "official" | "thirdParty" | "disabled";
 
 const ROUTE_TABS: { id: RouteTab; label: string; icon: typeof IconRoute }[] = [
   { id: "routes", label: "供应商线路", icon: IconRoute },
   { id: "accounts", label: "官方账号", icon: IconUserCircle },
   { id: "advanced", label: "高级设置", icon: IconAdjustmentsHorizontal },
 ];
+
+const EMPTY_FAILOVER_BRIEF: OfficialAccountFailoverBrief = {
+  mode: "off",
+  coolingAccountIds: new Set<string>(),
+  disabledAccountIds: [],
+};
+
+function formatRoutePlanLabel(plan?: string) {
+  const raw = plan?.trim().toLowerCase() || "";
+  if (!raw) return "";
+  const compact = raw.includes("0") ? raw.replace(/[\s_$-]/g, "") : raw;
+  if (compact === "pro100" || compact === "prolite") return "Pro 100";
+  if (compact === "pro200" || compact === "pro") return "Pro 200";
+  if (compact === "pro500" || compact === "promax") return "Pro 500";
+  const known: Record<string, string> = {
+    free: "Free",
+    plus: "Plus",
+    team: "Team",
+    business: "Business",
+    enterprise: "Enterprise",
+    edu: "Edu",
+  };
+  return known[raw] ?? plan?.trim() ?? "";
+}
+
+function routePlanTone(plan?: string) {
+  const raw = plan?.trim().toLowerCase() || "";
+  const compact = raw.includes("0") ? raw.replace(/[\s_$-]/g, "") : raw;
+  if (compact === "plus") return "is-plus";
+  if (compact === "pro100" || compact === "prolite") return "is-pro is-pro-100";
+  if (compact === "pro200" || compact === "pro") return "is-pro is-pro-200";
+  if (compact === "pro500" || compact === "promax") return "is-pro is-pro-500";
+  if (raw === "team" || raw === "business" || raw === "enterprise") return "is-team";
+  return "is-default";
+}
+
+function routeProtocolShortLabel(protocol: Profile["upstreamProtocol"]) {
+  if (protocol === "anthropicMessages") return "Anthropic";
+  if (protocol === "openaiChatCompletions") return "Chat Completions";
+  return "OpenAI Responses";
+}
+
+function routeWindowCode(minutes: number) {
+  if (minutes === 300) return "5H";
+  if (minutes === 10080) return "7D";
+  if (minutes === 43200) return "30D";
+  if (minutes % 1440 === 0) return `${minutes / 1440}D`;
+  if (minutes % 60 === 0) return `${minutes / 60}H`;
+  return `${minutes}M`;
+}
+
+function formatRouteAddress(url: string, masked: boolean) {
+  const trimmed = url.trim();
+  if (!trimmed) return "待填写 URL";
+  if (masked) return maskUrl(trimmed);
+  try {
+    return new URL(trimmed).host || trimmed;
+  } catch {
+    return trimmed;
+  }
+}
 
 function ModelSectionComponent({
   config,
@@ -280,9 +350,18 @@ function ModelSectionComponent({
   const [officialModelContextDraft, setOfficialModelContextDraft] =
     useState<Record<string, ModelContextConfig>>({});
   const [officialAccounts, setOfficialAccounts] = useState<OfficialAccount[] | null>(null);
+  const [accountUsages, setAccountUsages] = useState<Record<string, AccountUsageSnapshot | null>>({});
+  const [failoverBrief, setFailoverBrief] = useState<OfficialAccountFailoverBrief>(EMPTY_FAILOVER_BRIEF);
+  const [highlightedAccountId, setHighlightedAccountId] = useState<string | null>(null);
   // 脱敏只作用于当前页面显示，每次进入页面默认关闭。
   const [maskSensitive, setMaskSensitive] = useState(false);
   const [routeTab, setRouteTab] = useState<RouteTab>("routes");
+  const [expandedRouteId, setExpandedRouteId] = useState<string | null>(null);
+  const [routeQuery, setRouteQuery] = useState("");
+  const [routeFilter, setRouteFilter] = useState<RouteFilterKind>("all");
+  const [defaultPickerOpen, setDefaultPickerOpen] = useState(false);
+  const [defaultPickerQuery, setDefaultPickerQuery] = useState("");
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [officialRouteDraft, setOfficialRouteDraft] =
     useState<OfficialRouteSettingsDraft | null>(null);
   const [officialDialogScope, setOfficialDialogScope] =
@@ -307,7 +386,21 @@ function ModelSectionComponent({
     setRouteImportApplied(false);
   }, []);
 
-  useEffect(() => () => { routeImportGeneration.current += 1; }, []);
+  useEffect(() => () => {
+    routeImportGeneration.current += 1;
+    if (highlightTimerRef.current !== null) clearTimeout(highlightTimerRef.current);
+  }, []);
+
+  const jumpToOfficialAccount = useCallback((accountId?: string | null) => {
+    setRouteTab("accounts");
+    if (!accountId) return;
+    setHighlightedAccountId(accountId);
+    if (highlightTimerRef.current !== null) clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = setTimeout(() => {
+      highlightTimerRef.current = null;
+      setHighlightedAccountId(null);
+    }, 2200);
+  }, []);
 
   useEffect(() => {
     if (busy !== "fetch-route-models") setSyncingRouteId(null);
@@ -436,6 +529,7 @@ function ModelSectionComponent({
     },
     [config.profiles, nativeProfile, officialAccountAvailable, routeConfigReadOnly, pendingRouteToggle],
   );
+  const officialContexts = indexModelSettings(officialModelContextDraft);
   const officialDisplayNames = useMemo(
     () =>
       new Map(
@@ -466,23 +560,11 @@ function ModelSectionComponent({
       return visibleProfiles.filter((profile) => profile.enabled !== false).map((profile) => {
         const providerId = routeProviderId(profile);
         const official = profile.authMode === "officialAccount";
-        const configuredModels = config.selectedModelsByProvider[providerId] || [];
         const models = routeConfigReadOnly
           ? official
-            ? uniqueModelIds(
-                nativeOfficialModels.length > 0
-                  ? nativeOfficialModels
-                  : modelState.officialModelIds,
-              )
+            ? uniqueModelIds(nativeOfficialModels.length ? nativeOfficialModels : modelState.officialModelIds)
             : modelState.thirdPartyModels
-            : official
-              ? uniqueModelIds(
-                  configuredModels.length > 0 ? configuredModels : officialCatalog,
-                )
-            : uniqueModelIds([
-                ...configuredModels,
-                ...(config.declaredOfficialModelsByProvider[providerId] || []),
-              ]);
+          : enabledModelsForRoute(config, profile, officialCatalog);
         return {
           profile,
           providerId,
@@ -560,14 +642,14 @@ function ModelSectionComponent({
     );
     if (official && officialScope === "models") {
       const providerId = routeProviderId(profile);
-      const configuredModels = config.selectedModelsByProvider[providerId] || [];
+      const configuredModels = modelSetting(config.selectedModelsByProvider, providerId) ?? [];
       const catalogKeys = new Set(officialCatalog.map(modelKey));
       const enabledModels = configuredModels.filter((model) => catalogKeys.has(modelKey(model)));
       setOfficialModelDraft(
         uniqueModelIds(enabledModels.length > 0 ? enabledModels : officialCatalog),
       );
       setOfficialModelContextDraft(
-        config.modelContextByProvider?.[providerId] || {},
+        modelSetting(config.modelContextByProvider, providerId) ?? {},
       );
     } else {
       setOfficialModelDraft([]);
@@ -707,7 +789,7 @@ function ModelSectionComponent({
     }
     const accountId = routeDraft.officialAccountId ?? defaultOfficialAccount?.id ?? "";
     const officialProviderId = routeProviderId(routeDraft);
-    const configuredOfficialModels = config.selectedModelsByProvider[officialProviderId] || [];
+    const configuredOfficialModels = modelSetting(config.selectedModelsByProvider, officialProviderId) ?? [];
     const currentOfficialModels = configuredOfficialModels.length > 0
       ? configuredOfficialModels
       : officialCatalog;
@@ -812,6 +894,82 @@ function ModelSectionComponent({
     ? { role: "tabpanel", id: `route-panel-${tab}`, "aria-labelledby": `route-tab-${tab}`, hidden: routeTab !== tab }
     : {};
 
+  const activeDefaultSelection = useMemo(() => {
+    for (const group of modelGroups) {
+      if (!group.defaultModel) continue;
+      const model = group.models.find((candidate) => modelIdsEqual(candidate, group.defaultModel)) ?? group.defaultModel;
+      const displayName = group.official ? officialDisplayNames.get(modelKey(model)) || model : model;
+      const account = group.official ? accountForRoute(group.profile) : null;
+      return {
+        profile: group.profile,
+        model,
+        displayName,
+        account,
+      };
+    }
+    return null;
+  }, [accountForRoute, modelGroups, officialDisplayNames]);
+
+  const defaultRouteExcludedFromFailover = Boolean(
+    !routeConfigReadOnly &&
+    failoverBrief.mode === "switch" &&
+    activeDefaultSelection?.account &&
+    !activeDefaultSelection.account.invalid &&
+    !isAccountFailoverEnabled(activeDefaultSelection.account.id, failoverBrief.disabledAccountIds),
+  );
+
+  const defaultLoginPlanType = useMemo(() => {
+    if (!defaultOfficialAccount) return undefined;
+    const snap = accountUsages[defaultOfficialAccount.id];
+    return (snap?.status === "ok" ? snap.planType : undefined) || defaultOfficialAccount.planType;
+  }, [accountUsages, defaultOfficialAccount]);
+  const defaultLoginPlanLabel = formatRoutePlanLabel(defaultLoginPlanType);
+
+  const isFilteringRoutes = !routeConfigReadOnly && (routeQuery.trim() !== "" || routeFilter !== "all");
+  const filteredProfiles = useMemo(() => {
+    if (routeConfigReadOnly) return visibleProfiles;
+    const needle = routeQuery.trim().toLowerCase();
+    return visibleProfiles.filter((profile) => {
+      const isOfficial = profile.authMode === "officialAccount";
+      const disabled = profile.enabled === false;
+      if (routeFilter === "official" && !isOfficial) return false;
+      if (routeFilter === "thirdParty" && isOfficial) return false;
+      if (routeFilter === "disabled" && !disabled) return false;
+      if (!needle) return true;
+      const providerId = routeProviderId(profile);
+      const group = modelGroupByProviderId.get(providerId);
+      const account = isOfficial ? accountForRoute(profile) : null;
+      const snap = account ? accountUsages[account.id] : null;
+      const plan = formatRoutePlanLabel((snap?.status === "ok" ? snap.planType : undefined) || account?.planType);
+      const haystack = [
+        prefixedRouteName(profile),
+        profile.name,
+        profile.shortName,
+        isOfficial ? (account?.email ?? "") : profile.baseUrl,
+        isOfficial ? plan : routeProtocolShortLabel(profile.upstreamProtocol),
+        ...(group?.models ?? []),
+        ...(group?.official ? (group.models.map((m) => officialDisplayNames.get(modelKey(m)) || "")) : []),
+      ].join(" ").toLowerCase();
+      return haystack.includes(needle);
+    });
+  }, [accountForRoute, accountUsages, modelGroupByProviderId, officialDisplayNames, routeConfigReadOnly, routeFilter, routeQuery, visibleProfiles]);
+
+  const pickerFilteredGroups = useMemo(() => {
+    const needle = defaultPickerQuery.trim().toLowerCase();
+    return modelGroups
+      .map((group) => {
+        const routeText = `${prefixedRouteName(group.profile)} ${group.profile.name}`.toLowerCase();
+        const routeMatched = needle !== "" && routeText.includes(needle);
+        const models = group.models.filter((model) => {
+          if (!needle || routeMatched) return true;
+          const displayName = group.official ? officialDisplayNames.get(modelKey(model)) || model : model;
+          return model.toLowerCase().includes(needle) || displayName.toLowerCase().includes(needle);
+        });
+        return { group, models };
+      })
+      .filter(({ models }) => models.length > 0);
+  }, [defaultPickerQuery, modelGroups, officialDisplayNames]);
+
   return (
     <section className="route-section" aria-labelledby="route-title">
       <SettingsPageHeader
@@ -819,23 +977,30 @@ function ModelSectionComponent({
         title="线路与模型"
         icon={<IconRoute size={15} />}
         badge={
-          <button
-            type="button"
-            className="route-mask-toggle-btn"
-            aria-label={maskSensitive ? "显示线路 URL 与邮箱" : "隐藏线路 URL 与邮箱"}
-            title={maskSensitive ? "显示线路 URL 与邮箱" : "隐藏线路 URL 与邮箱"}
-            onClick={() => setMaskSensitive((previous) => !previous)}
-          >
-            {maskSensitive ? (
-              <IconEyeOff size={16} aria-hidden="true" />
-            ) : (
-              <IconEye size={16} aria-hidden="true" />
+          <div className="route-title-meta">
+            <button
+              type="button"
+              className="route-mask-toggle-btn"
+              aria-label={maskSensitive ? "显示线路 URL 与邮箱" : "隐藏线路 URL 与邮箱"}
+              title={maskSensitive ? "显示线路 URL 与邮箱" : "隐藏线路 URL 与邮箱"}
+              onClick={() => setMaskSensitive((previous) => !previous)}
+            >
+              {maskSensitive ? (
+                <IconEyeOff size={16} aria-hidden="true" />
+              ) : (
+                <IconEye size={16} aria-hidden="true" />
+              )}
+            </button>
+            {!routeConfigReadOnly && (
+              <span className="route-title-count">
+                <strong>{visibleProfiles.length}</strong> 条线路 · <strong>{totalModelCount}</strong> 个模型
+              </span>
             )}
-          </button>
+          </div>
         }
         description={routeConfigReadOnly
           ? "查看 Codex 当前线路并同步原始模型目录"
-          : "统一管理供应商线路与模型目录"}
+          : "统一管理供应商线路、模型目录与官方账号"}
         actions={
           <div className="route-header-controls">
             <div className="route-header-switch-item">
@@ -881,186 +1046,422 @@ function ModelSectionComponent({
       />
 
       <div className="route-content">
-        {showRouteTabs && (
-          <div className="route-tabs" role="tablist" aria-label="线路与模型分区">
-            {ROUTE_TABS.map((tab, index) => {
-              const TabIcon = tab.icon;
-              const count = tab.id === "routes"
-                ? visibleProfiles.length
-                : tab.id === "accounts"
-                  ? (officialAccounts === null ? "·" : officialAccounts.length)
-                  : undefined;
-              return (
+        {!routeConfigReadOnly && (
+          <div className="route-identity-strip" role="region" aria-label="默认模型与登录身份">
+            <div className="route-identity-block">
+              <button
+                type="button"
+                className="route-identity-hero"
+                disabled={isBusy || dirty || modelGroups.length === 0}
+                aria-label={activeDefaultSelection
+                  ? `切换全局默认模型，当前为 ${activeDefaultSelection.displayName}`
+                  : "选择全局默认模型"}
+                onClick={() => {
+                  setDefaultPickerQuery("");
+                  setDefaultPickerOpen(true);
+                }}
+              >
+                <span className="route-identity-art is-default" aria-hidden="true">
+                  <IconStarFilled size={18} />
+                </span>
+                <span className="route-identity-meta">
+                  <span className="route-identity-caption">全局默认模型</span>
+                  <span className="route-identity-value">
+                    <strong className="route-identity-primary">
+                      {activeDefaultSelection ? activeDefaultSelection.displayName : "尚未设置"}
+                    </strong>
+                    {activeDefaultSelection && (
+                      <small className="route-identity-secondary">
+                        {prefixedRouteName(activeDefaultSelection.profile)}
+                      </small>
+                    )}
+                    <IconChevronDown size={14} className="route-identity-chevron" aria-hidden="true" />
+                  </span>
+                </span>
+              </button>
+              {defaultRouteExcludedFromFailover && activeDefaultSelection?.account && (
                 <button
-                  key={tab.id}
                   type="button"
-                  role="tab"
-                  id={`route-tab-${tab.id}`}
-                  aria-selected={routeTab === tab.id}
-                  aria-controls={`route-panel-${tab.id}`}
-                  tabIndex={routeTab === tab.id ? 0 : -1}
-                  className="route-tab"
-                  onClick={() => setRouteTab(tab.id)}
-                  onKeyDown={(event) => {
-                    if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
-                    event.preventDefault();
-                    const step = event.key === "ArrowRight" ? 1 : -1;
-                    const next = ROUTE_TABS[(index + step + ROUTE_TABS.length) % ROUTE_TABS.length];
-                    setRouteTab(next.id);
-                    event.currentTarget.parentElement
-                      ?.querySelector<HTMLButtonElement>(`#route-tab-${next.id}`)
-                      ?.focus();
-                  }}
+                  className="route-identity-attention"
+                  aria-label="默认模型所在账号未参与自动换号，点击查看该账号"
+                  onClick={() => jumpToOfficialAccount(activeDefaultSelection.account?.id)}
                 >
-                  <TabIcon size={15} aria-hidden="true" />
-                  <span>{tab.label}</span>
-                  {count !== undefined && <span className="route-tab-count">{count}</span>}
+                  <IconInfoCircle size={13} aria-hidden="true" />
+                  <span>未参与换号</span>
+                  <IconChevronRight size={12} aria-hidden="true" />
                 </button>
-              );
-            })}
+              )}
+            </div>
+
+            <span className="route-identity-sep" aria-hidden="true" />
+
+            <div className="route-identity-block">
+              <button
+                type="button"
+                className="route-identity-hero"
+                aria-label="前往官方账号管理 Codex 登录身份"
+                onClick={() => jumpToOfficialAccount(defaultOfficialAccount?.id)}
+              >
+                <span className="route-identity-art is-login" aria-hidden="true">
+                  <IconUserCheck size={18} />
+                </span>
+                <span className="route-identity-meta">
+                  <span className="route-identity-caption">Codex 登录身份</span>
+                  <span className="route-identity-value">
+                    <strong className="route-identity-primary">
+                      {defaultOfficialAccount
+                        ? (displayedEmail(defaultOfficialAccount) || defaultOfficialAccount.accountId || defaultOfficialAccount.id)
+                        : officialAccountAvailable ? "当前官方账号" : "未导入官方账号"}
+                    </strong>
+                    {defaultLoginPlanLabel && (
+                      <span className={`official-account-plan-badge ${routePlanTone(defaultLoginPlanType)}`}>
+                        {defaultLoginPlanLabel}
+                      </span>
+                    )}
+                    <IconChevronRight size={14} className="route-identity-chevron" aria-hidden="true" />
+                  </span>
+                </span>
+              </button>
+            </div>
           </div>
         )}
-        <div className={`route-manager${routeConfigReadOnly ? " route-manager-current" : ""}`}>
-          <div className="route-catalog-pane">
-            <div {...routePanelProps("accounts")}>
-            {!routeConfigReadOnly && (
-              <OfficialAccountsPanel
-                officialAccountAvailable={officialAccountAvailable}
-                isBusy={isBusy}
-                active={active && !routeTabHidden("accounts")}
-                maskSensitive={maskSensitive}
-                popupContainer={popupContainer}
-                onAccountsLoaded={setOfficialAccounts}
-                onAccountsChanged={handleOfficialAccountsChanged}
-                onNotice={onNotice}
-                onRequestConfirmation={onRequestConfirmation}
-              />
-            )}
-            </div>
 
-            <div {...routePanelProps("routes")}>
-            <div className="catalog-aggregate-heading">
-              <div className="catalog-aggregate-title-wrap">
-                <div className="catalog-aggregate-title">
-                  <strong>{routeConfigReadOnly ? "当前线路模型" : "供应商与模型"}</strong>
-                  <Badge variant="secondary">
-                    {visibleProfiles.length} 条线路 · {totalModelCount} 个模型
-                  </Badge>
-                </div>
-                <small>
-                  {routeConfigReadOnly
-                    ? "模型请求由 Codex 当前 Provider 直接处理"
-                    : "点击模型设为全局默认；拖动线路或模型左侧手柄调整顺序"}
-                </small>
+        <div className={`route-studio-panel${routeConfigReadOnly ? " is-readonly" : ""}`}>
+          {showRouteTabs && (
+            <div className="route-studio-bar">
+              <div className="route-tabs" role="tablist" aria-label="线路与模型分区">
+                {ROUTE_TABS.map((tab, index) => {
+                  const TabIcon = tab.icon;
+                  const count = tab.id === "routes"
+                    ? visibleProfiles.length
+                    : tab.id === "accounts"
+                      ? (officialAccounts === null ? "·" : officialAccounts.length)
+                      : undefined;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      id={`route-tab-${tab.id}`}
+                      aria-selected={routeTab === tab.id}
+                      aria-controls={`route-panel-${tab.id}`}
+                      tabIndex={routeTab === tab.id ? 0 : -1}
+                      className="route-tab"
+                      onClick={() => setRouteTab(tab.id)}
+                      onKeyDown={(event) => {
+                        if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+                        event.preventDefault();
+                        const step = event.key === "ArrowRight" ? 1 : -1;
+                        const next = ROUTE_TABS[(index + step + ROUTE_TABS.length) % ROUTE_TABS.length];
+                        setRouteTab(next.id);
+                        event.currentTarget.parentElement
+                          ?.querySelector<HTMLButtonElement>(`#route-tab-${next.id}`)
+                          ?.focus();
+                      }}
+                    >
+                      <TabIcon size={15} aria-hidden="true" />
+                      <span>{tab.label}</span>
+                      {count !== undefined && <span className="route-tab-count">{count}</span>}
+                    </button>
+                  );
+                })}
               </div>
-              {!routeConfigReadOnly && (
-                <Button
-                  size="sm"
-                  variant="default"
-                  disabled={isBusy || dirty}
-                  onClick={openNewRouteDialog}
-                >
-                  <Plus size={13} strokeWidth={2.2} aria-hidden="true" />
-                  <span>新增线路</span>
-                </Button>
+
+              {routeTab === "routes" && (
+                <div className="route-studio-bar-tools">
+                  <div className="studio-search-box">
+                    <IconSearch size={14} className="studio-search-icon" aria-hidden="true" />
+                    <input
+                      type="search"
+                      className="studio-search-input"
+                      aria-label="搜索线路或模型"
+                      placeholder="搜索线路或模型"
+                      value={routeQuery}
+                      onChange={(event) => setRouteQuery(event.target.value)}
+                    />
+                    {routeQuery && (
+                      <button
+                        type="button"
+                        className="studio-search-clear"
+                        aria-label="清空线路搜索"
+                        onClick={() => setRouteQuery("")}
+                      >
+                        <IconX size={13} aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="default"
+                    disabled={isBusy || dirty}
+                    onClick={openNewRouteDialog}
+                  >
+                    <Plus size={13} strokeWidth={2.2} aria-hidden="true" />
+                    <span>新增线路</span>
+                  </Button>
+                </div>
               )}
             </div>
+          )}
 
-            {dirty && !routeConfigReadOnly && (
-              <div className="route-dirty-lock-banner" role="status">
-                <IconInfoCircle size={15} className="shrink-0" aria-hidden="true" />
-                <span>当前有未保存的全局设置更改，保存后即可新增、排序或修改线路。</span>
+          <div className={`route-manager${routeConfigReadOnly ? " route-manager-current" : ""}`}>
+            <div className="route-catalog-pane">
+              <div {...routePanelProps("accounts")} className="route-tab-pane route-tab-pane-accounts">
+              {!routeConfigReadOnly && (
+                <OfficialAccountsPanel
+                  officialAccountAvailable={officialAccountAvailable}
+                  isBusy={isBusy}
+                  active={active && !routeTabHidden("accounts")}
+                  maskSensitive={maskSensitive}
+                  popupContainer={popupContainer}
+                  onAccountsLoaded={setOfficialAccounts}
+                  onAccountsChanged={handleOfficialAccountsChanged}
+                  onNotice={onNotice}
+                  onRequestConfirmation={onRequestConfirmation}
+                  onUsagesChange={setAccountUsages}
+                  onFailoverStateChange={setFailoverBrief}
+                  highlightedAccountId={highlightedAccountId}
+                />
+              )}
               </div>
-            )}
 
-            <div id="provider-model-groups" className="provider-model-groups" role="region" aria-label="供应商与模型列表" tabIndex={0}>
-              {visibleProfiles.length === 0 && (
-                <div className="provider-model-empty">
-                  <div className="provider-empty-content">
-                    <IconCpu size={16} className="provider-empty-icon" aria-hidden="true" />
-                    <span>{routeConfigReadOnly ? "尚未读取到 Codex 当前线路" : "暂无线路，添加后即可配置模型"}</span>
+              <div {...routePanelProps("routes")} className="route-tab-pane route-tab-pane-routes">
+              {routeConfigReadOnly ? (
+                <div className="catalog-aggregate-heading">
+                  <div className="catalog-aggregate-title-wrap">
+                    <div className="catalog-aggregate-title">
+                      <strong>当前线路模型</strong>
+                      <Badge variant="secondary">
+                        {visibleProfiles.length} 条线路 · {totalModelCount} 个模型
+                      </Badge>
+                    </div>
+                    <small>模型请求由 Codex 当前 Provider 直接处理</small>
                   </div>
                 </div>
+              ) : (
+                <div className="route-subtoolbar">
+                  <div className="studio-filter-pills" role="group" aria-label="筛选线路类型">
+                    {(
+                      [
+                        ["all", "全部线路"],
+                        ["official", "官方线路"],
+                        ["thirdParty", "第三方线路"],
+                        ["disabled", "已停用"],
+                      ] as const
+                    ).map(([kind, label]) => (
+                      <button
+                        key={kind}
+                        type="button"
+                        className={`studio-filter-pill${routeFilter === kind ? " is-active" : ""}`}
+                        aria-pressed={routeFilter === kind}
+                        onClick={() => setRouteFilter(kind)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <small className="route-subtoolbar-hint">
+                    点击行展开模型；拖动线路或模型左侧手柄调整顺序
+                  </small>
+                </div>
               )}
-              {visibleProfiles.map((profile) => {
-                const providerId = routeProviderId(profile);
-                const group = modelGroupByProviderId.get(providerId);
-                const isOfficial = profile.authMode === "officialAccount";
-                const disabled = profile.enabled === false;
-                const compaction = getRouteCompactionStatus(profile, compactionRuntimeStatus, officialAccountAvailable);
-                const acceptsRouteDrop = draggedProfile && draggedProfile.id !== profile.id
-                  && (draggedProfile.enabled === false) === disabled;
-                const officialLoginLabel = officialLoginLabelFor(
-                  isOfficial ? accountForRoute(profile) : null,
-                );
-                const syncModels = () => onFetchRouteModels(profile);
-                return (
-                  <section
-                    className={`provider-model-group${disabled ? " is-disabled" : ""}${dropRouteId === profile.id ? " is-drop-target" : ""}`}
-                    key={profile.id}
-                    aria-labelledby={`provider-model-${profile.id}`}
-                    onDragOver={(event) => {
-                      if (routeConfigReadOnly || !acceptsRouteDrop || isBusy || dirty) return;
-                      event.preventDefault();
-                      event.dataTransfer.dropEffect = "move";
-                      setDropRouteId((current) => (current === profile.id ? current : profile.id));
-                    }}
-                    onDrop={(event) => {
-                      event.preventDefault();
-                      if (!routeConfigReadOnly && !isBusy && !dirty && draggedRouteId && acceptsRouteDrop) {
-                        void onReorderRoute(draggedRouteId, profile.id);
-                      }
-                      setDraggedRouteId(null);
-                      setDropRouteId(null);
+
+              {dirty && !routeConfigReadOnly && (
+                <div className="route-dirty-lock-banner" role="status">
+                  <IconInfoCircle size={15} className="shrink-0" aria-hidden="true" />
+                  <span>当前有未保存的全局设置更改，保存后即可新增、排序或修改线路。</span>
+                </div>
+              )}
+
+              {isFilteringRoutes && (
+                <div className="route-filter-note" role="status">
+                  <span>匹配 {filteredProfiles.length} 条线路，筛选时排序已暂停</span>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => {
+                      setRouteQuery("");
+                      setRouteFilter("all");
                     }}
                   >
-                    <div className="provider-card-header">
-                      <div className="provider-heading-main">
-                        {!routeConfigReadOnly && (
-                          <button
-                            type="button"
-                            className="route-item-drag-handle cursor-grab text-gray-400 dark:text-gray-400 hover:text-gray-600 active:cursor-grabbing disabled:cursor-default"
-                            disabled={isBusy || dirty}
-                            draggable={!isBusy && !dirty}
-                            aria-label={`调整线路 ${profile.name} 的顺序`}
-                            title="在相同启用状态的线路间拖动排序，也可按上下方向键调整"
-                            onDragStart={(event) => {
-                              event.dataTransfer.setData("text/plain", profile.id);
-                              event.dataTransfer.effectAllowed = "move";
-                              setDraggedRouteId(profile.id);
-                            }}
-                            onDragEnd={() => {
-                              setDraggedRouteId(null);
-                              setDropRouteId(null);
-                            }}
-                            onKeyDown={(event) => {
-                              if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
-                              event.preventDefault();
-                              const index = visibleProfiles.findIndex((route) => route.id === profile.id);
-                              const target = visibleProfiles[index + (event.key === "ArrowUp" ? -1 : 1)];
-                              if (target && (target.enabled === false) === disabled) void onReorderRoute(profile.id, target.id);
-                            }}
-                          >
-                            <IconGripVertical size={15} aria-hidden="true" />
-                          </button>
-                        )}
-                        <div className={`provider-avatar-pill ${isOfficial ? "official" : "custom"}`} aria-hidden="true">
-                          {isOfficial ? <IconShieldCheck size={14} /> : <Server size={14} />}
-                        </div>
-                        <div className="provider-heading-text">
-                          <div className="provider-heading-title-row">
-                            <strong id={`provider-model-${profile.id}`} title={profile.name}>{prefixedRouteName(profile)}</strong>
-                            <div className="route-item-badges">
-                              {pendingRouteToggle?.id === profile.id && <Badge variant="secondary">保存中…</Badge>}
-                              {disabled ? <Badge variant="destructive">已禁用</Badge> : (
-                                <>
-                                  <Badge variant="secondary">{group?.models.length || 0} 模型</Badge>
-                                  {!routeConfigReadOnly && !isOfficial && !group?.models.length && (
-                                    <Badge variant="secondary">待配置模型</Badge>
-                                  )}
-                                  {(isOfficial
-                                    ? profile.officialWebsockets ?? !profile.officialSiwc
-                                    : profile.supportsWebsockets) && <Badge variant="outline" title="已开启 WS 优先；实际传输方式以请求日志为准">WS</Badge>}
+                    清除筛选
+                  </Button>
+                </div>
+              )}
+
+              <div id="provider-model-groups" className={`provider-model-groups${routeConfigReadOnly ? "" : " route-studio-table"}`} role="region" aria-label="供应商与模型列表" tabIndex={0}>
+                {!routeConfigReadOnly && filteredProfiles.length > 0 && (
+                  <div className="route-table-head" aria-hidden="true">
+                    <div className="route-col-name">线路名称</div>
+                    <div className="route-col-addr">账号 / 地址</div>
+                    <div className="route-col-proto">套餐 / 协议</div>
+                    <div className="route-col-status">通道状态</div>
+                    <div className="route-col-quota">剩余额度</div>
+                    <div className="route-col-models">模型</div>
+                    <div className="route-col-enabled">启用</div>
+                    <div className="route-col-actions">操作</div>
+                  </div>
+                )}
+
+                {filteredProfiles.length === 0 && (
+                  <div className="provider-model-empty">
+                    <div className="provider-empty-content">
+                      <IconCpu size={16} className="provider-empty-icon" aria-hidden="true" />
+                      <span>
+                        {routeConfigReadOnly
+                          ? "尚未读取到 Codex 当前线路"
+                          : isFilteringRoutes
+                            ? "未找到匹配的线路或模型"
+                            : "暂无线路，添加后即可配置模型"}
+                      </span>
+                    </div>
+                    {isFilteringRoutes && (
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        onClick={() => {
+                          setRouteQuery("");
+                          setRouteFilter("all");
+                        }}
+                      >
+                        清除筛选
+                      </Button>
+                    )}
+                  </div>
+                )}
+
+                {filteredProfiles.map((profile, rowIndex) => {
+                  const providerId = routeProviderId(profile);
+                  const group = modelGroupByProviderId.get(providerId);
+                  const isOfficial = profile.authMode === "officialAccount";
+                  const disabled = profile.enabled === false;
+                  const routeAccount = isOfficial ? accountForRoute(profile) : null;
+                  const accountSnapshot = routeAccount ? accountUsages[routeAccount.id] ?? null : null;
+                  const planType = (accountSnapshot?.status === "ok" ? accountSnapshot.planType : undefined) || routeAccount?.planType;
+                  const planLabel = formatRoutePlanLabel(planType);
+                  const compaction = getRouteCompactionStatus(profile, compactionRuntimeStatus, officialAccountAvailable);
+                  const sortDisabled = isBusy || dirty || isFilteringRoutes;
+                  const acceptsRouteDrop = draggedProfile && draggedProfile.id !== profile.id
+                    && (draggedProfile.enabled === false) === disabled
+                    && !isFilteringRoutes;
+                  const officialLoginLabel = officialLoginLabelFor(routeAccount);
+                  const accountEmailText = displayedEmail(routeAccount) || (isOfficial ? "官方账号登录" : "");
+                  const addressText = isOfficial ? accountEmailText : formatRouteAddress(profile.baseUrl, maskSensitive);
+                  const addressFullTitle = isOfficial ? officialLoginLabel : (profile.baseUrl ? hideUrl(profile.baseUrl) : "待填写 URL");
+                  const syncModels = () => onFetchRouteModels(profile);
+                  const hasDefaultModel = Boolean(!routeConfigReadOnly && group?.defaultModel);
+                  const isLoginAccount = Boolean(routeAccount?.isDefault);
+                  const isCooling = Boolean(routeAccount && failoverBrief.mode !== "off" && failoverBrief.coolingAccountIds.has(routeAccount.id));
+                  const siwcStatus = routeAccount?.siwcStatus ?? "none";
+                  const wsEnabled = isOfficial
+                    ? profile.officialWebsockets ?? !profile.officialSiwc
+                    : Boolean(profile.supportsWebsockets);
+                  const canToggleExpand = !routeConfigReadOnly && filteredProfiles.length > 1;
+                  const isExpanded = routeConfigReadOnly || filteredProfiles.length === 1 || expandedRouteId === profile.id;
+                  const modelCount = group?.models.length || 0;
+                  const quotaWindows = accountSnapshot?.status === "ok"
+                    ? [accountSnapshot.primary, accountSnapshot.secondary].filter(
+                        (window): window is NonNullable<typeof window> => Boolean(window),
+                      )
+                    : [];
+                  const queryNeedle = routeQuery.trim().toLowerCase();
+                  const modelMatchesFilter = Boolean(
+                    queryNeedle && group?.models.some((model) => {
+                      const displayName = group.official ? officialDisplayNames.get(modelKey(model)) || model : model;
+                      return model.toLowerCase().includes(queryNeedle) || displayName.toLowerCase().includes(queryNeedle);
+                    }),
+                  );
+                  const displayedModels = group
+                    ? (modelMatchesFilter
+                        ? group.models.filter((model) => {
+                            const displayName = group.official ? officialDisplayNames.get(modelKey(model)) || model : model;
+                            return model.toLowerCase().includes(queryNeedle) || displayName.toLowerCase().includes(queryNeedle);
+                          })
+                        : group.models)
+                    : [];
+
+                  const toggleExpand = () => {
+                    if (!canToggleExpand) return;
+                    setExpandedRouteId((current) => (current === profile.id ? null : profile.id));
+                  };
+
+                  return (
+                    <section
+                      className={`provider-model-group${rowIndex % 2 === 1 ? " is-alt" : ""}${isExpanded ? " is-expanded" : ""}${disabled ? " is-disabled" : ""}${dropRouteId === profile.id ? " is-drop-target" : ""}`}
+                      key={profile.id}
+                      aria-labelledby={`provider-model-${profile.id}`}
+                      onDragOver={(event) => {
+                        if (routeConfigReadOnly || !acceptsRouteDrop || sortDisabled) return;
+                        event.preventDefault();
+                        event.dataTransfer.dropEffect = "move";
+                        setDropRouteId((current) => (current === profile.id ? current : profile.id));
+                      }}
+                      onDrop={(event) => {
+                        event.preventDefault();
+                        if (!routeConfigReadOnly && !sortDisabled && draggedRouteId && acceptsRouteDrop) {
+                          void onReorderRoute(draggedRouteId, profile.id);
+                        }
+                        setDraggedRouteId(null);
+                        setDropRouteId(null);
+                      }}
+                    >
+                      <div
+                        className={`provider-card-header${routeConfigReadOnly ? "" : " route-table-row"}`}
+                        onClick={(event) => {
+                          if (!canToggleExpand) return;
+                          if ((event.target as HTMLElement).closest("button, a, input, label, [role='switch'], [data-slot='switch']")) return;
+                          if (window.getSelection()?.toString()) return;
+                          toggleExpand();
+                        }}
+                      >
+                        <div className="provider-heading-main route-col-name">
+                          {!routeConfigReadOnly && (
+                            <button
+                              type="button"
+                              className="route-item-drag-handle cursor-grab text-gray-400 dark:text-gray-400 hover:text-gray-600 active:cursor-grabbing disabled:cursor-default"
+                              disabled={sortDisabled}
+                              draggable={!sortDisabled}
+                              aria-label={`调整线路 ${profile.name} 的顺序`}
+                              title={isFilteringRoutes ? "清除筛选后可调整顺序" : "在相同启用状态的线路间拖动排序，也可按上下方向键调整"}
+                              onDragStart={(event) => {
+                                event.dataTransfer.setData("text/plain", profile.id);
+                                event.dataTransfer.effectAllowed = "move";
+                                setDraggedRouteId(profile.id);
+                              }}
+                              onDragEnd={() => {
+                                setDraggedRouteId(null);
+                                setDropRouteId(null);
+                              }}
+                              onKeyDown={(event) => {
+                                if (sortDisabled || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
+                                event.preventDefault();
+                                const index = visibleProfiles.findIndex((route) => route.id === profile.id);
+                                const target = visibleProfiles[index + (event.key === "ArrowUp" ? -1 : 1)];
+                                if (target && (target.enabled === false) === disabled) void onReorderRoute(profile.id, target.id);
+                              }}
+                            >
+                              <IconGripVertical size={15} aria-hidden="true" />
+                            </button>
+                          )}
+                          <div className={`provider-avatar-pill ${isOfficial ? "official" : "custom"}`} aria-hidden="true">
+                            {isOfficial ? <IconShieldCheck size={14} /> : <Server size={14} />}
+                          </div>
+                          <div className="provider-heading-text">
+                            <div className="provider-heading-title-row">
+                              <strong id={`provider-model-${profile.id}`} title={profile.name}>{prefixedRouteName(profile)}</strong>
+                              {hasDefaultModel && (
+                                <span className="route-row-flag is-star" title="包含当前全局默认模型" aria-label="包含全局默认模型">
+                                  <IconStarFilled size={12} aria-hidden="true" />
+                                </span>
+                              )}
+                              {isLoginAccount && (
+                                <span className="route-row-flag is-login" title="当前 Codex 登录身份" aria-label="当前 Codex 登录身份">
+                                  <IconUserCheck size={13} aria-hidden="true" />
+                                </span>
+                              )}
+                              {routeConfigReadOnly && (
+                                <div className="route-item-badges">
+                                  <Badge variant="secondary">{modelCount} 模型</Badge>
                                   <Tooltip content={compaction.tooltip}>
                                     <span className="inline-flex">
                                       <Badge variant={compaction.badgeVariant} title={compaction.tooltip}>
@@ -1068,242 +1469,467 @@ function ModelSectionComponent({
                                       </Badge>
                                     </span>
                                   </Tooltip>
-                                </>
+                                </div>
                               )}
-                              {disabled && <span className="route-disabled-hint">启用后可使用此线路的模型</span>}
                             </div>
+                            <small className="route-row-subaddr" title={addressFullTitle}>
+                              {addressText}
+                            </small>
                           </div>
-                          <small
-                            title={isOfficial ? officialLoginLabel : hideUrl(profile.baseUrl)}
-                          >
-                            {isOfficial
-                              ? officialLoginLabel
-                              : profile.baseUrl
-                                ? hideUrl(profile.baseUrl)
-                                : "待填写 URL"}
-                          </small>
                         </div>
-                      </div>
 
-                      <div className="provider-card-toolbar">
-                        {!disabled && (
-                          <Button
-                            variant="outline"
-                            size="xs"
-                            disabled={!canSyncCurrentProvider || isBusy}
-                            onClick={() => {
-                              setSyncingRouteId(profile.id);
-                              syncModels();
-                            }}
-                            aria-label={`同步 ${profile.name} 模型`}
-                            title={`同步 ${profile.name} 模型`}
-                          >
-                            <RefreshCw size={12} className={busy === "fetch-route-models" && (routeConfigReadOnly || syncingRouteId === profile.id) ? "animate-spin" : ""} aria-hidden="true" />
-                            <span>同步</span>
-                          </Button>
-                        )}
-                        {!routeConfigReadOnly && isOfficial && (
-                          <span className="provider-websocket-preference">
-                            <Tooltip content="优先使用 WebSocket 长连接，握手失败或明确不支持时回退 SSE。使用上游代理时保持 SSE；保存后按提示重启 Codex 使传输能力生效。">
-                              <span>WS 优先</span>
-                            </Tooltip>
-                            <Switch
-                              size="xs"
-                              className="route-status-switch"
-                              checked={profile.officialWebsockets ?? !profile.officialSiwc}
-                              disabled={isBusy || dirty}
-                              aria-label={`线路 ${profile.name} WS 优先`}
-                              onCheckedChange={(checked) => void onSaveRoute({
-                                ...profile,
-                                officialWebsockets: checked,
-                              })}
-                            />
-                          </span>
-                        )}
                         {!routeConfigReadOnly && (
-                          <div className="route-item-manage-actions">
-                            <Button
-                              variant="link"
-                              color="primary"
-                              size="icon-sm"
-                              disabled={isBusy || dirty}
-                              onClick={() => openHeadersDialog(profile)}
-                              aria-label={`编辑线路 ${profile.name} 的请求头`}
-                              title="编辑上游请求头"
-                            >
-                              <IconListDetails size={14} aria-hidden="true" />
-                            </Button>
-                            <Button
-                              variant="link"
-                              color="primary"
-                              size="icon-sm"
-                              disabled={isBusy || dirty}
-                              onClick={() =>
-                                openRouteDialog(profile, isOfficial ? "settings" : null)}
-                              aria-label={`编辑线路 ${profile.name}`}
-                              title={`编辑线路 ${profile.name}`}
-                            >
-                              <Edit size={14} aria-hidden="true" />
-                            </Button>
-                            {!isOfficial && (
-                              <Button
-                                variant="link"
-                                color="danger"
-                                size="icon-sm"
-                                disabled={routeConfigReadOnly || isBusy || dirty || config.profiles.length <= 1}
-                                onClick={() => onDeleteRoute(profile.id)}
-                                aria-label={`删除线路 ${prefixedRouteName(profile)}`}
-                                title={config.profiles.length <= 1 ? "至少需要保留一条线路" : `删除线路 ${prefixedRouteName(profile)}`}
-                              >
-                                <Trash size={14} aria-hidden="true" />
-                              </Button>
-                            )}
-                          </div>
-                        )}
-                        {!routeConfigReadOnly && (
-                          <span
-                            title={disabled ? `点击启用线路「${profile.name}」` : `点击停用线路「${profile.name}」`}
-                            className="provider-route-toggle-wrap"
-                          >
-                            <Switch
-                              size="xs"
-                              checked={!disabled}
-                              disabled={isBusy || dirty || pendingRouteToggle !== null}
-                              aria-busy={pendingRouteToggle?.id === profile.id}
-                              onCheckedChange={(checked) => void handleToggleRouteEnabled(profile, checked)}
-                              aria-label={`${disabled ? "启用" : "停用"}线路 ${profile.name}`}
-                              className="route-status-switch"
-                            />
-                          </span>
-                        )}
-                      </div>
-                    </div>
+                          <>
+                            <div className="route-col-addr" title={addressFullTitle}>
+                              <span className="route-cell-clip">{addressText}</span>
+                            </div>
 
-                    {!disabled && group && (
-                    <div className="provider-card-body">
-                      {group.models.length > 0 ? (
-                        <div className="provider-model-tags">
-                          {group.models.map((model) => {
-                            const isDefault = !routeConfigReadOnly && modelIdsEqual(group.defaultModel, model);
-                            const displayName = group.official ? officialDisplayNames.get(modelKey(model)) || model : model;
-                            const isDraggedModel = draggedModel?.routeId === profile.id
-                              && modelIdsEqual(draggedModel.model, model);
-                            const acceptsModelDrop = Boolean(draggedModel)
-                              && draggedModel?.routeId === profile.id
-                              && !isDraggedModel;
-                            const isModelDropTarget = acceptsModelDrop
-                              && dropModel?.routeId === profile.id
-                              && modelIdsEqual(dropModel.model, model);
-                            const reorderModels = (source: string, target: string) => {
-                              const models = moveModelId(group.models, source, target);
-                              if (models) void onReorderRouteModels(profile.id, models);
-                            };
-                            return (
-                              <div
-                                key={`${group.providerId}:${model}`}
-                                className={`model-tag-item${isModelDropTarget ? " is-drop-target" : ""}`}
-                                onDragOver={(event) => {
-                                  if (!acceptsModelDrop || isBusy || dirty) return;
-                                  event.preventDefault();
-                                  event.dataTransfer.dropEffect = "move";
-                                  setDropModel((current) =>
-                                    current?.routeId === profile.id && modelIdsEqual(current.model, model)
-                                      ? current
-                                      : { routeId: profile.id, model },
-                                  );
-                                }}
-                                onDrop={(event) => {
-                                  if (!draggedModel) return;
-                                  event.preventDefault();
-                                  if (acceptsModelDrop && !isBusy && !dirty) {
-                                    reorderModels(draggedModel.model, model);
-                                  }
-                                  setDraggedModel(null);
-                                  setDropModel(null);
-                                }}
-                              >
-                                {!routeConfigReadOnly && (
-                                  <button
-                                    type="button"
-                                    className="model-tag-drag-handle cursor-grab text-gray-400 dark:text-gray-400 hover:text-gray-600 active:cursor-grabbing disabled:cursor-default"
-                                    disabled={isBusy || dirty}
-                                    draggable={!isBusy && !dirty}
-                                    aria-label={`调整模型 ${displayName} 的顺序`}
-                                    title="在同一线路内拖动排序，也可按方向键调整"
-                                    onDragStart={(event) => {
-                                      event.dataTransfer.setData("text/plain", model);
-                                      event.dataTransfer.effectAllowed = "move";
-                                      setDraggedModel({ routeId: profile.id, model });
-                                    }}
-                                    onDragEnd={() => {
-                                      setDraggedModel(null);
-                                      setDropModel(null);
-                                    }}
-                                    onKeyDown={(event) => {
-                                      const step = event.key === "ArrowLeft" || event.key === "ArrowUp"
-                                        ? -1
-                                        : event.key === "ArrowRight" || event.key === "ArrowDown"
-                                          ? 1
-                                          : 0;
-                                      if (step === 0) return;
-                                      event.preventDefault();
-                                      const index = group.models.findIndex((candidate) => modelIdsEqual(candidate, model));
-                                      const target = group.models[index + step];
-                                      if (target) reorderModels(model, target);
-                                    }}
-                                  >
-                                    <IconGripVertical size={13} aria-hidden="true" />
-                                  </button>
-                                )}
+                            <div className="route-col-proto">
+                              {isOfficial ? (
+                                <span className="route-proto-stack">
+                                  {planLabel ? (
+                                    <span className={`official-account-plan-badge ${routePlanTone(planType)}`}>
+                                      {planLabel}
+                                    </span>
+                                  ) : (
+                                    <span className="route-cell-muted">官方</span>
+                                  )}
+                                  {wsEnabled && (
+                                    <span className="route-mini-pill" title="已开启 WS 优先；实际传输方式以请求日志为准">WS</span>
+                                  )}
+                                </span>
+                              ) : (
+                                <span className="route-proto-stack">
+                                  <span className="route-cell-clip" title={routeProtocolShortLabel(profile.upstreamProtocol)}>
+                                    {routeProtocolShortLabel(profile.upstreamProtocol)}
+                                  </span>
+                                  {wsEnabled && (
+                                    <span className="route-mini-pill" title="已开启 WebSocket 长连接">WS</span>
+                                  )}
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="route-col-status">
+                              {pendingRouteToggle?.id === profile.id ? (
+                                <span className="route-status-pill is-neutral">保存中…</span>
+                              ) : disabled ? (
+                                <span className="route-status-pill is-neutral">已停用</span>
+                              ) : isOfficial ? (
+                                routeAccount?.invalid ? (
+                                  <span className="route-status-pill is-danger" title={routeAccount.invalidReason}>已失效</span>
+                                ) : isCooling ? (
+                                  <span className="route-status-pill is-warn">
+                                    <IconClock size={11} aria-hidden="true" />
+                                    冷却中
+                                  </span>
+                                ) : siwcStatus === "invalid" ? (
+                                  <span className="route-status-pill is-warn" title={routeAccount?.siwcInvalidReason}>直连失效</span>
+                                ) : siwcStatus === "active" ? (
+                                  <span className="route-status-pill is-good">官方直连</span>
+                                ) : (
+                                  <span className="route-cell-muted">默认通道</span>
+                                )
+                              ) : (
+                                <Tooltip content={compaction.tooltip}>
+                                  <span className="route-status-pill is-neutral" title={compaction.tooltip}>
+                                    {compaction.badgeText}
+                                  </span>
+                                </Tooltip>
+                              )}
+                            </div>
+
+                            <div className="route-col-quota">
+                              {!isOfficial ? (
+                                <span className="route-cell-muted">供应商管理</span>
+                              ) : routeAccount?.invalid ? (
+                                <span className="route-cell-danger">凭据失效</span>
+                              ) : quotaWindows.length > 0 ? (
+                                <div className="route-quota-stack">
+                                  {quotaWindows.slice(0, 2).map((window, idx) => {
+                                    const left = Math.max(0, Math.min(100, 100 - Math.round(window.usedPercent)));
+                                    const barTone = left <= 10 ? "is-danger" : left <= 30 ? "is-warning" : "is-normal";
+                                    return (
+                                      <div
+                                        key={`${window.windowMinutes}-${idx}`}
+                                        className="route-quota-row"
+                                        title={`${routeWindowCode(window.windowMinutes)} 剩余 ${left}%`}
+                                      >
+                                        <span className="route-quota-code">{routeWindowCode(window.windowMinutes)}</span>
+                                        <div className="route-quota-track" aria-hidden="true">
+                                          <div className={`route-quota-fill ${barTone}`} style={{ width: `${left}%` }} />
+                                        </div>
+                                        <b className={`route-quota-pct${left === 0 ? " is-zero" : ""}`}>{left}%</b>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              ) : (
                                 <button
                                   type="button"
-                                  className={`model-tag-pill${isDefault ? " is-default" : ""}`}
-                                  disabled={routeConfigReadOnly || isBusy || dirty || isDefault}
-                                  onClick={() => onSetDefaultModel(profile.id, model)}
-                                  title={routeConfigReadOnly ? displayName : isDefault ? `${displayName}（当前默认模型）` : `点击设为默认模型：${displayName}`}
-                                  aria-label={routeConfigReadOnly ? displayName : isDefault ? `${displayName}，当前默认模型` : `设 ${displayName} 为默认模型`}
+                                  className="route-quota-link"
+                                  onClick={() => jumpToOfficialAccount(routeAccount?.id)}
                                 >
-                                  <span className="model-tag-indicator" aria-hidden="true">
-                                    {isDefault ? <Check size={11} strokeWidth={2.5} /> : <span className="model-tag-dot" />}
-                                  </span>
-                                  <span className="model-tag-name">{displayName}</span>
-                                  {isDefault && <span className="model-tag-badge">默认</span>}
+                                  查看额度
                                 </button>
-                              </div>
-                            );
-                          })}
+                              )}
+                            </div>
+
+                            <div className="route-col-models">
+                              <button
+                                type="button"
+                                className={`route-model-count-btn${isExpanded ? " is-open" : ""}`}
+                                aria-expanded={isExpanded}
+                                aria-label={`${isExpanded ? "收起" : "查看"} ${profile.name} 的 ${modelCount} 个模型`}
+                                onClick={toggleExpand}
+                              >
+                                <span>{modelCount}</span>
+                                <IconChevronDown size={13} className="route-model-count-chevron" aria-hidden="true" />
+                              </button>
+                            </div>
+
+                            <div className="route-col-enabled">
+                              <span
+                                title={disabled ? `点击启用线路「${profile.name}」` : `点击停用线路「${profile.name}」`}
+                                className="provider-route-toggle-wrap"
+                              >
+                                <Switch
+                                  size="xs"
+                                  checked={!disabled}
+                                  disabled={isBusy || dirty || pendingRouteToggle !== null}
+                                  aria-busy={pendingRouteToggle?.id === profile.id}
+                                  onCheckedChange={(checked) => void handleToggleRouteEnabled(profile, checked)}
+                                  aria-label={`${disabled ? "启用" : "停用"}线路 ${profile.name}`}
+                                  className="route-status-switch"
+                                />
+                              </span>
+                            </div>
+                          </>
+                        )}
+
+                        <div className="provider-card-toolbar route-col-actions">
+                          {!disabled && (
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              disabled={!canSyncCurrentProvider || isBusy}
+                              onClick={() => {
+                                setSyncingRouteId(profile.id);
+                                syncModels();
+                              }}
+                              aria-label={`同步 ${profile.name} 模型`}
+                              title={`同步 ${profile.name} 模型`}
+                            >
+                              <RefreshCw size={14} className={busy === "fetch-route-models" && (routeConfigReadOnly || syncingRouteId === profile.id) ? "animate-spin" : ""} aria-hidden="true" />
+                            </Button>
+                          )}
+                          {!routeConfigReadOnly && (
+                            <div className="route-item-manage-actions">
+                              <Button
+                                variant="link"
+                                color="primary"
+                                size="icon-sm"
+                                disabled={isBusy || dirty}
+                                onClick={() => openHeadersDialog(profile)}
+                                aria-label={`编辑线路 ${profile.name} 的请求头`}
+                                title="编辑上游请求头"
+                              >
+                                <IconListDetails size={14} aria-hidden="true" />
+                              </Button>
+                              <Button
+                                variant="link"
+                                color="primary"
+                                size="icon-sm"
+                                disabled={isBusy || dirty}
+                                onClick={() =>
+                                  openRouteDialog(profile, isOfficial ? "settings" : null)}
+                                aria-label={`编辑线路 ${profile.name}`}
+                                title={`编辑线路 ${profile.name}`}
+                              >
+                                <Edit size={14} aria-hidden="true" />
+                              </Button>
+                              {!isOfficial && (
+                                <Button
+                                  variant="link"
+                                  color="danger"
+                                  size="icon-sm"
+                                  disabled={routeConfigReadOnly || isBusy || dirty || config.profiles.length <= 1}
+                                  onClick={() => onDeleteRoute(profile.id)}
+                                  aria-label={`删除线路 ${prefixedRouteName(profile)}`}
+                                  title={config.profiles.length <= 1 ? "至少需要保留一条线路" : `删除线路 ${prefixedRouteName(profile)}`}
+                                >
+                                  <Trash size={14} aria-hidden="true" />
+                                </Button>
+                              )}
+                            </div>
+                          )}
                         </div>
-                      ) : (
-                        <div className="provider-model-empty">
-                          <div className="provider-empty-content">
-                            <IconCpu size={16} className="provider-empty-icon" aria-hidden="true" />
-                            <span>尚未配置模型</span>
+                      </div>
+
+                      {isExpanded && (
+                        <div className="provider-card-body route-expand-tray">
+                          <div className={`route-expand-grid${routeConfigReadOnly ? " is-single" : ""}`}>
+                            <div className="route-expand-card">
+                              <div className="route-expand-card-head">
+                                <h4>
+                                  已启用模型
+                                  <span className="route-expand-count">{disabled ? 0 : modelCount}</span>
+                                </h4>
+                                {!disabled && (
+                                  <Button
+                                    variant="outline"
+                                    size="xs"
+                                    disabled={!canSyncCurrentProvider || isBusy}
+                                    onClick={() => {
+                                      setSyncingRouteId(profile.id);
+                                      syncModels();
+                                    }}
+                                  >
+                                    <RefreshCw size={12} className={busy === "fetch-route-models" && (routeConfigReadOnly || syncingRouteId === profile.id) ? "animate-spin" : ""} aria-hidden="true" />
+                                    <span>同步与配置</span>
+                                  </Button>
+                                )}
+                              </div>
+
+                              {disabled ? (
+                                <div className="provider-model-empty">
+                                  <span className="route-disabled-hint">启用后可使用并调整此线路的模型。</span>
+                                </div>
+                              ) : group && displayedModels.length > 0 ? (
+                                <>
+                                  <div className="provider-model-tags route-expand-models">
+                                    {displayedModels.map((model) => {
+                                      const isDefault = !routeConfigReadOnly && modelIdsEqual(group.defaultModel, model);
+                                      const displayName = group.official ? officialDisplayNames.get(modelKey(model)) || model : model;
+                                      const isDraggedModel = draggedModel?.routeId === profile.id
+                                        && modelIdsEqual(draggedModel.model, model);
+                                      const acceptsModelDrop = Boolean(draggedModel)
+                                        && draggedModel?.routeId === profile.id
+                                        && !isDraggedModel
+                                        && !isFilteringRoutes;
+                                      const isModelDropTarget = acceptsModelDrop
+                                        && dropModel?.routeId === profile.id
+                                        && modelIdsEqual(dropModel.model, model);
+                                      const reorderModels = (source: string, target: string) => {
+                                        const models = moveModelId(group.models, source, target);
+                                        if (models) void onReorderRouteModels(profile.id, models);
+                                      };
+                                      const customContext = config.modelContextByProvider?.[providerId];
+                                      const modelCtx = customContext
+                                        ? Object.entries(customContext).find(([candidate]) => modelIdsEqual(candidate, model))?.[1]
+                                        : undefined;
+                                      const ctxWindowK = modelCtx?.contextWindowTokens
+                                        ? `${Math.round(modelCtx.contextWindowTokens / 1000)}K`
+                                        : null;
+                                      return (
+                                        <div
+                                          key={`${group.providerId}:${model}`}
+                                          className={`model-tag-item${isModelDropTarget ? " is-drop-target" : ""}${isDefault ? " is-default-row" : ""}`}
+                                          onDragOver={(event) => {
+                                            if (!acceptsModelDrop || sortDisabled) return;
+                                            event.preventDefault();
+                                            event.dataTransfer.dropEffect = "move";
+                                            setDropModel((current) =>
+                                              current?.routeId === profile.id && modelIdsEqual(current.model, model)
+                                                ? current
+                                                : { routeId: profile.id, model },
+                                            );
+                                          }}
+                                          onDrop={(event) => {
+                                            if (!draggedModel) return;
+                                            event.preventDefault();
+                                            if (acceptsModelDrop && !sortDisabled) {
+                                              reorderModels(draggedModel.model, model);
+                                            }
+                                            setDraggedModel(null);
+                                            setDropModel(null);
+                                          }}
+                                        >
+                                          {!routeConfigReadOnly && (
+                                            <button
+                                              type="button"
+                                              className="model-tag-drag-handle cursor-grab text-gray-400 dark:text-gray-400 hover:text-gray-600 active:cursor-grabbing disabled:cursor-default"
+                                              disabled={sortDisabled}
+                                              draggable={!sortDisabled}
+                                              aria-label={`调整模型 ${displayName} 的顺序`}
+                                              title={isFilteringRoutes ? "清除筛选后可排序" : "在同一线路内拖动排序，也可按方向键调整"}
+                                              onDragStart={(event) => {
+                                                event.dataTransfer.setData("text/plain", model);
+                                                event.dataTransfer.effectAllowed = "move";
+                                                setDraggedModel({ routeId: profile.id, model });
+                                              }}
+                                              onDragEnd={() => {
+                                                setDraggedModel(null);
+                                                setDropModel(null);
+                                              }}
+                                              onKeyDown={(event) => {
+                                                if (sortDisabled) return;
+                                                const step = event.key === "ArrowLeft" || event.key === "ArrowUp"
+                                                  ? -1
+                                                  : event.key === "ArrowRight" || event.key === "ArrowDown"
+                                                    ? 1
+                                                    : 0;
+                                                if (step === 0) return;
+                                                event.preventDefault();
+                                                const index = group.models.findIndex((candidate) => modelIdsEqual(candidate, model));
+                                                const target = group.models[index + step];
+                                                if (target) reorderModels(model, target);
+                                              }}
+                                            >
+                                              <IconGripVertical size={13} aria-hidden="true" />
+                                            </button>
+                                          )}
+                                          <button
+                                            type="button"
+                                            className={`model-tag-pill${isDefault ? " is-default" : ""}`}
+                                            disabled={routeConfigReadOnly || isBusy || dirty || isDefault}
+                                            onClick={() => onSetDefaultModel(profile.id, model)}
+                                            title={routeConfigReadOnly ? displayName : isDefault ? `${displayName}（当前默认模型）` : `点击设为默认模型：${displayName}`}
+                                            aria-label={routeConfigReadOnly ? displayName : isDefault ? `${displayName}，当前默认模型` : `设 ${displayName} 为默认模型`}
+                                          >
+                                            <span className="model-tag-indicator" aria-hidden="true">
+                                              {isDefault ? <IconStarFilled size={12} /> : <span className="model-tag-dot" />}
+                                            </span>
+                                            <span className="model-tag-name">{displayName}</span>
+                                            {ctxWindowK && <span className="model-tag-ctx">{ctxWindowK}</span>}
+                                            {isDefault && <span className="model-tag-badge">默认</span>}
+                                          </button>
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                  {!routeConfigReadOnly && (
+                                    <p className="route-expand-hint">
+                                      点击模型设为全局默认；拖动线路或模型左侧手柄调整顺序
+                                    </p>
+                                  )}
+                                </>
+                              ) : (
+                                <div className="provider-model-empty">
+                                  <div className="provider-empty-content">
+                                    <IconCpu size={16} className="provider-empty-icon" aria-hidden="true" />
+                                    <span>尚未配置模型</span>
+                                  </div>
+                                  <Button
+                                    variant="secondary"
+                                    size="xs"
+                                    disabled={!canSyncCurrentProvider || isBusy}
+                                    onClick={() => {
+                                      setSyncingRouteId(profile.id);
+                                      syncModels();
+                                    }}
+                                  >
+                                    <Plus size={12} aria-hidden="true" />
+                                    <span>{routeConfigReadOnly ? "同步模型" : isOfficial ? "配置官方模型" : "同步或手动添加"}</span>
+                                  </Button>
+                                </div>
+                              )}
+                            </div>
+
+                            {!routeConfigReadOnly && (
+                              <div className="route-expand-card">
+                                <div className="route-expand-card-head">
+                                  <h4>{isOfficial ? "关联账号与通道" : "连接与协议设置"}</h4>
+                                  {isOfficial ? (
+                                    <button
+                                      type="button"
+                                      className="route-expand-link"
+                                      onClick={() => jumpToOfficialAccount(routeAccount?.id)}
+                                    >
+                                      查看官方账号
+                                      <IconChevronRight size={13} aria-hidden="true" />
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      className="route-expand-link"
+                                      disabled={isBusy || dirty}
+                                      onClick={() => openRouteDialog(profile, null)}
+                                    >
+                                      编辑线路
+                                    </button>
+                                  )}
+                                </div>
+
+                                <div className="route-expand-kv-list">
+                                  {isOfficial ? (
+                                    <>
+                                      <div className="route-expand-kv">
+                                        <span>所属账号</span>
+                                        <span title={officialLoginLabel}>{accountEmailText}</span>
+                                      </div>
+                                      <div className="route-expand-kv">
+                                        <span>远程压缩</span>
+                                        <Tooltip content={compaction.tooltip}>
+                                          <span title={compaction.tooltip}>{compaction.badgeText}</span>
+                                        </Tooltip>
+                                      </div>
+                                      <div className="route-expand-kv">
+                                        <span>并发上限</span>
+                                        <span>{profile.maxConcurrency ? `${profile.maxConcurrency}` : "不限"}</span>
+                                      </div>
+                                      <div className="route-expand-kv">
+                                        <Tooltip content="优先使用 WebSocket 长连接，握手失败或明确不支持时回退 SSE。使用上游代理时保持 SSE；保存后按提示重启 Codex 使传输能力生效。">
+                                          <span>WS 优先</span>
+                                        </Tooltip>
+                                        <Switch
+                                          size="xs"
+                                          className="route-status-switch"
+                                          checked={profile.officialWebsockets ?? !profile.officialSiwc}
+                                          disabled={isBusy || dirty}
+                                          aria-label={`线路 ${profile.name} WS 优先`}
+                                          onCheckedChange={(checked) => void onSaveRoute({
+                                            ...profile,
+                                            officialWebsockets: checked,
+                                          })}
+                                        />
+                                      </div>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <div className="route-expand-kv">
+                                        <span>上游协议</span>
+                                        <span>{routeProtocolShortLabel(profile.upstreamProtocol)}</span>
+                                      </div>
+                                      <div className="route-expand-kv">
+                                        <span>服务地址</span>
+                                        <span className="font-mono" title={addressFullTitle}>{addressFullTitle}</span>
+                                      </div>
+                                      <div className="route-expand-kv">
+                                        <span>远程压缩</span>
+                                        <Tooltip content={compaction.tooltip}>
+                                          <span title={compaction.tooltip}>{compaction.badgeText}</span>
+                                        </Tooltip>
+                                      </div>
+                                      {profile.upstreamProtocol === "openaiResponses" && (
+                                        <div className="route-expand-kv">
+                                          <span>WebSocket</span>
+                                          <span>{profile.supportsWebsockets ? "已开启" : "未开启"}</span>
+                                        </div>
+                                      )}
+                                      {profile.upstreamProxy && (
+                                        <div className="route-expand-kv">
+                                          <span>上游代理</span>
+                                          <span className="font-mono">{hideUrl(profile.upstreamProxy)}</span>
+                                        </div>
+                                      )}
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                            )}
                           </div>
-                          <Button
-                            variant="secondary"
-                            size="xs"
-                            disabled={!canSyncCurrentProvider || isBusy}
-                            onClick={() => {
-                              setSyncingRouteId(profile.id);
-                              syncModels();
-                            }}
-                          >
-                            <Plus size={12} aria-hidden="true" />
-                            <span>{routeConfigReadOnly ? "同步模型" : isOfficial ? "配置官方模型" : "同步或手动添加"}</span>
-                          </Button>
                         </div>
                       )}
-                    </div>
-                    )}
-                  </section>
-                );
-              })}
-            </div>
+                    </section>
+                  );
+                })}
+              </div>
+              </div>
             </div>
           </div>
-        </div>
 
-        <div className="route-auxiliary-bar" {...routePanelProps("advanced")}>
+          <div className="route-auxiliary-bar" {...routePanelProps("advanced")}>
           <div className="route-auxiliary-header">
             <div className="route-auxiliary-title-wrap">
               <div className="route-auxiliary-title-row">
@@ -1393,6 +2019,8 @@ function ModelSectionComponent({
           </div>
         </div>
 
+        </div>
+
         <div className="readonly-note" hidden={routeTabHidden("routes")}>
           <IconInfoCircle size={14} className="readonly-note-icon" aria-hidden="true" />
           <span className="readonly-note-text">
@@ -1408,6 +2036,81 @@ function ModelSectionComponent({
           </Badge>
         </div>
       </div>
+
+      <Dialog open={defaultPickerOpen} onOpenChange={(open) => { if (!isBusy) setDefaultPickerOpen(open); }}>
+        {defaultPickerOpen && (
+          <DialogContent className="route-default-picker-dialog" container={popupContainer ?? undefined}>
+            <DialogHeader>
+              <DialogTitle>切换全局默认模型</DialogTitle>
+              <DialogDescription>选择后即时生效，Codex 登录身份保持不变。</DialogDescription>
+            </DialogHeader>
+            <div className="route-default-picker-body">
+              <div className="studio-search-box is-full">
+                <IconSearch size={14} className="studio-search-icon" aria-hidden="true" />
+                <input
+                  type="search"
+                  className="studio-search-input"
+                  aria-label="搜索默认模型或线路"
+                  placeholder="搜索模型或线路名称"
+                  autoFocus
+                  value={defaultPickerQuery}
+                  onChange={(event) => setDefaultPickerQuery(event.target.value)}
+                />
+                {defaultPickerQuery && (
+                  <button
+                    type="button"
+                    className="studio-search-clear"
+                    aria-label="清空模型搜索"
+                    onClick={() => setDefaultPickerQuery("")}
+                  >
+                    <IconX size={13} aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+              <div className="route-default-picker-list" role="listbox" aria-label="可选全局默认模型">
+                {pickerFilteredGroups.length === 0 ? (
+                  <div className="studio-filter-empty"><span>未找到匹配的模型</span></div>
+                ) : (
+                  pickerFilteredGroups.map(({ group, models }) => (
+                    <div key={group.providerId} className="route-default-picker-group">
+                      <div className="route-default-picker-group-head">
+                        <span>{prefixedRouteName(group.profile)}</span>
+                        <small>{group.official ? displayedEmail(accountForRoute(group.profile)) : formatRouteAddress(group.profile.baseUrl, maskSensitive)}</small>
+                      </div>
+                      {models.map((model) => {
+                        const isDefault = modelIdsEqual(group.defaultModel, model);
+                        const displayName = group.official ? officialDisplayNames.get(modelKey(model)) || model : model;
+                        return (
+                          <button
+                            key={`${group.providerId}:${model}`}
+                            type="button"
+                            role="option"
+                            aria-selected={isDefault}
+                            className={`route-default-picker-option${isDefault ? " is-selected" : ""}`}
+                            disabled={isBusy || dirty || isDefault}
+                            onClick={() => {
+                              onSetDefaultModel(group.profile.id, model);
+                              setDefaultPickerOpen(false);
+                            }}
+                          >
+                            <span className="route-default-picker-option-name">{displayName}</span>
+                            {isDefault && (
+                              <span className="route-default-picker-option-mark">
+                                <IconStarFilled size={13} aria-hidden="true" />
+                                当前默认
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </DialogContent>
+        )}
+      </Dialog>
 
       <Dialog
         open={routeDialogOpen}
@@ -1698,9 +2401,7 @@ function ModelSectionComponent({
                                 <ModelSettingsFields
                                   model={model}
                                   disabled={isBusy}
-                                  policy={Object.entries(officialModelContextDraft).find(
-                                    ([candidate]) => modelIdsEqual(candidate, model),
-                                  )?.[1]}
+                                  policy={officialContexts.get(modelKey(model))}
                                   onChange={(policy) => {
                                     setOfficialModelContextDraft((current) => {
                                       const next = Object.fromEntries(
@@ -1708,8 +2409,7 @@ function ModelSectionComponent({
                                           ([candidate]) => !modelIdsEqual(candidate, model),
                                         ),
                                       );
-                                      if (policy) next[model] = policy;
-                                      return next;
+                                      return policy ? { ...next, [model]: policy } : next;
                                     });
                                   }}
                                 />

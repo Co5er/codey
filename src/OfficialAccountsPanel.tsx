@@ -1,15 +1,16 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from "react";
-import { IconAlertCircle, IconBrandOpenai, IconClipboard, IconClock, IconCoin, IconDownload, IconFileText, IconFolderOpen, IconLogin2 as IconLogin, IconPlus, IconRefresh, IconSparkles, IconTrash } from "@tabler/icons-react";
+import { IconAlertCircle, IconBrandOpenai, IconClipboard, IconClock, IconCoin, IconDownload, IconFileText, IconFolderOpen, IconLogin2 as IconLogin, IconPlus, IconRefresh, IconSearch, IconSparkles, IconTrash, IconX } from "@tabler/icons-react";
 
 import { invoke } from "./api";
 import { errorText } from "./appUtils";
 import { useOfficialAccounts } from "./useOfficialAccounts";
 import { useOfficialAccountLoginPoll } from "./useOfficialAccountLoginPoll";
 import { OfficialLoginCallback } from "./OfficialLoginCallback";
-import { Badge, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, TextArea, Tooltip } from "./components/ui";
+import { Badge, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, Switch, TextArea, Tooltip } from "./components/ui";
 import { downloadResource } from "./features/codex-extensions/download";
 import { maskEmail } from "./sensitiveText";
 import {
+  API_PRICING_CHECKED,
   emptyWindowUsage,
   formatWindowCost,
   formatWindowTokens,
@@ -19,23 +20,61 @@ import {
   windowUsageKey,
   windowUsageTitle,
 } from "./officialAccountWindowUsage";
-import type { QuotaUsageResult, WindowUsageSummary } from "./officialAccountWindowUsage";
+import type { NativeOverview, PriceSync, QuotaUsageGroup, QuotaUsageResult, WindowUsageSummary } from "./officialAccountWindowUsage";
+import {
+  buildCooldownDetailItems,
+  COOLDOWN_FAST_TICK_MS,
+  cooldownEntryKey,
+  formatCooldownExactTime,
+  formatCooldownKind,
+  formatCooldownSource,
+  formatCooldownSummary,
+  formatRecentlyClearedSummary,
+  groupCooldownsByAccount,
+  isAccountFailoverEnabled,
+  nextCooldownTickDelayMs,
+  normalizeDisabledAccountIds,
+  normalizeFailoverMode,
+  selectRecentClearedForAccount,
+} from "./officialAccountCooldown";
+import type {
+  AccountCooldownGroup,
+  AccountCooldownTime,
+  OfficialAccountCooldownEntry,
+  OfficialAccountCooldownSnapshot,
+  OfficialAccountFailoverMode,
+  OfficialAccountRecentlyClearedEntry,
+} from "./officialAccountCooldown";
 import type { Confirmation, OfficialAccount, OfficialAccountsResult } from "./App.types";
 
-type AccountUsageSnapshot = {
+type Subscription = { subscriptionExpiresAt: number | null; error?: string };
+type SubscriptionCacheEntry = { key: string; until: number; result: Subscription };
+
+export type AccountUsageSnapshot = {
+  authGeneration?: number;
+  subscription?: Subscription | "loading";
   status: string; message?: string; reason?: string; fetchedAt?: number; stale?: boolean;
   // 官方额度接口随额度一起返回的当前套餐，比账号记录里添加账号时的快照新。
   planType?: string;
   subscriptionActiveUntil?: number;
   primary?: { usedPercent: number; windowMinutes: number; resetsAt?: number } | null;
   secondary?: { usedPercent: number; windowMinutes: number; resetsAt?: number } | null;
-  resetCredits?: { availableCount?: number; nextExpiresAt?: number } | null;
+  resetCredits?: { availableCount?: number; nextExpiresAt?: number; expiresAt?: number[] } | null;
 };
 
-// 额度窗口内的本地用量：按账号和窗口长度分别统计，数据来自请求日志。
+export type OfficialAccountFailoverBrief = {
+  mode: OfficialAccountFailoverMode;
+  coolingAccountIds: ReadonlySet<string>;
+  disabledAccountIds: readonly string[];
+};
+
+type AccountFilterKind = "all" | "cooling" | "siwcInvalid" | "participating" | "excluded";
+
+// 缓存分组以便异步更新单价时重算，不重复请求官方额度或扫描会话。
 type WindowUsageState =
   | { status: "loading" }
-  | { status: "ok"; summary: WindowUsageSummary; incomplete: boolean }
+  | { status: "ok"; summary: WindowUsageSummary; incomplete: boolean; nativeCalls?: number;
+      groups?: QuotaUsageGroup[]; at?: number; syncedAt?: number }
   | { status: "unavailable"; message: string };
 
 type LoginStart = { loginId: string; authUrl: string; browserOpened?: boolean; callbackWarning?: string | null };
@@ -47,9 +86,36 @@ type OfficialAccountCredentialExport = {
 
 // 账号较多时连续额度查询容易触发官方风控，逐条读取之间留出间隔。
 const USAGE_QUERY_STAGGER_MS = 200;
+const SUBSCRIPTION_CACHE_MS = 15 * 60_000;
+const SUBSCRIPTION_RETRY_MS = 60_000;
 const MANUAL_CREDENTIAL_MAX_BYTES = 64 * 1024;
 const WINDOW_USAGE_TTL_MS = 15_000;
 const WINDOW_USAGE_CACHE_LIMIT = 128;
+const COOLDOWN_POLL_INTERVAL_MS = 30_000;
+const FAILOVER_MODE_OPTIONS: ReadonlyArray<{ value: OfficialAccountFailoverMode; label: string }> = [
+  { value: "off", label: "关闭" },
+  { value: "observe", label: "仅记录" },
+  { value: "switch", label: "自动换号" },
+];
+const EMPTY_COOLDOWN_TIMES: AccountCooldownTime[] = [];
+
+type CooldownState = {
+  mode: OfficialAccountFailoverMode;
+  cooldowns: OfficialAccountCooldownEntry[];
+  recentlyCleared: OfficialAccountRecentlyClearedEntry[];
+  disabledAccountIds: string[];
+  syncedNowSeconds: number;
+  syncedAtMs: number;
+};
+
+const INITIAL_COOLDOWN_STATE: CooldownState = {
+  mode: "off",
+  cooldowns: [],
+  recentlyCleared: [],
+  disabledAccountIds: [],
+  syncedNowSeconds: 0,
+  syncedAtMs: 0,
+};
 const LOADING_WINDOW = { status: "loading" } as const;
 const EMPTY_WINDOW = { status: "ok", summary: emptyWindowUsage(), incomplete: false } as const;
 const SQLITE_UNAVAILABLE = { status: "unavailable", message: "请求日志未使用 SQLite 记录，无法按窗口统计用量" } as const;
@@ -83,7 +149,8 @@ function fetchWindow(accountId: string, key: string, range: WindowRange) {
   }).then((result): WindowUsageState => result.queryable ? {
     status: "ok",
     summary: summarizeWindowUsage(result.groups, range.toUnixMs),
-    incomplete: recordingIncomplete(result.recordingHealth),
+    groups: result.groups, at: range.toUnixMs, nativeCalls: result.nativeCalls,
+    incomplete: recordingIncomplete(result.recordingHealth) || !!result.nativePartial || !!result.reason,
   } : SQLITE_UNAVAILABLE).catch((error): WindowUsageState => ({
     status: "unavailable", message: errorText(error),
   })).then((value) => {
@@ -129,6 +196,7 @@ function sameWindowUsage(left: WindowUsageState | undefined, right: WindowUsageS
   if (left === right) return true;
   if (left?.status === "unavailable" && right?.status === "unavailable") return left.message === right.message;
   return left?.status === "ok" && right?.status === "ok" && left.incomplete === right.incomplete
+    && left.nativeCalls === right.nativeCalls && JSON.stringify(left.groups) === JSON.stringify(right.groups)
     && left.summary.calls === right.summary.calls && left.summary.tokens === right.summary.tokens
     && left.summary.costUsd === right.summary.costUsd && left.summary.unpricedCalls === right.summary.unpricedCalls
     && left.summary.missingUsageCalls === right.summary.missingUsageCalls;
@@ -177,6 +245,16 @@ function planTagClass(plan?: string) {
   if (p === "promax") return "official-account-plan-badge is-pro is-pro-500";
   if (p === "team" || p === "business" || p === "enterprise") return "official-account-plan-badge is-team";
   return "official-account-plan-badge is-default";
+}
+
+function formatSubscriptionExpiry(subscription: Subscription | "loading") {
+  if (subscription === "loading") return "正在查询到期时间…";
+  if (subscription.error) return "到期时间查询失败";
+  if (subscription.subscriptionExpiresAt === null) return "官方未提供到期时间";
+  const date = new Date(subscription.subscriptionExpiresAt * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const day = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  return `套餐到期 ${day} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 function formatSpecificResetTime(resetsAt?: number): { full: string; short: string; exact: string; compact: string; relative: string } | null {
@@ -266,6 +344,15 @@ function windowLabel(minutes: number) {
   return `${minutes} 分钟`;
 }
 
+export function windowCode(minutes: number) {
+  if (minutes === 300) return "5H";
+  if (minutes === 10080) return "7D";
+  if (minutes === 43200) return "30D";
+  if (minutes % 1440 === 0) return `${minutes / 1440}D`;
+  if (minutes % 60 === 0) return `${minutes / 60}H`;
+  return `${minutes}M`;
+}
+
 // 失效账号不再查询额度：卡片直接显示本地失效原因，重新添加账号后才恢复查询。
 function invalidUsageSnapshot(account: OfficialAccount): AccountUsageSnapshot {
   return {
@@ -283,6 +370,11 @@ function usageListKey(accounts: OfficialAccount[] | null) {
 function resetCreditsSummary(credits: AccountUsageSnapshot["resetCredits"]) {
   const count = Number(credits?.availableCount);
   if (!credits || !Number.isFinite(count) || count < 0) return null;
+  const times = credits.expiresAt?.filter(t => Number.isFinite(t) && t > 0) ?? [];
+  if (times.length && count > 0) {
+    const title = times.map(t => new Date(t * 1000).toLocaleString("zh-CN", { hour12: false })).join("\n");
+    return { count: Math.floor(count), title: "各次过期时间\n" + title };
+  }
   const nextExpiresAt = Number(credits.nextExpiresAt);
   const title = count === 0
     ? "当前没有可用的主动重置次数"
@@ -290,6 +382,38 @@ function resetCreditsSummary(credits: AccountUsageSnapshot["resetCredits"]) {
       ? `最早一次将于 ${new Date(nextExpiresAt * 1000).toLocaleString("zh-CN", { hour12: false })} 过期`
       : "官方未返回过期时间";
   return { count: Math.floor(count), title };
+}
+
+function QuotaSources({ native, pricing, syncing, onSync }: {
+  native: NativeOverview | null; pricing: PriceSync | null; syncing: boolean; onSync: () => void;
+}) {
+  const table = pricing?.snapshot;
+  const updated = table ? new Date(table.syncedAt).toLocaleString("zh-CN", {
+    month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false,
+  }) : API_PRICING_CHECKED;
+  const describe = (groups: QuotaUsageGroup[]) => {
+    const summary = summarizeWindowUsage(groups, Date.now(), table);
+    return `${formatWindowTokens(summary, false)} Token · ${formatWindowCost(summary, false)}`;
+  };
+  return (
+    <div className="official-quota-sources">
+      <div title="本机最近 7 天 OpenAI 原生会话的补充用量，已排除重复的路由请求。未归属用量不计入任何账号。">
+        <span>近 7 天原生会话</span>
+        {!native ? "统计中…" : <>
+          <strong>{native.groups.length ? describe(native.groups) : native.partial ? "暂不可用" : "暂无已归属记录"}</strong>
+          {native.unassignedGroups.length > 0 && <span>未归属 {describe(native.unassignedGroups)}</span>}
+          {native.partial && <span>记录不完整</span>}
+        </>}
+      </div>
+      <div title="打开账号页时自动同步 models.dev 标准价，分档价使用内置表。仅下载公开目录，不上传账号和用量。">
+        <span>{pricing?.stale ? "同步失败 · " : ""}{table ? pricing?.stale ? "缓存价" : "models.dev" : "内置价"} {updated}</span>
+        {pricing?.unsaved && <span>未写入缓存</span>}
+        <Button variant="link" size="xs" disabled={syncing} onClick={onSync} aria-label="同步计费表">
+          <IconRefresh size={13} aria-hidden="true" />{syncing ? "同步中…" : "同步价格"}
+        </Button>
+      </div>
+    </div>
+  );
 }
 
 function WindowUsageMetrics({ usage }: { usage: WindowUsageState | undefined }) {
@@ -300,8 +424,21 @@ function WindowUsageMetrics({ usage }: { usage: WindowUsageState | undefined }) 
   if (usage.status === "unavailable") {
     return <span className="official-account-usage-metrics is-muted" title={usage.message}>用量暂不可用</span>;
   }
+  if (!usage.summary.calls) {
+    return (
+      <span className="official-account-usage-metrics is-muted"
+        title={usage.incomplete ? "本地记录不完整，无法确认实际用量" : "此窗口内没有可归属该账号的路由或原生会话记录"}>
+        {usage.incomplete ? "暂无完整记录" : "暂无本地记录"}
+      </span>
+    );
+  }
+  if (!usage.summary.tokens && !usage.summary.costUsd) {
+    return <span className="official-account-usage-metrics is-muted" title={`本窗口记录了 ${usage.summary.calls} 次请求`}>
+      {usage.summary.missingUsageCalls ? "用量未记录" : "无计费用量"}
+    </span>;
+  }
   return (
-    <span className="official-account-usage-metrics" title={windowUsageTitle(usage.summary, usage.incomplete)}>
+    <span className="official-account-usage-metrics" title={windowUsageTitle(usage.summary, usage.incomplete, usage.nativeCalls, usage.syncedAt)}>
       <span className="official-account-usage-metric">
         <IconFileText size={11} aria-hidden="true" />
         <span>{formatWindowTokens(usage.summary, usage.incomplete)}</span>
@@ -359,7 +496,9 @@ function UsageLine({
       ) : null}
       <div className="official-account-usage-grid">
         {windows.map((window, index) => {
-          const remainingPercent = Math.max(0, Math.min(100, 100 - Math.round(window.usedPercent)));
+          const remainingPercent = Math.max(0, Math.min(100, 100 - window.usedPercent));
+          const remainingLabel = remainingPercent > 0 && remainingPercent < 1
+            ? "<1%" : `${Math.round(remainingPercent)}%`;
           const resetInfo = formatSpecificResetTime(window.resetsAt);
           const toneClass =
             remainingPercent <= 10
@@ -367,24 +506,30 @@ function UsageLine({
               : remainingPercent <= 30
                 ? "is-warning"
                 : "is-normal";
+          const summary = `已消耗 ${window.usedPercent}%，剩余 ${remainingLabel}`;
           const fullTimeTitle = window.resetsAt
-            ? `重置时间：${new Date(window.resetsAt * 1000).toLocaleString("zh-CN")}（已消耗 ${Math.round(window.usedPercent)}%，剩余 ${remainingPercent}%）`
-            : `已消耗 ${Math.round(window.usedPercent)}%，剩余 ${remainingPercent}%`;
+            ? `重置时间：${new Date(window.resetsAt * 1000).toLocaleString("zh-CN")}（${summary}）`
+            : summary;
           return (
             <div
               key={`${window.windowMinutes}-${index}`}
               className="official-account-usage-cell"
               title={fullTimeTitle}
             >
-              <div className="official-account-usage-cell-head">
-                <span className="official-account-usage-window">{windowLabel(window.windowMinutes)}</span>
-                <span className={`official-account-usage-percent ${toneClass}`}>剩余 {remainingPercent}%</span>
-              </div>
-              <div className="official-account-progress-track" aria-hidden="true">
-                <div
-                  className={`official-account-progress-fill ${toneClass}`}
-                  style={{ width: `${remainingPercent}%` }}
-                />
+              <div className="official-account-usage-meter-row">
+                <span
+                  className="official-account-usage-code"
+                  title={`${windowLabel(window.windowMinutes)}额度窗口`}
+                >
+                  {windowCode(window.windowMinutes)}
+                </span>
+                <div className="official-account-progress-track" aria-hidden="true">
+                  <div
+                    className={`official-account-progress-fill ${toneClass}`}
+                    style={{ width: `${remainingPercent}%` }}
+                  />
+                </div>
+                <span className={`official-account-usage-percent ${toneClass}`}>{remainingLabel}</span>
               </div>
               <div className="official-account-usage-cell-foot">
                 <WindowUsageMetrics usage={windowUsages[windowUsageKey(accountId, window.windowMinutes)]} />
@@ -406,6 +551,185 @@ function UsageLine({
     </div>
   );
 }
+
+function CooldownDetailTooltip({
+  time,
+  nowSeconds,
+  mode,
+}: {
+  time: AccountCooldownTime;
+  nowSeconds: number;
+  mode: OfficialAccountFailoverMode;
+}) {
+  return (
+    <div className="official-account-cooldown-tooltip">
+      <div className="official-account-cooldown-tooltip-title">
+        {time.recheck ? "重新判断时间" : "预计恢复时间"} {formatCooldownExactTime(time.until, nowSeconds)}
+      </div>
+      {time.entries.map((entry) => (
+        <dl key={cooldownEntryKey(entry)} className="official-account-cooldown-tooltip-list">
+          {buildCooldownDetailItems(entry, mode).map((item) => (
+            <div key={item.label} className="official-account-cooldown-tooltip-row">
+              <dt>{item.label}</dt>
+              <dd>{item.value}</dd>
+            </div>
+          ))}
+        </dl>
+      ))}
+    </div>
+  );
+}
+
+function CooldownOverflowTooltip({
+  times,
+  nowSeconds,
+}: {
+  times: AccountCooldownTime[];
+  nowSeconds: number;
+}) {
+  return (
+    <div className="official-account-cooldown-tooltip">
+      <div className="official-account-cooldown-tooltip-title">
+        其他恢复时间
+      </div>
+      <ul className="official-account-cooldown-tooltip-all">
+        {times.map((time) => (
+          <li key={time.until}>
+            {formatCooldownExactTime(time.until, nowSeconds)}
+            {time.entries.map((entry) => (
+              <div key={cooldownEntryKey(entry)}>
+                {formatCooldownKind(entry.kind)}（{formatCooldownSource(entry.source)}）
+              </div>
+            ))}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+const AccountCooldownSection = memo(function AccountCooldownSection({
+  accountId,
+  accountLabel,
+  active,
+  mode,
+  group,
+  recentCleared,
+  syncedNowSeconds,
+  syncedAtMs,
+  disabled,
+  clearing,
+  onClear,
+  onExpired,
+}: {
+  accountId: string;
+  accountLabel: string;
+  active: boolean;
+  mode: OfficialAccountFailoverMode;
+  group: AccountCooldownGroup | undefined;
+  recentCleared: OfficialAccountRecentlyClearedEntry | null;
+  syncedNowSeconds: number;
+  syncedAtMs: number;
+  disabled: boolean;
+  clearing: boolean;
+  onClear: (accountId: string) => void;
+  onExpired: () => void;
+}) {
+  const [tick, setTick] = useState(0);
+  const notifiedExpiryRef = useRef<Set<number> | null>(null);
+  const notifiedExpiry = notifiedExpiryRef.current ??= new Set<number>();
+
+  const hasActive = Boolean(group && group.visible.length > 0);
+  const times = group?.all ?? EMPTY_COOLDOWN_TIMES;
+  const elapsedMs = Math.max(0, Date.now() - syncedAtMs);
+  const nowSeconds = syncedNowSeconds + Math.floor(elapsedMs / 1000);
+  const delayMs = hasActive ? nextCooldownTickDelayMs(times, nowSeconds) : null;
+
+  useEffect(() => {
+    if (!active) return;
+    const deadlines = new Set(times.map((time) => time.until));
+    for (const until of notifiedExpiry) {
+      if (!deadlines.has(until)) notifiedExpiry.delete(until);
+    }
+    let hasNewExpiry = false;
+    for (const until of deadlines) {
+      if (until <= nowSeconds && !notifiedExpiry.has(until)) {
+        notifiedExpiry.add(until);
+        hasNewExpiry = true;
+      }
+    }
+    if (hasNewExpiry) {
+      onExpired();
+    }
+  }, [active, times, nowSeconds, notifiedExpiry, onExpired]);
+
+  useEffect(() => {
+    if (!active || delayMs === null) return;
+    const remainderMs = Math.max(0, Date.now() - syncedAtMs) % COOLDOWN_FAST_TICK_MS;
+    const waitMs = delayMs === COOLDOWN_FAST_TICK_MS && remainderMs > 0
+      ? Math.max(20, COOLDOWN_FAST_TICK_MS - remainderMs)
+      : delayMs;
+    const timer = setTimeout(() => {
+      setTick((current) => current + 1);
+    }, waitMs);
+    return () => clearTimeout(timer);
+  }, [active, delayMs, nowSeconds, syncedAtMs, tick]);
+
+  if (hasActive && group) {
+    const boxTone = group.visible.some((time) => time.recheck)
+      ? "is-danger"
+      : "is-warning";
+    return (
+      <div className={`official-account-cooldown-box ${boxTone}`}>
+        <div className="official-account-cooldown-list">
+          {group.visible.map((time, index) => (
+            <div key={time.until} className={`official-account-cooldown-row ${time.recheck ? "is-danger" : "is-warning"}`}>
+              <Tooltip content={<CooldownDetailTooltip time={time} nowSeconds={nowSeconds} mode={mode} />}>
+                <span className="official-account-cooldown-trigger">
+                  <IconClock size={12} className="official-account-cooldown-icon" aria-hidden="true" />
+                  <span className="official-account-cooldown-summary">
+                    {formatCooldownSummary(time, nowSeconds, { hasLater: index < times.length - 1, showSeconds: times.length > 1 })}
+                  </span>
+                </span>
+              </Tooltip>
+            </div>
+          ))}
+          {group.hiddenCount > 0 ? (
+            <div className="official-account-cooldown-more-row">
+              <Tooltip content={<CooldownOverflowTooltip times={group.hidden} nowSeconds={nowSeconds} />}>
+                <span className="official-account-cooldown-more">另有 {group.hiddenCount} 个恢复时间</span>
+              </Tooltip>
+            </div>
+          ) : null}
+        </div>
+        <Button
+          variant="outline"
+          size="xs"
+          className="official-account-cooldown-clear"
+          disabled={disabled}
+          loading={clearing}
+          aria-label={`解除 ${accountLabel} 的冷却记录`}
+          onClick={(event) => {
+            event.stopPropagation();
+            onClear(accountId);
+          }}
+        >
+          解除
+        </Button>
+      </div>
+    );
+  }
+
+  if (recentCleared) {
+    return (
+      <small className="official-account-cooldown-cleared">
+        {formatRecentlyClearedSummary(recentCleared, nowSeconds)}
+      </small>
+    );
+  }
+
+  return null;
+});
 
 type SwitchTipAction = "hover" | "focus" | "close";
 
@@ -483,6 +807,9 @@ export type OfficialAccountsPanelProps = {
   onAccountsChanged: (result: OfficialAccountsResult) => void;
   onNotice: (notice: { tone: "success" | "info" | "error"; text: string }) => void;
   onRequestConfirmation?: (confirmation: Confirmation) => void;
+  onUsagesChange?: (usages: Record<string, AccountUsageSnapshot | null>) => void;
+  onFailoverStateChange?: (state: OfficialAccountFailoverBrief) => void;
+  highlightedAccountId?: string | null;
 };
 
 // 关闭时保留最后的内容，让 HeroUI 的遮罩完成 100ms 退出动画。
@@ -510,16 +837,62 @@ function OfficialAccountsPanelComponent({
   onAccountsChanged,
   onNotice,
   onRequestConfirmation,
+  onUsagesChange,
+  onFailoverStateChange,
+  highlightedAccountId = null,
 }: OfficialAccountsPanelProps) {
   const { accounts, loadError, applyResult, refresh, refreshRoutes } = useOfficialAccounts({
     onAccountsLoaded,
     onAccountsChanged,
   });
+  const [accountQuery, setAccountQuery] = useState("");
+  const [accountFilter, setAccountFilter] = useState<AccountFilterKind>("all");
   const [pending, setPending] = useState<string | null>(null);
   const [confirmAccount, setConfirmAccount] = useState<OfficialAccount | null>(null);
   const [usages, setUsages] = useState<Record<string, AccountUsageSnapshot | null>>({});
   const [usagePending, setUsagePending] = useState<Record<string, symbol>>({});
   const [windowUsages, setWindowUsages] = useState<Record<string, WindowUsageState>>({});
+  const [pricing, setPricing] = useState<PriceSync | null>(null);
+  const [syncingPrices, setSyncingPrices] = useState(false);
+  const [native, setNative] = useState<NativeOverview | null>(null);
+  const priceRequest = useRef(0);
+  const nativeRequest = useRef(0);
+  const syncPrices = useCallback(async (force: boolean) => {
+    const ticket = ++priceRequest.current;
+    setSyncingPrices(true);
+    try {
+      const next = await invoke<PriceSync>("query_quota_pricing", { force });
+      if (ticket === priceRequest.current) setPricing(next);
+    } catch {
+      if (ticket === priceRequest.current) setPricing((last) => ({ snapshot: last?.snapshot ?? null, stale: true }));
+    } finally {
+      if (ticket === priceRequest.current) setSyncingPrices(false);
+    }
+  }, []);
+  const loadNative = useCallback(async () => {
+    const ticket = ++nativeRequest.current;
+    try {
+      const result = await invoke<NativeOverview>("query_native_quota_usage");
+      if (ticket === nativeRequest.current) setNative(result);
+    } catch {
+      if (ticket === nativeRequest.current) setNative({ groups: [], unassignedGroups: [], partial: true });
+    }
+  }, []);
+  const pricedWindows = useMemo(() => {
+    const table = pricing?.snapshot;
+    if (!table) return windowUsages;
+    const next = { ...windowUsages };
+    for (const [key, entry] of Object.entries(next)) {
+      if (entry.status === "ok" && entry.groups && entry.at) {
+        next[key] = { ...entry, syncedAt: table.syncedAt, summary: summarizeWindowUsage(entry.groups, entry.at, table) };
+      }
+    }
+    return next;
+  }, [windowUsages, pricing]);
+  const [cooldownState, setCooldownState] = useState<CooldownState>(INITIAL_COOLDOWN_STATE);
+  const [cooldownModePending, setCooldownModePending] = useState(false);
+  const [togglingFailoverId, setTogglingFailoverId] = useState<string | null>(null);
+  const [clearingCooldownId, setClearingCooldownId] = useState<string | null>(null);
   const [login, setLogin] = useState<LoginStart | null>(null);
   const [loginError, setLoginError] = useState("");
   const [copied, setCopied] = useState(false);
@@ -553,9 +926,116 @@ function OfficialAccountsPanelComponent({
 
   const accountsRef = useRef<OfficialAccount[]>([]);
   accountsRef.current = accounts ?? [];
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const cooldownStateRef = useRef(cooldownState);
+  cooldownStateRef.current = cooldownState;
+  const cooldownQuerySeqRef = useRef(0);
+  const cooldownMutationSeqRef = useRef(0);
+  const cooldownMutationInFlightRef = useRef(0);
+  const expiryRefetchQueuedRef = useRef(false);
   const windowPass = useRef<WindowQueryPass | null>(null);
+  const subscriptions = useRef(new Map<string, SubscriptionCacheEntry>());
+  const subscriptionQueue = useRef(Promise.resolve());
   const usageRequestsRef = useRef<Map<string, symbol> | null>(null);
   const usageRequests = usageRequestsRef.current ??= new Map<string, symbol>();
+
+  const applyCooldownSnapshot = useCallback((snapshot: OfficialAccountCooldownSnapshot) => {
+    const mode = normalizeFailoverMode(snapshot?.mode);
+    const observing = mode !== "off";
+    const syncedAtMs = Date.now();
+    const syncedNowSeconds = typeof snapshot?.now === "number" && Number.isFinite(snapshot.now)
+      ? Math.floor(snapshot.now)
+      : Math.floor(syncedAtMs / 1000);
+    const cooldowns = observing && Array.isArray(snapshot?.cooldowns) ? snapshot.cooldowns : [];
+    const recentlyCleared = observing && Array.isArray(snapshot?.recentlyCleared) ? snapshot.recentlyCleared : [];
+    const incomingDisabledIds = snapshot?.disabledAccountIds === undefined
+      ? undefined
+      : normalizeDisabledAccountIds(snapshot.disabledAccountIds);
+    setCooldownState((current) => {
+      const disabledAccountIds = incomingDisabledIds ?? current.disabledAccountIds;
+      const sameDisabledIds =
+        current.disabledAccountIds.length === disabledAccountIds.length
+        && current.disabledAccountIds.every((id, index) => id === disabledAccountIds[index]);
+      if (
+        mode === "off"
+        && current.mode === "off"
+        && current.cooldowns.length === 0
+        && current.recentlyCleared.length === 0
+        && sameDisabledIds
+      ) {
+        return current;
+      }
+      return {
+        mode,
+        cooldowns,
+        recentlyCleared,
+        disabledAccountIds,
+        syncedNowSeconds,
+        syncedAtMs,
+      };
+    });
+  }, []);
+
+  const fetchCooldowns = useCallback(async () => {
+    if (!activeRef.current || cooldownMutationInFlightRef.current > 0) return;
+    const querySeq = ++cooldownQuerySeqRef.current;
+    const mutationSeq = cooldownMutationSeqRef.current;
+    try {
+      const snapshot = await invoke<OfficialAccountCooldownSnapshot>("query_official_account_cooldowns");
+      if (
+        !mountedRef.current
+        || !activeRef.current
+        || querySeq !== cooldownQuerySeqRef.current
+        || mutationSeq !== cooldownMutationSeqRef.current
+      ) {
+        return;
+      }
+      applyCooldownSnapshot(snapshot);
+    } catch {
+      // 冷却查询失败不影响账号与额度展示，等待下一轮刷新。
+    }
+  }, [applyCooldownSnapshot]);
+
+  const handleCooldownExpired = useCallback(() => {
+    if (expiryRefetchQueuedRef.current) return;
+    expiryRefetchQueuedRef.current = true;
+    void Promise.resolve().then(() => {
+      expiryRefetchQueuedRef.current = false;
+      void fetchCooldowns();
+    });
+  }, [fetchCooldowns]);
+
+  useEffect(() => {
+    if (!active) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      if (cancelled) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (cancelled) return;
+        void run();
+      }, COOLDOWN_POLL_INTERVAL_MS);
+    };
+    const run = async () => {
+      await fetchCooldowns();
+      schedule();
+    };
+    void run();
+    return () => {
+      cancelled = true;
+      cooldownQuerySeqRef.current += 1;
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [active, fetchCooldowns]);
 
   function applyAccountMutation(result: OfficialAccountsResult, accountId = result.accountId) {
     invalidateWindowUsage(accountId);
@@ -615,25 +1095,52 @@ function OfficialAccountsPanelComponent({
     if (force) {
       invalidateWindowUsage(accountId);
       windowPass.current = null;
+      void loadNative();
     }
     const pass = windowPass.current ??= {};
     const request = Symbol();
     usageRequests.set(accountId, request);
     const superseded = () => isCancelled() || usageRequests.get(accountId) !== request;
     let windows: Promise<void> | undefined;
-    setUsagePending((current) => ({ ...current, [accountId]: request }));
+    let queued: Promise<void> | undefined;
+    const setLoading = (loading: boolean) => {
+      if (superseded()) return;
+      setUsagePending(current => {
+        if (loading) return { ...current, [accountId]: request };
+        if (current[accountId] !== request) return current;
+        const next = { ...current };
+        delete next[accountId];
+        return next;
+      });
+    };
+    setLoading(true);
     setUsages((current) => Object.prototype.hasOwnProperty.call(current, accountId) ? current : { ...current, [accountId]: null });
     try {
-      const snapshot = await invoke<AccountUsageSnapshot>("query_official_account_usage", {
+      const usage = await invoke<AccountUsageSnapshot>("query_official_account_usage", {
         accountId,
         forceRefresh: force,
       });
       if (superseded()) return;
+      const known = accountsRef.current.find((account) => account.id === accountId);
+      const plan = normalizePlan(usage.planType || known?.planType);
+      const canQuery = active && known && !known.invalid && !usage.reason && plan && plan !== "free"
+        && !formatSubscriptionRenewal(usage.subscriptionActiveUntil);
+      const key = `${known?.addedAt}:${usage.authGeneration}:${plan}`;
+      const cached = subscriptions.current.get(accountId);
+      const snapshot = { ...usage };
+      // 手动刷新可跳过成功缓存，失败后仍需等待短暂的重试间隔。
+      if (canQuery && cached?.key === key && cached.until > Date.now() && (!force || cached.result.error)) {
+        snapshot.subscription = cached.result;
+      } else {
+        subscriptions.current.delete(accountId);
+        if (canQuery && (force || (usage.status === "ok" && !usage.stale))) {
+          snapshot.subscription = "loading";
+        }
+      }
       setUsages((current) => ({ ...current, [accountId]: snapshot }));
       // 后端确认账号失效后重算线路：卡片随即标红、隐藏切换默认入口，失效
       // 账号的线路同时从列表里移除。只在状态发生变化时重算一次，已标记失效的
       // 账号再次返回失效原因不会重复触发。
-      const known = accountsRef.current.find((account) => account.id === accountId);
       const becameInvalid =
         snapshot.reason === "official_account_invalid" && !known?.invalid;
       const recovered = Boolean(known?.invalid) && snapshot.status === "ok";
@@ -641,7 +1148,35 @@ function OfficialAccountsPanelComponent({
         invalidateWindowUsage(accountId);
         void refreshRoutes();
       }
-      if (snapshot.status === "ok") windows = loadWindowUsage(accountId, snapshot, pass, superseded);
+      if (snapshot.status === "ok") {
+        windows = loadWindowUsage(accountId, snapshot, pass, superseded);
+        if (force && cooldownStateRef.current.mode !== "off") {
+          void fetchCooldowns();
+        }
+      }
+      if (snapshot.subscription !== "loading") return;
+
+      // 等待其他账号的订阅时仍可手动刷新，只在当前账号实际查询时禁用按钮。
+      const querySubscription = async () => {
+        if (superseded()) return;
+        if (!force) setLoading(true);
+        let result: Subscription;
+        try {
+          result = await invoke<Subscription>("query_official_account_subscription", { accountId });
+        } catch (error) {
+          result = { subscriptionExpiresAt: null, error: errorText(error) };
+        }
+        if (superseded()) return;
+        if (!force) setLoading(false);
+        const expiresAt = result.subscriptionExpiresAt;
+        const until = Date.now() + (result.error ? SUBSCRIPTION_RETRY_MS : SUBSCRIPTION_CACHE_MS);
+        subscriptions.current.set(accountId, {
+          key, result, until: expiresAt === null ? until : Math.min(until, expiresAt * 1000),
+        });
+        setUsages((current) => ({ ...current, [accountId]: { ...snapshot, subscription: result } }));
+      };
+      if (force) await querySubscription();
+      else queued = subscriptionQueue.current = subscriptionQueue.current.then(querySubscription);
     } catch (error) {
       if (superseded()) return;
       setUsages((current) => ({ ...current, [accountId]: { status: "error", message: errorText(error) } }));
@@ -649,24 +1184,27 @@ function OfficialAccountsPanelComponent({
       const release = () => {
         if (usageRequests.get(accountId) === request) usageRequests.delete(accountId);
       };
-      if (windows) void windows.finally(release);
+      setLoading(false);
+      if (windows || queued) void Promise.allSettled([windows, queued]).then(release);
       else release();
-      if (!isCancelled()) {
-        setUsagePending((current) => {
-          if (current[accountId] !== request) return current;
-          const next = { ...current };
-          delete next[accountId];
-          return next;
-        });
-      }
     }
-  }, [refreshRoutes, loadWindowUsage, usageRequests]);
+  }, [active, fetchCooldowns, refreshRoutes, loadWindowUsage, loadNative, usageRequests]);
 
   // 官方额度和套餐只在「线路与模型」菜单打开期间获取：每次打开都按当前账号
   // 列表重取一遍（后端 60 秒缓存之外的请求会真的打到官方），菜单关闭后不再
   // 后台轮询，账号卡片里的套餐也只在打开菜单时更新。查询跟随账号 id 与失效
   // 状态，检测到失效后重读列表不会重启整轮查询。
   const accountListKey = useMemo(() => usageListKey(accounts), [accounts]);
+  useEffect(() => {
+    if (!active) return;
+    void syncPrices(false);
+    return () => { priceRequest.current++; };
+  }, [active, syncPrices]);
+  useEffect(() => {
+    if (!active || accounts === null) return;
+    void loadNative();
+    return () => { nativeRequest.current++; };
+  }, [active, accountListKey, accounts === null, loadNative]);
   useEffect(() => {
     if (!active) return;
     windowPass.current = null;
@@ -690,13 +1228,17 @@ function OfficialAccountsPanelComponent({
         queried += 1;
         await refreshUsage(account.id, false, () => cancelled);
       }
+      if (!cancelled && queried > 0 && cooldownStateRef.current.mode !== "off") {
+        void fetchCooldowns();
+      }
     })();
     return () => {
       cancelled = true;
       usageRequests.clear();
+      subscriptionQueue.current = Promise.resolve();
       setUsagePending((current) => (Object.keys(current).length === 0 ? current : {}));
     };
-  }, [active, accountListKey, refreshUsage, usageRequests]);
+  }, [active, accountListKey, fetchCooldowns, refreshUsage, usageRequests]);
 
   useOfficialAccountLoginPoll({
     loginId: login?.loginId,
@@ -1026,6 +1568,164 @@ function OfficialAccountsPanelComponent({
   }
 
   const disabled = isBusy || pending !== null;
+  const cooldownMutationBusy = cooldownModePending || togglingFailoverId !== null || clearingCooldownId !== null;
+
+  async function handleFailoverModeChange(nextMode: OfficialAccountFailoverMode) {
+    if (disabled || cooldownMutationBusy || nextMode === cooldownStateRef.current.mode) return;
+    const previousState = cooldownStateRef.current;
+    const mutationSeq = ++cooldownMutationSeqRef.current;
+    cooldownQuerySeqRef.current += 1;
+    cooldownMutationInFlightRef.current += 1;
+    setCooldownModePending(true);
+    setCooldownState((current) => ({
+      ...current,
+      mode: nextMode,
+      ...(nextMode === "off" ? { cooldowns: [], recentlyCleared: [] } : {}),
+    }));
+    try {
+      const snapshot = await invoke<OfficialAccountCooldownSnapshot>(
+        "set_official_account_failover_mode",
+        { mode: nextMode },
+      );
+      if (mountedRef.current && mutationSeq === cooldownMutationSeqRef.current) {
+        applyCooldownSnapshot(snapshot);
+      }
+    } catch (error) {
+      if (mountedRef.current && mutationSeq === cooldownMutationSeqRef.current) {
+        setCooldownState(previousState);
+      }
+      onNotice({ tone: "error", text: errorText(error) });
+    } finally {
+      cooldownMutationInFlightRef.current = Math.max(0, cooldownMutationInFlightRef.current - 1);
+      if (mountedRef.current) setCooldownModePending(false);
+    }
+  }
+
+  const handleAccountFailoverEnabledChange = useCallback(async (accountId: string, enabled: boolean) => {
+    if (disabled || cooldownMutationBusy) return;
+    if (isAccountFailoverEnabled(accountId, cooldownStateRef.current.disabledAccountIds) === enabled) return;
+    const previousState = cooldownStateRef.current;
+    const mutationSeq = ++cooldownMutationSeqRef.current;
+    cooldownQuerySeqRef.current += 1;
+    cooldownMutationInFlightRef.current += 1;
+    setTogglingFailoverId(accountId);
+    setCooldownState((current) => {
+      const nextIds = new Set(current.disabledAccountIds);
+      if (enabled) nextIds.delete(accountId);
+      else nextIds.add(accountId);
+      return {
+        ...current,
+        disabledAccountIds: [...nextIds].sort(),
+      };
+    });
+    try {
+      const snapshot = await invoke<OfficialAccountCooldownSnapshot>(
+        "set_official_account_failover_enabled",
+        { accountId, enabled },
+      );
+      if (mountedRef.current && mutationSeq === cooldownMutationSeqRef.current) {
+        applyCooldownSnapshot(snapshot);
+      }
+    } catch (error) {
+      if (mountedRef.current && mutationSeq === cooldownMutationSeqRef.current) {
+        setCooldownState(previousState);
+      }
+      onNotice({ tone: "error", text: errorText(error) });
+    } finally {
+      cooldownMutationInFlightRef.current = Math.max(0, cooldownMutationInFlightRef.current - 1);
+      if (mountedRef.current) {
+        setTogglingFailoverId((current) => (current === accountId ? null : current));
+      }
+    }
+  }, [applyCooldownSnapshot, cooldownMutationBusy, disabled, onNotice]);
+
+  const handleClearCooldown = useCallback(async (accountId: string) => {
+    if (disabled || cooldownMutationBusy) return;
+    const mutationSeq = ++cooldownMutationSeqRef.current;
+    cooldownQuerySeqRef.current += 1;
+    cooldownMutationInFlightRef.current += 1;
+    setClearingCooldownId(accountId);
+    try {
+      const snapshot = await invoke<OfficialAccountCooldownSnapshot>(
+        "clear_official_account_cooldown",
+        { accountId },
+      );
+      if (mountedRef.current && mutationSeq === cooldownMutationSeqRef.current) {
+        applyCooldownSnapshot(snapshot);
+      }
+    } catch (error) {
+      onNotice({ tone: "error", text: errorText(error) });
+    } finally {
+      cooldownMutationInFlightRef.current = Math.max(0, cooldownMutationInFlightRef.current - 1);
+      if (mountedRef.current) {
+        setClearingCooldownId((current) => (current === accountId ? null : current));
+      }
+    }
+  }, [applyCooldownSnapshot, cooldownMutationBusy, disabled, onNotice]);
+
+  const cooldownGroups = useMemo(
+    () => cooldownState.mode !== "off" ? groupCooldownsByAccount(cooldownState.cooldowns) : {},
+    [cooldownState.cooldowns, cooldownState.mode],
+  );
+  const coolingAccountIds = useMemo(
+    () => new Set(
+      Object.entries(cooldownGroups)
+        .filter(([, group]) => group.visible.length > 0)
+        .map(([id]) => id),
+    ),
+    [cooldownGroups],
+  );
+  useEffect(() => {
+    onUsagesChange?.(usages);
+  }, [onUsagesChange, usages]);
+  useEffect(() => {
+    onFailoverStateChange?.({
+      mode: cooldownState.mode,
+      coolingAccountIds,
+      disabledAccountIds: cooldownState.disabledAccountIds,
+    });
+  }, [cooldownState.disabledAccountIds, cooldownState.mode, coolingAccountIds, onFailoverStateChange]);
+  useEffect(() => {
+    if (cooldownState.mode === "off" && accountFilter === "cooling") {
+      setAccountFilter("all");
+    } else if (cooldownState.mode !== "switch" && (accountFilter === "participating" || accountFilter === "excluded")) {
+      setAccountFilter("all");
+    }
+  }, [accountFilter, cooldownState.mode]);
+  const filteredAccounts = useMemo(() => {
+    if (!accounts) return null;
+    const needle = accountQuery.trim().toLowerCase();
+    return accounts.filter((account) => {
+      if (accountFilter === "cooling" && !coolingAccountIds.has(account.id)) return false;
+      if (accountFilter === "siwcInvalid" && (account.siwcStatus ?? "none") !== "invalid") return false;
+      if (accountFilter === "participating") {
+        if (account.invalid || !isAccountFailoverEnabled(account.id, cooldownState.disabledAccountIds)) return false;
+      }
+      if (accountFilter === "excluded") {
+        if (account.invalid || isAccountFailoverEnabled(account.id, cooldownState.disabledAccountIds)) return false;
+      }
+      if (!needle) return true;
+      const snapshotPlan = usages[account.id]?.status === "ok" ? usages[account.id]?.planType : undefined;
+      const plan = formatPlan(snapshotPlan || account.planType);
+      const haystack = [
+        account.email ?? "",
+        account.routeName ?? "",
+        account.routeShortName ?? "",
+        account.accountId ?? "",
+        plan,
+      ].join(" ").toLowerCase();
+      return haystack.includes(needle);
+    });
+  }, [accountFilter, accountQuery, accounts, cooldownState.disabledAccountIds, coolingAccountIds, usages]);
+  const accountFiltering = accountQuery.trim() !== "" || accountFilter !== "all";
+  const coolingCount = coolingAccountIds.size;
+  const participatingCount = useMemo(
+    () => (accounts ?? []).filter((account) => !account.invalid && isAccountFailoverEnabled(account.id, cooldownState.disabledAccountIds)).length,
+    [accounts, cooldownState.disabledAccountIds],
+  );
+  const cooldownReferenceNow = cooldownState.syncedNowSeconds > 0
+    ? cooldownState.syncedNowSeconds + Math.max(0, Math.floor((Date.now() - cooldownState.syncedAtMs) / 1000))
+    : Math.floor(Date.now() / 1000);
   useEffect(() => {
     if (!copied) return;
     const timer = window.setTimeout(() => setCopied(false), 2000);
@@ -1076,6 +1776,38 @@ function OfficialAccountsPanelComponent({
         </div>
       </div>
 
+      <div className="official-accounts-cooldown-bar">
+        <div className="official-accounts-cooldown-meta">
+          <span className="official-accounts-cooldown-label">冷却与换号</span>
+          <small className="official-accounts-cooldown-desc">
+            关闭会清空冷却。刷新确认额度耗尽后自动记录，重启后保留，到期自动解除。仅记录时不换号。自动换号会在账号周期额度或工作区点数用尽时改用其他参与换号的官方账号，其他限制只记录，历史无法安全转移时不会换号。
+          </small>
+        </div>
+        <div
+          className="official-accounts-cooldown-segmented"
+          role="radiogroup"
+          aria-label="冷却与换号"
+        >
+          {FAILOVER_MODE_OPTIONS.map((option) => {
+            const selected = cooldownState.mode === option.value;
+            return (
+              <button
+                key={option.value}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                className="official-accounts-cooldown-option"
+                disabled={disabled || cooldownMutationBusy}
+                onClick={() => void handleFailoverModeChange(option.value)}
+              >
+                {option.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <QuotaSources native={native} pricing={pricing} syncing={syncingPrices} onSync={() => void syncPrices(true)} />
       {loadError && <small className="official-accounts-error" role="alert">{loadError}</small>}
       {accounts === null && !loadError && (
         <small className="official-accounts-empty" role="status">正在读取官方账号…</small>
@@ -1085,8 +1817,100 @@ function OfficialAccountsPanelComponent({
       )}
 
       {accounts && accounts.length > 0 && (
+        <div className="studio-list-toolbar official-accounts-filter-bar">
+          <div className="studio-search-box">
+            <IconSearch size={14} className="studio-search-icon" aria-hidden="true" />
+            <input
+              type="search"
+              className="studio-search-input"
+              aria-label="搜索官方账号"
+              placeholder="搜索邮箱、名称或套餐"
+              value={accountQuery}
+              onChange={(event) => setAccountQuery(event.target.value)}
+            />
+            {accountQuery && (
+              <button
+                type="button"
+                className="studio-search-clear"
+                aria-label="清空账号搜索"
+                onClick={() => setAccountQuery("")}
+              >
+                <IconX size={13} aria-hidden="true" />
+              </button>
+            )}
+          </div>
+          <div className="studio-filter-pills" role="group" aria-label="筛选官方账号">
+            <button
+              type="button"
+              className={`studio-filter-pill${accountFilter === "all" ? " is-active" : ""}`}
+              aria-pressed={accountFilter === "all"}
+              onClick={() => setAccountFilter("all")}
+            >
+              全部
+            </button>
+            {cooldownState.mode !== "off" && (
+              <button
+                type="button"
+                className={`studio-filter-pill${accountFilter === "cooling" ? " is-active" : ""}`}
+                aria-pressed={accountFilter === "cooling"}
+                onClick={() => setAccountFilter("cooling")}
+              >
+                冷却中{coolingCount > 0 ? ` (${coolingCount})` : ""}
+              </button>
+            )}
+            <button
+              type="button"
+              className={`studio-filter-pill${accountFilter === "siwcInvalid" ? " is-active" : ""}`}
+              aria-pressed={accountFilter === "siwcInvalid"}
+              onClick={() => setAccountFilter("siwcInvalid")}
+            >
+              直连失效
+            </button>
+            {cooldownState.mode === "switch" && (
+              <>
+                <button
+                  type="button"
+                  className={`studio-filter-pill${accountFilter === "participating" ? " is-active" : ""}`}
+                  aria-pressed={accountFilter === "participating"}
+                  onClick={() => setAccountFilter("participating")}
+                >
+                  参与换号 ({participatingCount})
+                </button>
+                <button
+                  type="button"
+                  className={`studio-filter-pill${accountFilter === "excluded" ? " is-active" : ""}`}
+                  aria-pressed={accountFilter === "excluded"}
+                  onClick={() => setAccountFilter("excluded")}
+                >
+                  未参与
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {accounts && accounts.length > 0 && filteredAccounts && filteredAccounts.length === 0 && (
+        <div className="studio-filter-empty">
+          <span>未找到匹配的官方账号</span>
+          {accountFiltering && (
+            <Button
+              variant="ghost"
+              size="xs"
+              onClick={() => {
+                setAccountQuery("");
+                setAccountFilter("all");
+              }}
+            >
+              清除筛选
+            </Button>
+          )}
+        </div>
+      )}
+
+      {filteredAccounts && filteredAccounts.length > 0 && (
         <ul className="official-account-list">
-          {accounts.map((account) => {
+          {filteredAccounts.map((account, index) => {
             const label = accountLabel(account);
             // 账号记录里的套餐只反映添加账号时的登录信息。额度查询每次都带
             // 官方当前的套餐，有它时以它为准，降级后才不会继续显示 Pro。
@@ -1109,6 +1933,23 @@ function OfficialAccountsPanelComponent({
             const renewal = !usageInvalid && usageSnapshot?.status === "ok"
               ? formatSubscriptionRenewal(usageSnapshot.subscriptionActiveUntil)
               : null;
+            const observingCooldowns = cooldownState.mode !== "off";
+            const cooldownGroup = observingCooldowns ? cooldownGroups[account.id] : undefined;
+            const recentCleared = observingCooldowns && !cooldownGroup
+              ? selectRecentClearedForAccount(
+                  account.id,
+                  cooldownState.cooldowns,
+                  cooldownState.recentlyCleared,
+                  cooldownReferenceNow,
+                )
+              : null;
+            const showCooldown = observingCooldowns
+              && (Boolean(cooldownGroup && cooldownGroup.visible.length > 0) || recentCleared !== null);
+            const showFailoverSwitch = cooldownState.mode === "switch" && !account.invalid;
+            const failoverEnabled = isAccountFailoverEnabled(account.id, cooldownState.disabledAccountIds);
+            const failoverTip = failoverEnabled
+              ? "已参与自动换号。账号周期额度或工作区点数用尽时可自动换出，也可作为其他账号的候选。关闭后不参与自动换号"
+              : "已排除出自动换号：既不从此账号自动换出，也不作为候选换入";
             const switchable = !account.isDefault && !account.invalid;
             const siwcTip =
               siwcStatus === "active"
@@ -1119,7 +1960,7 @@ function OfficialAccountsPanelComponent({
             const card = (
               <li
                 key={account.id}
-                className={`official-account-item${account.isDefault ? " is-default" : ""}${account.invalid ? " is-invalid" : ""}${switchable ? " is-switchable" : ""}`}
+                className={`official-account-item${index % 2 === 1 ? " is-alt" : ""}${account.isDefault ? " is-default" : ""}${account.invalid ? " is-invalid" : ""}${switchable ? " is-switchable" : ""}${highlightedAccountId === account.id ? " is-highlighted" : ""}`}
                 {...(switchable
                   ? {
                       role: "button",
@@ -1129,7 +1970,7 @@ function OfficialAccountsPanelComponent({
                         if (event.pointerType === "touch") return;
                         const target = event.target as HTMLElement;
                         const nestedTrigger = target.closest("[data-slot='tooltip-trigger']");
-                        const overControl = target.closest("button, a, input, textarea") ||
+                        const overControl = target.closest("button, a, input, textarea, label, [role='switch'], [data-slot='switch'], .official-account-failover-toggle") ||
                           (nestedTrigger && nestedTrigger !== event.currentTarget);
                         if (overControl) switchTipController.clear();
                         else switchTipController.show(account.id, "hover");
@@ -1146,7 +1987,7 @@ function OfficialAccountsPanelComponent({
                       },
                       onClick: (event: React.MouseEvent) => {
                         // li 自身也是 role=button，不能把卡片算进交互元素。
-                        if ((event.target as HTMLElement).closest("button, a, input, textarea")) return;
+                        if ((event.target as HTMLElement).closest("button, a, input, textarea, label, [role='switch'], [data-slot='switch'], .official-account-failover-toggle")) return;
                         // 拖选文本时的点击不弹确认窗。
                         if (window.getSelection()?.toString()) return;
                         switchTipController.clear(account.id);
@@ -1223,6 +2064,31 @@ function OfficialAccountsPanelComponent({
                           </Tooltip>
                         )}
                       </div>
+                      {showFailoverSwitch && (
+                        <div className="official-account-failover-row">
+                          <span
+                            className="official-account-failover-toggle"
+                            title={failoverTip}
+                            onClick={(event) => event.stopPropagation()}
+                          >
+                            <Switch
+                              size="xs"
+                              className="official-account-failover-switch"
+                              label="参与换号"
+                              checked={failoverEnabled}
+                              disabled={disabled || cooldownMutationBusy}
+                              loading={togglingFailoverId === account.id}
+                              aria-label={`${label} 参与换号`}
+                              onCheckedChange={(checked) => void handleAccountFailoverEnabledChange(account.id, checked)}
+                            />
+                          </span>
+                        </div>
+                      )}
+                      {!renewal && !usageInvalid && usageSnapshot?.subscription && (
+                        <small className="official-account-subscription">
+                          {formatSubscriptionExpiry(usageSnapshot.subscription)}
+                        </small>
+                      )}
                       {renewal && (
                         <small className="official-account-renewal" title={renewal.title}>
                           <IconClock size={12} aria-hidden="true" />
@@ -1264,10 +2130,26 @@ function OfficialAccountsPanelComponent({
                     <UsageLine
                       snapshot={usageSnapshot}
                       accountId={account.id}
-                      windowUsages={windowUsages}
+                      windowUsages={pricedWindows}
                       onRetry={() => void refreshUsage(account.id, true)}
                     />
                   )}
+                  {showCooldown ? (
+                    <AccountCooldownSection
+                      accountId={account.id}
+                      accountLabel={label}
+                      active={active}
+                      mode={cooldownState.mode}
+                      group={cooldownGroup}
+                      recentCleared={recentCleared}
+                      syncedNowSeconds={cooldownState.syncedNowSeconds}
+                      syncedAtMs={cooldownState.syncedAtMs}
+                      disabled={disabled || cooldownMutationBusy}
+                      clearing={clearingCooldownId === account.id}
+                      onClear={handleClearCooldown}
+                      onExpired={handleCooldownExpired}
+                    />
+                  ) : null}
                 </div>
                 <div className="official-account-controls">
                   {!account.invalid && !usageInvalid && (

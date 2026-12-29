@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use crate::sha2::{Digest, Sha256};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 use crate::route_request_log::{RouteRequestLogEntry, SessionGenerationTotals};
 
@@ -17,7 +17,7 @@ mod activity;
 mod history;
 #[path = "conversation_stats_turn.rs"]
 mod turn;
-pub(crate) use history::snapshot_with_history;
+pub(crate) use history::{clear_turn_cache, snapshot_with_history};
 pub(crate) use turn::{LastTurnStatsSnapshot, TurnRequestTotals, TurnWindow};
 
 /// 单会话状态条口径只统计正式生成请求（Responses create）；压缩等其他请求
@@ -554,7 +554,7 @@ mod tests {
             requested_service_tier: None,
             service_tier: None,
             schema_version: 1,
-            request_id: uuid::Uuid::new_v4().to_string(),
+            request_id: crate::uuid::Uuid::new_v4().to_string(),
             trace_id: "trace".into(),
             timestamp_unix_ms: 1_000,
             provider: None,

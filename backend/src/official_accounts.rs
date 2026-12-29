@@ -18,17 +18,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::sha2::{Digest, Sha256};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::config::default_official_route_name;
+use crate::local_router::account_cooldown::{self, FailoverMode};
 
 mod oauth_callback;
 use oauth_callback::{CallbackInput, Flow, Receiver, optional_listener};
@@ -131,6 +131,9 @@ impl SiwcCredential {
     pub fn needs_refresh(&self, now_unix_seconds: u64, margin_seconds: u64) -> bool {
         if self.expires_at == 0 {
             return true;
+        }
+        if self.refresh_token.trim().is_empty() {
+            return false;
         }
         if self.expires_at <= now_unix_seconds.saturating_add(margin_seconds) {
             return true;
@@ -260,7 +263,7 @@ impl OfficialAccountRecord {
             .clone()
             .map(|account_id| sanitize_id(&account_id))
             .or_else(|| email.as_deref().map(email_account_id))
-            .unwrap_or_else(|| format!("account-{}", uuid::Uuid::new_v4()));
+            .unwrap_or_else(|| format!("account-{}", crate::uuid::Uuid::new_v4()));
         let mut auth = auth;
         if let Some(object) = auth.as_object_mut() {
             object.insert("auth_mode".to_string(), json!("chatgpt"));
@@ -300,7 +303,7 @@ impl OfficialAccountRecord {
 
     fn last_refresh_age(&self, now: SystemTime) -> Option<Duration> {
         let raw = self.last_refresh()?;
-        let refreshed = chrono::DateTime::parse_from_rfc3339(&raw).ok()?;
+        let refreshed = crate::chrono::DateTime::parse_from_rfc3339(&raw).ok()?;
         let refreshed_unix = u64::try_from(refreshed.timestamp()).ok()?;
         let now_unix = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
         Some(Duration::from_secs(now_unix.saturating_sub(refreshed_unix)))
@@ -494,7 +497,7 @@ fn email_account_id(email: &str) -> String {
 /// `from_auth` 在既没有账号 ID 也没有邮箱时生成的占位 ID。
 fn is_generated_account_id(id: &str) -> bool {
     id.strip_prefix("account-")
-        .is_some_and(|rest| uuid::Uuid::parse_str(rest).is_ok())
+        .is_some_and(|rest| crate::uuid::Uuid::parse_str(rest).is_ok())
 }
 
 fn sanitize_id(value: &str) -> String {
@@ -509,7 +512,7 @@ fn sanitize_id(value: &str) -> String {
         })
         .collect::<String>();
     if cleaned.is_empty() {
-        format!("account-{}", uuid::Uuid::new_v4())
+        format!("account-{}", crate::uuid::Uuid::new_v4())
     } else {
         cleaned
     }
@@ -608,7 +611,7 @@ pub(crate) fn unix_timestamp() -> u64 {
 }
 
 fn rfc3339_now() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    crate::chrono::Utc::now().to_rfc3339_opts(crate::chrono::SecondsFormat::Millis, true)
 }
 
 /// Route overrides are stored trimmed, and a blank value means "no override".
@@ -653,6 +656,16 @@ fn smallest_free_official_index(used_indices: &BTreeSet<usize>) -> usize {
 // ---------------------------------------------------------------------------
 // Store
 // ---------------------------------------------------------------------------
+
+/// 外层 None 保持现状，Some(None) 清除覆盖值。空线路名与自动生成的名称需区分。
+#[derive(Default)]
+pub(crate) struct OfficialRouteUpdate {
+    pub route_name: Option<Option<String>>,
+    pub route_short_name: Option<Option<String>>,
+    pub upstream_proxy: Option<Option<String>>,
+    pub base_url: Option<Option<String>>,
+    pub max_concurrency: Option<u32>,
+}
 
 #[derive(Debug, Clone)]
 pub struct OfficialAccountStore {
@@ -707,6 +720,29 @@ impl PendingAccountRemoval {
 struct DefaultAccountFile {
     #[serde(default)]
     default_account_id: Option<String>,
+    #[serde(default)]
+    failover_mode: FailoverMode,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_disabled_accounts",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    disabled_failover_account_ids: BTreeSet<String>,
+}
+
+fn deserialize_disabled_accounts<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeSet<String>, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    Ok(value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 /// Result of reconciling the default account with the Codex home at launch.
@@ -732,7 +768,7 @@ impl OfficialAccountStore {
             options.mode(0o600);
         }
         let file = options.open(self.dir.join(".write.lock"))?;
-        file.lock_exclusive()?;
+        file.lock()?;
         Ok(StoreWriteGuard {
             _file: file,
             _thread: thread,
@@ -856,15 +892,59 @@ impl OfficialAccountStore {
         })
     }
 
-    pub fn default_account_id(&self) -> Result<Option<String>> {
+    fn read_default_file(&self) -> Result<DefaultAccountFile> {
         let bytes = match fs::read(self.default_path()) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(DefaultAccountFile::default());
+            }
             Err(error) => return Err(error).context("读取默认官方账号记录失败"),
         };
-        let file: DefaultAccountFile =
-            serde_json::from_slice(&bytes).context("默认官方账号记录格式无效")?;
+        serde_json::from_slice(&bytes).context("默认官方账号记录格式无效")
+    }
+
+    pub fn default_account_id(&self) -> Result<Option<String>> {
+        let file = self.read_default_file()?;
         Ok(file.default_account_id.filter(|id| !id.trim().is_empty()))
+    }
+
+    pub(crate) fn failover_settings(&self) -> Result<(FailoverMode, BTreeSet<String>)> {
+        let file = self.read_default_file()?;
+        Ok((file.failover_mode, file.disabled_failover_account_ids))
+    }
+
+    pub(crate) fn set_failover_mode(&self, mode: FailoverMode) -> Result<()> {
+        let _guard = self.lock_writes()?;
+        let mut file = self.read_default_file()?;
+        file.failover_mode = mode;
+        self.write_default_file(&file)?;
+        account_cooldown::set_settings(mode, file.disabled_failover_account_ids);
+        Ok(())
+    }
+
+    pub(crate) fn set_account_failover_enabled(
+        &self,
+        account_id: &str,
+        enabled: bool,
+    ) -> Result<()> {
+        let account_id = account_id.trim();
+        anyhow::ensure!(!account_id.is_empty(), "官方账号 ID 不能为空");
+        let _guard = self.lock_writes()?;
+        let mut file = self.read_default_file()?;
+        if enabled {
+            file.disabled_failover_account_ids.remove(account_id);
+        } else {
+            anyhow::ensure!(
+                self.get(account_id)?.is_some(),
+                "找不到官方账号：{account_id}"
+            );
+            file.disabled_failover_account_ids
+                .insert(account_id.to_owned());
+        }
+        self.write_default_file(&file)?;
+        // Publish under the store lock, after the atomic write has succeeded.
+        account_cooldown::set_settings(file.failover_mode, file.disabled_failover_account_ids);
+        Ok(())
     }
 
     pub fn default_account(&self) -> Result<Option<OfficialAccountRecord>> {
@@ -881,10 +961,21 @@ impl OfficialAccountStore {
     }
 
     fn set_default_account_id_unlocked(&self, id: Option<&str>) -> Result<()> {
-        let file = DefaultAccountFile {
-            default_account_id: id.map(ToString::to_string),
-        };
-        let bytes = serde_json::to_vec_pretty(&file)?;
+        // Setting the default account can repair an unreadable file. Only publish
+        // the fallback mode once the replacement is safely on disk.
+        let previous = self.read_default_file();
+        let reset_mode = previous.is_err();
+        let mut file = previous.unwrap_or_default();
+        file.default_account_id = id.map(ToString::to_string);
+        self.write_default_file(&file)?;
+        if reset_mode {
+            account_cooldown::set_settings(FailoverMode::Off, BTreeSet::new());
+        }
+        Ok(())
+    }
+
+    fn write_default_file(&self, file: &DefaultAccountFile) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(file)?;
         crate::fs_util::atomic_write_private_with_parent(&self.default_path(), &bytes)
             .context("保存默认官方账号记录失败")
     }
@@ -908,7 +999,15 @@ impl OfficialAccountStore {
             .with_context(|| format!("找不到官方账号：{id}"))?;
         anyhow::ensure!(!record.invalid(), "官方账号已失效，无法设为默认：{id}");
         // 默认记录不可读时直接失败，保留现有登录文件。
-        self.default_account_id()?;
+        let previous_default_id = self.default_account_id()?;
+        if previous_default_id
+            .as_deref()
+            .is_some_and(|current| current != id)
+        {
+            // Codex 在运行期原地轮换当前默认账号的 auth.json；切换离开前必须在同一写锁内
+            // 回写其最新令牌，防止旧账号已轮换的 refresh_token 被随手覆盖销毁。
+            self.sync_default_from_codex_home_unlocked(codex_home)?;
+        }
         let path = codex_home.join(CODEX_AUTH_FILE_NAME);
         let bytes = serde_json::to_vec_pretty(&record.auth)?;
         if fs::read(&path).is_ok_and(|current| current == bytes) {
@@ -1049,62 +1148,72 @@ impl OfficialAccountStore {
         upstream_proxy: Option<String>,
         base_url: Option<String>,
     ) -> Result<()> {
-        self.update_route_settings_with_concurrency(
+        self.apply_route_update(
             id,
-            route_name,
-            route_short_name,
-            upstream_proxy,
-            base_url,
-            None,
+            OfficialRouteUpdate {
+                route_name: Some(route_name),
+                route_short_name: Some(route_short_name),
+                upstream_proxy: Some(upstream_proxy),
+                base_url: Some(base_url),
+                max_concurrency: None,
+            },
         )
     }
 
-    /// 未提供并发值时保留当前设置，显式传入 0 才解除限制。
-    pub fn update_route_settings_with_concurrency(
-        &self,
-        id: &str,
-        route_name: Option<String>,
-        route_short_name: Option<String>,
-        upstream_proxy: Option<String>,
-        base_url: Option<String>,
-        max_concurrency: Option<u32>,
-    ) -> Result<()> {
-        let _guard = self.lock_writes()?;
-        let mut record = self
-            .get(id)?
-            .ok_or_else(|| anyhow!("找不到官方账号：{id}"))?;
-        record.route_name = route_name.map(|name| name.trim().to_string());
-        record.route_short_name = route_setting(route_short_name);
-        record.upstream_proxy = route_setting(upstream_proxy);
-        record.base_url = route_setting(base_url);
-        if let Some(max_concurrency) = max_concurrency {
-            record.max_concurrency = max_concurrency;
+    /// 在同一个写锁内校验短名称、合并变更和写入，避免覆盖后台刚刷新的账号信息。
+    pub(crate) fn apply_route_update(&self, id: &str, changes: OfficialRouteUpdate) -> Result<()> {
+        let proxy = changes.upstream_proxy.map(route_setting);
+        if let Some(Some(raw)) = &proxy {
+            let url = crate::config::validate_outbound_proxy_url(raw, "upstreamProxy")
+                .map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(
+                !matches!(url.scheme(), "socks5" | "socks5h") || url.port().is_some(),
+                "upstreamProxy 缺少端口，SOCKS5 代理必须显式指定端口"
+            );
         }
-        self.write(&record)
-    }
-
-    /// 模型同步只改明确提供的运行设置，避免覆盖同时更新的账号元数据。
-    pub fn update_route_runtime_settings(
-        &self,
-        id: &str,
-        upstream_proxy: Option<String>,
-        base_url: Option<Option<String>>,
-        max_concurrency: Option<u32>,
-    ) -> Result<()> {
+        let base_url = changes.base_url.map(route_setting);
+        if let Some(Some(raw)) = &base_url {
+            crate::config::validate_outbound_api_url(raw, "baseUrl").map_err(anyhow::Error::msg)?;
+        }
         let _guard = self.lock_writes()?;
-        let mut record = self
+        let previous = self
             .get(id)?
             .ok_or_else(|| anyhow!("找不到官方账号：{id}"))?;
-        if let Some(upstream_proxy) = upstream_proxy {
-            record.upstream_proxy = route_setting(Some(upstream_proxy));
+        let mut record = previous.clone();
+        if let Some(name) = changes.route_name {
+            record.route_name = name.map(|value| value.trim().to_owned());
+        }
+        if let Some(short_name) = changes.route_short_name {
+            record.route_short_name = route_setting(short_name);
+            if let Some(short) = &record.route_short_name
+                && let Some(other) = self
+                    .list()?
+                    .into_iter()
+                    .find(|other| other.id != id && other.route_short_name.as_ref() == Some(short))
+            {
+                let label = other.email.as_deref().unwrap_or(&other.id);
+                anyhow::bail!("短名称「{short}」已被官方账号 {label} 使用");
+            }
+        }
+        if let Some(proxy) = proxy {
+            record.upstream_proxy = proxy;
         }
         if let Some(base_url) = base_url {
-            record.base_url = route_setting(base_url);
+            record.base_url = base_url;
         }
-        if let Some(max_concurrency) = max_concurrency {
-            record.max_concurrency = max_concurrency;
+        if let Some(limit) = changes.max_concurrency {
+            record.max_concurrency = limit;
         }
-        self.write(&record)
+        self.write(&record)?;
+        // 路由读取的直连文件也包含代理。若写入失败，不能留下与配置回滚结果不一致的账号记录。
+        if record.siwc.is_some()
+            && let Err(error) = self.write_siwc_file(id, &record)
+        {
+            self.write(&previous)
+                .with_context(|| format!("更新直连文件失败，{error:#}，恢复账号记录也失败"))?;
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// 只回写运行时派生后的短名称：官方与第三方线路共用短名称命名空间，
@@ -1178,10 +1287,8 @@ impl OfficialAccountStore {
     #[cfg(test)]
     fn remove(&self, id: &str) -> Result<()> {
         let _guard = self.lock_writes()?;
-        let was_default = self.default_account_id()?.as_deref() == Some(id);
-        self.remove_unlocked(id, was_default, None, || {
-            self.set_default_account_id_unlocked(None)
-        })
+        self.remove_unlocked(id, None, |file| self.write_default_file(file))?;
+        Ok(())
     }
 
     /// 登录文件和账号库一起删除；后续补位需要的读取也在修改前完成。
@@ -1191,25 +1298,28 @@ impl OfficialAccountStore {
         codex_home: &Path,
     ) -> Result<(bool, Vec<OfficialAccountRecord>)> {
         let _guard = self.lock_writes()?;
-        let was_default = self.default_account_id()?.as_deref() == Some(id);
         let remaining = self
             .list()?
             .into_iter()
             .filter(|record| record.id != id)
             .collect();
-        self.remove_unlocked(id, was_default, Some(codex_home), || {
-            self.set_default_account_id_unlocked(None)
-        })?;
+        let was_default =
+            self.remove_unlocked(id, Some(codex_home), |file| self.write_default_file(file))?;
         Ok((was_default, remaining))
     }
 
     fn remove_unlocked(
         &self,
         id: &str,
-        was_default: bool,
         codex_home: Option<&Path>,
-        commit_default: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
+        commit_default: impl FnOnce(&DefaultAccountFile) -> Result<()>,
+    ) -> Result<bool> {
+        let mut file = self.read_default_file()?;
+        let was_default = file.default_account_id.as_deref() == Some(id);
+        let was_excluded = file.disabled_failover_account_ids.remove(id);
+        if was_default {
+            file.default_account_id = None;
+        }
         let record = if was_default && codex_home.is_some() {
             self.get(id)?
         } else {
@@ -1247,8 +1357,14 @@ impl OfficialAccountStore {
                 }
             }
             // 原子写是最后一步：失败时默认记录保持原样，其他文件仍可恢复。
-            if was_default {
-                commit_default()?;
+            if was_default || was_excluded {
+                commit_default(&file)?;
+                if was_excluded {
+                    account_cooldown::set_settings(
+                        file.failover_mode,
+                        file.disabled_failover_account_ids,
+                    );
+                }
             }
             Ok(())
         })();
@@ -1267,7 +1383,8 @@ impl OfficialAccountStore {
             }
             return Err(error);
         }
-        Ok(())
+        account_cooldown::forget_account(id);
+        Ok(was_default)
     }
 
     pub fn summaries(&self) -> Result<Vec<OfficialAccountSummary>> {
@@ -1326,6 +1443,46 @@ impl OfficialAccountStore {
             .with_context(|| format!("写入 Codex 登录信息失败：{}", path.display()))
     }
 
+    /// 在调用方已持有 `lock_writes()` 时将 `codex_home/auth.json` 中较新的默认账号令牌回写至账号库。
+    fn sync_default_from_codex_home_unlocked(&self, codex_home: &Path) -> Result<()> {
+        let Some(mut record) = self.default_account()? else {
+            return Ok(());
+        };
+        let path = codex_home.join(CODEX_AUTH_FILE_NAME);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("读取 Codex 登录信息失败：{}", path.display()));
+            }
+        };
+        let Ok(auth) = serde_json::from_slice::<Value>(&bytes) else {
+            // 原 auth.json 已损坏时不阻止用户切换到有效账号。
+            return Ok(());
+        };
+        if !auth_is_chatgpt_login(&auth) || !record.matches_auth(&auth) || auth == record.auth {
+            return Ok(());
+        }
+        let parse_refresh = |auth: &Value| {
+            auth.get("last_refresh")
+                .and_then(Value::as_str)
+                .and_then(|value| crate::chrono::DateTime::parse_from_rfc3339(value).ok())
+        };
+        let newer = match (parse_refresh(&auth), parse_refresh(&record.auth)) {
+            (Some(theirs), Some(mine)) => theirs >= mine,
+            _ => true,
+        };
+        if !newer {
+            return Ok(());
+        }
+        let plan_type = plan_type_from_auth(&auth);
+        record.auth = auth;
+        record.set_plan_type(plan_type.as_deref());
+        record.clear_invalid();
+        self.write(&record)
+    }
+
     /// Codex refreshes tokens in place; pull a newer copy of the default
     /// account back into the store so switching away and back keeps working.
     pub fn sync_default_from_codex_home(&self, codex_home: &Path) -> Result<()> {
@@ -1349,7 +1506,7 @@ impl OfficialAccountStore {
         let parse_refresh = |auth: &Value| {
             auth.get("last_refresh")
                 .and_then(Value::as_str)
-                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                .and_then(|value| crate::chrono::DateTime::parse_from_rfc3339(value).ok())
         };
         // 缺少可比较的刷新时间时保留 Codex 当前凭据，避免重新登录后
         // 又被账号库中的旧令牌覆盖。带时区的时间按实际时刻比较。
@@ -1542,9 +1699,12 @@ impl OfficialAccountStore {
             (None, None) => false,
             (None, Some(_)) | (Some(_), None) => true,
             (Some(credential), Some(file)) => {
-                file.access_token != credential.access_token
+                file.client_id != credential.client_id
+                    || file.access_token != credential.access_token
                     || file.refresh_token != credential.refresh_token
                     || file.expires_at != credential.expires_at
+                    || file.earliest_refresh_at != credential.earliest_refresh_at
+                    || file.proxy_url != record.upstream_proxy
                     || file.invalid_reason != credential.invalid_reason
             }
         };
@@ -1611,12 +1771,12 @@ pub(crate) fn agent_host_id(config_dir: &Path) -> Result<String> {
     if let Ok(raw) = fs::read_to_string(&path) {
         let value = raw.trim();
         if let Some(uuid) = value.strip_prefix("urn:uuid:")
-            && uuid::Uuid::parse_str(uuid).is_ok()
+            && crate::uuid::Uuid::parse_str(uuid).is_ok()
         {
             return Ok(value.to_string());
         }
     }
-    let value = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+    let value = format!("urn:uuid:{}", crate::uuid::Uuid::new_v4());
     crate::fs_util::atomic_write_private_with_parent(&path, value.as_bytes())
         .with_context(|| format!("保存设备标识失败：{}", path.display()))?;
     Ok(value)
@@ -2179,28 +2339,57 @@ impl LoginSession {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct LoginSessions {
-    sessions: HashMap<String, LoginSession>,
+pub trait OAuthSessionHandle {
+    fn expired(&self) -> bool;
+    fn cancel(&self);
+    fn into_task(self) -> tokio::task::JoinHandle<()>;
 }
 
-impl LoginSessions {
-    pub fn insert(&mut self, id: String, session: LoginSession) {
+/// 统一管理官方 OAuth 与 SIWC 回调登录会话，消除两套复制粘贴的会话容器与超时清理逻辑。
+#[derive(Debug)]
+pub struct OAuthLoginSessions<S> {
+    sessions: HashMap<String, S>,
+}
+
+impl<S> Default for OAuthLoginSessions<S> {
+    fn default() -> Self {
+        Self {
+            sessions: HashMap::new(),
+        }
+    }
+}
+
+impl<S: OAuthSessionHandle> OAuthLoginSessions<S> {
+    pub fn insert(&mut self, id: String, session: S) {
         self.sessions.insert(id, session);
     }
 
-    pub fn get(&self, id: &str) -> Option<&LoginSession> {
+    pub fn get(&self, id: &str) -> Option<&S> {
         self.sessions.get(id)
     }
 
-    pub fn remove(&mut self, id: &str) -> Option<LoginSession> {
+    pub fn remove(&mut self, id: &str) -> Option<S> {
         self.sessions.remove(id)
     }
 
-    /// Aborts every pending login so a new one can claim the callback port.
+    /// Aborts every pending login and returns their join handles so callers can
+    /// await port release before rebinding the shared OAuth callback listener.
+    pub fn drain_and_abort(&mut self) -> Vec<tokio::task::JoinHandle<()>> {
+        self.sessions
+            .drain()
+            .map(|(_, session)| {
+                session.cancel();
+                session.into_task()
+            })
+            .collect()
+    }
+
+    /// Aborts every pending login and awaits their listener tasks so a new one
+    /// can claim the callback port.
+    #[cfg(test)]
     pub async fn cancel_all(&mut self) {
-        for (_, session) in self.sessions.drain() {
-            session.stop().await;
+        for handle in self.drain_and_abort() {
+            let _ = handle.await;
         }
     }
 
@@ -2213,11 +2402,28 @@ impl LoginSessions {
             .collect::<Vec<_>>();
         for id in expired {
             if let Some(session) = self.sessions.remove(&id) {
-                session.stop().await;
+                session.cancel();
+                let _ = session.into_task().await;
             }
         }
     }
 }
+
+impl OAuthSessionHandle for LoginSession {
+    fn expired(&self) -> bool {
+        self.expired()
+    }
+
+    fn cancel(&self) {
+        self.cancel();
+    }
+
+    fn into_task(self) -> tokio::task::JoinHandle<()> {
+        self.task
+    }
+}
+
+pub type LoginSessions = OAuthLoginSessions<LoginSession>;
 
 struct PkcePair {
     verifier: String,
@@ -2227,7 +2433,7 @@ struct PkcePair {
 fn pkce_pair() -> PkcePair {
     let mut seed = Vec::with_capacity(48);
     for _ in 0..3 {
-        seed.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+        seed.extend_from_slice(crate::uuid::Uuid::new_v4().as_bytes());
     }
     let verifier = URL_SAFE_NO_PAD.encode(&seed);
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
@@ -2268,7 +2474,7 @@ pub async fn start_login(client: reqwest::Client) -> Result<LoginSession> {
     let (listener, callback_warning) =
         optional_listener(bind_callback_listener(OAUTH_CALLBACK_PORT).await);
     let pkce = pkce_pair();
-    let state = uuid::Uuid::new_v4().simple().to_string();
+    let state = crate::uuid::Uuid::new_v4().simple().to_string();
     let auth_url = build_authorize_url(&state, &pkce.challenge);
     let (callback, receiver) = CallbackInput::new(state, OAUTH_REDIRECT_URI, Flow::Codex);
     let task_callback = callback.clone();
@@ -2518,45 +2724,21 @@ impl SiwcLoginSession {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct SiwcLoginSessions {
-    sessions: HashMap<String, SiwcLoginSession>,
-}
-
-impl SiwcLoginSessions {
-    pub fn insert(&mut self, id: String, session: SiwcLoginSession) {
-        self.sessions.insert(id, session);
+impl OAuthSessionHandle for SiwcLoginSession {
+    fn expired(&self) -> bool {
+        self.expired()
     }
 
-    pub fn get(&self, id: &str) -> Option<&SiwcLoginSession> {
-        self.sessions.get(id)
+    fn cancel(&self) {
+        self.cancel();
     }
 
-    pub fn remove(&mut self, id: &str) -> Option<SiwcLoginSession> {
-        self.sessions.remove(id)
-    }
-
-    /// SIWC 与 Codex 登录共用回调端口，新会话开始前必须停掉旧监听。
-    pub async fn cancel_all(&mut self) {
-        for (_, session) in self.sessions.drain() {
-            session.stop().await;
-        }
-    }
-
-    pub async fn remove_expired(&mut self) {
-        let expired = self
-            .sessions
-            .iter()
-            .filter(|(_, session)| session.expired())
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>();
-        for id in expired {
-            if let Some(session) = self.sessions.remove(&id) {
-                session.stop().await;
-            }
-        }
+    fn into_task(self) -> tokio::task::JoinHandle<()> {
+        self.task
     }
 }
+
+pub type SiwcLoginSessions = OAuthLoginSessions<SiwcLoginSession>;
 
 /// 为既有账号启动 SIWC 授权。已有 SIWC 凭据时走重授权：复用签发的
 /// client_id，带 `id_token_hint` 跳过账号选择页；否则用
@@ -2569,8 +2751,8 @@ pub async fn start_siwc_login(
     let (listener, callback_warning) =
         optional_listener(bind_callback_listener(SIWC_CALLBACK_PORT).await);
     let pkce = pkce_pair();
-    let state = uuid::Uuid::new_v4().simple().to_string();
-    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    let state = crate::uuid::Uuid::new_v4().simple().to_string();
+    let nonce = crate::uuid::Uuid::new_v4().simple().to_string();
     let saved = account.siwc.as_ref();
     let issued_client_id = saved
         .map(|siwc| siwc.client_id.trim())
@@ -2843,9 +3025,8 @@ fn apply_siwc_token_response(credential: &mut SiwcCredential, payload: &Value) -
     if let Some(seconds) = payload.get("expires_in").and_then(Value::as_u64) {
         credential.expires_at = unix_timestamp().saturating_add(seconds);
     }
-    if let Some(earliest) = payload.get("earliest_refresh_at").and_then(Value::as_u64) {
-        credential.earliest_refresh_at = Some(earliest);
-    }
+    // 响应未携带 earliest_refresh_at 时必须清掉旧时间戳，否则旧过期值会让每次请求陷入无限刷新循环。
+    credential.earliest_refresh_at = payload.get("earliest_refresh_at").and_then(Value::as_u64);
     if let Some(scope) = payload.get("scope").and_then(Value::as_str) {
         credential.scopes = scope
             .split_whitespace()
@@ -3199,8 +3380,26 @@ pub(crate) async fn refresh_non_default_account_for_router(
 
 async fn store_sync_siwc_file(store: &OfficialAccountStore, account_id: &str) {
     let store = store.clone();
-    let account_id = account_id.to_string();
-    let _ = tokio::task::spawn_blocking(move || store.sync_siwc_file(&account_id)).await;
+    let id = account_id.to_string();
+    match tokio::task::spawn_blocking(move || store.sync_siwc_file(&id)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            crate::error_log::record_failure(
+                "official_account_siwc_sync_failed",
+                "sync_siwc_file",
+                format!("{error:#}"),
+                serde_json::json!({ "accountId": account_id }),
+            );
+        }
+        Err(error) => {
+            crate::error_log::record_failure(
+                "official_account_siwc_sync_panicked",
+                "sync_siwc_file",
+                error.to_string(),
+                serde_json::json!({ "accountId": account_id }),
+            );
+        }
+    }
 }
 
 /// 停用/移除账号时撤销 SIWC 的可续期会话。返回 Err 表示远端撤销未被确认，
@@ -3827,7 +4026,7 @@ mod tests {
             let _guard = store.lock_writes().unwrap();
 
             let error = store
-                .remove_unlocked(&record.id, true, Some(home.path()), || {
+                .remove_unlocked(&record.id, Some(home.path()), |file| {
                     assert!(!store.account_path(&record.id).exists());
                     assert!(!store.siwc_path(&record.id).exists());
                     assert!(!auth_path.exists());
@@ -3837,7 +4036,7 @@ mod tests {
                     // 模拟外部把默认记录替换成目录，使最后的真实原子写失败。
                     fs::rename(store.default_path(), directory.path().join("saved-default"))?;
                     fs::create_dir(store.default_path())?;
-                    store.set_default_account_id_unlocked(None)
+                    store.write_default_file(file)
                 })
                 .unwrap_err();
 
@@ -4115,7 +4314,7 @@ mod tests {
             siwc_path: None,
             accepts_incoming_authorization: false,
         };
-        let marker = uuid::Uuid::new_v4().to_string();
+        let marker = crate::uuid::Uuid::new_v4().to_string();
         let log_marker = marker.clone();
         let default_client = reqwest::Client::builder().no_proxy().build().unwrap();
         let worker = runtime.spawn(async move {
@@ -4389,6 +4588,108 @@ mod tests {
     }
 
     #[test]
+    fn editing_route_names_keeps_omitted_connection_settings_and_rolls_back_a_failed_mirror() {
+        let home = TempDir::new().unwrap();
+        let store = OfficialAccountStore::new(home.path().join("accounts"));
+        let mut original = OfficialAccountRecord::from_auth(
+            chatgpt_auth("account", "route@example.test", "2026-01-01T00:00:00Z"),
+            1,
+        )
+        .unwrap();
+        original.upstream_proxy = Some("http://127.0.0.1:8080".into());
+        original.base_url = Some("https://gateway.example/v1".into());
+        original.max_concurrency = 2;
+        store.upsert(&original).unwrap();
+        store
+            .apply_route_update(
+                &original.id,
+                OfficialRouteUpdate {
+                    route_short_name: Some(Some("主".into())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let saved = store.get(&original.id).unwrap().unwrap();
+        assert_eq!(saved.route_short_name.as_deref(), Some("主"));
+        assert_eq!(saved.upstream_proxy, original.upstream_proxy);
+        assert_eq!(saved.base_url, original.base_url);
+        assert_eq!(saved.max_concurrency, 2);
+
+        store
+            .attach_siwc(&saved.id, &siwc_credential("account", &[SIWC_PLAN_SCOPE]))
+            .unwrap();
+        let before = store.get(&saved.id).unwrap().unwrap();
+        let mirror = store.siwc_path(&saved.id);
+        fs::remove_file(&mirror).unwrap();
+        fs::create_dir(&mirror).unwrap();
+        let clear = || OfficialRouteUpdate {
+            upstream_proxy: Some(None),
+            base_url: Some(None),
+            max_concurrency: Some(0),
+            ..Default::default()
+        };
+        let error = store.apply_route_update(&saved.id, clear()).unwrap_err();
+        assert!(format!("{error:#}").contains("直连凭据"));
+        assert_eq!(store.get(&saved.id).unwrap().unwrap(), before);
+        fs::remove_dir(&mirror).unwrap();
+        store.apply_route_update(&saved.id, clear()).unwrap();
+        let cleared = store.get(&saved.id).unwrap().unwrap();
+        assert_eq!(cleared.upstream_proxy, None);
+        assert_eq!(cleared.base_url, None);
+        assert_eq!(cleared.max_concurrency, 0);
+        assert_eq!(cleared.siwc, before.siwc);
+    }
+
+    #[test]
+    fn simultaneous_route_edits_cannot_assign_the_same_short_name() {
+        let home = TempDir::new().unwrap();
+        let store = OfficialAccountStore::new(home.path().join("accounts"));
+        let gate = std::sync::Barrier::new(2);
+        let ids = ["first", "second"];
+        for id in ids {
+            let record = OfficialAccountRecord::from_auth(
+                chatgpt_auth(id, &format!("{id}@example.test"), "2026-01-01T00:00:00Z"),
+                1,
+            )
+            .unwrap();
+            store.upsert(&record).unwrap();
+        }
+        let results = std::thread::scope(|scope| {
+            let attempts = ids.map(|id| {
+                scope.spawn(|| {
+                    gate.wait();
+                    store.apply_route_update(
+                        id,
+                        OfficialRouteUpdate {
+                            route_short_name: Some(Some("主".into())),
+                            ..Default::default()
+                        },
+                    )
+                })
+            });
+            attempts.map(|attempt| attempt.join().unwrap())
+        });
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert!(
+            results
+                .into_iter()
+                .find_map(Result::err)
+                .unwrap()
+                .to_string()
+                .contains("短名称")
+        );
+        assert_eq!(
+            store
+                .list()
+                .unwrap()
+                .iter()
+                .filter(|record| record.route_short_name.as_deref() == Some("主"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn official_concurrency_defaults_persists_and_preserves_omitted_updates() {
         let dir = TempDir::new().unwrap();
         let store = OfficialAccountStore::new(dir.path().join("accounts"));
@@ -4404,13 +4705,15 @@ mod tests {
         store.upsert(&legacy).unwrap();
 
         store
-            .update_route_settings_with_concurrency(
+            .apply_route_update(
                 &record.id,
-                Some("主账号".into()),
-                Some("主".into()),
-                None,
-                None,
-                Some(3),
+                OfficialRouteUpdate {
+                    route_name: Some(Some("主账号".into())),
+                    route_short_name: Some(Some("主".into())),
+                    upstream_proxy: Some(None),
+                    base_url: Some(None),
+                    max_concurrency: Some(3),
+                },
             )
             .unwrap();
         let reloaded = OfficialAccountStore::new(dir.path().join("accounts"));
@@ -4423,11 +4726,12 @@ mod tests {
 
         // 只同步模型或代理时不清除并发配置和其他账号元数据。
         store
-            .update_route_runtime_settings(
+            .apply_route_update(
                 &record.id,
-                Some("http://localhost:8080".into()),
-                None,
-                None,
+                OfficialRouteUpdate {
+                    upstream_proxy: Some(Some("http://localhost:8080".into())),
+                    ..Default::default()
+                },
             )
             .unwrap();
         store.ensure_generated_route_settings().unwrap();
@@ -4439,11 +4743,23 @@ mod tests {
         assert_eq!(saved.route_short_name.as_deref(), Some("新"));
 
         store
-            .update_route_runtime_settings(&record.id, None, None, Some(0))
+            .apply_route_update(
+                &record.id,
+                OfficialRouteUpdate {
+                    max_concurrency: Some(0),
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert_eq!(store.get(&record.id).unwrap().unwrap().max_concurrency, 0);
         store
-            .update_route_runtime_settings(&record.id, None, None, Some(u32::MAX))
+            .apply_route_update(
+                &record.id,
+                OfficialRouteUpdate {
+                    max_concurrency: Some(u32::MAX),
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert_eq!(
             store.get(&record.id).unwrap().unwrap().max_concurrency,
@@ -4465,7 +4781,13 @@ mod tests {
         store.upsert(&record).unwrap();
         let stale = store.get(&record.id).unwrap().unwrap();
         store
-            .update_route_runtime_settings(&record.id, None, None, Some(7))
+            .apply_route_update(
+                &record.id,
+                OfficialRouteUpdate {
+                    max_concurrency: Some(7),
+                    ..Default::default()
+                },
+            )
             .unwrap();
         let mut refreshed = stale.clone();
         refreshed.auth["tokens"]["access_token"] = json!("refreshed-token");
@@ -4499,7 +4821,13 @@ mod tests {
         );
         assert!(
             store
-                .update_route_runtime_settings(&record.id, None, None, Some(2))
+                .apply_route_update(
+                    &record.id,
+                    OfficialRouteUpdate {
+                        max_concurrency: Some(2),
+                        ..Default::default()
+                    }
+                )
                 .is_err()
         );
         assert!(store.get(&record.id).unwrap().is_none());
@@ -5734,5 +6062,123 @@ mod tests {
         assert!(!text.contains("siwc-refresh"));
         assert!(!text.contains("siwc-id-token"));
         assert!(payload.get("siwc").is_none());
+    }
+
+    #[test]
+    fn switch_default_account_preserves_codex_rotated_refresh_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OfficialAccountStore::new(dir.path().join("accounts"));
+        let codex_home = dir.path().join("codex-home");
+        let a_old = OfficialAccountRecord::from_auth(
+            chatgpt_auth("acct_a", "a@example.com", "2026-01-01T00:00:00Z"),
+            1,
+        )
+        .unwrap();
+        let b = OfficialAccountRecord::from_auth(
+            chatgpt_auth("acct_b", "b@example.com", "2026-01-01T00:00:00Z"),
+            2,
+        )
+        .unwrap();
+        store.upsert(&a_old).unwrap();
+        store.upsert(&b).unwrap();
+        store.activate(&a_old.id, &codex_home).unwrap();
+
+        // 模拟 Codex 运行期原地轮换账号 A 的 refresh_token。
+        let mut rotated_auth = chatgpt_auth("acct_a", "a@example.com", "2026-01-02T00:00:00Z");
+        rotated_auth["tokens"]["refresh_token"] = json!("rotated-refresh-token-a");
+        fs::write(
+            codex_home.join(CODEX_AUTH_FILE_NAME),
+            serde_json::to_vec_pretty(&rotated_auth).unwrap(),
+        )
+        .unwrap();
+
+        // 切换到账号 B 前，账号 A 的新 refresh_token 必须先被同步回库，绝不能随旧 auth.json 销毁。
+        store.activate(&b.id, &codex_home).unwrap();
+        let persisted_a = store.get(&a_old.id).unwrap().unwrap();
+        assert_eq!(persisted_a.refresh_token(), Some("rotated-refresh-token-a"));
+    }
+
+    #[test]
+    fn siwc_refresh_omitting_earliest_timestamp_does_not_loop_and_proxy_update_syncs_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OfficialAccountStore::new(dir.path().join("accounts"));
+        let record = OfficialAccountRecord::from_auth(
+            chatgpt_auth("acct_1", "a@example.com", "2026-01-01T00:00:00Z"),
+            1,
+        )
+        .unwrap();
+        store.upsert(&record).unwrap();
+
+        let now = unix_timestamp();
+        let mut cred = siwc_credential("oaiapp_a", &[SIWC_PLAN_SCOPE]);
+        cred.earliest_refresh_at = Some(now.saturating_sub(60));
+        assert!(cred.needs_refresh(now, SIWC_REFRESH_MARGIN_SECONDS));
+
+        // 刷新回包未带 earliest_refresh_at，必须清除旧截止时间避免每次请求无限刷新。
+        apply_siwc_token_response(
+            &mut cred,
+            &json!({
+                "access_token": "siwc-new-access",
+                "refresh_token": "siwc-new-refresh",
+                "expires_in": 7200,
+                "scope": SIWC_PLAN_SCOPE,
+            }),
+        )
+        .unwrap();
+        assert_eq!(cred.earliest_refresh_at, None);
+        assert!(!cred.needs_refresh(now, SIWC_REFRESH_MARGIN_SECONDS));
+
+        // 同步检验：更新账号代理设置必须立刻刷新物化的 .siwc.json，不能继续走旧代理或裸连。
+        store.attach_siwc(&record.id, &cred).unwrap();
+        store
+            .apply_route_update(
+                &record.id,
+                OfficialRouteUpdate {
+                    route_name: Some(None),
+                    route_short_name: Some(None),
+                    upstream_proxy: Some(Some("http://127.0.0.1:7890".into())),
+                    base_url: Some(None),
+                    max_concurrency: None,
+                },
+            )
+            .unwrap();
+        let materialized = read_siwc_credential_file(&store.siwc_path(&record.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            materialized.proxy_url.as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+
+        // 第一步暴露错误：缺端口的 SOCKS5 代理或非法 baseUrl 在保存入口立即拒收，不得落盘。
+        let bad_socks = store
+            .apply_route_update(
+                &record.id,
+                OfficialRouteUpdate {
+                    route_name: Some(None),
+                    route_short_name: Some(None),
+                    upstream_proxy: Some(Some("socks5://127.0.0.1".into())),
+                    base_url: Some(None),
+                    max_concurrency: None,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            bad_socks.to_string().contains("显式指定端口"),
+            "{bad_socks}"
+        );
+        let bad_url = store
+            .apply_route_update(
+                &record.id,
+                OfficialRouteUpdate {
+                    route_name: Some(None),
+                    route_short_name: Some(None),
+                    upstream_proxy: Some(None),
+                    base_url: Some(Some("not-a-url".into())),
+                    max_concurrency: None,
+                },
+            )
+            .unwrap_err();
+        assert!(bad_url.to_string().contains("baseUrl"), "{bad_url}");
     }
 }

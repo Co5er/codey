@@ -81,7 +81,7 @@ function loadShield(enabled, bridgeSource = bridgeTemplate) {
     children: { props: { id: "settings.nav.pets.v2" } },
   };
   const localizedSettingsMenu = new FakeElement("宠物");
-  const localized = new FakeElement("唤醒宠物");
+  const localized = new FakeElement("显示智能伙伴");
   const semanticMini = new FakeElement();
   semanticMini.__reactProps$test = {
     children: { props: { id: "codex.command.showMiniOverlay" } },
@@ -90,12 +90,12 @@ function loadShield(enabled, bridgeSource = bridgeTemplate) {
   navMini.__reactProps$test = {
     children: { props: { id: "settings.nav.miniAndPets" } },
   };
-  const localizedMini = new FakeElement("显示 Mini");
+  const localizedMini = new FakeElement("唤醒 Mini");
   const englishMini = new FakeElement("Show mini");
   const modelOption = new FakeElement("GPT-5.4-Mini");
   const sharedAvatarControl = new FakeElement();
   sharedAvatarControl.__reactProps$test = {
-    children: { props: { id: "openAvatarOverlay" } },
+    children: { props: { id: "avatarOverlay.muteMicrophone" } },
   };
   const unrelated = new FakeElement("打开设置");
   const controls = [
@@ -350,7 +350,7 @@ test("disabling pet slim mode restores native pet controls", () => {
 
 test("pet slim mode blocks controls in an inserted menu in the first animation frame", () => {
   const runtime = loadShield(true);
-  const dynamic = new FakeElement("显示宠物");
+  const dynamic = new FakeElement("显示智能伙伴");
   const menu = new FakeElement("", false, [dynamic]);
 
   runtime.mutationCallback([{
@@ -428,7 +428,7 @@ test("a pet control after 100 dialog nodes is blocked in the first frame", () =>
   const runtime = loadShield(true);
   const dialog = runtime.documentElement.appendChild(new FakeElement("", false, [], { role: "dialog" }));
   for (let index = 0; index < 100; index += 1) dialog.appendChild(new FakeElement("", false));
-  const pet = dialog.appendChild(new FakeElement("显示宠物"));
+  const pet = dialog.appendChild(new FakeElement("显示智能伙伴"));
   runtime.mutationCallback([{ type: "childList", target: runtime.documentElement, addedNodes: [dialog] }]);
   assert.equal(pet.getAttribute("data-codey-pet-control-blocked"), null);
   runtime.runPendingAnimationFrames();
@@ -539,7 +539,7 @@ test("pet control text changes are picked up without a React update", () => {
 
   // The label heuristic must stay uncached: textContent changes with no React
   // prop update at all.
-  control.textContent = "唤醒宠物";
+  control.textContent = "显示智能伙伴";
   assert.equal(runtime.window.__codeyPetControlShield.isPetControl(control), true);
   control.textContent = "设置";
   control.__reactProps$test = { id: "codex.localConversation.remoteHostedPip.sendToPet" };
@@ -570,7 +570,7 @@ test("streaming child insertions inside a mounted turn are skipped", () => {
 test("direct pet buttons inserted in a mounted turn remain immediately eligible", () => {
   const runtime = loadShield(true);
   const turn = new FakeElement("", false, [], { "data-turn-key": "turn-1" });
-  const pet = turn.appendChild(new FakeElement("显示宠物"));
+  const pet = turn.appendChild(new FakeElement("显示智能伙伴"));
   const semantic = turn.appendChild(new FakeElement("Send"));
   semantic.__reactProps$test = { id: "codex.localConversation.remoteHostedPip.sendToPet" };
   const copy = turn.appendChild(new FakeElement("Copy"));
@@ -591,10 +591,10 @@ test("dialog and portal controls nested in a mounted turn remain eligible", () =
   const runtime = loadShield(true);
   const turn = new FakeElement("", false, [], { "data-turn-key": "turn-1" });
   const dialog = new FakeElement("", false, [], { role: "dialog" });
-  const dialogControl = new FakeElement("显示宠物");
+  const dialogControl = new FakeElement("显示智能伙伴");
   dialog.appendChild(dialogControl);
-  const portal = new FakeElement("", false, [], { "data-radix-portal": "true" });
-  const portalControl = new FakeElement("显示宠物");
+  const portal = new FakeElement("", false, [], { "data-radix-popper-content-wrapper": "true" });
+  const portalControl = new FakeElement("显示智能伙伴");
   portal.appendChild(portalControl);
   turn.appendChild(dialog);
   turn.appendChild(portal);
@@ -614,14 +614,18 @@ test("overlay, composer, and sidebar containers stay eligible inside a turn", ()
   const contexts = [
     { role: "alertdialog" },
     { "aria-modal": "true" },
+    { "data-testid": "modal" },
+    { "data-testid": "composer" },
+    { "data-testid": "sidebar" },
     { "data-testid": "settings-modal" },
     { "data-testid": "chat-composer-field" },
     { "data-testid": "sidebar-row" },
     { "data-slot": "sheet" },
+    { "data-radix-popper-content-wrapper": "true" },
     { "data-radix-portal": "true" },
   ].map((attributes) => {
     const container = new FakeElement("", false, [], attributes);
-    const control = new FakeElement("显示宠物");
+    const control = new FakeElement("显示智能伙伴");
     container.appendChild(control);
     turn.appendChild(container);
     return { container, control };
@@ -636,7 +640,7 @@ test("overlay, composer, and sidebar containers stay eligible inside a turn", ()
 test("a direct control moved from a streaming target to a portal is blocked synchronously", () => {
   const runtime = loadShield(true);
   const turn = new FakeElement("", false, [], { "data-turn-key": "turn-1" });
-  const pet = turn.appendChild(new FakeElement("显示宠物"));
+  const pet = turn.appendChild(new FakeElement("显示智能伙伴"));
   const portal = turn.appendChild(new FakeElement("", false, [], { "data-radix-portal": "" }));
   portal.appendChild(pet);
   runtime.mutationCallback([{ type: "childList", target: turn, addedNodes: [pet] }]);
@@ -650,7 +654,7 @@ test("deferred pet scans have a node budget and reach the trailing pet", () => {
   for (let index = 0; index < 320; index += 1) {
     menu.appendChild(new FakeElement("普通入口" + index, false));
   }
-  const latePet = new FakeElement("显示宠物", true);
+  const latePet = new FakeElement("显示智能伙伴", true);
   menu.appendChild(latePet);
   const flushesBefore = runtime.scheduledFlushes;
   runtime.mutationCallback([{
@@ -673,7 +677,7 @@ test("fallback traversal walks live child collections to a later sibling", () =>
   const menu = new FakeElement("", false);
   const group = menu.appendChild(new FakeElement("", false));
   group.appendChild(new FakeElement("普通入口", false));
-  const latePet = menu.appendChild(new FakeElement("显示宠物", true));
+  const latePet = menu.appendChild(new FakeElement("显示智能伙伴", true));
   useLiveChildren(menu);
 
   runtime.mutationCallback([{
@@ -741,7 +745,7 @@ for (const petIndex of [1, 100]) {
     for (let index = 0; index < petIndex; index += 1) {
       menu.appendChild(new FakeElement("条目" + index, false));
     }
-    const pet = menu.appendChild(new FakeElement("显示宠物"));
+    const pet = menu.appendChild(new FakeElement("显示智能伙伴"));
     runtime.mutationCallback([{
       type: "childList",
       target: runtime.documentElement,
@@ -770,7 +774,7 @@ test("two uncoalesced batches in one frame both block their pet items before pai
   // A subscriber change between two observer callbacks in the same frame bumps subscriberEpoch.
   runtime.window.__codeyMutationDispatcher.subscribe(() => {}, { childList: true });
   const second = runtime.documentElement.appendChild(new FakeElement("", false, [], { role: "menu" }));
-  const pet = second.appendChild(new FakeElement("显示宠物"));
+  const pet = second.appendChild(new FakeElement("显示智能伙伴"));
   runtime.mutationCallback([{
     type: "childList",
     target: runtime.documentElement,
@@ -784,7 +788,7 @@ test("two uncoalesced batches in one frame both block their pet items before pai
 test("an ordinary menu following a synchronous batch in the same frame is blocked before paint", () => {
   const runtime = loadShield(true);
   const frames = installRealisticFrameModel(runtime);
-  const direct = runtime.documentElement.appendChild(new FakeElement("隐藏宠物"));
+  const direct = runtime.documentElement.appendChild(new FakeElement("隐藏智能伙伴"));
   const panel = runtime.documentElement.appendChild(new FakeElement("", false));
   for (let index = 0; index < 300; index += 1) {
     panel.appendChild(new FakeElement("行" + index, false));
@@ -797,7 +801,7 @@ test("an ordinary menu following a synchronous batch in the same frame is blocke
   assert.equal(direct.getAttribute("data-codey-pet-control-blocked"), "true");
 
   const menu = runtime.documentElement.appendChild(new FakeElement("", false, [], { role: "menu" }));
-  const pet = menu.appendChild(new FakeElement("显示宠物"));
+  const pet = menu.appendChild(new FakeElement("显示智能伙伴"));
   runtime.mutationCallback([{
     type: "childList",
     target: runtime.documentElement,
@@ -806,4 +810,131 @@ test("an ordinary menu following a synchronous batch in the same frame is blocke
 
   frames.frame();
   assert.equal(pet.getAttribute("data-codey-pet-control-blocked"), "true");
+});
+
+test("pet slim mode blocks 26.1123.92249 pet/mini IDs, future semantic intl IDs, and renamed zh-CN/zh-HK/zh-TW labels without touching models or unrelated controls", () => {
+  const runtime = loadShield(true);
+  const { isPetControl } = runtime.window.__codeyPetControlShield;
+
+  // Newly discovered Codex 26.1209 pet/mini IDs and future semantic intl IDs
+  for (const id of [
+    "composer.petOverlaySlashCommand.title",
+    "composer.petOverlaySlashCommand.description",
+    "petOverlay.hideMini",
+    "petOverlay.closeMini",
+    "petOverlay.settings",
+    "pets.install.usePet",
+    "pets.install.install",
+    "codex.command.notchVoice",
+    "codex.commandDescription.notchVoice",
+    "notchVoice",
+    "openAvatarOverlay",
+    "chatgpt.shared_pet.button.adopt",
+    "chatgpt.tpp.work_preview.card_upsell.create_pet.title",
+    "codex.futureMenu.togglePetOverlay",
+    "codex.futureBar.showMiniOverlay",
+    "codex.futurePip.sendToPetAction",
+    "codex.future.alwaysSendToMini.toggle",
+    "codex.future.miniAndPets.entry",
+    "settings.v3.pets.title",
+    "codex.composer.hidePet",
+  ]) {
+    const control = new FakeElement("打开设置");
+    control.__reactProps$test = { children: { props: { id } } };
+    assert.equal(isPetControl(control), true, `expected React ID to be blocked: ${id}`);
+  }
+
+  // Renamed zh-CN / zh-HK / zh-TW plain-text fallback labels
+  for (const label of [
+    "智能伙伴",
+    "显示智能伙伴",
+    "隐藏智能伙伴",
+    "智能拍檔",
+    "顯示智能拍檔",
+    "隱藏智能拍檔",
+    "智慧精靈",
+    "建立智慧精靈",
+    "領養這隻智慧精靈",
+    "迷你界面",
+    "显示迷你界面",
+    "隐藏迷你界面",
+    "迷你介面",
+    "顯示迷你介面",
+    "隱藏迷你介面",
+    "发送给智能伙伴",
+    "将画中画发送至智能伙伴",
+    "唤醒或收起桌面智能伙伴",
+    "Voice in Mini",
+    "在 Mini 中使用语音",
+    "Mini 中的聲音",
+    "迷你介面中的語音",
+  ]) {
+    const control = new FakeElement(label);
+    assert.equal(isPetControl(control), true, `expected label to be blocked: ${label}`);
+  }
+
+  // Cmd+K [role=option] rows with appended shortcut badges or subtitles
+  for (const [title, shortcut] of [
+    ["Voice in Mini", "⌥Space"],
+    ["Wake Mini", "⌘⇧M"],
+    ["在 Mini 中使用语音", "⌥Space"],
+  ]) {
+    const option = new FakeElement("", true, [
+      new FakeElement(title, false),
+      new FakeElement(shortcut, false),
+    ], { role: "option" });
+    option.textContent = `${title} ${shortcut}`;
+    assert.equal(isPetControl(option), true, `expected Cmd+K option "${title}" to be blocked`);
+  }
+
+  // Cmd+K option for an unrelated mini model must remain unblocked
+  const modelCmdOption = new FakeElement("", true, [
+    new FakeElement("GPT-5.4-Mini", false),
+    new FakeElement("⌘1", false),
+  ], { role: "option" });
+  modelCmdOption.textContent = "GPT-5.4-Mini ⌘1";
+  assert.equal(isPetControl(modelCmdOption), false);
+
+  // Negative cases: model names, unrelated settings, shared avatar overlay, and code file pills
+  for (const label of [
+    "GPT-5.4-Mini",
+    "o4-mini",
+    "GPT-4o-mini",
+    "o3-mini-high",
+    "codex-mini-latest",
+    "打开设置",
+    "Minimal",
+    "Minimize",
+    "常规设置",
+    "个人资料",
+  ]) {
+    const control = new FakeElement(label);
+    assert.equal(isPetControl(control), false, `expected label NOT to be blocked: ${label}`);
+  }
+
+  for (const id of [
+    "gpt-5.4-mini",
+    "openai.gpt-5.4-mini",
+    "o4-mini",
+    "models.o4-mini",
+    "codex-mini-latest",
+    "avatarOverlay.muteMicrophone",
+    "settings.general.theme",
+    "settings.usage.creditReload.error.minimum",
+    "composer.mode.local.reasoning.minimal.label",
+    "desktop.remoteHostedPIP.closeControlTooltip",
+    "codex.localConversation.remoteHostedPip.showPictureInPicture",
+    "thread.browser.deviceToolbar.ipadMini",
+    "businessProfiles.about.category.option.petCareAndServices",
+    "teams.icons.pet_cat_face",
+    "mini.messageReactions.reply",
+    "pets.ts",
+    "pets.json",
+    "petOverlay.tsx",
+    "showMini.js",
+  ]) {
+    const control = new FakeElement("打开设置");
+    control.__reactProps$test = { children: { props: { id } } };
+    assert.equal(isPetControl(control), false, `expected React ID NOT to be blocked: ${id}`);
+  }
 });

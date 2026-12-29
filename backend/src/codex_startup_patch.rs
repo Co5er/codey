@@ -3,10 +3,7 @@
 #[cfg(any(windows, target_os = "macos", test))]
 mod stdio_relay;
 
-use anyhow::Result;
-
-#[cfg(any(windows, target_os = "macos", test))]
-use anyhow::Context;
+use anyhow::{Context, Result};
 
 #[cfg(any(windows, target_os = "macos", test))]
 use std::ffi::{OsStr, OsString};
@@ -34,6 +31,27 @@ pub(crate) const CLI_WRAPPER_OVERRIDES_ENV: &str = "CODEY_CODEX_CLI_WRAPPER_OVER
 pub(crate) const CLI_WRAPPER_MISC_MODEL_ENV: &str = "CODEY_CODEX_CLI_WRAPPER_MISC_MODEL";
 #[cfg(any(windows, target_os = "macos", test))]
 pub(crate) const CLI_WRAPPER_MISC_MODEL_FILE_ENV: &str = "CODEY_CODEX_CLI_MISC_MODEL_FILE";
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) const CLI_WRAPPER_MODEL_CATALOG_FILE_ENV: &str = "CODEY_CODEX_CLI_MODEL_CATALOG_FILE";
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) const CLI_WRAPPER_NATIVE_RESUME_URL_ENV: &str = "CODEY_CODEX_CLI_NATIVE_RESUME_URL";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RuntimeModelCatalogPointer {
+    pub(crate) path: Option<String>,
+    pub(crate) hot_reloaded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) supports_websockets: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stream_max_retries: Option<u32>,
+}
+
+impl RuntimeModelCatalogPointer {
+    #[cfg(any(windows, target_os = "macos", test))]
+    pub(crate) fn has_runtime_overrides(&self) -> bool {
+        self.hot_reloaded || self.supports_websockets.is_some() || self.stream_max_retries.is_some()
+    }
+}
 
 pub(crate) fn runtime_misc_model_file_path() -> std::path::PathBuf {
     codey_runtime_core::paths::default_app_state_dir().join("runtime-misc-model")
@@ -44,6 +62,48 @@ pub(crate) fn write_runtime_misc_model(misc_model: Option<&str>) -> Result<std::
     let content = misc_model.unwrap_or_default().trim();
     crate::fs_util::atomic_write_private_with_parent(&path, content.as_bytes())?;
     Ok(path)
+}
+
+pub(crate) fn runtime_model_catalog_file_path() -> std::path::PathBuf {
+    codey_runtime_core::paths::default_app_state_dir().join("runtime-model-catalog")
+}
+
+pub(crate) fn runtime_active_model_catalog_json_path() -> std::path::PathBuf {
+    codey_runtime_core::paths::default_app_state_dir().join("runtime-active-model-catalog.json")
+}
+
+pub(crate) fn write_runtime_model_catalog_pointer(
+    catalog_path: Option<&std::path::Path>,
+    hot_reloaded: bool,
+) -> Result<std::path::PathBuf> {
+    let path = runtime_model_catalog_file_path();
+    write_runtime_model_catalog_pointer_to(&path, catalog_path, hot_reloaded)?;
+    Ok(path)
+}
+
+pub(crate) fn write_runtime_model_catalog_pointer_to(
+    pointer_file: &std::path::Path,
+    catalog_path: Option<&std::path::Path>,
+    hot_reloaded: bool,
+) -> Result<()> {
+    let pointer = RuntimeModelCatalogPointer {
+        path: catalog_path
+            .map(|value| value.to_string_lossy().trim().to_string())
+            .filter(|value| !value.is_empty()),
+        hot_reloaded,
+        supports_websockets: None,
+        stream_max_retries: None,
+    };
+    write_runtime_model_catalog_pointer_value_to(pointer_file, &pointer)
+}
+
+pub(crate) fn write_runtime_model_catalog_pointer_value_to(
+    pointer_file: &std::path::Path,
+    pointer: &RuntimeModelCatalogPointer,
+) -> Result<()> {
+    let bytes = serde_json::to_vec(pointer).context("序列化运行时模型目录指针失败")?;
+    crate::fs_util::atomic_write_private_with_parent(pointer_file, &bytes)?;
+    Ok(())
 }
 /// 本次启动具备 stdin relay 的包装器路径，供主进程核对实际启动入口。
 #[cfg(any(windows, target_os = "macos"))]
@@ -316,43 +376,6 @@ pub fn run_cli_wrapper_if_requested() -> Result<bool> {
         }
         return Ok(true);
     }
-    if std::env::args_os().nth(1).as_deref()
-        == Some(OsStr::new("--codey-observe-app-server-output"))
-    {
-        let result = observe_local_app_server_output(
-            std::io::stdin().lock(),
-            std::io::stdout().lock(),
-            crate::codex_config::codex_home(),
-        );
-        if let Err(error) = result
-            && error.kind() != std::io::ErrorKind::BrokenPipe
-        {
-            return Err(error).context("转发 Codex 会话响应失败");
-        }
-        return Ok(true);
-    }
-    if std::env::args_os().nth(1).as_deref() == Some(OsStr::new("--codey-route-app-server-input")) {
-        let overrides =
-            std::env::var(CLI_WRAPPER_OVERRIDES_ENV).context("Codex 请求转发缺少运行时配置")?;
-        let overrides: Vec<String> =
-            serde_json::from_str(&overrides).context("解析 Codex 请求转发配置失败")?;
-        let misc_model = std::env::var(CLI_WRAPPER_MISC_MODEL_ENV).ok();
-        let result = forward_app_server_input(
-            std::io::stdin().lock(),
-            std::io::stdout().lock(),
-            &overrides,
-            Some(crate::codex_config::codex_home()),
-            local_router_runtime_enabled(&overrides),
-            misc_model.as_deref(),
-            Some(&crate::config::ConfigStore::default()),
-        );
-        if let Err(error) = result
-            && error.kind() != std::io::ErrorKind::BrokenPipe
-        {
-            return Err(error).context("转发 Codex 请求失败");
-        }
-        return Ok(true);
-    }
     #[cfg(windows)]
     if run_windows_package_resume_helper_if_requested()? {
         return Ok(true);
@@ -421,6 +444,8 @@ pub fn run_cli_wrapper_if_requested() -> Result<bool> {
             CLI_WRAPPER_OVERRIDES_ENV,
             CLI_WRAPPER_MISC_MODEL_ENV,
             CLI_WRAPPER_MISC_MODEL_FILE_ENV,
+            CLI_WRAPPER_MODEL_CATALOG_FILE_ENV,
+            CLI_WRAPPER_NATIVE_RESUME_URL_ENV,
             CLI_WRAPPER_STDIN_RELAY_ENV,
             CLI_WRAPPER_SUBAGENT_ENV,
             CLI_WRAPPER_PORT_ENV,
@@ -434,9 +459,16 @@ pub fn run_cli_wrapper_if_requested() -> Result<bool> {
             && std::env::var_os(CLI_WRAPPER_SUBAGENT_ENV).as_deref() == Some(OsStr::new("1"))
         {
             command.env(crate::subagent_gate::RUNTIME_ACTIVE_ENV, "1");
+            let embedded_olem =
+                runtime_override_string(&runtime_overrides, "mcp_servers.olem.command")
+                    .is_some_and(|command| !command.trim().is_empty());
+            command.env(
+                crate::subagent_gate::RUNTIME_OLEM_ENV,
+                if embedded_olem { "1" } else { "0" },
+            );
             command.env(
                 crate::subagent_gate::RUNTIME_ID_ENV,
-                uuid::Uuid::new_v4().to_string(),
+                crate::uuid::Uuid::new_v4().to_string(),
             );
         }
         if let Some(parent) = target.parent() {
@@ -628,7 +660,7 @@ fn run_windows_package_resume_helper_if_requested() -> Result<bool> {
 struct WindowsPackageResumeTarget {
     process_id: u32,
     thread_id: u32,
-    launch_id: uuid::Uuid,
+    launch_id: crate::uuid::Uuid,
     feedback_path: std::path::PathBuf,
 }
 
@@ -654,7 +686,7 @@ fn windows_package_resume_target(
         if name.eq_ignore_ascii_case("--launch-id") {
             anyhow::ensure!(launch_id.is_none(), "Windows Store 启动标识重复");
             let value = pair[1].to_str().context("Windows Store 启动标识无效")?;
-            let id = uuid::Uuid::parse_str(value).context("Windows Store 启动标识无效")?;
+            let id = crate::uuid::Uuid::parse_str(value).context("Windows Store 启动标识无效")?;
             anyhow::ensure!(!id.is_nil(), "Windows Store 启动标识为空");
             launch_id = Some(id);
             continue;
@@ -961,7 +993,7 @@ pub(crate) fn local_router_runtime_enabled(overrides: &[String]) -> bool {
 }
 
 #[cfg(any(windows, target_os = "macos", test))]
-fn runtime_override_string(overrides: &[String], name: &str) -> Option<String> {
+pub(crate) fn runtime_override_string(overrides: &[String], name: &str) -> Option<String> {
     let (_, value) = overrides
         .iter()
         .rev()
@@ -1083,7 +1115,7 @@ mod tests {
         role: &str,
         stdout: std::process::Stdio,
     ) -> CliHelperFixture {
-        let ready = home.join(uuid::Uuid::new_v4().to_string());
+        let ready = home.join(crate::uuid::Uuid::new_v4().to_string());
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -1170,7 +1202,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let notification = |id: &str, model: &str| {
             serde_json::json!({
-                "method":"thread/settings/updated", "emittedAtMs":chrono::Utc::now().timestamp_millis(),
+                "method":"thread/settings/updated", "emittedAtMs":crate::chrono::Utc::now().timestamp_millis(),
                 "params":{"threadId":id,"threadSettings":{"model":model,"modelProvider":"codey_router"}}
             })
         };
@@ -1274,8 +1306,6 @@ mod tests {
         let (second, rest) = rest.split_once('\n').unwrap();
         for (line, mut expected) in [(first, internal), (second, page)] {
             let actual: serde_json::Value = serde_json::from_str(line).unwrap();
-            let runtime_provider = expected["result"]["modelProvider"].clone();
-            expected["result"]["codeyRuntimeModelProvider"] = runtime_provider;
             expected["result"]["modelProvider"] = "openai".into();
             assert_eq!(
                 actual, expected,
@@ -2101,7 +2131,66 @@ mod tests {
     }
 
     #[test]
-    fn title_generation_uses_misc_model_and_keeps_disabled_fastctx_valid() {
+    fn desktop_session_instructions_keep_one_olem_guide_only_for_embedded_tools() {
+        use crate::codex_config_guidance::CODEY_OLEM_GUIDANCE;
+        use serde_json::{Value, json};
+        let embedded = vec!["mcp_servers.olem.command=olem".to_owned()];
+        let mut collaboration = embedded.clone();
+        collaboration.push(format!(
+            "features.multi_agent_v2.root_agent_usage_hint_text={}",
+            toml_edit::Value::from(CODEY_OLEM_GUIDANCE)
+        ));
+        let relay = |message: &Value, overrides: &[String], router: bool| -> Value {
+            let mut output = Vec::new();
+            forward_app_server_input(
+                message.to_string().as_bytes(),
+                &mut output,
+                overrides,
+                None,
+                router,
+                None,
+                None,
+            )
+            .unwrap();
+            serde_json::from_slice(&output).unwrap()
+        };
+        for method in ["thread/start", "thread/resume", "thread/fork"] {
+            let message = json!({"method":method,"params":{"threadId":"id","developerInstructions":"Desktop 说明\n"}});
+            for router in [false, true] {
+                let result = relay(&message, &embedded, router);
+                assert_eq!(
+                    result["params"]["developerInstructions"],
+                    format!("Desktop 说明\n\n{CODEY_OLEM_GUIDANCE}")
+                );
+                assert_eq!(
+                    relay(&result, &embedded, router)["params"]["developerInstructions"],
+                    result["params"]["developerInstructions"]
+                );
+            }
+            assert_eq!(relay(&message, &[], false), message);
+            assert_eq!(relay(&message, &collaboration, false), message);
+        }
+        let config =
+            json!({"method":"thread/start","params":{"config":{"developer_instructions":"local"}}});
+        assert_eq!(
+            relay(&config, &embedded, false)["params"]["config"]["developer_instructions"],
+            format!("local\n\n{CODEY_OLEM_GUIDANCE}")
+        );
+        for params in [
+            json!({}),
+            json!({"developerInstructions":null}),
+            json!({"developerInstructions":"keep","ephemeral":true}),
+            json!({"developerInstructions":"keep","threadSource":"thread_title"}),
+            json!({"developerInstructions":"keep","config":{"mcp_servers":{"olem":{"enabled":false}}}}),
+            json!({"developerInstructions":"keep","config":{"mcp_servers.olem.command":"external"}}),
+        ] {
+            let message = json!({"method":"thread/start","params":params});
+            assert_eq!(relay(&message, &embedded, false), message);
+        }
+    }
+
+    #[test]
+    fn title_generation_uses_misc_model_and_keeps_disabled_olem_valid() {
         let home = tempfile::tempdir().unwrap();
         let catalog = home.path().join("catalog.json");
         std::fs::write(
@@ -2112,7 +2201,7 @@ mod tests {
         for local_router_enabled in [false, true] {
             for method in ["thread/start", "thread/fork"] {
                 let mut overrides =
-                    vec!["mcp_servers.codey_fastctx.command=\"/Codey path/codey\"".to_string()];
+                    vec!["mcp_servers.olem.command=\"/Codey path/codey\"".to_string()];
                 if local_router_enabled {
                     overrides.push("model_provider=\"codey_router\"".into());
                     overrides.push(format!(
@@ -2125,7 +2214,7 @@ mod tests {
                     "params":{"threadId":"source", "ephemeral":true,
                         "threadSource":"thread_title", "model":"native-title-model",
                         "modelProvider":null, "excludeTurns":true,
-                        "config":{"mcp_servers":{"codey_fastctx":{"enabled":false},
+                        "config":{"mcp_servers":{"olem":{"enabled":false},
                             "user_server":{"enabled":false}}, "features.hooks":false}}
                 });
                 let turn = "{\"id\":2,\"method\":\"turn/start\",\"params\":{\"threadId\":\"temporary\",\"turnTrigger\":\"thread_title\",\"model\":null,\"effort\":null}}\r\n";
@@ -2144,7 +2233,7 @@ mod tests {
                 let newline = output.iter().position(|byte| *byte == b'\n').unwrap();
                 let actual: serde_json::Value = serde_json::from_slice(&output[..newline]).unwrap();
                 expected["params"]["model"] = "configured/title-model".into();
-                expected["params"]["config"]["mcp_servers"]["codey_fastctx"]["command"] =
+                expected["params"]["config"]["mcp_servers"]["olem"]["command"] =
                     "/Codey path/codey".into();
                 if local_router_enabled {
                     expected["params"]["modelProvider"] = "codey_router".into();
@@ -2171,13 +2260,13 @@ mod tests {
             for method in ["thread/start", "thread/fork"] {
                 let input = serde_json::json!({"id":1,"method":method,"params":{
                     "threadSource":"thread_title","ephemeral":true,"model":"native-title-model",
-                    "config":{"mcp_servers":{"codey_fastctx":{"enabled":false}}}
+                    "config":{"mcp_servers":{"olem":{"enabled":false}}}
                 }});
                 let mut output = Vec::new();
                 forward_app_server_input(
                     input.to_string().as_bytes(),
                     &mut output,
-                    &["mcp_servers.codey_fastctx.command=codey".into()],
+                    &["mcp_servers.olem.command=codey".into()],
                     None,
                     false,
                     misc_model,
@@ -2187,7 +2276,7 @@ mod tests {
                 let actual: serde_json::Value = serde_json::from_slice(&output).unwrap();
                 assert_eq!(actual["params"]["model"], "native-title-model");
                 assert_eq!(
-                    actual["params"]["config"]["mcp_servers"]["codey_fastctx"],
+                    actual["params"]["config"]["mcp_servers"]["olem"],
                     serde_json::json!({"enabled":false,"command":"codey"})
                 );
                 assert!(actual["params"].get("modelProvider").is_none());
@@ -2234,7 +2323,7 @@ mod tests {
                     }
                     let mut params = serde_json::json!({"model":"gpt-6-luna","threadId":"ordinary",
                         "turnTrigger":"thread_title", "input":"Generate a title",
-                        "config":{"mcp_servers":{"codey_fastctx":{"enabled":false}}}});
+                        "config":{"mcp_servers":{"olem":{"enabled":false}}}});
                     if let Some(source) = source {
                         params["threadSource"] = source.into();
                     }
@@ -2259,7 +2348,7 @@ mod tests {
         forward_app_server_input(
             input.as_bytes(),
             &mut output,
-            &["mcp_servers.codey_fastctx.command=codey".into()],
+            &["mcp_servers.olem.command=codey".into()],
             None,
             false,
             Some("configured/title-model"),
@@ -2280,12 +2369,12 @@ mod tests {
         ] {
             let mut message = serde_json::json!({"method":"thread/start","params":{
                 "threadSource":"thread_title","ephemeral":true,
-                "config":{"mcp_servers":{"codey_fastctx":server,"user":{"enabled":false}}}
+                "config":{"mcp_servers":{"olem":server,"user":{"enabled":false}}}
             }});
             let before = message.clone();
             assert!(!rewrite_title_generation_request(
                 &mut message,
-                &["mcp_servers.codey_fastctx.command=codey".into()],
+                &["mcp_servers.olem.command=codey".into()],
                 None
             ));
             assert_eq!(message, before);
@@ -2300,7 +2389,7 @@ mod tests {
         for overrides in [
             vec!["model_provider=codey_router".into()],
             vec!["model_provider=codey_router_remote".into()],
-            vec!["mcp_servers.codey_fastctx.command=codey".into()],
+            vec!["mcp_servers.olem.command=codey".into()],
         ] {
             assert!(app_server_input_relay_required(&overrides, None));
         }
@@ -2501,7 +2590,7 @@ mod tests {
                 Some(WindowsPackageResumeTarget {
                     process_id: 42,
                     thread_id: 73,
-                    launch_id: uuid::Uuid::parse_str(launch_id).unwrap(),
+                    launch_id: crate::uuid::Uuid::parse_str(launch_id).unwrap(),
                     feedback_path: feedback_path.clone()
                 })
             );

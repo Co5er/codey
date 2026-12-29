@@ -697,11 +697,11 @@ impl<D: ResponsesDownstream + ?Sized> ResponsesDownstream for LifecycleDownstrea
         self.inner
             .prepare_native_http_fallback(route, headers, body)
     }
-    fn prepare_adapted_response_context(&mut self, body: &mut Value) -> Result<bool> {
-        self.inner.prepare_adapted_response_context(body)
+    fn adapted_history(&mut self) -> Option<&mut AdaptedResponsesHistory> {
+        self.inner.adapted_history()
     }
-    fn remember_adapted_response(&mut self, id: &str, output: &[Value]) -> Result<()> {
-        self.inner.remember_adapted_response(id, output)
+    fn save_native_account_switch_history(&mut self) {
+        self.inner.save_native_account_switch_history();
     }
     async fn write_error(
         &mut self,

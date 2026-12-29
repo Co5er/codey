@@ -8,6 +8,16 @@ pub(crate) fn responses_to_chat_completions_body(body: &Value) -> Result<Value> 
 pub(crate) fn responses_to_chat_completions_request(
     body: &Value,
 ) -> Result<ConvertedResponsesRequest> {
+    responses_to_chat_completions_request_with_tool_image_mode(
+        body,
+        ToolOutputImageMode::SplitImagesToUserMessage,
+    )
+}
+
+pub(crate) fn responses_to_chat_completions_request_with_tool_image_mode(
+    body: &Value,
+    tool_image_mode: ToolOutputImageMode,
+) -> Result<ConvertedResponsesRequest> {
     validate_portable_context(body)?;
     validate_adapted_agent_payloads(body)?;
     let object = body
@@ -37,10 +47,11 @@ pub(crate) fn responses_to_chat_completions_request(
         .as_deref()
         .map(|tools| responses_tools_slice_to_chat_tools_with_bridge(tools, &mut tool_bridge))
         .transpose()?;
-    let mut chat_reasoning_summaries = append_chat_messages_from_normalized_input(
+    let mut chat_reasoning_summaries = append_chat_messages_from_normalized_input_with_mode(
         normalized_input,
         &mut messages,
         &mut tool_bridge,
+        tool_image_mode,
     )?;
     // 尾部 assistant 消息会被部分上游当成续写前缀（OpenRouter 会把结尾的
     // assistant 映射为 DeepSeek prefix），而 prefix 与函数调用互斥。只在
@@ -79,6 +90,13 @@ pub(crate) fn responses_to_chat_completions_request(
         && let Some(reasoning) = object.get("reasoning").and_then(Value::as_object)
     {
         copy_number_or_string_field(reasoning, &mut chat, "effort", "reasoning_effort");
+    }
+    if chat
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .is_some_and(|effort| effort.trim().eq_ignore_ascii_case("disabled"))
+    {
+        chat.remove("reasoning_effort");
     }
     copy_number_or_string_field(object, &mut chat, "user", "user");
     copy_json_field(object, &mut chat, "stop", "stop");
@@ -504,6 +522,7 @@ fn reasoning_effort_needs_output_headroom(effort: &str) -> bool {
     let effort = effort.trim();
     !(effort.is_empty()
         || effort.eq_ignore_ascii_case("none")
+        || effort.eq_ignore_ascii_case("disabled")
         || effort.eq_ignore_ascii_case("minimal")
         || effort.eq_ignore_ascii_case("low")
         || effort.eq_ignore_ascii_case("medium"))
@@ -874,5 +893,16 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(claude["max_tokens"], 8_192);
+    }
+
+    #[test]
+    fn chat_completions_omits_disabled_reasoning_effort_sentinel() {
+        let chat = responses_to_chat_completions_body(&json!({
+            "model": "gpt-6.3-astra",
+            "input": [{"type": "message", "role": "user", "content": "hi"}],
+            "reasoning": {"effort": "disabled", "context": "all_turns"}
+        }))
+        .unwrap();
+        assert!(chat.get("reasoning_effort").is_none());
     }
 }

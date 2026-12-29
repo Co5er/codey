@@ -25,7 +25,7 @@ export function shadowStyleSheet(utilityCss: string, ...sheets: string[]): CSSSt
   return sheet;
 }
 
-export type StyleSection = "models" | "features" | "diagnostics" | "usageAnalysis";
+export type StyleSection = "models" | "features" | "usageAnalysis";
 
 export function createShadowStyleRegistry(shadow: ShadowRoot, options: {
   utilityCss: string;

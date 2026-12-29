@@ -309,6 +309,28 @@ pub(crate) fn validate_official_account_switch_context(body: &Value) -> Result<(
     validate_native_tool_history_for_restore(input_items(body).iter(), true)
 }
 
+/// 官方账号自动换号与回切校验：与手动切换官方账号一致，允许完整加密的原生
+/// `compaction` 历史在同为 OpenAI 官方的账号间继续使用，同时拒绝残缺压缩、
+/// `item_reference`、未展开的 `previous_response_id` 与不可重放的 `additional_tools`。
+pub(crate) fn validate_official_failover_context(body: &Value) -> Result<()> {
+    validate_official_account_switch_context(body)?;
+    let items = input_items(body);
+    for (index, item) in items.iter().enumerate() {
+        if item["type"] == "compaction_trigger"
+            && !(index + 1 == items.len()
+                && item.as_object().is_some_and(|object| object.len() == 1))
+        {
+            anyhow::bail!("context_not_portable: compaction_trigger 不能跨账号重放");
+        }
+        if item["type"] == "additional_tools"
+            && (native_item_requires_http(item) || portable_history::contains_encrypted(item))
+        {
+            anyhow::bail!("context_not_portable: additional_tools 工具声明无法跨线路重放");
+        }
+    }
+    Ok(())
+}
+
 fn validate_context_response_reference(body: &Value) -> Result<()> {
     if responses_previous_response_id(body).is_some() {
         anyhow::bail!(
@@ -1416,33 +1438,17 @@ pub(crate) async fn write_gateway_compaction<D: ResponsesDownstream + ?Sized>(
             prepare_upstream_response(response, "读取压缩摘要响应失败", probe.as_ref()).await?;
         retry_advice = prepared.retry_advice.take();
         let value = match bridge {
-            _ if !prepared.is_sse => {
-                let bytes = read_bounded_prepared_upstream_body(&mut prepared, MAX_UPSTREAM_RESPONSE_BYTES, "读取压缩摘要响应失败", probe.as_ref()).await?;
-                let value = match serde_json::from_slice::<Value>(&bytes) {
-                    Ok(value) => value,
-                    Err(_) if bridge == ProtocolBridge::ResponsesToChatCompletions
-                        && (bytes.starts_with(b"data:") || bytes.windows(6).any(|window| window == b"\ndata:")) => {
-                        parse_chat_completion_sse_bytes(&bytes, model)?
-                    }
-                    Err(_) if bridge == ProtocolBridge::ResponsesToAnthropicMessages
-                        && (bytes.starts_with(b"event:") || bytes.starts_with(b"data:")
-                            || bytes.windows(7).any(|window| window == b"\nevent:")
-                            || bytes.windows(6).any(|window| window == b"\ndata:")) => {
-                        parse_anthropic_message_sse_bytes(&bytes, model)?
-                    }
-                    Err(error) => return Err(error).context("压缩摘要返回无效 JSON"),
-                };
-                // 在协议转换前保存失败对象，避免适配器只留下通用解析错误。
-                check_gateway_summary_failure(&value)?;
-                observe_upstream_response_model(probe.as_ref(), &value);
-                match bridge {
-                    ProtocolBridge::ResponsesToChatCompletions => chat_completion_to_responses_body_with_tool_bridge(value, model, tool_bridge)?,
-                    ProtocolBridge::ResponsesToAnthropicMessages => anthropic_message_to_route_responses_body(&value, model, tool_bridge, route)?,
-                    _ => value,
-                }
+            ProtocolBridge::ResponsesToChatCompletions | ProtocolBridge::ResponsesToAnthropicMessages => {
+                let raw = read_adapted_message(&mut prepared, bridge, model, probe.as_ref()).await?;
+                check_gateway_summary_failure(&raw)?;
+                convert_adapted_message(raw, bridge, model, route, tool_bridge, probe.as_ref())?
             }
-            ProtocolBridge::ResponsesToChatCompletions => read_chat_completions_as_responses(&mut prepared, model, tool_bridge, probe.as_ref()).await?,
-            ProtocolBridge::ResponsesToAnthropicMessages => read_anthropic_messages_as_responses(&mut prepared, model, route, tool_bridge, probe.as_ref()).await?,
+            ProtocolBridge::NativeResponses if !prepared.is_sse => {
+                let bytes = read_bounded_prepared_upstream_body(&mut prepared, MAX_UPSTREAM_RESPONSE_BYTES, "读取压缩摘要响应失败", probe.as_ref()).await?;
+                let value = serde_json::from_slice::<Value>(&bytes).context("压缩摘要返回无效 JSON")?;
+                observe_upstream_response_model(probe.as_ref(), &value);
+                value
+            }
             _ => {
                 let mut accumulator = CompactionAccumulator { ordinary_response: true, ..Default::default() };
                 collect_sse_frames(&mut prepared, &mut accumulator, probe.as_ref()).await?;
@@ -1458,17 +1464,37 @@ pub(crate) async fn write_gateway_compaction<D: ResponsesDownstream + ?Sized>(
             .collect::<Vec<_>>().join("\n");
         anyhow::ensure!(!text.trim().is_empty(), "上游未返回可用的压缩摘要");
         let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text.as_bytes());
-        let value = json!({"id":format!("resp_codey_{}", uuid::Uuid::new_v4()), "object":"response", "status":"completed", "model":model,
-            "output":[{"type":"compaction","id":format!("cmp_codey_{}", uuid::Uuid::new_v4()),"encrypted_content":format!("{CODEY_SUMMARY_PREFIX}{encoded}")}]});
+        let value = json!({"id":format!("resp_codey_{}", crate::uuid::Uuid::new_v4()), "object":"response", "status":"completed", "model":model,
+            "output":[{"type":"compaction","id":format!("cmp_codey_{}", crate::uuid::Uuid::new_v4()),"encrypted_content":format!("{CODEY_SUMMARY_PREFIX}{encoded}")}]});
         validate_compaction_result(&value, true)?;
         Ok(value)
     }).await?;
     match result {
         Ok(value) => {
+            if let Some(history) = downstream.adapted_history() {
+                history.reset_pending_input_for_compaction();
+                let output = value["output"]
+                    .as_array()
+                    .expect("compaction response has output");
+                if let Err(error) = history.stage_output(output) {
+                    return downstream
+                        .write_error(
+                            413,
+                            "context_budget_exceeded",
+                            error.to_string(),
+                            Some(route),
+                        )
+                        .await;
+                }
+            }
             if stream {
                 write_compaction_response_as_events(downstream, &value).await?;
             } else {
                 downstream.write_json(200, &value).await?;
+            }
+            if let Some(history) = downstream.adapted_history() {
+                history
+                    .commit_response(value["id"].as_str().expect("compaction response has an id"));
             }
             if let Some(attempt) = portable_attempt {
                 attempt.complete();

@@ -44,9 +44,15 @@ pub struct BridgePumpHandle {
     closing: Arc<AtomicBool>,
     shutdown: Arc<Notify>,
     evaluations: mpsc::Sender<PumpEvaluateRequest>,
+    /// `Page.enable` 是否成功并注册了 `Page.addScriptToEvaluateOnNewDocument`。
+    page_enabled: bool,
 }
 
 impl BridgePumpHandle {
+    pub fn persistent_scripts_registered(&self) -> bool {
+        self.page_enabled
+    }
+
     pub fn is_finished(&self) -> bool {
         self.evaluations.is_closed()
     }
@@ -412,7 +418,9 @@ pub async fn install_bridge_with_timings(
     MeasuredBridgeOptions { options, timings }: MeasuredBridgeOptions<'_>,
 ) -> anyhow::Result<(BridgePumpHandle, Option<Value>)> {
     let attach = timings.map(|t| t.attach.measure());
-    let socket = connect_cdp_websocket(websocket_url).await?;
+    // 桥接连接启用了 Runtime 域，页面大型 console.* 帧可能超过默认的 16 MiB 上限，
+    // 放宽到 64 MiB 防止单条大控制台输出炸断整条桥接消息泵。
+    let socket = connect_cdp_websocket_for_bulk_transfer(websocket_url, 64 * 1024 * 1024).await?;
     let session_token = format!("bridge-{}", next_message_id());
     let mut session = CdpSession::new(socket)
         .with_handler(handler)
@@ -569,12 +577,16 @@ pub async fn install_bridge_with_timings(
     };
     drop(probe_timer);
 
-    Ok((spawn_bridge_pump(session, websocket_url), probe))
+    Ok((
+        spawn_bridge_pump(session, websocket_url, page_enabled),
+        probe,
+    ))
 }
 
 fn spawn_bridge_pump(
     session: CdpSession<ConnectedCdpSocket>,
     websocket_url: &str,
+    page_enabled: bool,
 ) -> BridgePumpHandle {
     let closing = Arc::new(AtomicBool::new(false));
     let shutdown = Arc::new(Notify::new());
@@ -599,6 +611,7 @@ fn spawn_bridge_pump(
         closing,
         shutdown,
         evaluations,
+        page_enabled,
     }
 }
 
@@ -819,7 +832,6 @@ async fn run_bridge_pump(
         let pending_count = pending_concurrent
             .len()
             .saturating_add(pending_serial.len());
-        let can_read = stream_open && pending_count < BRIDGE_MAX_PENDING_CALLS;
         tokio::select! {
             _ = shutdown.notified() => {
                 if closing.load(Ordering::Acquire) {
@@ -836,7 +848,7 @@ async fn run_bridge_pump(
                     ready.push_back(completion);
                 }
             }
-            Some(request) = requests.recv(), if can_read => {
+            Some(request) = requests.recv(), if stream_open => {
                 // Keep the binding queue bounded. The caller's deadline also covers waiting
                 // for capacity; a late reply to a cancelled evaluation has no recipient.
                 pending_evals.retain(|_, reply| !reply.is_closed());
@@ -851,9 +863,16 @@ async fn run_bridge_pump(
                 pending_evals.insert(id, request.reply);
                 send_pump_evaluate(&mut writer, id, params).await?;
             }
-            message = reader.next(), if can_read => {
+            // 始终持续排空 Chromium 的 WS 帧，避免排队满 256 时停读 reader 引发 TCP 全双工死锁；
+            // 非 Runtime.bindingCalled 且非在途 Runtime.evaluate 响应的帧直接字符串预筛跳过 JSON 解析。
+            message = reader.next(), if stream_open => {
                 match message {
                     Some(Ok(Message::Text(text))) => {
+                        let may_match_pending_eval =
+                            !pending_evals.is_empty() && text.contains("\"id\"");
+                        if !may_match_pending_eval && !text.contains("Runtime.bindingCalled") {
+                            continue;
+                        }
                         let value = serde_json::from_str::<Value>(&text)
                             .context("failed to parse CDP message")?;
                         if let Some(id) = value["id"].as_u64()
@@ -865,12 +884,24 @@ async fn run_bridge_pump(
                         } else if value.get("method").and_then(Value::as_str)
                             == Some("Runtime.bindingCalled")
                         {
-                            queue_bridge_dispatch(
-                                parse_bridge_binding_call(value, binding_session.as_deref()),
-                                &mut pending_concurrent,
-                                &mut pending_serial,
-                                &mut ready,
-                            );
+                            let dispatch = parse_bridge_binding_call(value, binding_session.as_deref());
+                            if pending_count >= BRIDGE_MAX_PENDING_CALLS {
+                                if let Some(ParsedBridgeDispatch::Call(call)) = dispatch {
+                                    ready.push_back(BridgeCompletion::Reject {
+                                        request_id: call.request_id,
+                                        message: "Codey 桥接请求排队已满，请稍后重试".to_string(),
+                                    });
+                                } else if let Some(ParsedBridgeDispatch::Completion(completion)) = dispatch {
+                                    ready.push_back(completion);
+                                }
+                            } else {
+                                queue_bridge_dispatch(
+                                    dispatch,
+                                    &mut pending_concurrent,
+                                    &mut pending_serial,
+                                    &mut ready,
+                                );
+                            }
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => {
@@ -1321,7 +1352,7 @@ mod tests {
                 Ok(json!({"status":"ok"}))
             })
         }));
-        let pump = spawn_bridge_pump(session, &url);
+        let pump = spawn_bridge_pump(session, &url, true);
         // Cancel only once the renderer has the request. Its eventual error reply
         // must not complete the following health probe.
         let stale = tokio::select! {

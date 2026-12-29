@@ -108,10 +108,17 @@ pub(super) struct HttpResponseHead {
     pub(super) status: u16,
     pub(super) request_id: Option<String>,
     pub(super) retry_advice: Option<ResponseRetryAdvice>,
+    cooldown_headers: Option<HeaderMap>,
+    pub(super) cooldown: Option<account_cooldown::RejectionHit>,
 }
 
 impl HttpResponseHead {
-    fn capture(response: &reqwest::Response, probe: Option<&RouteRequestLogProbe>) -> Self {
+    fn capture(
+        response: &reqwest::Response,
+        route: &RouteTarget,
+        probe: Option<&RouteRequestLogProbe>,
+    ) -> Self {
+        account_failover::record_turn_state(route, response.headers());
         if let Some(probe) = probe.filter(|probe| probe.records_diagnostics()) {
             probe.set_upstream_response_headers(&responses::format_upstream_response_headers(
                 response.headers(),
@@ -120,9 +127,15 @@ impl HttpResponseHead {
         Self {
             status: response.status().as_u16(),
             request_id: upstream_request_id_from_headers(response.headers()),
+            cooldown_headers: account_cooldown::capture_http_headers(
+                route,
+                response.status(),
+                response.headers(),
+            ),
             retry_advice: (!response.status().is_success())
                 .then(|| ResponseRetryAdvice::from_headers(response.headers()))
                 .flatten(),
+            cooldown: None,
         }
     }
 
@@ -311,8 +324,26 @@ impl HttpExecution<'_> {
             let Some(response) = self.finish_send(downstream, result, header_timeout).await? else {
                 return Ok(None);
             };
-            let head = HttpResponseHead::capture(&response, downstream.request_log_probe());
+            let mut head = HttpResponseHead::capture(
+                &response,
+                &self.resolved.route,
+                downstream.request_log_probe(),
+            );
             if response.status().is_success() {
+                let siwc_sse = self.resolved.route.uses_siwc()
+                    && response
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .is_some_and(is_sse_content_type);
+                // SIWC HTTP 200 SSE 可能在流内直接返回 Subscription Sharing 限额失败，
+                // 等看到真正产出或终态成功后再解除冷却。
+                if !siwc_sse {
+                    account_cooldown::observe_success(
+                        &self.resolved.route,
+                        &self.resolved.upstream_model,
+                    );
+                }
                 retryable_encoded.take();
                 admission.take();
                 head.record(downstream.request_log_probe());
@@ -388,6 +419,13 @@ impl HttpExecution<'_> {
             if can_repair_reasoning {
                 head.record(downstream.request_log_probe());
             }
+            head.cooldown = account_cooldown::observe_http_rejection(
+                &self.resolved.route,
+                &self.resolved.upstream_model,
+                head.status,
+                head.cooldown_headers.as_ref(),
+                &body,
+            );
             return Ok(Some(ReceivedHttpResponse::Rejected { head, body }));
         }
     }

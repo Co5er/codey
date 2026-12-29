@@ -209,6 +209,7 @@ pub(crate) struct LocalRouter {
     #[cfg(test)]
     pub(super) listener_worker: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
     pub(crate) endpoint: RuntimeRouterEndpoint,
+    pub(crate) native_resume_url: String,
     pub(crate) bindings: Arc<Mutex<RouteBindings>>,
     pub(crate) snapshot: Arc<RwLock<Arc<RouterSnapshot>>>,
     pub(crate) official_concurrency: Arc<OfficialConcurrency>,
@@ -259,6 +260,14 @@ impl LocalRouter {
         request_log: Arc<RouteRequestLogController>,
         account_usage_cache: Arc<crate::account_usage::AccountUsageCaches>,
     ) -> Result<Self> {
+        #[cfg(test)]
+        let listener = TcpListener::bind(std::net::SocketAddrV4::new(
+            std::net::Ipv4Addr::LOCALHOST,
+            0,
+        ))
+        .await
+        .context("启动 Codey 本地路由失败")?;
+        #[cfg(not(test))]
         let listener = bind_router_listener().await?;
         Self::start_with_bound_listener(config, request_log, account_usage_cache, listener).await
     }
@@ -299,8 +308,12 @@ impl LocalRouter {
             );
         }
         let bindings = Arc::new(Mutex::new(RouteBindings::default()));
+        // 内置 openai 仅支持覆盖地址，不能配置路由认证头。临时凭据只授权本次启动的推理请求。
+        let native_resume_token = crate::uuid::Uuid::new_v4().to_string();
+        let native_resume_url = format!("{}/native/{native_resume_token}", endpoint.base_url);
         let server = RouterServer {
             endpoint: endpoint.clone(),
+            native_resume_token,
             token: endpoint.token.clone(),
             bearer_token: format!("Bearer {}", endpoint.token),
             snapshot: Arc::clone(&snapshot),
@@ -348,6 +361,7 @@ impl LocalRouter {
             #[cfg(test)]
             listener_worker,
             endpoint,
+            native_resume_url,
             bindings,
             snapshot,
             official_concurrency,
@@ -689,14 +703,34 @@ async fn run_router_listener(
                                             .await;
                                         }).await;
                                     });
+                                } else {
+                                    // 并发与拒绝槽位双满时不得无声断连：限频记录精确水位快照便于 P0 五分钟定位。
+                                    static OVERLOAD_DROP_COUNT: std::sync::atomic::AtomicU64 =
+                                        std::sync::atomic::AtomicU64::new(0);
+                                    let dropped = OVERLOAD_DROP_COUNT
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                        + 1;
+                                    if dropped == 1 || dropped.is_multiple_of(64) {
+                                        record_router_failure_nonblocking(
+                                            "local_router_overload_dropped",
+                                            "accept_local_router_connection",
+                                            "并发连接与 503 拒绝槽位同时耗尽，已直接丢弃新连接",
+                                            serde_json::json!({
+                                                "droppedTotal": dropped,
+                                                "availableConnections": server.admitted_connections.available_permits(),
+                                                "availableRejectionSlots": server.rejection_limit.available_permits(),
+                                            }),
+                                        );
+                                    }
                                 }
                                 continue;
                             }
                         };
                         let request_id = Uuid::new_v4().simple().to_string();
+                        let started_at = Instant::now();
                         connections.spawn(ROUTER_REQUEST_ID.scope(
                             request_id.clone(),
-                            ROUTER_REQUEST_STARTED_AT.scope(Instant::now(), async move {
+                            ROUTER_REQUEST_STARTED_AT.scope(started_at, async move {
                                 let _admitted = admitted;
                                 // 客户端提前断开（取消请求、关闭会话）是正常结束，不记为失败。
                                 if let Err(error) = server.handle_connection(stream).await
@@ -707,7 +741,12 @@ async fn run_router_listener(
                                         "local_router_request_failed",
                                         "handle_local_router_connection",
                                         format!("{error:#}"),
-                                        serde_json::json!({ "requestId": request_id }),
+                                        serde_json::json!({
+                                            "requestId": request_id,
+                                            "elapsedMs": started_at.elapsed().as_millis() as u64,
+                                            "availableConnections": server.admitted_connections.available_permits(),
+                                            "timedOut": is_upstream_timeout_error(&error),
+                                        }),
                                     );
                                 }
                             }),
@@ -759,6 +798,25 @@ async fn run_router_listener(
 }
 
 impl LocalRouter {
+    /// Only the visible thread owns its sidebar. Child requests can also carry
+    /// a shared session-id, which must never replace their parent's account.
+    pub(crate) fn session_usage_provider(&self, session_id: &str) -> Option<String> {
+        let session_id = valid_codex_session_id(session_id)?;
+        let bindings = self
+            .bindings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        bindings
+            .routes
+            .get(&format!("thread-id:{session_id}"))
+            .or_else(|| {
+                bindings
+                    .routes
+                    .get(&format!("thread-id:local:{session_id}"))
+            })
+            .map(|binding| binding.provider_id.clone())
+    }
+
     pub(crate) fn update_config(&self, config: &CodeyConfig) -> RouterSnapshotSwap {
         let installed = Arc::new(RouterSnapshot::from_config(config));
         let mut current = self
@@ -981,6 +1039,7 @@ pub(crate) struct RouterServer {
     pub(crate) endpoint: RuntimeRouterEndpoint,
     pub(crate) token: String,
     pub(crate) bearer_token: String,
+    pub(crate) native_resume_token: String,
     pub(crate) snapshot: Arc<RwLock<Arc<RouterSnapshot>>>,
     pub(crate) official_concurrency: Arc<OfficialConcurrency>,
     pub(crate) admitted_connections: Arc<Semaphore>,
@@ -1066,8 +1125,11 @@ impl RouterServer {
                     route.route_name
                 )
             })?;
-        if clients.len() >= MAX_PROXIED_CLIENTS {
-            clients.clear();
+        if clients.len() >= MAX_PROXIED_CLIENTS
+            && let Some(evict_key) = clients.keys().next().cloned()
+        {
+            // 仅淘汰单条旧代理客户端，避免 clear() 一次性踩踏销毁全部 8 条活跃 HTTP/2 连接池。
+            clients.remove(&evict_key);
         }
         clients.insert(proxy.to_string(), client.clone());
         Ok(client)
@@ -1099,6 +1161,7 @@ pub(crate) struct RouteBindings {
     pub(crate) routes: HashMap<String, RouteBinding>,
     pub(crate) order: VecDeque<(String, u64)>,
     pub(crate) next_generation: u64,
+    pub(super) failover: super::account_failover::FailoverBindings,
 }
 
 #[derive(Clone, Debug)]

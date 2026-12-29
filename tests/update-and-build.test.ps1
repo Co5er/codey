@@ -117,7 +117,7 @@ try {
 
     # 真实内容冲突必须终止，并保留上一次成功记录。
     $published = New-TestDirectory (Join-Path $cache 'published')
-    foreach ($name in @('codey.exe', 'codey-fastctx.exe', 'setup.exe')) {
+    foreach ($name in @('codey.exe', 'setup.exe')) {
         Set-Content -LiteralPath (Join-Path $published $name) -Value 'test artifact'
     }
     Publish-UpdateResult $cache $published @{ Installer = 'setup.exe'; Version = 'test' }
@@ -159,6 +159,12 @@ try {
     $basedIndexHash = (Get-FileHash -LiteralPath $basedIndex).Hash
     $basedUpstream = Join-Path $testRoot 'based upstream'
     Invoke-UpdateGit $testRoot @('clone', '--', $basedSource, $basedUpstream) | Out-Null
+    foreach ($fixture in @($basedSource, $basedUpstream)) {
+        Invoke-UpdateGit $fixture @('config','core.filemode','false') | Out-Null
+    }
+    Set-Content -LiteralPath (Join-Path $basedUpstream 'run-helper') -Value 'echo upstream'
+    Invoke-UpdateGit $basedUpstream @('add','--chmod=+x','--','run-helper') | Out-Null
+    Copy-Item -LiteralPath (Join-Path $basedUpstream 'run-helper') -Destination (Join-Path $basedSource 'run-helper')
     Set-Content -LiteralPath (Join-Path $basedUpstream 'auth.txt') -Value 'new SIWC flow'
     Remove-Item -LiteralPath (Assert-UpdateChildPath (Join-Path $basedUpstream 'retired.txt') $testRoot)
     $newBase = Save-TestCommit $basedUpstream 'SIWC release'
@@ -166,7 +172,7 @@ try {
     Set-Content -LiteralPath (Join-Path $basedSource 'auth.txt') -Value 'new SIWC flow with manual callback'
     $basedScripts = New-TestDirectory (Join-Path $basedSource 'scripts')
     $manifest = Join-Path $basedScripts 'local-source-base.json'
-    $manifestData = @{ version = 1; commit = $newBase; paths = @('auth.txt'); removedPaths = @('retired.txt') }
+    $manifestData = @{ version = 1; commit = $newBase; paths = @('auth.txt','run-helper'); removedPaths = @('retired.txt') }
     $manifestData | ConvertTo-Json | Set-Content -LiteralPath $manifest
     $basedStatus = (Invoke-UpdateGit $basedSource @('status', '--porcelain')).Output
     $basedCache = New-TestDirectory (Join-Path $testRoot 'based cache')
@@ -174,6 +180,7 @@ try {
     Invoke-UpdateGit $basedCheckout @('fetch', $basedUpstream, 'HEAD') | Out-Null
     $basedRun = New-TestDirectory (Join-Path $testRoot 'based run')
     Set-UpdateSource $basedSource $basedCache $newBase $basedRun | Out-Null
+    Assert-Equal (Invoke-UpdateGit $basedCheckout @('ls-files','--stage','--','run-helper')).Output.StartsWith('100755 ') $true 'new upstream executable retains its mode on Windows'
     Assert-Equal (Get-Content -LiteralPath (Join-Path $basedCheckout 'auth.txt')) 'new SIWC flow with manual callback' 'new baseline patch retained'
     Set-Content -LiteralPath (Join-Path $basedUpstream 'future.txt') -Value 'future release'
     $future = Save-TestCommit $basedUpstream 'later release'

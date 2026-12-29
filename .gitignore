@@ -28,6 +28,7 @@
 *.temp
 *.swp
 *.swo
+*.stackdump
 *~
 __pycache__/
 *.py[cod]

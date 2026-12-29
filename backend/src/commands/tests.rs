@@ -490,32 +490,54 @@ fn bridge_field_helpers_preserve_existing_payload_semantics() {
     assert!(bridge_string_array(&payload, "missing", 2).is_empty());
 }
 
+#[tokio::test]
+async fn delete_bridge_rejects_partial_or_mistyped_targets_before_starting_work() {
+    let state = Arc::new(AppState::default());
+    for (payload, field) in [
+        (json!({"threadId":"s", "messageIds":["t"]}), "sessionId"),
+        (json!({"sessionId":"s", "messageIds":[]}), "messageIds"),
+        (
+            json!({"sessionId":"s", "messageIds":["t", false]}),
+            "messageIds[1]",
+        ),
+        (
+            json!({"sessionId":"s", "messageIds":["t", "  "]}),
+            "messageIds[1]",
+        ),
+    ] {
+        let response = state
+            .bridge_request("/session/delete-messages".into(), payload)
+            .await;
+        assert_eq!(response["code"], "invalid_argument");
+        assert!(response["message"].as_str().unwrap().contains(field));
+    }
+}
+
 #[test]
-fn user_fastctx_prevents_enabling_the_embedded_tools() {
-    let available = FastContextToolsStatus::default();
-    assert!(embedded_fast_context_tools_enabled(true, &available));
-    assert!(!embedded_fast_context_tools_enabled(false, &available));
-
-    let user_configured = FastContextToolsStatus {
-        user_configured: true,
-        detection_failed: false,
-        server_id: Some("fastctx".to_string()),
+fn embedded_olem_requires_an_available_program_and_no_external_configuration() {
+    let available = OlemStatus {
+        available: true,
+        ..Default::default()
     };
-    assert!(!embedded_fast_context_tools_enabled(true, &user_configured));
-
-    let detection_failed = FastContextToolsStatus {
-        user_configured: false,
-        detection_failed: true,
-        server_id: None,
-    };
-    assert!(!embedded_fast_context_tools_enabled(
-        true,
-        &detection_failed
-    ));
-    assert_eq!(
-        fast_context_tools_status_or_blocked::<&str>(Err("invalid config")),
-        detection_failed
+    assert!(available.can_enable());
+    assert!(!OlemStatus::default().can_enable());
+    assert!(
+        !OlemStatus {
+            user_configured: true,
+            ..available.clone()
+        }
+        .can_enable()
     );
+    assert!(
+        !OlemStatus {
+            detection_failed: true,
+            ..available
+        }
+        .can_enable()
+    );
+    let failed = olem_status_or_blocked::<&str>(Err("invalid config"));
+    assert!(failed.detection_failed);
+    assert!(!failed.can_enable());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1903,13 +1925,15 @@ async fn official_launch_commit_rebuilds_routes_after_a_newer_account_refresh() 
     store.set_default_account_id(Some("imported")).unwrap();
     store.remove_with_codex_login("removed", &home).unwrap();
     store
-        .update_route_settings_with_concurrency(
+        .apply_route_update(
             "existing",
-            Some("新名称".into()),
-            Some("新".into()),
-            None,
-            None,
-            Some(5),
+            crate::official_accounts::OfficialRouteUpdate {
+                route_name: Some(Some("新名称".into())),
+                route_short_name: Some(Some("新".into())),
+                upstream_proxy: Some(None),
+                base_url: Some(None),
+                max_concurrency: Some(5),
+            },
         )
         .unwrap();
     let siwc = serde_json::from_value(json!({
@@ -2815,6 +2839,58 @@ fn write_codex_app_package(app_dir: &std::path::Path) {
 }
 
 #[test]
+fn refreshed_store_codex_app_path_only_persists_migrated_store_packages() {
+    let current = Path::new(
+        r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0\app",
+    );
+    assert_eq!(refreshed_store_codex_app_path_to_persist("", current), None);
+    assert_eq!(
+        refreshed_store_codex_app_path_to_persist(
+            r"D:\OpenAI Codex",
+            Path::new(r"D:\OpenAI Codex\versions\current"),
+        ),
+        None
+    );
+
+    let old_dir =
+        r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1123.13983.0_x64__2p2nqsd0c76g0\app";
+    let old_exe = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1123.13983.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe";
+    assert_eq!(
+        refreshed_store_codex_app_path_to_persist(old_dir, current).as_deref(),
+        Some(current.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        refreshed_store_codex_app_path_to_persist(old_exe, current).as_deref(),
+        Some(current.to_string_lossy().as_ref())
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let live_dir = temp
+        .path()
+        .join("OpenAI.Codex_26.1201.5006.0_x64__2p2nqsd0c76g0")
+        .join("app");
+    let live_exe = live_dir.join("ChatGPT.exe");
+    std::fs::create_dir_all(&live_dir).unwrap();
+    std::fs::write(&live_exe, []).unwrap();
+    assert_eq!(
+        refreshed_store_codex_app_path_to_persist(&live_dir.to_string_lossy(), &live_dir),
+        None
+    );
+    assert_eq!(
+        refreshed_store_codex_app_path_to_persist(&live_exe.to_string_lossy(), &live_dir),
+        None
+    );
+
+    // Same version whose saved executable path disappeared still updates to the resolved app dir.
+    std::fs::remove_file(&live_exe).unwrap();
+    assert_eq!(
+        refreshed_store_codex_app_path_to_persist(&live_exe.to_string_lossy(), &live_dir)
+            .as_deref(),
+        Some(live_dir.to_string_lossy().as_ref())
+    );
+}
+
+#[test]
 fn update_manifest_reports_a_newer_https_release() {
     let manifest = serde_json::from_value::<UpdateManifest>(json!({
         "schema_version": 1,
@@ -2986,4 +3062,91 @@ fn update_manifest_rejects_asset_path_traversal() {
             .unwrap_err()
             .contains("文件名无效")
     );
+}
+
+#[tokio::test]
+async fn malformed_bridge_batches_never_publish_partial_titles_or_consume_a_transfer() {
+    let state = Arc::new(AppState::default());
+    let id = "019eacb3-52e5-7b92-bf68-1108f0b4154c";
+    for (path, body, field) in [
+        (
+            "/session/titles",
+            json!({"titles":[{"sessionId":"a","title":"changed"},{"sessionId":"b","title":null}]}),
+            "titles[1].title",
+        ),
+        (
+            "/session/import/chunk",
+            json!({"transferId":id,"offset":0}),
+            "data",
+        ),
+        (
+            "/session/import/chunk",
+            json!({"transferId":id,"offset":0,"data":""}),
+            "data",
+        ),
+        (
+            "/session/import/chunk",
+            json!({"transferId":id,"offset":-1,"data":"eA=="}),
+            "offset",
+        ),
+        (
+            "/session/import/finish",
+            json!({"transferId":id,"projectPath":false}),
+            "projectPath",
+        ),
+        ("/session/model", json!({"threadId":42}), "threadId"),
+    ] {
+        let reply = state.bridge_request(path.to_owned(), body).await;
+        assert_eq!(reply["code"], "invalid_argument", "{reply}");
+        let message = reply["message"].as_str().unwrap();
+        assert!(message.contains(field) && message.contains(path), "{reply}");
+    }
+    assert!(state.session_titles.read().await.is_empty());
+    let ok = state
+        .bridge_request(
+            "/session/titles".into(),
+            json!({"titles":[{"sessionId":"local:a","title":"new"}]}),
+        )
+        .await;
+    assert_eq!(ok["status"], "ok");
+    assert_eq!(state.session_titles.read().await["a"], "new");
+}
+
+#[tokio::test]
+async fn commands_reject_ignored_options_and_report_the_first_wrong_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(AppState {
+        store: ConfigStore::new(dir.path().join("config.json")),
+        ..AppState::default()
+    });
+    for (command, args, field) in [
+        (
+            "save_official_route_models",
+            json!({"routeId":"r","models":["m"],"reasoningEfforts":{"m":[{"level":"high","value":"high"}]}}),
+            "reasoningEfforts",
+        ),
+        (
+            "set_route_enabled",
+            json!({"routeId":false,"enabled":"yes","expectedRevision":"0"}),
+            "routeId",
+        ),
+        (
+            "runtime_status",
+            json!({"refreshInjectionStatus":"no"}),
+            "refreshInjectionStatus",
+        ),
+        (
+            "store_official_account_usage",
+            json!({"authGeneration":"0","snapshot":null}),
+            "authGeneration",
+        ),
+    ] {
+        let result = invoke_api(&state, command, args).await;
+        assert_eq!(result["status"], "failed", "{command}");
+        assert!(
+            result["message"].as_str().unwrap().contains(field),
+            "{result}"
+        );
+    }
+    assert!(!state.store.path().exists());
 }

@@ -24,7 +24,8 @@ pub(crate) use collector::{
 pub(crate) use query::query_route_request_log_stats;
 pub(crate) use query::{
     RouteRequestLogModelAliases, RouteRequestLogQuotaQuery, clear_route_request_log_files,
-    last_turn_recorded_stats, query_route_request_log_models, query_route_request_log_quota_usage,
+    inspect_route_request_log_files, last_session_usage_provider, last_turn_recorded_stats,
+    query_native_quota_usage, query_route_request_log_models, query_route_request_log_quota_usage,
     query_route_request_log_stats_with_model_aliases, query_route_request_logs,
 };
 
@@ -181,6 +182,57 @@ impl RequestStatus {
             Self::Cancelled => "cancelled",
         }
     }
+}
+
+pub(crate) fn usage_fields(scope: &str) -> &'static [&'static str] {
+    match scope {
+        "usage" => &[
+            "input_tokens",
+            "prompt_tokens",
+            "inputTokens",
+            "output_tokens",
+            "completion_tokens",
+            "outputTokens",
+            "total_tokens",
+            "totalTokens",
+            "input_tokens_details",
+            "prompt_tokens_details",
+            "output_tokens_details",
+            "completion_tokens_details",
+            "cache_read_input_tokens",
+            "cache_read_tokens",
+            "cached_input_tokens",
+            "cache_creation_input_tokens",
+            "cache_creation_tokens",
+            "cache_write_input_tokens",
+            "reasoning_tokens",
+        ],
+        "input_tokens_details" | "prompt_tokens_details" => {
+            &["cached_tokens", "cache_write_tokens"]
+        }
+        "output_tokens_details" | "completion_tokens_details" => &["reasoning_tokens"],
+        _ => &[],
+    }
+}
+
+// 上游可省略明细，但已上报的计数必须是非负整数。负数不能回退为推算值。
+pub(crate) fn valid_usage(usage: &Value) -> bool {
+    let Some(fields) = usage.as_object() else {
+        return false;
+    };
+    fields.iter().all(|(key, value)| {
+        if value.is_null() || !usage_fields("usage").contains(&key.as_str()) {
+            return true;
+        }
+        let details = usage_fields(key);
+        if details.is_empty() {
+            return value.is_u64();
+        }
+        value.is_object()
+            && details
+                .iter()
+                .all(|&field| value.get(field).is_none_or(|v| v.is_null() || v.is_u64()))
+    })
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
@@ -526,6 +578,7 @@ pub(crate) struct RouteRequestLogClearResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     pub removed_file_count: usize,
+    pub removed_bytes: u64,
     pub removed_files: Vec<String>,
     pub recording_enabled: bool,
     pub recording_active: bool,
@@ -542,6 +595,7 @@ impl RouteRequestLogClearResult {
             status: "ok",
             message: None,
             removed_file_count: 0,
+            removed_bytes: 0,
             removed_files: Vec::new(),
             recording_enabled,
             recording_active: false,

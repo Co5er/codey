@@ -62,7 +62,7 @@ pub(crate) async fn runtime_renderer_model_catalog(state: &Arc<AppState>) -> Res
     );
     let mut catalog = renderer_catalog_with_official_send_bypass(state, config).await?;
     if let Some(runtime) = runtime.as_ref() {
-        runtime.pin_renderer_context_budgets(&mut catalog);
+        runtime.pin_renderer_context_budgets(&mut catalog, config);
     }
     Ok(catalog)
 }
@@ -148,6 +148,23 @@ pub(crate) async fn hot_reload_runtime_models_locked(
     state: &Arc<AppState>,
     skip_unchanged: bool,
 ) -> ModelHotReloadOutcome {
+    hot_reload_runtime_models_inner(state, None, skip_unchanged).await
+}
+
+/// 使用调用方锁定的配置快照执行模型热更新，避免跨锁重读新版配置导致新旧版本交错覆盖。
+pub(crate) async fn hot_reload_runtime_models_for_config_locked(
+    state: &Arc<AppState>,
+    config: &CodeyConfig,
+    skip_unchanged: bool,
+) -> ModelHotReloadOutcome {
+    hot_reload_runtime_models_inner(state, Some(config), skip_unchanged).await
+}
+
+async fn hot_reload_runtime_models_inner(
+    state: &Arc<AppState>,
+    pinned_config: Option<&CodeyConfig>,
+    skip_unchanged: bool,
+) -> ModelHotReloadOutcome {
     let _delivery = state.model_delivery_lock.lock().await;
     if state.is_shutting_down() {
         return ModelHotReloadOutcome::default();
@@ -155,22 +172,33 @@ pub(crate) async fn hot_reload_runtime_models_locked(
     let Some(runtime) = state.runtime.lock().await.clone() else {
         return ModelHotReloadOutcome::default();
     };
-    let config = state.config.read().await.clone();
+    let owned_config;
+    let config = match pinned_config {
+        Some(cfg) => cfg,
+        None => {
+            owned_config = state.config.read().await.clone();
+            &owned_config
+        }
+    };
     if runtime.applied_config.local_router_enabled != config.local_router_enabled {
         return ModelHotReloadOutcome::default();
     }
-    let delivered =
-        if runtime_supports_current_routes_for_hot_reload(&runtime.applied_config, &config) {
-            config
+    let mut delivered =
+        if runtime_supports_current_routes_for_hot_reload(&runtime.applied_config, config) {
+            config.clone()
         } else {
-            config_with_launch_pinned_transport(&runtime.applied_config, &config)
+            config_with_launch_pinned_transport(&runtime.applied_config, config)
         };
+    if runtime.unleased_global_context_blocks_custom_budgets(&delivered) {
+        delivered.model_context_by_provider =
+            runtime.applied_config.model_context_by_provider.clone();
+    }
     let mut expected_catalog =
         match renderer_catalog_with_official_send_bypass(state, &delivered).await {
             Ok(catalog) => catalog,
             Err(error) => return ModelHotReloadOutcome::failed(error),
         };
-    runtime.apply_renderer_context_budgets(&mut expected_catalog);
+    runtime.apply_renderer_context_budgets(&mut expected_catalog, &delivered);
     let previous = runtime.applied_model_catalog_config().await;
     let router_swap = if delivered.local_router_enabled {
         match runtime.sync_local_router_routes(&delivered) {
@@ -180,17 +208,39 @@ pub(crate) async fn hot_reload_runtime_models_locked(
     } else {
         None
     };
+    let runtime_catalog_changed =
+        catalog_refresh::runtime_catalog_inputs_changed(&previous, &delivered)
+            || previous.user_catalog_speed_overrides() != delivered.user_catalog_speed_overrides()
+            || previous.stream_max_retries != delivered.stream_max_retries
+            || previous.runtime_supports_websockets() != delivered.runtime_supports_websockets();
     if skip_unchanged
+        && !runtime_catalog_changed
         && let Ok(mut previous_catalog) =
             renderer_catalog_with_official_send_bypass(state, &previous).await
         && {
-            runtime.pin_renderer_context_budgets(&mut previous_catalog);
+            runtime.pin_renderer_context_budgets(&mut previous_catalog, &previous);
             previous_catalog == expected_catalog
         }
     {
         runtime.mark_model_config_applied(&delivered).await;
         return ModelHotReloadOutcome::default();
     }
+    let catalog_pointer_swap = if delivered.local_router_enabled {
+        match runtime
+            .sync_active_runtime_model_catalog(codex_home(), &delivered)
+            .await
+        {
+            Ok(previous_pointer) => previous_pointer,
+            Err(error) => {
+                if let Some(swap) = router_swap {
+                    runtime.revert_local_router_routes(swap);
+                }
+                return ModelHotReloadOutcome::failed(format!("{error:#}"));
+            }
+        }
+    } else {
+        None
+    };
     match refresh_current_renderer(&runtime, &expected_catalog).await {
         Ok(refresh) => {
             runtime.mark_model_config_applied(&delivered).await;
@@ -202,13 +252,18 @@ pub(crate) async fn hot_reload_runtime_models_locked(
             }
         }
         Err(error) => {
+            if let Some(previous_pointer) = catalog_pointer_swap {
+                runtime
+                    .restore_active_runtime_model_catalog(previous_pointer)
+                    .await;
+            }
             if let Some(swap) = router_swap {
                 runtime.revert_local_router_routes(swap);
             }
             let rollback = match renderer_catalog_with_official_send_bypass(state, &previous).await
             {
                 Ok(mut catalog) => {
-                    runtime.pin_renderer_context_budgets(&mut catalog);
+                    runtime.pin_renderer_context_budgets(&mut catalog, &previous);
                     refresh_current_renderer(&runtime, &catalog)
                         .await
                         .map(|_| ())

@@ -18,12 +18,27 @@ const appSource = await readSource("src/App.tsx");
 const ui = autoStubModule("ui");
 const hero = autoStubModule("heroui");
 const icons = autoStubModule("icon");
+const header = autoStubModule("header");
 const appearanceChanges = [];
-const appearance = { preferences: { font: "system", fontSize: 14 }, saved: true,
-  setPreferences: value => appearanceChanges.push(value) };
+const accentChanges = [];
+const appearance = {
+  preferences: { font: "system", fontSize: 14 },
+  saved: true,
+  accent: "jade",
+  setPreferences: value => appearanceChanges.push(value),
+  setAccent: value => accentChanges.push(value),
+};
 const { exports: dialog, reset } = await createComponentModule(
   new URL("../src/SystemSettingsDialog.tsx", import.meta.url),
-  { stubs: { "./components/ui": ui, "@heroui/react": hero, "@tabler/icons-react": icons, "./AppearanceProvider": { useAppearance: () => appearance } } },
+  {
+    stubs: {
+      "./components/ui": ui,
+      "@heroui/react": hero,
+      "@tabler/icons-react": icons,
+      "./SettingsPageHeader": header,
+      "./AppearanceProvider": { useAppearance: () => appearance },
+    },
+  },
 );
 
 const clipboardWrites = [];
@@ -41,11 +56,9 @@ Object.defineProperty(globalThis, "navigator", {
 
 function renderDialog(overrides = {}) {
   reset();
-  const calls = { repair: 0, autoCheck: [] };
+  const calls = { repair: 0, autoCheck: [], updates: 0 };
   const props = {
-    open: true,
-    onOpenChange: () => {},
-    container: null,
+    active: true,
     appVersion: "1.1.1",
     codexAppVersion: "0.4.0",
     codexAppPath: "/Applications/ChatGPT.app",
@@ -59,9 +72,12 @@ function renderDialog(overrides = {}) {
     onCodeyUpdatePolicyChange: (checked) => {
       calls.autoCheck.push(checked);
     },
+    onCheckForUpdates: () => {
+      calls.updates += 1;
+    },
     ...overrides,
   };
-  return { calls, props, tree: dialog.SystemSettingsDialog(props) };
+  return { calls, props, tree: dialog.SystemSettingsPage(props) };
 }
 
 const byLabel = (tree, label) =>
@@ -84,15 +100,18 @@ test("系统设置只显示设备联网关闭状态，不触发登记请求", as
   assert.doesNotMatch(await readSource("src/SystemSettingsDialog.tsx"), /get_device_machine_no/);
 });
 
-test("字体字号选择和恢复默认接入偏好，保存失败提示不误导", () => {
+test("字体字号选择、强调色和恢复默认接入偏好，保存失败提示不误导", () => {
   appearanceChanges.length = 0;
+  accentChanges.length = 0;
   const { tree } = renderDialog();
   elementProps(byLabel(tree, "控制台字体")[0]).onChange("yahei");
   elementProps(byLabel(tree, "控制台字号")[0]).onChange(18);
+  elementProps(byLabel(tree, "强调色：海蓝")[0]).onClick();
   elementProps(byText(tree, "恢复默认")[0]).onClick();
   assert.deepEqual(appearanceChanges, [
     { font: "yahei", fontSize: 14 }, { font: "system", fontSize: 18 }, { font: "system", fontSize: 14 },
   ]);
+  assert.deepEqual(accentChanges, ["sea", "jade"]);
   appearance.saved = false;
   assert.match(textContent(renderDialog().tree), /当前无法保存偏好/);
   appearance.saved = true;
@@ -123,6 +142,11 @@ test("复制路径、修复配置与更新策略都接到真实回调", async (t
   assert.equal(elementProps(repairButton).disabled, false);
   elementProps(repairButton).onClick();
   assert.equal(calls.repair, 1, "点击修复必须触发修复回调");
+
+  const [updateButton] = byText(tree, "检查更新");
+  assert.ok(updateButton, "检查更新按钮必须存在");
+  elementProps(updateButton).onClick();
+  assert.equal(calls.updates, 1, "点击检查更新必须触发检查回调");
 
   const [slider] = policies(tree);
   assert.ok(slider);

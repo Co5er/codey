@@ -21,10 +21,10 @@ const SESSION_KEY: &[u8] = b"codey-history-session-v1:";
 static READERS: Semaphore = Semaphore::const_new(2);
 
 fn key(domain: &[u8], token: &str) -> hmac::Key {
-    let bytes = Sha256::new()
-        .chain_update(domain)
-        .chain_update(token.as_bytes())
-        .finalize();
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update(token.as_bytes());
+    let bytes = hasher.finalize();
     hmac::Key::new(hmac::HMAC_SHA256, &bytes)
 }
 

@@ -14,8 +14,8 @@ impl ResponseRetryAdvice {
         let delay = if let Ok(seconds) = value.parse::<u64>() {
             Duration::from_secs(seconds)
         } else {
-            let deadline = chrono::DateTime::parse_from_rfc2822(value).ok()?;
-            (deadline.with_timezone(&chrono::Utc) - chrono::Utc::now())
+            let deadline = crate::chrono::DateTime::parse_from_rfc2822(value).ok()?;
+            (deadline.with_timezone(&crate::chrono::Utc) - crate::chrono::Utc::now())
                 .to_std()
                 .unwrap_or_default()
         };
@@ -126,6 +126,53 @@ pub(crate) fn normalized_response_event(event: &Value) -> Cow<'_, Value> {
     }
 }
 
+/// 识别 OpenAI SIWC（Sign in with ChatGPT / Subscription Sharing）额度用尽错误。
+/// SIWC 有时在 HTTP 4xx 或 HTTP 200 SSE 的 `response.failed`/`error` 事件中返回该错误，
+/// 不能归类成 `invalid_prompt`，也不能跳过冷却与换号观测。
+pub(crate) fn is_subscription_sharing_usage_limit_error(error: &Value) -> bool {
+    let Some(object) = error.as_object() else {
+        return false;
+    };
+    let metadata = object.get("codey").and_then(Value::as_object);
+    let codes = [
+        object.get("code").and_then(Value::as_str),
+        object.get("type").and_then(Value::as_str),
+        metadata
+            .and_then(|meta| meta.get("upstreamCode"))
+            .and_then(Value::as_str),
+        metadata
+            .and_then(|meta| meta.get("upstreamType"))
+            .and_then(Value::as_str),
+        metadata
+            .and_then(|meta| meta.get("originalCode"))
+            .and_then(Value::as_str),
+    ];
+    if codes.into_iter().flatten().any(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "subscription_sharing_usage_limit_exceeded"
+                | "subscription_sharing_usage_limit_reached"
+                | "subscription_sharing_limit_exceeded"
+                | "subscription_sharing_limit_reached"
+        )
+    }) {
+        return true;
+    }
+    [
+        object.get("message").and_then(Value::as_str),
+        metadata
+            .and_then(|meta| meta.get("originalMessage"))
+            .and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|message| {
+        message
+            .to_ascii_lowercase()
+            .contains("subscription sharing usage limit")
+    })
+}
+
 pub(crate) fn normalize_response_failure(
     event: &mut Value,
     retry_advice: Option<&ResponseRetryAdvice>,
@@ -227,7 +274,21 @@ pub(crate) fn normalize_response_failure(
                 | "usage_limit_reached"
                 | "billing_hard_limit_reached"
                 | "credit_balance_too_low"
+                | "subscription_sharing_usage_limit_exceeded"
+                | "subscription_sharing_usage_limit_reached"
+                | "subscription_sharing_limit_exceeded"
+                | "subscription_sharing_limit_reached"
         )
+    }) || [
+        error.get("message").and_then(Value::as_str),
+        metadata.get("originalMessage").and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|message| {
+        message
+            .to_ascii_lowercase()
+            .contains("subscription sharing usage limit")
     });
     let invalid = [source_code, source_type].iter().any(|code| {
         matches!(
@@ -436,7 +497,8 @@ mod tests {
         };
         assert!((1900..=2000).contains(&advice("2").unwrap().remaining_ms()));
         assert_eq!(advice("0").unwrap().remaining_ms(), 0);
-        let future = (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc2822();
+        let future =
+            (crate::chrono::Utc::now() + crate::chrono::Duration::seconds(30)).to_rfc2822();
         assert!((28000..=30000).contains(&advice(&future).unwrap().remaining_ms()));
         assert_eq!(
             advice("Wed, 21 Oct 2015 07:28:00 GMT")
@@ -476,5 +538,43 @@ mod tests {
             normalized_response_event(&event),
             Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn subscription_sharing_usage_limit_normalizes_to_insufficient_quota() {
+        for input in [
+            json!({
+                "type": "response.failed",
+                "response": {
+                    "status": "failed",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "subscription_sharing_usage_limit_exceeded",
+                        "message": "The ChatGPT user has reached their Subscription Sharing usage limit."
+                    }
+                }
+            }),
+            json!({
+                "type": "error",
+                "status": 403,
+                "error": {
+                    "type": "permission_error",
+                    "code": "invalid_prompt",
+                    "message": "The ChatGPT user has reached their Subscription Sharing usage limit. Ask the user to try again after their usage limit resets or use an API key instead."
+                }
+            }),
+        ] {
+            let mut event = input;
+            normalize_response_failure(&mut event, None);
+            assert_eq!(event["response"]["error"]["code"], "insufficient_quota");
+            assert!(is_subscription_sharing_usage_limit_error(
+                &event["response"]["error"]
+            ));
+        }
+        assert!(!is_subscription_sharing_usage_limit_error(&json!({
+            "type": "invalid_request_error",
+            "code": "invalid_prompt",
+            "message": "regular invalid prompt"
+        })));
     }
 }

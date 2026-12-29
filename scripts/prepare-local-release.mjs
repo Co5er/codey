@@ -9,5 +9,5 @@ const root = resolve(checkout);
 const { prepareReleaseVersion } = await import(
   pathToFileURL(join(root, "scripts", "prepare-release-version.mjs")).href
 );
-const result = await prepareReleaseVersion({ version, source_sha: sourceSha }, root);
+const result = await prepareReleaseVersion({ version, source_sha: sourceSha }, root, { staged: true });
 console.log(JSON.stringify(result));

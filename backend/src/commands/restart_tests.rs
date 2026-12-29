@@ -388,6 +388,9 @@ fn renderer_model_catalog_keeps_supported_models_before_configured_models() {
             "route_prefix": "默认",
             "provider_id": "codey_router",
             "supports_remote_compaction": false,
+            "prefer_websockets": false,
+            "supports_native_web_search": false,
+            "supports_image_detail_original": true,
             "source_model": "gpt-5.6-sol",
             "official_account": false,
             "route_provider_id": "source-provider",
@@ -406,6 +409,9 @@ fn renderer_model_catalog_keeps_supported_models_before_configured_models() {
             "route_prefix": "默认",
             "provider_id": "codey_router",
             "supports_remote_compaction": false,
+            "prefer_websockets": false,
+            "supports_native_web_search": false,
+            "supports_image_detail_original": true,
             "source_model": "provider-fast-coder",
             "official_account": false,
             "route_provider_id": "source-provider",
@@ -534,6 +540,9 @@ fn renderer_model_catalog_routes_official_account_models_through_the_codey_route
             "route_prefix": "默认",
             "provider_id": crate::local_router::ROUTER_PROVIDER_ID,
             "supports_remote_compaction": true,
+            "prefer_websockets": true,
+            "supports_native_web_search": true,
+            "supports_image_detail_original": true,
             "source_model": "gpt-5.6-sol",
             "official_account": true,
             "route_provider_id": "openai",
@@ -597,7 +606,7 @@ fn renderer_catalog_keeps_hot_reloaded_routes_when_websockets_are_pending_restar
 
     let mut pending = delivered.clone();
     pending.profiles.last_mut().unwrap().supports_websockets = true;
-    assert!(provider_route_restart_required_for_runtime(
+    assert!(!provider_route_restart_required_for_runtime(
         &startup, &pending
     ));
     let catalog_config =
@@ -685,7 +694,7 @@ fn model_hot_reload_ignores_empty_declarations_and_delivers_reasoning_changes() 
 }
 
 #[test]
-fn model_hot_reload_keeps_context_budget_changes_pending() {
+fn model_hot_reload_delivers_context_budget_changes_in_router_mode_and_pins_in_native_mode() {
     let mut applied = CodeyConfig::default();
     applied
         .model_context_by_provider
@@ -715,15 +724,30 @@ fn model_hot_reload_keeps_context_budget_changes_pending() {
     );
 
     for (baseline, saved) in [(&applied, &changed), (&changed, &applied)] {
-        assert!(!runtime_supports_current_routes_for_hot_reload(
+        assert!(runtime_supports_current_routes_for_hot_reload(
             baseline, saved
         ));
         assert!(std::ptr::eq(
             model_catalog_config_for_runtime(saved, Some(baseline), None),
             baseline,
         ));
-        assert!(provider_route_restart_required_for_runtime(baseline, saved));
+        assert!(!provider_route_restart_required_for_runtime(
+            baseline, saved
+        ));
     }
+
+    let mut native_applied = applied.clone();
+    native_applied.local_router_enabled = false;
+    let mut native_changed = changed.clone();
+    native_changed.local_router_enabled = false;
+    assert!(!runtime_supports_current_routes_for_hot_reload(
+        &native_applied,
+        &native_changed
+    ));
+    assert!(provider_route_restart_required_for_runtime(
+        &native_applied,
+        &native_changed
+    ));
 }
 
 #[test]
@@ -805,23 +829,19 @@ fn model_hot_reload_keeps_startup_capabilities_pending_without_blocking_other_ro
             model_catalog_config_for_runtime(&current, Some(&applied), Some(&current)),
             &current,
         ));
-        // Publishing the picker updates only the model baseline. The app-server
-        // capability baseline must still be compared with the launch config.
-        assert_eq!(
-            config_requires_restart_with_route_status(
-                provider_route_restart_required_for_runtime(&applied, &current),
-                &applied,
-                &current,
-            ),
-            websockets || web_search,
-        );
+        // 线路能力开关未变化时，新增或删除模型直接随热更新目录生效，不要求重启。
+        assert!(!config_requires_restart_with_route_status(
+            provider_route_restart_required_for_runtime(&applied, &current),
+            &applied,
+            &current,
+        ));
         let mut capability_change = applied.clone();
         capability_change.profiles[0].supports_native_web_search = !web_search;
-        assert!(!runtime_supports_current_routes_for_hot_reload(
+        assert!(runtime_supports_current_routes_for_hot_reload(
             &applied,
             &capability_change
         ));
-        assert!(provider_route_restart_required_for_runtime(
+        assert!(!provider_route_restart_required_for_runtime(
             &applied,
             &capability_change
         ));
@@ -829,7 +849,7 @@ fn model_hot_reload_keeps_startup_capabilities_pending_without_blocking_other_ro
 }
 
 #[test]
-fn speed_declarations_hot_reload_the_picker_and_keep_existing_threads_pending() {
+fn speed_declarations_hot_reload_without_restart() {
     let mut route = crate::config::ProviderProfile::new("Relay");
     route.id = "relay".into();
     route.base_url = "https://relay.example/v1".into();
@@ -847,7 +867,7 @@ fn speed_declarations_hot_reload_the_picker_and_keep_existing_threads_pending() 
     assert!(runtime_supports_current_routes_for_hot_reload(
         &applied, &updated
     ));
-    assert!(config_requires_restart_with_route_status(
+    assert!(!config_requires_restart_with_route_status(
         false, &applied, &updated
     ));
     let mut declared = applied.clone();
@@ -857,12 +877,12 @@ fn speed_declarations_hot_reload_the_picker_and_keep_existing_threads_pending() 
     .unwrap();
     declared.upstream_speed_tiers_by_provider.insert(
         "relay".into(),
-        BTreeMap::from([("gpt-6-astra".into(), tiers)]),
+        BTreeMap::from([("gpt-6-astra".into(), tiers.clone())]),
     );
     assert!(!config_requires_restart_with_route_status(
         false, &updated, &declared
     ));
-    assert!(config_requires_restart_with_route_status(
+    assert!(!config_requires_restart_with_route_status(
         false, &declared, &applied
     ));
     let mut extra = declared.clone();
@@ -873,6 +893,70 @@ fn speed_declarations_hot_reload_the_picker_and_keep_existing_threads_pending() 
         .push("model-b".into());
     assert!(!config_requires_restart_with_route_status(
         false, &declared, &extra
+    ));
+    let mut newly_synced_with_speed = declared.clone();
+    newly_synced_with_speed
+        .selected_models_by_provider
+        .get_mut("relay")
+        .unwrap()
+        .push("gpt-6.3-astra".into());
+    newly_synced_with_speed
+        .upstream_speed_tiers_by_provider
+        .get_mut("relay")
+        .unwrap()
+        .insert("gpt-6.3-astra".into(), tiers);
+    newly_synced_with_speed.model_ultrafast_by_provider.insert(
+        "relay".into(),
+        BTreeMap::from([("gpt-6.3-astra".into(), true)]),
+    );
+    assert!(!config_requires_restart_with_route_status(
+        false,
+        &declared,
+        &newly_synced_with_speed
+    ));
+}
+
+#[test]
+fn official_account_route_lifecycle_and_siwc_toggle_hot_reload_in_router_mode() {
+    let mut official = crate::config::ProviderProfile::new("官方账号1");
+    official.id = "codey-official-account-a".into();
+    official.source_provider_id = Some("codey-official-account-a".into());
+    official.auth_mode = crate::config::AUTH_MODE_OFFICIAL_ACCOUNT.into();
+    official.official_account = true;
+    official.official_account_id = Some("acct-a".into());
+    official.normalize();
+
+    let applied = CodeyConfig {
+        local_router_enabled: true,
+        active_profile_id: official.id.clone(),
+        profiles: vec![official.clone()],
+        official_account_available_this_launch: true,
+        ..CodeyConfig::default()
+    };
+
+    // 切换 SIWC 直连与代理并发设置不要求重启。
+    let mut with_siwc = applied.clone();
+    with_siwc.profiles[0].official_siwc = true;
+    with_siwc.profiles[0].upstream_proxy = "http://127.0.0.1:7890".into();
+    with_siwc.profiles[0].max_concurrency = 4;
+    assert!(!provider_route_restart_required_for_runtime(
+        &applied, &with_siwc
+    ));
+
+    // 新增第二个官方账号路线与删除原有官方账号路线均不要求重启。
+    let mut second = official.clone();
+    second.id = "codey-official-account-b".into();
+    second.source_provider_id = Some("codey-official-account-b".into());
+    second.official_account_id = Some("acct-b".into());
+    let mut added = applied.clone();
+    added.profiles.push(second.clone());
+    assert!(!provider_route_restart_required_for_runtime(
+        &applied, &added
+    ));
+    let mut swapped = applied.clone();
+    swapped.profiles = vec![second];
+    assert!(!provider_route_restart_required_for_runtime(
+        &applied, &swapped
     ));
 }
 
@@ -916,9 +1000,18 @@ fn restart_sensitive_config_changes_are_detected() {
     default_model_change.default_model = "provider-default".into();
     assert!(!config_requires_restart(&applied, &default_model_change));
 
+    // 本地路由模式下会话错误重试次数随输入中继热生效；关闭本地路由（原生模式）时仍需重启。
     let mut stream_retry_change = applied.clone();
     stream_retry_change.stream_max_retries += 1;
-    assert!(config_requires_restart(&applied, &stream_retry_change));
+    assert!(!config_requires_restart(&applied, &stream_retry_change));
+    let mut native_applied = applied.clone();
+    native_applied.local_router_enabled = false;
+    let mut native_retry_change = native_applied.clone();
+    native_retry_change.stream_max_retries += 1;
+    assert!(config_requires_restart(
+        &native_applied,
+        &native_retry_change
+    ));
 
     let mut gpu_mode_change = applied.clone();
     gpu_mode_change.gpu_launch_mode = crate::config::GpuLaunchMode::DisableGpuRasterization;
@@ -1084,8 +1177,6 @@ fn live_config_changes_do_not_require_restart() {
         url: "https://example.test/webhook".into(),
         ..NotificationChannelConfig::default()
     });
-    current.disable_trace_log_writes = !current.disable_trace_log_writes;
-    current.protect_crashpad_pending = !current.protect_crashpad_pending;
 
     assert!(!config_requires_restart(&applied, &current));
 }
@@ -1311,7 +1402,7 @@ fn misc_model_hot_reloads_when_input_relay_was_installed_at_launch() {
 
     let mut direct_no_relay = applied;
     direct_no_relay.local_router_enabled = false;
-    direct_no_relay.fast_context_tools = false;
+    direct_no_relay.olem_enabled = false;
     direct_no_relay.misc_model.clear();
     let mut direct_set = direct_no_relay.clone();
     direct_set.misc_model = format!("{provider_id}/m1");
@@ -1327,7 +1418,7 @@ async fn official_catalog_budget_drift_requires_restart_without_config_changes()
     profile.normalize();
     let selected = BTreeMap::from([("openai".into(), vec!["gpt-5.6-sol".into()])]);
     let config = CodeyConfig {
-        local_router_enabled: true,
+        local_router_enabled: false,
         official_account_available_this_launch: true,
         active_profile_id: profile.id.clone(),
         profiles: vec![profile],
@@ -1365,7 +1456,7 @@ async fn official_catalog_budget_drift_requires_restart_without_config_changes()
         "auto_compact_token_limit": 360000, "effective_context_window_percent": 95,
         "codey_context_source": "official_catalog"
     }]});
-    runtime.apply_renderer_context_budgets(&mut catalog);
+    runtime.apply_renderer_context_budgets(&mut catalog, &config);
     runtime.mark_model_config_applied(&config).await;
     std::fs::remove_file(&path).unwrap();
     for _ in 0..3 {
@@ -1375,4 +1466,423 @@ async fn official_catalog_budget_drift_requires_restart_without_config_changes()
             true
         );
     }
+}
+
+#[tokio::test]
+async fn routed_official_catalog_budget_drift_hot_reloads_and_unleased_global_budget_requests_restart()
+ {
+    let mut profile = crate::config::ProviderProfile::new("Official");
+    profile.source_provider_id = Some("openai".into());
+    profile.auth_mode = crate::config::AUTH_MODE_OFFICIAL_ACCOUNT.into();
+    profile.normalize();
+    let selected = BTreeMap::from([("openai".into(), vec!["gpt-5.6-sol".into()])]);
+    let config = CodeyConfig {
+        local_router_enabled: true,
+        official_account_available_this_launch: true,
+        active_profile_id: profile.id.clone(),
+        profiles: vec![profile],
+        selected_models_by_provider: selected.clone(),
+        upstream_models_by_provider: selected,
+        ..Default::default()
+    }
+    .normalize();
+    let global = crate::codex_config::GlobalContextBudget::from_document(
+        &"model_context_window = 128000".parse().unwrap(),
+    );
+    let runtime = Arc::new(
+        CodeyRuntime::for_model_delivery_test(config.clone(), "", None)
+            .with_global_context_budget_for_test(global, false),
+    );
+    let state = Arc::new(AppState {
+        config: tokio::sync::RwLock::new(config.clone()),
+        runtime: tokio::sync::Mutex::new(Some(Arc::clone(&runtime))),
+        ..Default::default()
+    });
+    let mut catalog = json!({"model_metadata": [{
+        "model": "gpt-5.6-sol", "context_window": 400000,
+        "route_provider_id": "openai", "upstream_model": "gpt-5.6-sol", "official_account": true,
+        "auto_compact_token_limit": 360000, "effective_context_window_percent": 95,
+        "codey_context_source": "official_catalog"
+    }]});
+    runtime.apply_renderer_context_budgets(&mut catalog, &config);
+    assert!(!runtime_config_requires_restart(&state, &config).await);
+
+    let mut with_custom = config.clone();
+    with_custom.model_context_by_provider.insert(
+        "openai".into(),
+        BTreeMap::from([(
+            "gpt-5.6-sol".into(),
+            crate::config::ModelContextConfig {
+                context_window_tokens: 300_000,
+                auto_compact_token_limit: None,
+                reserve_output_tokens: None,
+            },
+        )]),
+    );
+    assert!(runtime_config_requires_restart(&state, &with_custom).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_transport_hot_reload_rebinds_unchanged_route_and_preflight_preserves_config() {
+    let plugin_id = "test.transport.rebind";
+    let spec = crate::codey_plugins::PluginRouteSpec {
+        name: "插件传输".into(),
+        base_url: "https://plugin.example/v1".into(),
+        upstream_protocol: crate::config::UPSTREAM_PROTOCOL_OPENAI_RESPONSES.into(),
+        models: vec!["plugin-model".into()],
+        model_reasoning_efforts: BTreeMap::new(),
+        headers: BTreeMap::new(),
+        short_name: String::new(),
+        transport: Some(
+            serde_json::from_value(json!({"accountEmail": "user@example.com"})).unwrap(),
+        ),
+    };
+
+    let mut config = CodeyConfig {
+        local_router_enabled: true,
+        ..CodeyConfig::default()
+    };
+    let route_id = crate::plugin_routes::upsert(&mut config, plugin_id, spec.clone(), true)
+        .unwrap()
+        .expect("plugin transport route should be registered");
+    let provider_id = config
+        .profiles
+        .iter()
+        .find(|profile| profile.id == route_id)
+        .unwrap()
+        .provider_id()
+        .to_string();
+
+    let gen1 = crate::codey_plugins::lifecycle::TestPlugin::new(plugin_id, |_, _| Ok(json!({})));
+    let gen1_handle = gen1.clone();
+    let router = crate::codey_plugins::transport::with_test_transport(
+        plugin_id,
+        gen1,
+        crate::local_router::LocalRouter::start(&config),
+    )
+    .await
+    .unwrap();
+    let snapshot_handle = Arc::clone(&router.snapshot);
+    let route_live = || {
+        snapshot_handle
+            .read()
+            .unwrap()
+            .routes
+            .get(&provider_id)
+            .and_then(|route| route.plugin_transport.as_ref())
+            .is_some_and(crate::local_router::plugin_transport::Target::is_live_for_test)
+    };
+    assert!(route_live(), "初始传输路由应绑定到第一代插件实例");
+
+    let runtime = Arc::new(CodeyRuntime::for_model_delivery_test(
+        config.clone(),
+        "",
+        Some(router),
+    ));
+    let state = Arc::new(AppState {
+        config: tokio::sync::RwLock::new(config.clone()),
+        runtime: tokio::sync::Mutex::new(Some(runtime)),
+        ..Default::default()
+    });
+
+    // 1) ValidateUpsert 校验失败时（如线路名无效），不改动配置也不破坏已有路由。
+    let mut invalid_spec = spec.clone();
+    invalid_spec.name = "   ".into();
+    let validate_err = tokio::task::block_in_place(|| {
+        apply_plugin_route_change(
+            &state,
+            plugin_id,
+            crate::codey_plugins::RouteChange::ValidateUpsert {
+                spec: Box::new(invalid_spec),
+                create_if_missing: false,
+            },
+        )
+    })
+    .unwrap_err();
+    assert!(!validate_err.is_empty());
+    assert_eq!(*state.config.read().await, config);
+    assert!(route_live());
+
+    // 2) 模拟保存配置热重载：旧实例停用并替换为第二代实例，但 PluginRouteSpec 完全未变。
+    gen1_handle.deactivate();
+    assert!(!route_live(), "旧代插件停用后未重绑前路由应失效");
+
+    let gen2 = crate::codey_plugins::lifecycle::TestPlugin::new(plugin_id, |_, _| Ok(json!({})));
+    let _gen2_handle = gen2.clone();
+    crate::codey_plugins::transport::with_test_transport(plugin_id, gen2, async {
+        let (_, changed) = tokio::task::block_in_place(|| {
+            apply_plugin_route_change(
+                &state,
+                plugin_id,
+                crate::codey_plugins::RouteChange::Upsert {
+                    spec: Box::new(spec.clone()),
+                    create_if_missing: false,
+                    rebind_transport: true,
+                },
+            )
+        })
+        .unwrap();
+        assert!(!changed, "规格未变时不应重写配置文件");
+    })
+    .await;
+    assert!(
+        route_live(),
+        "rebind_transport=true 必须在规格不变时立即重绑 LocalRouter 到新一代实例"
+    );
+}
+
+#[tokio::test]
+async fn single_official_launch_allows_third_party_misc_model_after_catalog_hot_reload() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("codex-home");
+    let shared_catalog = home.join(model_catalog::relative_path());
+    std::fs::create_dir_all(shared_catalog.parent().unwrap()).unwrap();
+    let pointer_file = temp.path().join("runtime-model-catalog");
+    let active_json = temp.path().join("runtime-active-model-catalog.json");
+
+    std::fs::write(
+        &shared_catalog,
+        serde_json::to_vec(&json!({
+            "models": [
+                {
+                    "slug": "gpt-5.4",
+                    "description": "official",
+                    "base_instructions": "test",
+                    "context_window": 272000
+                },
+                {
+                    "slug": "third/m1",
+                    "description": "third party",
+                    "base_instructions": "test",
+                    "context_window": 200000
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut official = ProviderProfile::new("Official");
+    official.id = "openai".into();
+    official.source_provider_id = Some("openai".into());
+    official.auth_mode = crate::config::AUTH_MODE_OFFICIAL_ACCOUNT.into();
+    official.official_account = true;
+    official.normalize();
+
+    let initial = CodeyConfig {
+        local_router_enabled: true,
+        official_account_available_this_launch: true,
+        active_profile_id: official.id.clone(),
+        profiles: vec![official.clone()],
+        selected_models_by_provider: BTreeMap::from([("openai".into(), vec!["gpt-5.4".into()])]),
+        upstream_models_by_provider: BTreeMap::from([("openai".into(), vec!["gpt-5.4".into()])]),
+        ..CodeyConfig::default()
+    }
+    .normalize();
+    assert!(initial.uses_builtin_official_model_catalog());
+
+    let mut third = ProviderProfile::new("Third");
+    third.id = "third".into();
+    third.base_url = "https://third.example/v1".into();
+    third.api_key = "sk-test".into();
+    third.normalize();
+
+    let mut updated = initial.clone();
+    updated.profiles.push(third);
+    updated
+        .selected_models_by_provider
+        .insert("third".into(), vec!["m1".into()]);
+    updated
+        .upstream_models_by_provider
+        .insert("third".into(), vec!["m1".into()]);
+    updated.misc_model = "third/m1".into();
+
+    let runtime = Arc::new(
+        CodeyRuntime::for_model_delivery_test(initial.clone(), "", None)
+            .with_runtime_catalog_sync_for_test(home, pointer_file, active_json),
+    );
+    let state = Arc::new(AppState {
+        config: tokio::sync::RwLock::new(updated.clone()),
+        runtime: tokio::sync::Mutex::new(Some(Arc::clone(&runtime))),
+        ..Default::default()
+    });
+    assert!(!runtime.has_active_or_launch_model_catalog());
+    assert!(runtime_config_requires_restart(&state, &updated).await);
+
+    runtime
+        .sync_active_runtime_model_catalog(temp.path(), &updated)
+        .await
+        .unwrap();
+    assert!(runtime.has_active_or_launch_model_catalog());
+    assert!(
+        !runtime_config_requires_restart(&state, &updated).await,
+        "单官方启动后热加载第三方目录时，设置第三方杂事模型不应误报需要重启"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_transport_spec_change_defers_router_sync_for_rollback_when_worker_active() {
+    let temp = tempfile::tempdir().unwrap();
+    let plugin_id = "test.transport.rollback";
+    let spec_v1 = crate::codey_plugins::PluginRouteSpec {
+        name: "插件传输".into(),
+        base_url: "https://plugin-v1.example/v1".into(),
+        upstream_protocol: crate::config::UPSTREAM_PROTOCOL_OPENAI_RESPONSES.into(),
+        models: vec!["m1".into()],
+        model_reasoning_efforts: BTreeMap::new(),
+        headers: BTreeMap::new(),
+        short_name: String::new(),
+        transport: Some(serde_json::from_value(json!({"accountEmail": "v1@example.com"})).unwrap()),
+    };
+    let mut spec_v2 = spec_v1.clone();
+    spec_v2.base_url = "https://plugin-v2.example/v1".into();
+    spec_v2.models = vec!["m1".into(), "m2".into()];
+
+    let mut config = CodeyConfig {
+        local_router_enabled: true,
+        ..CodeyConfig::default()
+    };
+    let route_id = crate::plugin_routes::upsert(&mut config, plugin_id, spec_v1.clone(), true)
+        .unwrap()
+        .expect("route registered");
+    let provider_id = config
+        .profiles
+        .iter()
+        .find(|profile| profile.id == route_id)
+        .unwrap()
+        .provider_id()
+        .to_string();
+
+    let gen1 = crate::codey_plugins::lifecycle::TestPlugin::new(plugin_id, |_, _| Ok(json!({})));
+    let router = crate::codey_plugins::transport::with_test_transport(
+        plugin_id,
+        gen1,
+        crate::local_router::LocalRouter::start(&config),
+    )
+    .await
+    .unwrap();
+    let snapshot_handle = Arc::clone(&router.snapshot);
+    let runtime = Arc::new(CodeyRuntime::for_model_delivery_test(
+        config.clone(),
+        "",
+        Some(router),
+    ));
+    let store = crate::config::ConfigStore::new(temp.path().join("config.json"));
+    let state = Arc::new(AppState {
+        store,
+        config: tokio::sync::RwLock::new(config.clone()),
+        runtime: tokio::sync::Mutex::new(Some(Arc::clone(&runtime))),
+        runtime_handle: Some(tokio::runtime::Handle::current()),
+        ..Default::default()
+    });
+
+    // 占住生命周期锁暂停后台 config_apply worker，确认规格变更时 apply_plugin_route_change
+    // 不会提前覆写 LocalRouter（保留 v1 快照供 hot_reload_runtime_models 失败时回滚）。
+    let lifecycle_guard = state.runtime_operation.lock().await;
+    let gen2 = crate::codey_plugins::lifecycle::TestPlugin::new(plugin_id, |_, _| Ok(json!({})));
+    crate::codey_plugins::transport::with_test_transport(plugin_id, gen2, async {
+        let (_, changed) = tokio::task::block_in_place(|| {
+            apply_plugin_route_change(
+                &state,
+                plugin_id,
+                crate::codey_plugins::RouteChange::Upsert {
+                    spec: Box::new(spec_v2.clone()),
+                    create_if_missing: false,
+                    rebind_transport: true,
+                },
+            )
+        })
+        .unwrap();
+        assert!(changed);
+    })
+    .await;
+    assert_eq!(
+        snapshot_handle.read().unwrap().routes[&provider_id]
+            .upstream_url
+            .as_deref(),
+        Ok("https://plugin-v1.example/v1/responses"),
+        "存在后台 worker 时不得提前覆盖 LocalRouter，必须保留旧快照供失败回滚"
+    );
+
+    // 模拟渲染器不可达（空 websocket_url），释放锁后后台应用失败并应把 LocalRouter 回滚回 v1。
+    drop(lifecycle_guard);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let status = crate::commands::config_apply::status(&state);
+            if status["status"] != "pending" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        snapshot_handle.read().unwrap().routes[&provider_id]
+            .upstream_url
+            .as_deref(),
+        Ok("https://plugin-v1.example/v1/responses"),
+        "渲染器刷新失败后必须回滚到变更前的 v1 路由快照"
+    );
+}
+
+#[test]
+fn changing_olem_source_only_requires_restart_when_enabled() {
+    let mut managed = CodeyConfig::default();
+    let mut local = CodeyConfig {
+        olem_local: Some(crate::config::LocalOlem {
+            path: "test/olem".into(),
+            version: "0.1.14".into(),
+            sha256: "sample".into(),
+        }),
+        ..managed.clone()
+    };
+    assert!(!config_requires_restart_with_route_status(
+        false, &managed, &local
+    ));
+    local.olem_enabled = true;
+    managed.olem_enabled = true;
+    assert!(config_requires_restart_with_route_status(
+        false, &managed, &local
+    ));
+    assert!(config_requires_restart_with_route_status(
+        false, &local, &managed
+    ));
+    let mut replaced = local.clone();
+    replaced.olem_local.as_mut().unwrap().sha256 = "updated".into();
+    assert!(config_requires_restart_with_route_status(
+        false, &local, &replaced
+    ));
+    assert!(!config_requires_restart_with_route_status(
+        false, &local, &local
+    ));
+}
+
+#[test]
+fn unavailable_olem_does_not_request_repeated_restarts_or_assume_an_input_relay() {
+    let requested = CodeyConfig {
+        local_router_enabled: false,
+        olem_enabled: true,
+        misc_model: String::new(),
+        ..Default::default()
+    };
+    let mut current = requested.clone();
+    assert!(!config_requires_restart_with_catalog_status(
+        false, &requested, &current, false, true
+    ));
+    current.misc_model = "other".into();
+    assert!(config_requires_restart_with_catalog_status(
+        false, &requested, &current, false, true
+    ));
+    assert!(!config_requires_restart_with_catalog_status(
+        false, &requested, &current, true, true
+    ));
+    current.misc_model.clear();
+    current.olem_enabled = false;
+    assert!(config_requires_restart_with_catalog_status(
+        false, &requested, &current, true, true
+    ));
+    assert!(config_requires_restart_with_catalog_status(
+        false, &current, &requested, false, true
+    ));
 }

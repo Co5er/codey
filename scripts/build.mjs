@@ -25,14 +25,17 @@ if (process.env.CODEY_SKIP_OVERLAY_BUILD === "1") {
   if (overlay.status !== 0) process.exit(overlay.status ?? 1);
 }
 
+const output = join(root, "target", "release");
 const cargo = spawnSync(
   "cargo",
   [
     "build",
     "--release",
+    "--target-dir", join(root, "target"),
     "-p",
     "codey",
-    "--bins",
+    "--locked",
+    "--bin", "codey",
     "--manifest-path",
     join(root, "Cargo.toml"),
   ],
@@ -47,35 +50,22 @@ const cargo = spawnSync(
 if (cargo.status !== 0) process.exit(cargo.status ?? 1);
 if (process.platform !== "darwin") process.exit(0);
 
-const binary = join(root, "target", "release", "codey");
-const fastctxBinary = join(root, "target", "release", "codey-fastctx");
-const app = join(root, "target", "release", "bundle", "macos", "Codey.app");
+const binary = join(output, "codey");
+const app = join(output, "bundle", "macos", "Codey.app");
 const contents = join(app, "Contents");
 const macos = join(contents, "MacOS");
 const resources = join(contents, "Resources");
 const bundledBinary = join(macos, "codey");
-const bundledFastctxBinary = join(macos, "codey-fastctx");
 
 rmSync(app, { recursive: true, force: true });
 mkdirSync(macos, { recursive: true });
 mkdirSync(resources, { recursive: true });
 copyFileSync(binary, bundledBinary);
-copyFileSync(fastctxBinary, bundledFastctxBinary);
 copyFileSync(join(root, "backend", "icons", "Codey.icns"), join(resources, "Codey.icns"));
-for (const [source, destination] of [
-  ["README.md", "README.md"],
-  ["LICENSE", "LICENSE"],
-  ["THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md"],
-  ["licenses/FastCtx/LICENSE-APACHE", "licenses/FastCtx/LICENSE-APACHE"],
-  ["licenses/FastCtx/NOTICE", "licenses/FastCtx/NOTICE"],
-  ["vendor/ComputerUse/LICENSE", "licenses/ComputerUse/LICENSE"],
-]) {
-  const bundledDestination = join(resources, ...destination.split("/"));
-  mkdirSync(dirname(bundledDestination), { recursive: true });
-  copyFileSync(join(root, ...source.split("/")), bundledDestination);
+for (const file of ["README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"]) {
+  copyFileSync(join(root, file), join(resources, file));
 }
 chmodSync(bundledBinary, 0o755);
-chmodSync(bundledFastctxBinary, 0o755);
 writeFileSync(
   join(contents, "Info.plist"),
   `<?xml version="1.0" encoding="UTF-8"?>

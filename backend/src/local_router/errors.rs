@@ -55,7 +55,8 @@ pub(crate) struct UpstreamStreamFailure(pub(crate) Value);
 
 impl std::fmt::Display for UpstreamStreamFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "上游流返回错误：{}", self.0)
+        // 通用错误日志没有线路凭据，不能在这里格式化整条上游事件。
+        formatter.write_str("上游流返回错误")
     }
 }
 
@@ -180,11 +181,24 @@ pub(crate) fn observe_upstream_stream_error(
     route: &RouteTarget,
 ) {
     // 在发送失败终态前记录，避免请求日志先完成后遗漏底层原因。
-    if let Some(probe) = probe
-        && let Some(summary) = sanitize_upstream_error_text(&format!("{error:#}"), route, 4096)
-    {
+    if let Some(probe) = probe {
+        let summary = stream_error_detail(error, route);
         probe.mark_upstream_error_summary(&summary);
     }
+}
+
+pub(crate) fn stream_error_detail(error: &anyhow::Error, route: &RouteTarget) -> String {
+    if let Some(upstream) = error.downcast_ref::<UpstreamStreamFailure>() {
+        let summary = upstream_error_summary(&upstream.0, route);
+        let mut detail = format!("上游流返回错误（{}）", upstream_error_log_detail(&summary));
+        if let Some(message) = summary.message {
+            detail.push(' ');
+            detail.push_str(&message);
+        }
+        return detail;
+    }
+    sanitize_upstream_error_text(&format!("{error:#}"), route, 4096)
+        .unwrap_or_else(|| "上游流处理失败".into())
 }
 
 fn upstream_error_message_text(value: &Value, route: &RouteTarget) -> Option<String> {
@@ -343,15 +357,36 @@ pub(crate) fn upstream_request_id_from_headers(headers: &HeaderMap) -> Option<St
     .and_then(bounded_upstream_request_id)
 }
 
-/// 部分第三方 thinking 模式要求把上一轮的 reasoning 明文原样回传，请求缺少
-/// 明文字段时上游拒绝整条请求。DeepSeek 的说法是 `reasoning_content_missing`
-/// 或 “reasoning content”，另一些网关写 `reasoning_text`。识别后由调用方补齐
-/// 占位明文再重发一次。
-pub(crate) fn requires_reasoning_text_fallback(body: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(body);
+fn text_indicates_missing_reasoning_field(text: &str) -> bool {
     text.contains("reasoning_text")
         || text.contains("reasoning_content")
         || text.contains("reasoning content")
+}
+
+/// 部分第三方 thinking 模式要求把上一轮的 reasoning 明文原样回传，请求缺少
+/// 明文字段时上游拒绝整条请求。优先按 JSON 结构化错误字段（`error.code` / `error.param`
+/// / `error.message` / `message` / `detail`）判定，防止上游错误响应里回显的用户提示词
+/// 误命中子串触发 64 MiB 请求重解析与重发。
+pub(crate) fn requires_reasoning_text_fallback(body: &[u8]) -> bool {
+    if let Ok(parsed) = serde_json::from_slice::<Value>(body) {
+        return [
+            "/error/code",
+            "/error/param",
+            "/error/type",
+            "/error/message",
+            "/response/error/code",
+            "/response/error/param",
+            "/response/error/message",
+            "/code",
+            "/message",
+            "/detail",
+        ]
+        .iter()
+        .filter_map(|ptr| parsed.pointer(ptr).and_then(Value::as_str))
+        .any(text_indicates_missing_reasoning_field);
+    }
+    let text = String::from_utf8_lossy(body);
+    text_indicates_missing_reasoning_field(&text)
 }
 
 /// 上游非 2xx 错误正文读取超时：与压缩路径一致返回结构化 504，而不是让
@@ -857,4 +892,19 @@ pub(crate) fn annotate_upstream_websocket_failure(
         object.insert("message".to_string(), Value::String(message));
     }
     Some(upstream_error_log_detail(&summary))
+}
+
+#[cfg(test)]
+mod reasoning_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn structured_reasoning_error_ignores_unrelated_echoed_prompt_fields() {
+        let deepseek = br#"{"error":{"code":"reasoning_content_missing","message":"Missing reasoning_content field in assistant message"}}"#;
+        assert!(requires_reasoning_text_fallback(deepseek));
+
+        // 上游把用户提示词回显在非错误字段里，不能误触发 64 MiB 请求重解析与重发。
+        let unrelated_echo = br#"{"error":{"code":"rate_limit_exceeded","message":"too many requests"},"echoed_input":"please explain reasoning_content in DeepSeek"}"#;
+        assert!(!requires_reasoning_text_fallback(unrelated_echo));
+    }
 }

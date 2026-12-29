@@ -32,6 +32,7 @@ function loadInjection({
   manualTimeouts = false,
   now,
   rows = [],
+  sharedRuntime,
   signalDispatcher,
 } = {}) {
   const placeholder = new FakeElement();
@@ -40,6 +41,7 @@ function loadInjection({
   const pendingTimeouts = new Map();
   let nextTimeoutId = 1;
   let mutationCallback = null;
+  let observedAttributes;
   let nowMs = Number.isFinite(now) ? now : Date.now();
   class FakeDate extends Date {
     constructor(...args) {
@@ -105,6 +107,7 @@ function loadInjection({
     },
   };
   if (fetchHandler) window.fetch = fetchHandler;
+  if (sharedRuntime) window.__codeySharedRuntime = sharedRuntime;
   window.window = window;
   const context = {
     console,
@@ -115,7 +118,9 @@ function loadInjection({
       constructor(callback) {
         mutationCallback = callback;
       }
-      observe() {}
+      observe(_target, options) {
+        observedAttributes = options.attributeFilter;
+      }
     },
     performance: { getEntriesByType: () => [] },
     URL,
@@ -129,7 +134,9 @@ function loadInjection({
       nowMs += milliseconds;
     },
     document,
-    notifyMutations: (mutations) => mutationCallback?.(mutations),
+    notifyMutations: (mutations) => mutationCallback?.(mutations.filter((mutation) => (
+      mutation.type !== "attributes" || observedAttributes.includes(mutation.attributeName)
+    ))),
     runDueTimeouts() {
       const due = [...pendingTimeouts].filter(([, timer]) => timer.dueAt <= nowMs);
       due.forEach(([timeoutId, { callback }]) => {
@@ -1122,6 +1129,35 @@ test("loads visible thread timestamps through the Codey bridge", async () => {
   assert.equal(document.threadRowQueries, 1);
 });
 
+test("loads new thread times when only the archive attribute has the canonical ID", async () => {
+  const now = Date.UTC(2026, 11, 18, 12);
+  const firstId = "019f948c-dba4-73c0-83e3-804e6ad6a5be";
+  const secondId = "019f948c-dba4-73c0-83e3-804e6ad6a5bf";
+  const first = sidebarThreadEntry({ sessionId: "local:client-new-thread:first" });
+  const second = sidebarThreadEntry({ sessionId: "local:client-new-thread:second" });
+  const attribute = "data-sidebar-archive-thread-id";
+  first.row.setAttribute(attribute, firstId);
+  const calls = [];
+  const { notifyMutations } = loadInjection({
+    now,
+    rows: [first.row, second.row],
+    bridgeHandler: timestampBridge(({ sessionIds }) => {
+      calls.push([...sessionIds]);
+      return Object.fromEntries(sessionIds.map((id) => [id, id === firstId ? now - 120_000 : now]));
+    }),
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, [[firstId]]);
+  assert.equal(first.content.querySelector("[data-codey-thread-updated-at]")?.textContent, "2 分");
+  assert.equal(second.content.querySelector("[data-codey-thread-updated-at]"), null);
+
+  second.row.setAttribute(attribute, secondId);
+  notifyMutations([{ type: "attributes", target: second.row, attributeName: attribute }]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, [[firstId], [secondId]]);
+  assert.equal(second.content.querySelector("[data-codey-thread-updated-at]")?.textContent, "刚刚");
+});
+
 test("reads a remote task timestamp from the official React row without a bridge request", async () => {
   const now = Date.UTC(2026, 7, 10, 12);
   const row = new FakeElement();
@@ -1416,4 +1452,189 @@ test("timestamp metadata uses only the bounded bridge route", () => {
   );
   assert.doesNotMatch(source, /method: "thread\/(?:list|read)"/);
   assert.doesNotMatch(source, /fetch\(url\)/);
+});
+
+function setupHiddenRunningProject({ projectId, sessionId, sharedRuntime } = {}) {
+  const project = sidebarProjectList({ projectId });
+  const running = sidebarThreadEntry({ running: true, sessionId });
+  project.list.appendChild(running.item);
+  project.projectList.__reactFiber$test = {
+    memoizedProps: {},
+    return: {
+      memoizedProps: {
+        threadKeys: [
+          "local:client-new-thread:idle-0",
+          `local:${sessionId}`,
+        ],
+      },
+      return: null,
+    },
+  };
+  const { window } = loadInjection({ rows: [running.row], sharedRuntime });
+  running.item.remove();
+  const visibleIdle = sidebarThreadEntry({ sessionId: "client-new-thread:idle-0" });
+  project.list.appendChild(visibleIdle.item);
+  return { project, visibleIdle, window };
+}
+
+test("projectShowAllButton matches sidebarElectron.showMore in arbitrary locales while skipping disabled, expanded, and row-nested toggles", () => {
+  const { project, visibleIdle, window } = setupHiddenRunningProject({
+    projectId: "project-ja-toggle",
+    sessionId: "client-new-thread:hidden-ja",
+  });
+  const attachShowMoreProps = (el) => {
+    el.__reactProps$test = { children: { props: { id: "sidebarElectron.showMore" } } };
+  };
+
+  // Toggle inside a thread row must never be clicked.
+  const nestedRowToggle = new FakeElement("button");
+  attachShowMoreProps(nestedRowToggle);
+  nestedRowToggle.textContent = "もっと見る";
+  let nestedClicks = 0;
+  nestedRowToggle.click = () => { nestedClicks += 1; };
+  visibleIdle.row.appendChild(nestedRowToggle);
+
+  // Disabled toggle must be skipped.
+  const disabledFooter = new FakeElement();
+  const disabledToggle = new FakeElement("button");
+  attachShowMoreProps(disabledToggle);
+  disabledToggle.disabled = true;
+  disabledToggle.textContent = "もっと見る";
+  let disabledClicks = 0;
+  disabledToggle.click = () => { disabledClicks += 1; };
+  disabledFooter.appendChild(disabledToggle);
+  project.list.appendChild(disabledFooter);
+
+  // Expanded ("Show less") toggle must be skipped.
+  const expandedToggle = new FakeElement("button");
+  attachShowMoreProps(expandedToggle);
+  expandedToggle.setAttribute("aria-expanded", "true");
+  expandedToggle.textContent = "表示を減らす";
+  let expandedClicks = 0;
+  expandedToggle.click = () => { expandedClicks += 1; };
+  disabledFooter.appendChild(expandedToggle);
+
+  // Valid locale-independent Japanese show-more toggle must be selected.
+  const realToggle = new FakeElement("button");
+  attachShowMoreProps(realToggle);
+  realToggle.setAttribute("aria-expanded", "false");
+  realToggle.textContent = "もっと見る";
+  let realClicks = 0;
+  realToggle.click = () => {
+    realClicks += 1;
+    project.projectList.setAttribute("data-app-action-sidebar-project-show-all", "true");
+  };
+  disabledFooter.appendChild(realToggle);
+
+  window.__codeyRecoverHiddenRunningThreads(project.projectRow);
+
+  assert.equal(nestedClicks, 0);
+  assert.equal(disabledClicks, 0);
+  assert.equal(expandedClicks, 0);
+  assert.equal(realClicks, 1);
+});
+
+test("projectShowAllButton matches React Fiber sidebarElectron.showMore via shared runtime and standalone fallback in arbitrary locales", () => {
+  const sharedCalls = [];
+  const { project: sharedProject, window: sharedWindow } = setupHiddenRunningProject({
+    projectId: "project-de-shared-fiber",
+    sessionId: "client-new-thread:hidden-de-shared",
+    sharedRuntime: {
+      reactInternalGraphIncludes(element, predicate) {
+        sharedCalls.push(element.textContent);
+        return element.textContent === "Mehr anzeigen" && predicate("sidebarElectron.showMore");
+      },
+    },
+  });
+  const sharedFooter = new FakeElement();
+  const germanButton = new FakeElement("button");
+  germanButton.textContent = "Mehr anzeigen";
+  let sharedClicks = 0;
+  germanButton.click = () => { sharedClicks += 1; };
+  sharedFooter.appendChild(germanButton);
+  sharedProject.list.appendChild(sharedFooter);
+
+  sharedWindow.__codeyRecoverHiddenRunningThreads(sharedProject.projectRow);
+  assert.equal(sharedClicks, 1);
+  assert.ok(sharedCalls.includes("Mehr anzeigen"));
+
+  // Standalone fallback (without __codeySharedRuntime) walks __reactFiber$.
+  const { project: localProject, window: localWindow } = setupHiddenRunningProject({
+    projectId: "project-de-local-fiber",
+    sessionId: "client-new-thread:hidden-de-local",
+  });
+  const localFooter = new FakeElement();
+  const localGermanButton = new FakeElement("button");
+  localGermanButton.textContent = "Mehr anzeigen";
+  localGermanButton.__reactFiber$test = {
+    memoizedProps: {
+      children: {
+        props: {
+          children: {
+            props: { id: "sidebarElectron.showMore", defaultMessage: "Show more" },
+          },
+        },
+      },
+    },
+    return: null,
+  };
+  let localClicks = 0;
+  localGermanButton.click = () => { localClicks += 1; };
+  localFooter.appendChild(localGermanButton);
+  localProject.list.appendChild(localFooter);
+
+  localWindow.__codeyRecoverHiddenRunningThreads(localProject.projectRow);
+  assert.equal(localClicks, 1);
+});
+
+test("projectShowAllButton matches Traditional Chinese (zh-TW/zh-HK) labels without toggle attributes or React Fiber", () => {
+  for (const label of ["顯示更多", "展開顯示", "載入更多", "顯示全部"]) {
+    const { project, window } = setupHiddenRunningProject({
+      projectId: `project-zhtw-${label}`,
+      sessionId: `client-new-thread:hidden-${label}`,
+    });
+    const footer = new FakeElement();
+    const button = new FakeElement("button");
+    button.textContent = label;
+    let clicks = 0;
+    button.click = () => { clicks += 1; };
+    footer.appendChild(button);
+    project.list.appendChild(footer);
+
+    window.__codeyRecoverHiddenRunningThreads(project.projectRow);
+    assert.equal(clicks, 1, `expected label "${label}" to trigger show-all expansion`);
+  }
+});
+
+test("places relative timestamp inside indented project sub-row wrapper before its trailing status rail", async () => {
+  const now = Date.UTC(2026, 6, 21, 12);
+  const row = new FakeElement();
+  row.setAttribute("data-app-action-sidebar-thread-row", "");
+  row.setAttribute("data-app-action-sidebar-thread-id", "subthread-1");
+  row.setAttribute("data-app-action-sidebar-thread-title", "Indented task");
+  const content = new FakeElement();
+  content.className = "flex h-full w-full items-center";
+  const indentWrapper = new FakeElement();
+  indentWrapper.className = "flex min-w-0 flex-1 items-center ps-4";
+  const innerTitle = new FakeElement();
+  innerTitle.className = "flex min-w-0 flex-1 items-center gap-2";
+  const statusRail = new FakeElement();
+  statusRail.className = "ml-[3px] flex items-center justify-end gap-1";
+  indentWrapper.appendChild(innerTitle);
+  indentWrapper.appendChild(statusRail);
+  content.appendChild(indentWrapper);
+  row.appendChild(content);
+
+  loadInjection({
+    now,
+    rows: [row],
+    bridgeHandler: timestampBridge(() => ({ "subthread-1": now - 5 * 60_000 })),
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  const label = indentWrapper.children.find((child) => child.hasAttribute("data-codey-thread-updated-at"));
+  assert.ok(label, "timestamp label should mount inside indentWrapper");
+  assert.equal(label.parentElement, indentWrapper);
+  assert.deepEqual(indentWrapper.children, [innerTitle, label, statusRail]);
+  assert.equal(label.textContent, "5 分");
 });

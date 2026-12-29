@@ -68,7 +68,7 @@ test("overlay startup gives App the same lazy section registry it installed", t 
   assert.equal(options.utilityCss, "tailwind");
   assert.equal(options.responsiveCss, "styles.responsive");
   assert.deepEqual(options.sectionSheets, { models: "styles.models", features: "styles.features",
-    diagnostics: "styles.diagnostics", usageAnalysis: "styles.usage-analysis" });
+    usageAnalysis: "styles.usage-analysis" });
   assert.equal(tree, undefined);
   window.__codeySettingsOverlay.open();
   assert.equal(collectElements(tree, node => node.type === app.App)[0].props.onEnsureStyleSection, ensureSection);
@@ -81,7 +81,7 @@ test("Rust embeds the gzip forms and builds costly settings/session scripts only
   const embeds = [...production.matchAll(/(?:embedded_script|include_bytes)!\("\.\.\/\.\.\/dist-overlay\/([^"]+\.js\.gz)"\)/g)];
   const expected = readdirSync(new URL("../public/", import.meta.url)).filter(name => name.endsWith(".js"))
     .map(name => "inject/" + name + ".gz").concat("codey-overlay.js.gz");
-  assert.equal(embeds.length, 12);
+  assert.equal(embeds.length, 11);
   assert.deepEqual(embeds.map(match => match[1]).sort(), expected.sort());
   assert.doesNotMatch(production, /static (?:SETTINGS_OVERLAY_SCRIPT|CODEY_SESSION_TOOLS_SCRIPT): LazyLock/);
   assert.match(router, /include_bytes!\("\.\.\/\.\.\/\.\.\/dist-overlay\/codey-request-logs\.js\.gz"\)/);

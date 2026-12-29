@@ -10,7 +10,6 @@ import coreStyles from "./styles.css?inline";
 import operationsStyles from "./styles.operations.css?inline";
 import modelStyles from "./styles.models.css?inline";
 import featureStyles from "./styles.features.css?inline";
-import diagnosticStyles from "./styles.diagnostics.css?inline";
 import usageAnalysisStyles from "./styles.usage-analysis.css?inline";
 import responsiveStyles from "./styles.responsive.css?inline";
 import { codeyApiPath } from "./api";
@@ -119,7 +118,7 @@ if (!window.__codeySettingsOverlay) {
   const stylesStartedAt = now();
   const baseSheets = [coreStyles, operationsStyles];
   const sectionSheets = {
-    models: modelStyles, features: featureStyles, diagnostics: diagnosticStyles, usageAnalysis: usageAnalysisStyles,
+    models: modelStyles, features: featureStyles, usageAnalysis: usageAnalysisStyles,
   };
   const registry = typeof createShadowStyleRegistry === "function"
     ? createShadowStyleRegistry(shadow, { utilityCss: utilityStyles, baseSheets, sectionSheets, responsiveCss: responsiveStyles })

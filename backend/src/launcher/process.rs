@@ -452,7 +452,7 @@ pub(super) struct SpawnedCodex {
     #[cfg(windows)]
     pub(super) startup_process: Option<WindowsStartupProcess>,
     #[cfg(unix)]
-    pub(super) process_group_id: Option<u32>,
+    pub(super) unix_processes: UnixCodexProcesses,
     pub(super) performance_status: String,
     pub(super) performance_detail: String,
     /// 已确认的主进程注入路径；目前只有 `cli`（CLI 包装器），未确认时为空。
@@ -478,6 +478,8 @@ pub(super) struct CodexLaunchOptions<'a> {
     pub local_router_enabled: bool,
     pub gpu_launch_mode: GpuLaunchMode,
     pub launch_proxy: Option<&'a crate::launch_proxy::CodexLaunchProxy>,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub native_resume_url: Option<&'a str>,
 }
 
 #[cfg_attr(
@@ -532,6 +534,7 @@ pub(super) async fn spawn_codex(
                 subagent_gate_active,
                 runtime_config_overrides,
                 misc_model.as_deref(),
+                options.native_resume_url,
             )
             .await
             {
@@ -784,6 +787,7 @@ pub(super) async fn spawn_codex(
             subagent_gate_active,
             runtime_config_overrides,
             misc_model.as_deref(),
+            options.native_resume_url,
         )
         .await
         .map_err(recovery::recoverable)?;
@@ -808,12 +812,29 @@ pub(super) async fn spawn_codex(
                 spawned_environment.extend(environment.iter().cloned());
             }
         }
+        let app_executable =
+            is_app_bundle.then(|| codey_runtime_core::app_paths::build_codex_executable(app_dir));
+        let launch_marker = format!("--remote-debugging-port={debug_port}");
         let mut spawned = spawn_command(command, &spawned_environment)?;
-        let startup_result = confirm_cli_wrapper_startup(
-            wrapper.into_handshake(),
-            tokio::time::Instant::now() + crate::codex_startup_patch::STARTUP_CLI_READY_TIMEOUT,
-            Some(&mut spawned),
-        )
+        let startup_result = async {
+            confirm_cli_wrapper_startup(
+                wrapper.into_handshake(),
+                tokio::time::Instant::now() + crate::codex_startup_patch::STARTUP_CLI_READY_TIMEOUT,
+                Some(&mut spawned),
+            )
+            .await?;
+            if let Some(executable) = &app_executable {
+                let processes = crate::process_tree::unix_process_snapshot().await?;
+                anyhow::ensure!(
+                    spawned
+                        .unix_processes
+                        .capture_app(&processes, executable, &launch_marker),
+                    "未找到本次启动的 Codex 主进程：{}（调试端口 {debug_port}）",
+                    executable.display()
+                );
+            }
+            Ok::<_, anyhow::Error>(())
+        }
         .await;
 
         match startup_result {
@@ -831,21 +852,21 @@ pub(super) async fn spawn_codex(
                     serde_json::json!({
                         "platform": "macos",
                         "processId": spawned.process_id,
-                        "processGroupId": spawned.process_group_id,
+                        "processGroupId": spawned.unix_processes.process_group_id,
                     }),
                 )
                 .await;
-                // `.app` 经 `open` 启动时跟踪到的 PID 属于 open 进程，借助
-                // remote-debugging 端口参数定位真正的 Electron 进程树。
-                let launch_marker = format!("--remote-debugging-port={debug_port}");
-                let stop_result = terminate_unix_codex_processes(
-                    app_dir,
-                    spawned.process_id,
-                    spawned.process_group_id,
-                    Some(launch_marker.as_str()),
-                )
-                .await
-                .map(|_| ());
+                let stop_result = async {
+                    // 握手失败时应用可能已启动，此时还没有保存它的进程身份。
+                    let processes = crate::process_tree::unix_process_snapshot().await?;
+                    if let Some(executable) = &app_executable {
+                        spawned
+                            .unix_processes
+                            .capture_app(&processes, executable, &launch_marker);
+                    }
+                    spawned.unix_processes.stop_from_snapshot(processes).await
+                }
+                .await;
                 if let Err(stop_error) = &stop_result {
                     error_log::record_failure_async(
                         "cleanup_failed",
@@ -854,7 +875,7 @@ pub(super) async fn spawn_codex(
                         serde_json::json!({
                             "appPath": app_dir,
                             "processId": spawned.process_id,
-                            "processGroupId": spawned.process_group_id,
+                            "processGroupId": spawned.unix_processes.process_group_id,
                         }),
                     )
                     .await;
@@ -975,7 +996,7 @@ const WINDOWS_CLI_RUNTIME_FILES: [&str; 4] = [
 
 #[cfg(any(windows, test))]
 fn sha256_file(path: &std::path::Path) -> Result<String> {
-    use sha2::{Digest, Sha256};
+    use crate::sha2::{Digest, Sha256};
     use std::io::Read;
 
     let mut file = std::fs::File::open(path)
@@ -1233,7 +1254,7 @@ fn publish_windows_staged_runtime(
     // hides it from `metadata`. The staging tree is already verified, so launch
     // from a sibling instead of dropping every runtime constraint.
     if staged_runtime_ready(staging, sources) {
-        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let suffix = crate::uuid::Uuid::new_v4().simple().to_string();
         let fallback = destination.with_file_name(format!("{hash_name}-{}", &suffix[..8]));
         let runtime_dir = if std::fs::rename(staging, &fallback).is_ok() {
             fallback
@@ -1302,7 +1323,7 @@ fn stage_windows_cli_runtime(
     target: &std::path::Path,
     local_app_data: &std::path::Path,
 ) -> Result<PathBuf> {
-    use sha2::{Digest, Sha256};
+    use crate::sha2::{Digest, Sha256};
 
     let sources = windows_cli_runtime_sources(target)?;
     let mut cache_hasher = Sha256::new();
@@ -1341,7 +1362,7 @@ fn stage_windows_cli_runtime(
 
     let staging = cache_root.join(format!(
         ".staging-{hash_name}-{}",
-        uuid::Uuid::new_v4().simple()
+        crate::uuid::Uuid::new_v4().simple()
     ));
     std::fs::create_dir(&staging)
         .with_context(|| format!("创建 Codex 运行暂存目录失败：{}", staging.display()))?;
@@ -1378,7 +1399,9 @@ fn windows_local_app_data(value: Option<std::ffi::OsString>) -> Result<PathBuf> 
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         // 浏览器辅助进程可能过滤 LOCALAPPDATA；Windows 已知文件夹查询不依赖该变量。
-        .or_else(|| directories::BaseDirs::new().map(|dirs| dirs.data_local_dir().to_path_buf()))
+        .or_else(|| {
+            crate::directories::BaseDirs::new().map(|dirs| dirs.data_local_dir().to_path_buf())
+        })
         .context("无法定位 Windows 本地应用数据目录，无法准备 Codex 用户运行目录")
 }
 
@@ -1412,6 +1435,7 @@ async fn prepare_cli_wrapper(
     subagent_gate_active: bool,
     runtime_config_overrides: &[String],
     misc_model: Option<&str>,
+    native_resume_url: Option<&str>,
 ) -> Result<CliWrapperLaunch> {
     let codey = std::env::current_exe().context("定位 Codey 兼容执行器失败")?;
     let source =
@@ -1438,7 +1462,7 @@ async fn prepare_cli_wrapper(
         .await
         .context("创建 Codex CLI 兼容校验端口失败")?;
     let port = listener.local_addr()?.port();
-    let token = uuid::Uuid::new_v4().to_string();
+    let token = crate::uuid::Uuid::new_v4().to_string();
     let marker_path = prepare_cli_wrapper_marker(&token).await;
     let overrides = serde_json::to_string(runtime_config_overrides)
         .context("序列化 Codex CLI 兼容运行时配置失败")?;
@@ -1476,20 +1500,95 @@ async fn prepare_cli_wrapper(
             marker_path.to_string_lossy().to_string(),
         ),
     ];
-    if let Ok(misc_model_path) = crate::codex_startup_patch::write_runtime_misc_model(misc_model) {
+    if let Some(url) = native_resume_url {
         environment.push((
-            crate::codex_startup_patch::CLI_WRAPPER_MISC_MODEL_FILE_ENV.to_string(),
-            misc_model_path.to_string_lossy().to_string(),
+            crate::codex_startup_patch::CLI_WRAPPER_NATIVE_RESUME_URL_ENV.to_string(),
+            url.to_string(),
         ));
+    }
+    let misc_model_owned = misc_model.map(str::to_owned);
+    let startup_catalog = crate::codex_startup_patch::runtime_override_string(
+        runtime_config_overrides,
+        "model_catalog_json",
+    );
+    let (misc_model_result, snapshot_error, catalog_pointer_result) =
+        tokio::task::spawn_blocking(move || {
+            let misc =
+                crate::codex_startup_patch::write_runtime_misc_model(misc_model_owned.as_deref());
+            let active_path = crate::codex_startup_patch::runtime_active_model_catalog_json_path();
+            let mut snapshot_error = None;
+            let pointer_target = match startup_catalog.as_deref() {
+                Some(source_path) => match std::fs::read(source_path)
+                    .with_context(|| format!("读取启动模型目录失败：{source_path}"))
+                    .and_then(|bytes| {
+                        crate::fs_util::atomic_write_private_with_parent(&active_path, &bytes)
+                            .map(|_| active_path.clone())
+                    }) {
+                    Ok(path) => Some(path),
+                    Err(error) => {
+                        let _ = crate::fs_util::remove_file_if_exists(&active_path);
+                        snapshot_error = Some(format!("{error:#}"));
+                        Some(std::path::PathBuf::from(source_path))
+                    }
+                },
+                None => {
+                    let _ = crate::fs_util::remove_file_if_exists(&active_path);
+                    None
+                }
+            };
+            let pointer = crate::codex_startup_patch::write_runtime_model_catalog_pointer(
+                pointer_target.as_deref(),
+                false,
+            );
+            (misc, snapshot_error, pointer)
+        })
+        .await
+        .context("写入运行时包装器状态文件的任务异常退出")?;
+    match misc_model_result {
+        Ok(misc_model_path) => {
+            environment.push((
+                crate::codex_startup_patch::CLI_WRAPPER_MISC_MODEL_FILE_ENV.to_string(),
+                misc_model_path.to_string_lossy().to_string(),
+            ));
+        }
+        Err(error) => {
+            error_log::record_failure(
+                "patch_failed",
+                "write_runtime_misc_model",
+                format!("{error:#}"),
+                serde_json::json!({}),
+            );
+        }
+    }
+    if let Some(error) = snapshot_error {
+        error_log::record_failure(
+            "patch_failed",
+            "snapshot_startup_model_catalog",
+            error,
+            serde_json::json!({}),
+        );
+    }
+    match catalog_pointer_result {
+        Ok(catalog_pointer_path) => {
+            environment.push((
+                crate::codex_startup_patch::CLI_WRAPPER_MODEL_CATALOG_FILE_ENV.to_string(),
+                catalog_pointer_path.to_string_lossy().to_string(),
+            ));
+        }
+        Err(error) => {
+            error_log::record_failure(
+                "patch_failed",
+                "write_runtime_model_catalog_pointer",
+                format!("{error:#}"),
+                serde_json::json!({}),
+            );
+        }
     }
     let input_relay_required = crate::codex_startup_patch::app_server_input_relay_required(
         runtime_config_overrides,
         misc_model,
     );
     if input_relay_required {
-        // 主进程补丁移除后，包装器环境是此变量唯一的投递通道：
-        // 让 Desktop 为本进程拉起 app-server CLI，经包装器转发请求。
-        environment.push(("CODEX_APP_SERVER_FORCE_CLI".to_string(), "1".to_string()));
         environment.extend(local_router_proxy_bypass_environment(
             runtime_config_overrides,
             std::env::var("NO_PROXY").ok().as_deref(),
@@ -1512,25 +1611,35 @@ async fn prepare_cli_wrapper(
         .context("写入 macOS Codex CLI 兼容入口的任务异常退出")??;
         path
     };
-    if input_relay_required {
-        environment.push((
-            crate::codex_startup_patch::CLI_WRAPPER_STDIN_RELAY_ENV.to_string(),
-            wrapper.to_string_lossy().to_string(),
-        ));
-    }
-    environment.insert(
-        0,
-        (
-            "CODEX_CLI_PATH".to_string(),
-            wrapper.to_string_lossy().to_string(),
-        ),
-    );
+    set_desktop_cli_environment(&mut environment, &wrapper, input_relay_required);
     Ok(CliWrapperLaunch {
         listener,
         token: token.into_bytes(),
         marker_path,
         environment,
     })
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn set_desktop_cli_environment(
+    environment: &mut Vec<(String, String)>,
+    wrapper: &std::path::Path,
+    input_relay_required: bool,
+) {
+    let wrapper = wrapper.to_string_lossy();
+    environment.insert(0, ("CODEX_CLI_PATH".into(), wrapper.to_string()));
+    if input_relay_required {
+        // CODEX_CLI_PATH 已让本机服务跳过共享守护进程。清空本机 WebSocket 覆盖即可，
+        // 全局强制 CLI 会让 durable 云端连接也启动本机服务，争用同一会话的写入锁。
+        environment.extend([
+            ("CODEX_APP_SERVER_FORCE_CLI".into(), "0".into()),
+            ("CODEX_APP_SERVER_WS_URL".into(), String::new()),
+            (
+                crate::codex_startup_patch::CLI_WRAPPER_STDIN_RELAY_ENV.into(),
+                wrapper.into_owned(),
+            ),
+        ]);
+    }
 }
 
 /// Local routing terminates at Codey's loopback listener. Keep that hop out of
@@ -2117,11 +2226,9 @@ pub(super) async fn prepare_codex_for_launch(app_dir: &std::path::Path) -> Resul
     #[cfg(not(windows))]
     let _ = app_dir;
     #[cfg(target_os = "macos")]
-    if macos_codex_is_running(app_dir).await? {
-        terminate_unix_codex_processes(app_dir, None, None, None)
-            .await
-            .context("停止正在运行的 Codex 失败")?;
-    }
+    stop_running_macos_codex(app_dir)
+        .await
+        .context("停止正在运行的 Codex 失败")?;
     Ok(())
 }
 
@@ -2143,7 +2250,7 @@ fn spawn_command(command: Vec<String>, environment: &[(String, String)]) -> Resu
         child: Some(child),
         process_id,
         #[cfg(unix)]
-        process_group_id: process_id,
+        unix_processes: UnixCodexProcesses::for_child(process_id),
         performance_status: String::new(),
         performance_detail: String::new(),
         startup_injection_mode: String::new(),
@@ -2302,6 +2409,26 @@ mod windows_exit_tests {
 mod cli_wrapper_tests {
     use super::*;
 
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn desktop_relay_keeps_the_durable_host_on_its_own_websocket() {
+        let wrapper = std::path::Path::new("codey-wrapper");
+        let mut environment = Vec::new();
+        set_desktop_cli_environment(&mut environment, wrapper, true);
+        let vars = std::collections::HashMap::<_, _>::from_iter(environment);
+        assert_eq!(vars["CODEX_CLI_PATH"], "codey-wrapper");
+        assert_eq!(
+            vars[crate::codex_startup_patch::CLI_WRAPPER_STDIN_RELAY_ENV],
+            vars["CODEX_CLI_PATH"]
+        );
+        assert_eq!(vars["CODEX_APP_SERVER_FORCE_CLI"], "0");
+        assert_eq!(vars["CODEX_APP_SERVER_WS_URL"], "");
+
+        let mut direct = Vec::new();
+        set_desktop_cli_environment(&mut direct, wrapper, false);
+        assert_eq!(direct, [("CODEX_CLI_PATH".into(), "codey-wrapper".into())]);
+    }
+
     #[cfg(windows)]
     #[test]
     fn local_router_proxy_bypass_merges_loopback_entries_without_changing_direct_mode() {
@@ -2399,7 +2526,7 @@ mod cli_wrapper_tests {
     ) -> (CliWrapperHandshake, PathBuf) {
         let marker_path = std::env::temp_dir().join(format!(
             "codey-cli-wrapper-test-{}.json",
-            uuid::Uuid::new_v4().simple()
+            crate::uuid::Uuid::new_v4().simple()
         ));
         (
             CliWrapperHandshake {
@@ -2694,7 +2821,7 @@ mod cli_wrapper_tests {
             #[cfg(windows)]
             startup_process: None,
             #[cfg(unix)]
-            process_group_id: process_id,
+            unix_processes: UnixCodexProcesses::for_child(process_id),
             performance_status: String::new(),
             performance_detail: String::new(),
             startup_injection_mode: String::new(),
@@ -2833,7 +2960,7 @@ mod cli_wrapper_tests {
 
     #[test]
     fn windows_local_app_data_recovers_filtered_environment() {
-        let system_directory = directories::BaseDirs::new().unwrap();
+        let system_directory = crate::directories::BaseDirs::new().unwrap();
         for value in [None, Some("".into()), Some("relative-directory".into())] {
             assert_eq!(
                 windows_local_app_data(value).unwrap(),

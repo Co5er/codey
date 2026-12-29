@@ -162,7 +162,15 @@ pub(crate) fn valid_reasoning_effort(value: &Value) -> bool {
         || value.as_str().is_some_and(|v| {
             matches!(
                 v,
-                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+                "none"
+                    | "minimal"
+                    | "low"
+                    | "medium"
+                    | "high"
+                    | "xhigh"
+                    | "max"
+                    | "ultra"
+                    | "persistent"
             )
         })
 }
@@ -220,7 +228,7 @@ fn confirmed_model(home: &Path, thread_id: &str) -> Result<Option<ConfirmedModel
             .as_ref()
             .is_some_and(|v| !valid_reasoning_effort(v))
         || record.selected_at_ms
-            > chrono::Utc::now()
+            > crate::chrono::Utc::now()
                 .timestamp_millis()
                 .saturating_add(300_000)
     {
@@ -287,7 +295,7 @@ fn remember_settings_with_lock_timeout(
         bail!("无效的推理强度设置");
     }
     let home = home.canonicalize().context("找不到 Codex 数据目录")?;
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = crate::chrono::Utc::now().timestamp_millis();
     let selected_at_ms = selected_at_ms
         .filter(|v| *v > 0 && *v <= now.saturating_add(300_000))
         .unwrap_or(now);
@@ -364,6 +372,7 @@ fn remember_settings_with_lock_timeout(
 struct IndexedSessionModel {
     provider: Option<String>,
     conflicting_providers: bool,
+    creator_account_id: Option<String>,
     model: Option<(String, Option<String>)>,
     rollout: Option<PathBuf>,
 }
@@ -383,10 +392,11 @@ fn read_index(home: &Path, thread_id: &str) -> Result<IndexedSessionModel> {
         }
         let column = |name: &'static str| if columns.contains(name) { name } else { "NULL" };
         let sql = format!(
-            "SELECT {}, {}, {} FROM threads WHERE id=?1 LIMIT 1",
+            "SELECT {}, {}, {}, {} FROM threads WHERE id=?1 LIMIT 1",
             column("model"),
             column("model_provider"),
-            column("rollout_path")
+            column("rollout_path"),
+            column("creator_account_id")
         );
         let row = db
             .query_row(&sql, [thread_id], |row| {
@@ -394,15 +404,17 @@ fn read_index(home: &Path, thread_id: &str) -> Result<IndexedSessionModel> {
                     row.get::<_, Option<String>>(0)?,
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
                 ))
             })
             .optional()?;
-        if let Some((model, saved_provider, saved_rollout)) = row {
+        if let Some((model, saved_provider, saved_rollout, creator)) = row {
             if let Some(provider) = saved_provider.as_ref().filter(|p| !p.trim().is_empty()) {
                 if let Some(indexed) = &index.provider {
                     index.conflicting_providers |= indexed != provider;
                 } else {
                     index.provider = Some(provider.clone());
+                    index.creator_account_id = creator.filter(|id| !id.trim().is_empty());
                 }
             }
             if index.model.is_none() {
@@ -441,13 +453,34 @@ impl<'a> SessionModelReader<'a> {
             .filter(|_| !self.index.conflicting_providers)
     }
 
+    #[cfg(any(windows, target_os = "macos", test))]
+    pub(crate) fn matches_rollout_path(&self, path: &Path) -> Result<bool> {
+        let Some(indexed) = &self.index.rollout else {
+            return Ok(false);
+        };
+        Ok(path.is_absolute()
+            && checked_path(&self.home, indexed)? == checked_path(&self.home, path)?)
+    }
+
+    pub(crate) fn native_route_provider_id(&self) -> Option<String> {
+        self.index
+            .creator_account_id
+            .as_deref()
+            .filter(|_| self.provider() == Some("openai"))
+            .map(crate::config::official_profile_id)
+    }
+
     pub(crate) fn read_model(&self) -> Result<Value> {
-        read_saved_model(
+        let mut saved = read_saved_model(
             &self.home,
             self.thread_id,
             self.index.model.clone(),
             self.index.rollout.clone(),
-        )
+        )?;
+        if let Some(id) = self.native_route_provider_id() {
+            saved["nativeRouteProviderId"] = id.into();
+        }
+        Ok(saved)
     }
 }
 
@@ -487,10 +520,12 @@ fn read_saved_model(
         Some((model, provider, effort)) => model_response(thread_id, model, provider, effort),
         None => json!({"status":"missing", "threadId":thread_id}),
     };
-    let Some(rollout) =
-        rollout.or_else(|| crate::message_delete::find_rollout_file_by_session_id(home, thread_id))
-    else {
-        return Ok(fallback());
+    let rollout = match rollout {
+        Some(path) => path,
+        None => match crate::message_delete::find_rollout_file_by_session_id(home, thread_id)? {
+            Some(path) => path,
+            None => return Ok(fallback()),
+        },
     };
     let path = checked_path(home, &rollout)?;
     let model = read_rollout_model(&path, thread_id)?;
@@ -608,7 +643,7 @@ fn scan_rollout_model(
     reader: &mut BoundedRolloutReader<impl BufRead>,
     thread_id: &str,
 ) -> Result<Option<RolloutModelTuple>> {
-    let max_timestamp_ms = chrono::Utc::now()
+    let max_timestamp_ms = crate::chrono::Utc::now()
         .timestamp_millis()
         .saturating_add(300_000);
     let mut model = None;
@@ -646,7 +681,7 @@ fn scan_rollout_model(
                 payload.model_provider.or_else(|| session_provider.clone()),
                 record["timestamp"]
                     .as_str()
-                    .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                    .and_then(|value| crate::chrono::DateTime::parse_from_rfc3339(value).ok())
                     .map(|value| value.timestamp_millis())
                     .filter(|value| *value > 0 && *value <= max_timestamp_ms),
                 payload
@@ -810,9 +845,10 @@ pub(crate) fn resolve_rollout_path(home: &Path, thread_id: &str) -> Result<Optio
             break;
         }
     }
-    rollout
-        .filter(|p| p.is_file())
-        .or_else(|| crate::message_delete::find_rollout_file_by_session_id(&home, thread_id))
+    if let Some(path) = rollout.filter(|p| p.is_file()) {
+        return checked_path(&home, &path).map(Some);
+    }
+    crate::message_delete::find_rollout_file_by_session_id(&home, thread_id)?
         .map(|path| checked_path(&home, &path))
         .transpose()
 }
@@ -821,14 +857,23 @@ pub(crate) fn resolve_rollout_path(home: &Path, thread_id: &str) -> Result<Optio
 // 官方直连的原始模型名保留为无前缀值；调用方只能向官方同模型尝试完整重放，
 // 不能据此推断原账号或把历史标记为可移植。
 pub(crate) fn native_compaction_source(home: &Path, thread_id: &str) -> Result<Option<String>> {
-    let Some(rollout) = resolve_rollout_path(home, thread_id)? else {
-        return Ok(None);
+    let session = SessionModelReader::open(home, thread_id)?;
+    let home = &session.home;
+    let rollout = match session.index.rollout.clone() {
+        Some(path) if path.try_exists()? => path,
+        _ => match crate::message_delete::find_rollout_file_by_session_id(home, thread_id)? {
+            Some(path) => path,
+            None => return Ok(None),
+        },
     };
     let mut identity = RolloutIdentity::default();
     let mut source = None;
     let mut native_history = false;
+    let mut scoped_route = None;
+    let mut applied_openai_model = None;
+    let mut legacy_openai = false;
     let mut provider = None;
-    let file = File::open(rollout)?;
+    let file = File::open(checked_path(home, &rollout)?)?;
     let len = file.metadata()?.len();
     let mut reader = BoundedRolloutReader::with_line_limit(
         BufReader::with_capacity(ROLLOUT_READ_BUFFER_BYTES, file.take(len)),
@@ -839,8 +884,13 @@ pub(crate) fn native_compaction_source(home: &Path, thread_id: &str) -> Result<O
             identity.require_owner()?;
             continue;
         };
-        identity.observe(&record, thread_id)?;
+        let first = identity.observe(&record, thread_id)?;
         let payload = &record["payload"];
+        if first {
+            legacy_openai = session.index.creator_account_id.is_none()
+                && payload.get("account_scoped").is_none()
+                && payload.get("creator_account_id").is_none();
+        }
         if matches!(
             record["type"].as_str(),
             Some("session_meta" | "turn_context")
@@ -858,6 +908,21 @@ pub(crate) fn native_compaction_source(home: &Path, thread_id: &str) -> Result<O
                 provider = None;
             }
         }
+        // 只有绑定账号的原生对话才能用创建账号补全线路，不能用当前默认账号推断密文来源。
+        if first
+            && payload["account_scoped"] == true
+            && payload["model_provider"] == "openai"
+            && payload["creator_account_id"].as_str() == session.index.creator_account_id.as_deref()
+        {
+            scoped_route = session.native_route_provider_id();
+        }
+        if own_settings(&record, thread_id) {
+            let settings = &payload["thread_settings"];
+            applied_openai_model = settings["model"]
+                .as_str()
+                .filter(|_| settings["model_provider_id"] == "openai")
+                .map(str::to_owned);
+        }
         if let Some("compacted") = record["type"].as_str() {
             source = None;
             let has_native = payload["replacement_history"]
@@ -874,14 +939,27 @@ pub(crate) fn native_compaction_source(home: &Path, thread_id: &str) -> Result<O
             if has_native {
                 source = payload["resume_metadata"]["previous_turn_settings"]["model"]
                     .as_str()
-                    .filter(|model| {
-                        model.split_once('/').is_some_and(|(provider, model)| {
-                            !provider.is_empty() && !model.is_empty()
-                        }) || (!model.is_empty()
-                            && !model.contains('/')
-                            && provider.as_deref() == Some("openai"))
-                    })
-                    .map(str::to_owned);
+                    .filter(|model| !model.trim().is_empty())
+                    .and_then(|model| {
+                        if crate::model_id::parse_alias(model).is_some() {
+                            return Some(model.to_owned());
+                        }
+                        // 老会话没有账号归属字段，只能沿用压缩前已确认的官方模型。
+                        if identity.current_session
+                            && legacy_openai
+                            && provider.as_deref() == Some("openai")
+                        {
+                            return Some(model.to_owned());
+                        }
+                        if !identity.current_session
+                            || applied_openai_model.as_deref() != Some(model)
+                        {
+                            return None;
+                        }
+                        scoped_route
+                            .as_deref()
+                            .map(|route| crate::model_id::model_alias(route, model))
+                    });
             }
         }
     }
@@ -1225,7 +1303,7 @@ mod tests {
     #[test]
     fn applied_settings_respect_confirmed_time_and_effort_presence() {
         let home = rollout_home();
-        let confirmed_at = chrono::DateTime::parse_from_rfc3339("2026-01-02T00:00:00Z")
+        let confirmed_at = crate::chrono::DateTime::parse_from_rfc3339("2026-01-02T00:00:00Z")
             .unwrap()
             .timestamp_millis();
         remember_settings(
@@ -1473,7 +1551,7 @@ mod tests {
         )
         .unwrap();
         model_history(home.path(), Some("2026-01-01T00:00:00Z"), "old-model");
-        let selected = chrono::DateTime::parse_from_rfc3339("2026-01-02T00:00:00Z")
+        let selected = crate::chrono::DateTime::parse_from_rfc3339("2026-01-02T00:00:00Z")
             .unwrap()
             .timestamp_millis();
         remember_settings(
@@ -1516,9 +1594,9 @@ mod tests {
             ("negative", Some(-1)),
             ("future", Some(i64::MAX)),
         ] {
-            let before = chrono::Utc::now().timestamp_millis();
+            let before = crate::chrono::Utc::now().timestamp_millis();
             remember_settings(home.path(), id, "route/model", None, time).unwrap();
-            let after = chrono::Utc::now().timestamp_millis();
+            let after = crate::chrono::Utc::now().timestamp_millis();
             let record = confirmed_model(&home.path().canonicalize().unwrap(), id)
                 .unwrap()
                 .unwrap();
@@ -1671,7 +1749,7 @@ mod tests {
             .write(true)
             .open(&lock_path)
             .unwrap();
-        fs2::FileExt::lock_exclusive(&file_lock).unwrap();
+        file_lock.lock().unwrap();
         let (started_tx, started_rx) = mpsc::channel();
         let (completed_tx, completed_rx) = mpsc::channel();
 
@@ -1700,7 +1778,7 @@ mod tests {
             }
             // 模拟本进程的慢写入超过文件锁额度，排队通知应继续等待。
             let premature = completed_rx.recv_timeout(Duration::from_millis(150));
-            fs2::FileExt::unlock(&file_lock).unwrap();
+            file_lock.unlock().unwrap();
             drop(local_guard);
             assert!(matches!(premature, Err(mpsc::RecvTimeoutError::Timeout)));
             for _ in 0..2 {
@@ -1754,6 +1832,54 @@ mod tests {
             )
             .unwrap();
             assert!(native_compaction_source(home.path(), "saved").is_err());
+        }
+    }
+
+    #[test]
+    fn native_compaction_requires_matching_account_and_settings_for_bare_models() {
+        let home = tempfile::tempdir().unwrap();
+        let db = Connection::open(home.path().join("state_5.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE threads (id TEXT, rollout_path TEXT, model_provider TEXT, creator_account_id TEXT);
+            INSERT INTO threads VALUES ('saved','session.jsonl','openai','original');").unwrap();
+        let owner = json!({"type":"session_meta","payload":{"id":"saved", "model_provider":"openai",
+            "account_scoped":true,"creator_account_id":"original"}});
+        let settings = json!({"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"saved",
+            "thread_settings":{"model_provider_id":"openai","model":"shared"}}});
+        let compacted = json!({"type":"compacted","payload":{
+            "replacement_history":[{"type":"compaction","encrypted_content":"opaque"}],
+            "resume_metadata":{"previous_turn_settings":{"model":"shared"}}
+        }});
+        let records = [
+            owner,
+            settings,
+            compacted,
+            json!({"type":"turn_context","payload":{"model":"target/new"}}),
+        ];
+        write_rollout(home.path(), &records);
+        assert_eq!(
+            native_compaction_source(home.path(), "saved")
+                .unwrap()
+                .as_deref(),
+            Some("codey-official-account-original/shared")
+        );
+        for (index, key, value) in [
+            (0, "/payload/account_scoped", json!(false)),
+            (0, "/payload/creator_account_id", json!("different")),
+            (1, "/payload/thread_id", json!("parent")),
+            (1, "/payload/thread_settings/model", json!("different")),
+            (
+                1,
+                "/payload/thread_settings/model_provider_id",
+                json!("codey_router"),
+            ),
+        ] {
+            let mut changed = records.clone();
+            *changed[index].pointer_mut(key).unwrap() = value;
+            write_rollout(home.path(), &changed);
+            assert!(
+                native_compaction_source(home.path(), "saved").is_err(),
+                "{key}"
+            );
         }
     }
 
@@ -2037,6 +2163,32 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("不匹配")
+        );
+    }
+
+    #[test]
+    fn remembers_and_reads_persistent_reasoning_effort() {
+        let home = tempfile::tempdir().unwrap();
+        let persistent = json!("persistent");
+        assert!(valid_reasoning_effort(&persistent));
+        super::remember_settings(
+            home.path(),
+            "saved",
+            "route/gpt-6.3-astra",
+            Some("codey_router"),
+            Some(1_700_000_000_000),
+            Some(&persistent),
+        )
+        .unwrap();
+        assert_eq!(
+            read(home.path(), "saved").unwrap(),
+            json!({
+                "status": "ok",
+                "threadId": "saved",
+                "model": "route/gpt-6.3-astra",
+                "modelProvider": "codey_router",
+                "reasoningEffort": "persistent"
+            })
         );
     }
 }

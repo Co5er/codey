@@ -110,3 +110,19 @@ test("injection refuses unrelated changes instead of overwriting a lockfile", as
     assert.equal(await readFile(join(root, "Cargo.lock"), "utf8"), changed);
   });
 });
+
+test("local release preserves staged dependencies and rejects later unstaged edits", async () => {
+  await fixture(async ({ root, files, git, build }) => {
+    const path = join(root, "Cargo.toml");
+    const local = files["Cargo.toml"] + 'zstd = "0.13"\n';
+    await writeFile(path, local);
+    await git("add", "Cargo.toml");
+    await assert.rejects(prepareReleaseVersion(build, root), /已有其他修改/);
+    await writeFile(path, local + 'another = "1"\n');
+    await assert.rejects(prepareReleaseVersion(build, root, { staged: true }), /已有其他修改/);
+    await writeFile(path, local);
+    await prepareReleaseVersion(build, root, { staged: true });
+    assert.match(await readFile(path, "utf8"), /zstd = "0\.13"/);
+    assert.equal(JSON.parse(await readFile(join(root, "package.json"), "utf8")).version, build.version);
+  });
+});

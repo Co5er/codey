@@ -10,12 +10,12 @@ const patchSource = await readFile(
 const assetUrl = "app://-/assets/async/76344.88a5c21495.js";
 const quotaFixture = [
   "function render(model,host,quotaReason){",
-  "let nK=host,ty=false,nQ=quotaReason;",
+  "let nK=host,ty=false,nQ=quotaReason,extension=null;",
   "const{activeMode:n8,modelSettings:n9}={activeMode:{settings:{model}},modelSettings:null};",
   "let{agentMode:ov}={agentMode:\"default\"};",
   "const submission={activeCollaborationMode:n8,agentMode:ov,resolvedHostId:nK,useAsbDirect:false};",
-  "let oF=void 0!==ty&&ty&&\"caller-disabled\";",
-  "let e2=[oF,nQ].filter(Boolean);let oJ=e2.join(\",\");",
+  "let rn=ty||extension?.pending,oF=ty&&\"caller-disabled\",rb=extension?.disabledReason,oW=ty&&\"read-only-ssh-chat\";",
+  "let e2=[oF,rb,oW,nQ].filter(Boolean);let oJ=e2.join(\",\");",
   "const view={submitDisabledReasons:oJ,onSubmitLocal:null};",
   "return view.submitDisabledReasons;",
   "}",
@@ -76,7 +76,7 @@ test("large rewritten assets are not retained in the patch script maps", () => {
 
 test("failed gate deduplication is isolated by source and repeated patches stay identical", () => {
   const harness = loadPatch();
-  const incompatible = "supportsIndependentSpeedModes ultrafast_mode";
+  const incompatible = "supportsIndependentSpeedModes ultrafast_mode \"default-service-tier\"";
   assert.equal(harness.patch(incompatible), incompatible);
   assert.equal(harness.patch(incompatible), incompatible);
   assert.deepEqual(
@@ -99,4 +99,34 @@ test("failed gate deduplication is isolated by source and repeated patches stay 
   assert.equal(first, second);
   assert.match(first, /\/\*codey-local-quota-gate\*\//);
   assert.equal(harness.logs.length, 2);
+});
+
+test("CDP distinguishes deduplicated failures from clean patches without hashing clean assets", async () => {
+  const service = await readFile(new URL("../backend/src/renderer_asset_patch.rs", import.meta.url), "utf8");
+  const [, call] = service.match(/const PATCH_CALL_FUNCTION: &str = r#"([\s\S]*?)"#;/);
+  let multiplications = 0;
+  const math = Object.create(Math);
+  math.imul = (a, b) => { multiplications++; return Math.imul(a, b); };
+  const previous = () => assert.fail("CDP should collect patch errors in the response");
+  const context = vm.createContext({ URL, Math: math, __codeyPatchLog: previous, console: { error() {} } });
+  const evaluate = vm.runInContext(`${patchSource}\n(${call})`, context);
+  const clean = evaluate(assetUrl, quotaFixture);
+  assert.equal(clean.installed, true);
+  assert.equal(clean.cachedFailures, 0);
+  assert.equal(clean.logs.length, 0);
+  assert.equal(multiplications, 0);
+  const broken = quotaFixture + '// supportsIndependentSpeedModes ultrafast_mode "default-service-tier"';
+  const first = evaluate(assetUrl, broken);
+  assert.equal(first.logs.length, 1);
+  assert.equal(first.cachedFailures, 0);
+  assert.ok(multiplications > 0);
+  const repeated = evaluate(assetUrl, broken);
+  assert.match(repeated.patched, /codey-local-quota-gate/);
+  assert.equal(repeated.patched, first.patched);
+  assert.equal(repeated.logs.length, 0);
+  assert.equal(repeated.cachedFailures, 1);
+  assert.equal(context.__codeyPatchLog, previous);
+  const repaired = evaluate(assetUrl, quotaFixture);
+  assert.equal(repaired.cachedFailures, 0);
+  assert.equal(repaired.patched, clean.patched);
 });

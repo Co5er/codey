@@ -235,6 +235,7 @@ impl WebSocketResponsesDownstream {
             stream_id: None,
             adapted_history: AdaptedResponsesHistory::default(),
             native_history: NativeResponsesHistory::default(),
+            requested_full_input: None,
             steering: SteeringState::default(),
             pending_interrupt: None,
             interrupt_forwarding: false,
@@ -626,23 +627,31 @@ impl WebSocketResponsesDownstream {
         evict: &mut oneshot::Receiver<()>,
         idle_deadline: tokio::time::Instant,
     ) -> Result<Option<WebSocketMessage>> {
-        // 合成 previous_response_id 只存在这条 socket 的历史里，空闲超时不能
-        // 关掉它，否则 Codex 复用连接时会丢掉续接。连接数超出上限时另有回收。
+        // 合成 previous_response_id 存在这条 socket 的历史里，给有状态连接保留与
+        // NATIVE_HISTORY_TTL 一致的 30 分钟空闲上限，防止空闲连接永久占死并发与内存许可。
         let stateful = self.adapted_history.last.is_some() || self.native_history.has_history();
+        let effective_deadline = if stateful {
+            tokio::time::Instant::now() + Duration::from_secs(30 * 60)
+        } else {
+            idle_deadline
+        };
         let outcome = {
             let read = self.socket.next();
             tokio::pin!(read);
-            let idle = tokio::time::sleep_until(idle_deadline);
+            let idle = tokio::time::sleep_until(effective_deadline);
             tokio::pin!(idle);
             tokio::select! {
                 biased;
                 _ = &mut *evict => IdleDownstreamWait::Evicted,
                 message = &mut read => IdleDownstreamWait::Message(message),
-                _ = &mut idle, if !stateful => IdleDownstreamWait::TimedOut,
+                _ = &mut idle => IdleDownstreamWait::TimedOut,
             }
         };
         match outcome {
-            IdleDownstreamWait::Evicted => Ok(None),
+            IdleDownstreamWait::Evicted => {
+                let _ = self.close(None).await;
+                Ok(None)
+            }
             IdleDownstreamWait::Message(message) => idle_downstream_message(message),
             IdleDownstreamWait::TimedOut => {
                 let _ = self.close(None).await;
@@ -683,11 +692,29 @@ impl WebSocketResponsesDownstream {
         discard_opaque_reasoning: bool,
         probe: Option<&RouteRequestLogProbe>,
     ) -> Result<UpstreamWebSocketAttempt> {
+        // 自动换号放弃时，经原路径补发被暂存的首个账号 429。
+        if let Some(rejection) = account_failover::take_ws_replay() {
+            return self
+                .deliver_account_rejection(rejection, route, probe)
+                .await;
+        }
         self.interrupt_forwarding = true;
         let result = self
             .proxy_upstream_websocket_impl(route, headers, body, discard_opaque_reasoning, probe)
             .await;
         self.interrupt_forwarding = false;
+        if let Ok(UpstreamWebSocketAttempt::UseHttp(reason)) = &result {
+            let _ = codey_runtime_core::diagnostic_log::append_diagnostic_log(
+                "local_router.ws_fallback_http",
+                json!({
+                    "routeId": route.provider_id.as_str(),
+                    "routeName": route.route_name.as_str(),
+                    "upstreamAuthority": route.upstream_authority.as_str(),
+                    "reason": reason,
+                    "requestId": current_router_request_id(),
+                }),
+            );
+        }
         result
     }
 
@@ -775,6 +802,19 @@ impl WebSocketResponsesDownstream {
         let history_key = self
             .native_history
             .prepare_for_route(route, effective_auth, body);
+        if previous_response_key
+            .is_some_and(|id| self.requested_full_input == Some((history_key, id)))
+        {
+            // 客户端没有按要求重发完整输入时，不能把同一条增量再交给 WS 或 HTTP。
+            let failure = ResponsesFailure::new(
+                400,
+                "context_not_recoverable",
+                "此响应已请求过完整上下文，请从原会话重新发送完整输入".into(),
+                Some(route),
+            );
+            write_probed_websocket_failure(self, &failure, probe).await?;
+            return Ok(UpstreamWebSocketAttempt::Completed);
+        }
         let backoff_key =
             UpstreamWebSocketBackoffKey::for_route(route, upstream_url, effective_auth);
         // 同线路的其他会话可能已经报告故障；缓存连接也必须遵守共享退避。
@@ -815,7 +855,17 @@ impl WebSocketResponsesDownstream {
         }
         let collaboration_alias = current_collaboration_alias();
         if restored_history {
-            let _ = restore_codey_compaction_summaries(body);
+            if let Err(error) = restore_codey_compaction_summaries(body) {
+                record_router_failure_nonblocking(
+                    "local_router_ws_compaction_summary_restore_failed",
+                    "proxy_upstream_websocket_impl",
+                    format!("{error:#}"),
+                    json!({
+                        "routeId": route.provider_id.as_str(),
+                        "requestId": current_router_request_id(),
+                    }),
+                );
+            }
             if !route.official_account {
                 normalize_responses_tool_parameter_roots(body);
             }
@@ -826,6 +876,7 @@ impl WebSocketResponsesDownstream {
                 discard_opaque_reasoning,
                 collaboration_alias.as_ref(),
             );
+            account_ciphertext::filter(body, route, false);
         }
         if route.uses_siwc()
             && let Err(error) = sanitize_siwc_websocket_request(body)
@@ -942,6 +993,15 @@ impl WebSocketResponsesDownstream {
             .to_string();
         // 必须按实际发送的正文判断；重连时可能已经移除了 previous_response_id。
         let mut can_recover_persisted_context = responses_previous_response_id(body).is_some();
+        // 仅当前官方账号、原模型、原连接实际发出的续接可让 Codex 重建输入。
+        // 与换号及 HTTP 回退的首事件判断分开，额度通知不放宽其他重试条件。
+        let mut reset_id = previous_response_key.filter(|_| {
+            can_recover_persisted_context
+                && route.official_account
+                && cached_matches
+                && effective_auth == auth_identity
+                && self.native_history.matches_pending_owner(history_key)
+        });
         // 被拒密文只会出现在客户端带来的完整历史里；续接请求改走 HTTP 还要额外恢复历史。
         let mut can_retry_rejected_reasoning = !can_recover_persisted_context;
         let message_body = body
@@ -956,8 +1016,7 @@ impl WebSocketResponsesDownstream {
         let message = serialize_responses_websocket_request(body)
             .context("序列化 Responses WebSocket 上游请求失败")?;
 
-        // 发送后通常不能重放。唯一例外是首事件明确拒绝持久化续接且没有执行迹象，
-        // 此时仍须验证完整历史，才能通过 HTTP 继续当前请求。
+        // 发送后不能盲目重放。明确拒绝续接、且没有执行迹象时才允许恢复。
         if let Some(probe) = probe {
             probe.record_upstream_body(RequestBodySummary::from_responses_body(
                 body,
@@ -1026,6 +1085,7 @@ impl WebSocketResponsesDownstream {
         let mut read_idle_deadline = tokio::time::Instant::now() + UPSTREAM_READ_IDLE_TIMEOUT;
         let mut response_bytes = 0_usize;
         let mut saw_upstream_event = false;
+        let mut first_success = Some(|| account_cooldown::observe_success(route, &upstream_model));
         let mut http_stream = http_stream;
         let mut http_background = http_background;
         let mut http_type = http_type;
@@ -1123,6 +1183,7 @@ impl WebSocketResponsesDownstream {
                                         .is_some() =>
                                 {
                                     can_recover_persisted_context = false;
+                                    reset_id = None;
                                     can_retry_rejected_reasoning = false;
                                     self.forward_pending_interrupt(&mut upstream, &backoff_key)
                                         .await?;
@@ -1139,6 +1200,7 @@ impl WebSocketResponsesDownstream {
                             .is_some() =>
                     {
                         can_recover_persisted_context = false;
+                        reset_id = None;
                         can_retry_rejected_reasoning = false;
                         self.forward_pending_interrupt(&mut upstream, &backoff_key)
                             .await?;
@@ -1213,7 +1275,11 @@ impl WebSocketResponsesDownstream {
                                 .is_none())
                     {
                         can_recover_persisted_context = false;
+                        reset_id = None;
                         can_retry_rejected_reasoning = false;
+                        if let Some(observe) = first_success.take() {
+                            observe();
+                        }
                         if let Some(probe) = probe
                             && probe.tracks_live_output()
                         {
@@ -1249,11 +1315,50 @@ impl WebSocketResponsesDownstream {
                     let only_event_in_frame = single_event.is_some() || events.len() == 1;
                     let mut raw_json_text = raw_json_text;
                     for mut event in single_event.into_iter().chain(events) {
+                        let first_event =
+                            can_recover_persisted_context || can_retry_rejected_reasoning;
                         let persisted_context_rejected =
                             responses_event_rejects_persisted_context(&event);
+                        if let Some(id) = reset_id {
+                            if only_event_in_frame
+                                && persisted_context_rejected
+                                && !self.steering.controls_sent
+                                && self.pending_interrupt.is_none()
+                                && is_explicit_previous_response_rejection(&event)
+                            {
+                                // 让 Codex 从本地记录还原调用和结果。丢弃当前上游连接；
+                                // 这里不再发送第二份请求，不改账号绑定或线路 WS 退避。
+                                self.requested_full_input = Some((history_key, id));
+                                self.native_history.mark_continuation_rejected();
+                                let reset = json!({"type":"error","status":400,"error":{
+                                    "type":"invalid_request_error","param":"previous_response_id",
+                                    "code":"previous_response_not_found",
+                                    "message":"上游无法续接已保存的响应，请重新发送完整输入"
+                                }});
+                                if let Some(probe) = probe {
+                                    probe.mark_upstream_error_summary(&redact_upstream_error_text(
+                                        &event.to_string(),
+                                        route,
+                                    ));
+                                    probe.finish_upstream_attempt(
+                                        crate::route_request_log::AttemptOutcome::Failed,
+                                        crate::route_request_log::AttemptPhase::ResponseBody,
+                                    );
+                                    probe.mark_fallback("websocket_full_input_requested");
+                                    probe.observe_event(&reset);
+                                }
+                                self.write_event(&reset).await?;
+                                return Ok(UpstreamWebSocketAttempt::Completed);
+                            }
+                            if !only_event_in_frame || !is_quota_notice_only(&event) {
+                                reset_id = None;
+                            }
+                        }
                         if can_recover_persisted_context
                             && only_event_in_frame
                             && persisted_context_rejected
+                            && !self.steering.controls_sent
+                            && self.pending_interrupt.is_none()
                             && persisted_rejection_has_no_execution(&event)
                         {
                             // HTTP 使用当前请求头身份；刷新令牌及工具历史校验沿用既有规则。
@@ -1337,6 +1442,34 @@ impl WebSocketResponsesDownstream {
                             );
                         }
                         if responses_event_is_failure(&event) {
+                            let hit = account_cooldown::observe_ws_failure(
+                                route,
+                                &upstream_model,
+                                &event,
+                            );
+                            // 换号放弃时由 deliver_account_rejection 按下面同样的顺序补发。
+                            if account_failover::withhold_ws_rejection(
+                                probe,
+                                route,
+                                &event,
+                                raw_json_text.as_deref(),
+                                hit.as_ref(),
+                                first_event
+                                    && only_event_in_frame
+                                    && persisted_rejection_has_no_execution(&event),
+                                &upstream_model,
+                                upstream_url,
+                            ) {
+                                restore_http_request_fields(
+                                    body,
+                                    http_stream.take(),
+                                    http_background.take(),
+                                    http_type.take(),
+                                );
+                                return Ok(UpstreamWebSocketAttempt::UseHttp(
+                                    account_failover::WS_REJECTED,
+                                ));
+                            }
                             if let Some(probe) = probe {
                                 let original = raw_json_text
                                     .as_deref()
@@ -1359,7 +1492,14 @@ impl WebSocketResponsesDownstream {
                             }
                             raw_json_text = None;
                             normalize_response_failure(&mut event, None);
+                        } else if let Some(observe) = first_success.take_if(|_| {
+                            event["type"].as_str().is_some_and(|ty| {
+                                ty.starts_with("response.") && ty != "response.rate_limits.updated"
+                            })
+                        }) {
+                            observe();
                         }
+                        account_ciphertext::observe_event(&event);
                         if let Some(probe) = probe {
                             probe.observe_event(&event);
                         }
@@ -1376,7 +1516,13 @@ impl WebSocketResponsesDownstream {
                             // WebSocket frames must be normalized to bare JSON
                             // before they are sent to Codex.
                             self.terminal_started |= terminal;
-                            self.native_history.observe(&event);
+                            if self.native_history.observe(&event)
+                                && !event["response"]["id"]
+                                    .as_str()
+                                    .is_some_and(is_codey_synthetic_response_id)
+                            {
+                                self.adapted_history.clear_all();
+                            }
                             let renumbered = self.steering.sequence_response_event(&mut event);
                             self.steering.observe(&event);
                             if renumbered {
@@ -1752,12 +1898,48 @@ fn responses_event_rejects_persisted_context(event: &Value) -> bool {
     })
 }
 
+fn is_quota_notice_only(event: &Value) -> bool {
+    matches!(
+        event["type"].as_str(),
+        Some("codex.rate_limits" | "response.rate_limits.updated")
+    ) && event.as_object().is_some_and(|fields| {
+        fields.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "type"
+                    | "rate_limits"
+                    | "credits"
+                    | "plan_type"
+                    | "limit_id"
+                    | "limit_name"
+                    | "additional_rate_limits"
+                    | "stream_id"
+                    | "sequence_number"
+            )
+        })
+    })
+}
+
+fn is_explicit_previous_response_rejection(event: &Value) -> bool {
+    event["type"] == "error"
+        && event["status"] == 400
+        && event["error"]["param"] == "previous_response_id"
+        && event["response"].is_null()
+        && persisted_rejection_has_no_execution(event)
+}
+
 fn persisted_rejection_has_no_execution(event: &Value) -> bool {
     // id、输出、用量或工具字段都可能表明响应已开始，即使拒绝是首个收到的事件。
     [
         "/response_id",
         "/response/id",
         "/item",
+        "/item_id",
+        "/call_id",
+        "/tool_calls",
+        "/response/tool_calls",
+        "/response/item",
+        "/response/delta",
         "/delta",
         "/usage",
         "/response/usage",
@@ -2014,9 +2196,10 @@ impl WebSocketResponsesDownstream {
                                 }
                                 if self.interrupt_forwarding {
                                     self.pending_interrupt = Some(message);
-                                    return Err(DownstreamResponseInterrupt.into());
                                 }
-                                continue;
+                                // HTTP/SSE 回退、Chat/Anthropic 适配、xAI 及插件线路也必须立即响应
+                                // 下游 response.interrupt，避免静默吞掉中断让上游继续空跑烧额度。
+                                return Err(DownstreamResponseInterrupt.into());
                             }
                             if self.pending_messages.len() >= MAX_PENDING_WEBSOCKET_MESSAGES {
                                 drop(message);
@@ -2069,8 +2252,8 @@ impl ResponsesDownstream for WebSocketResponsesDownstream {
         }
     }
 
-    fn prepare_adapted_response_context(&mut self, body: &mut Value) -> Result<bool> {
-        self.adapted_history.prepare(body)
+    fn adapted_history(&mut self) -> Option<&mut AdaptedResponsesHistory> {
+        Some(&mut self.adapted_history)
     }
 
     fn restore_native_account_switch_context(
@@ -2085,6 +2268,10 @@ impl ResponsesDownstream for WebSocketResponsesDownstream {
             self.upstream.take();
         }
         Ok(restored)
+    }
+
+    fn save_native_account_switch_history(&mut self) {
+        self.native_history.save_for_account_switch();
     }
 
     fn prepare_native_http_fallback(
@@ -2111,10 +2298,6 @@ impl ResponsesDownstream for WebSocketResponsesDownstream {
             self.upstream.take();
         }
         restored
-    }
-
-    fn remember_adapted_response(&mut self, response_id: &str, output: &[Value]) -> Result<()> {
-        self.adapted_history.remember(response_id, output)
     }
 
     async fn write_error(
@@ -2168,7 +2351,13 @@ impl ResponsesDownstream for WebSocketResponsesDownstream {
             }),
         )?;
         self.write_text(encoded).await?;
-        self.native_history.observe(&event);
+        if self.native_history.observe(&event)
+            && !event["response"]["id"]
+                .as_str()
+                .is_some_and(is_codey_synthetic_response_id)
+        {
+            self.adapted_history.clear_all();
+        }
         self.steering.observe(&event);
         Ok(())
     }
@@ -2254,6 +2443,7 @@ async fn forward_fallback_data(
     if response_fix.is_none()
         && let Some(delta) = passthrough_ws_delta(data, downstream.steering.controls_sent)
     {
+        account_cooldown::observe_current_sse_success();
         downstream.write_raw_delta(data, delta, probe).await?;
         return Ok(false);
     }
@@ -2272,10 +2462,32 @@ async fn forward_fallback_event(
     if let Some(item_id) = responses_event_rejected_reasoning_item(&event) {
         record_rejected_reasoning_item(item_id);
     }
+    if responses_event_is_failure(&event) {
+        account_cooldown::observe_current_sse_failure(&event);
+        if let Some(probe) = probe {
+            let summary = match account_cooldown::current_sse_route() {
+                Some(route) => redact_upstream_error_text(&event.to_string(), &route),
+                None => event.to_string(),
+            };
+            probe.mark_upstream_error_summary(&summary);
+        }
+    } else if matches!(
+        event.get("type").and_then(Value::as_str),
+        Some(
+            "response.output_item.added"
+                | "response.output_item.done"
+                | "response.output_text.delta"
+                | "response.completed"
+                | "response.incomplete"
+        )
+    ) {
+        account_cooldown::observe_current_sse_success();
+    }
     normalize_response_failure(&mut event, retry_advice);
     if let Some(fix) = response_fix {
         fix.apply(&mut event);
     }
+    account_ciphertext::observe_event(&event);
     if let Some(probe) = probe {
         probe.observe_event(&event);
     }
@@ -2309,8 +2521,12 @@ pub(crate) async fn proxy_native_response_to_websocket(
     let retry_advice = prepared.retry_advice.take();
     if prepared.is_sse {
         downstream.start_event_stream().await?;
-        let mut buffer = Vec::new();
-        let mut cursor = SseCursor::default();
+        prepared.retained.get_or_insert_with(Default::default);
+        let mut frames = SseFrameBuffer::with_budget(
+            "Responses HTTP 上游",
+            MAX_UPSTREAM_RESPONSE_BYTES,
+            RetainedMemoryBudget::default(),
+        );
         let mut done = false;
         let mut terminal = false;
         while let Some(chunk) = await_upstream(
@@ -2323,10 +2539,8 @@ pub(crate) async fn proxy_native_response_to_websocket(
         )
         .await??
         {
-            compact_sse_buffer(&mut buffer, &mut cursor);
-            buffer.extend_from_slice(&chunk);
-            ensure_sse_buffer_within_limit(&buffer, cursor.consumed)?;
-            while let Some(frame) = take_next_sse_frame(&buffer, &mut cursor) {
+            let mut input = chunk.as_ref();
+            while let Some(frame) = frames.next_frame(&mut input)? {
                 let Some(data) = sse_frame_data(frame)? else {
                     continue;
                 };
@@ -2353,10 +2567,7 @@ pub(crate) async fn proxy_native_response_to_websocket(
         }
         if !done
             && !terminal
-            && !buffer[cursor.consumed..]
-                .iter()
-                .all(u8::is_ascii_whitespace)
-            && let Some(data) = sse_frame_data(&buffer[cursor.consumed..])?
+            && let Some(data) = frames.tail_data()?
             && data.trim() != "[DONE]"
         {
             terminal |= forward_fallback_data(
@@ -2429,6 +2640,7 @@ pub(crate) async fn proxy_native_response_to_websocket(
                 }
                 return write_probed_websocket_failure(downstream, &failure, probe).await;
             }
+            account_ciphertext::observe_response(&value);
             let result = downstream.write_json(status, &value).await;
             if result.is_ok()
                 && (200..300).contains(&status)

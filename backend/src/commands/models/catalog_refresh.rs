@@ -18,6 +18,85 @@ pub(crate) struct RefreshedModelState {
     pub(crate) custom_contexts_restored: bool,
 }
 
+/// 调用方持有配置写锁。目录和模型设置一起提交，失败时恢复此前的目录。
+pub(super) async fn save_model_selection(
+    state: &Arc<AppState>,
+    mut config: CodeyConfig,
+    timings: &mut ModelOperationTimings,
+) -> Result<(CodeyConfig, RefreshedModelState), String> {
+    let prepared = refreshed_model_state_with_context_recovery(
+        &mut config,
+        false,
+        crate::native_update_ui::confirm_context_recovery,
+    )
+    .await?;
+    timings.mark("prepareModelsMs");
+    subagent_policy::reconcile_with_model_state(&mut config, Some(&prepared.model_state));
+    config = config.normalize();
+    config.settings_revision = config.settings_revision.saturating_add(1);
+    match save_config_to_store(state, config).await {
+        Ok(config) => Ok((config, prepared)),
+        Err(error) => {
+            Err(rollback_model_catalog_after_config_save_async(prepared.refresh, error).await)
+        }
+    }
+}
+
+pub(crate) fn runtime_catalog_inputs_changed(
+    previous: &CodeyConfig,
+    current: &CodeyConfig,
+) -> bool {
+    previous.official_account_available_this_launch
+        != current.official_account_available_this_launch
+        || previous.uses_builtin_official_model_catalog()
+            != current.uses_builtin_official_model_catalog()
+        || previous.runtime_catalog_models() != current.runtime_catalog_models()
+        || previous.runtime_websocket_model_aliases() != current.runtime_websocket_model_aliases()
+        || previous.runtime_native_web_search_model_aliases()
+            != current.runtime_native_web_search_model_aliases()
+        || previous.runtime_image_detail_original_model_aliases()
+            != current.runtime_image_detail_original_model_aliases()
+        || previous.runtime_remote_compaction_model_aliases()
+            != current.runtime_remote_compaction_model_aliases()
+        || previous.runtime_plugin_model_contexts() != current.runtime_plugin_model_contexts()
+        || previous.runtime_model_contexts() != current.runtime_model_contexts()
+        || previous.runtime_model_reasoning_efforts() != current.runtime_model_reasoning_efforts()
+        || previous.runtime_catalog_display_names() != current.runtime_catalog_display_names()
+        || previous.runtime_model_speed_tiers() != current.runtime_model_speed_tiers()
+}
+
+pub(crate) fn config_requires_codey_catalog_on_disk(config: &CodeyConfig) -> bool {
+    config.local_router_enabled
+        && (!config.uses_builtin_official_model_catalog()
+            || !config.runtime_model_contexts().is_empty()
+            || !config.runtime_plugin_model_contexts().is_empty()
+            || config.needs_route_speed_catalog())
+}
+
+/// 同步刷新磁盘上已存在的运行时目录（用于插件线路变更等同步保存路径）；
+/// 若配置本身需要 Codey 运行时目录，也会在缺失时按需补建。
+pub(crate) fn refresh_existing_catalog_for_config_change(
+    previous: &CodeyConfig,
+    current: &CodeyConfig,
+    home: &std::path::Path,
+) -> Result<Option<ModelCatalogRefresh>, String> {
+    if !current.local_router_enabled || !runtime_catalog_inputs_changed(previous, current) {
+        return Ok(None);
+    }
+    let catalog_path = home.join(model_catalog::relative_path());
+    let exists = catalog_path.try_exists().map_err(|error| {
+        format!(
+            "检查 Codey 模型目录失败：{}：{error}",
+            catalog_path.display()
+        )
+    })?;
+    if !exists && !config_requires_codey_catalog_on_disk(current) {
+        return Ok(None);
+    }
+    let context = model_catalog::CatalogContext::new(&current.codex_app_path);
+    refresh_model_catalog_or_fallback_in_context(current, home, &context).map(Some)
+}
+
 /// 普通线路设置也要更新 Codex 读取的目录。配置写入失败时一并恢复目录。
 pub(crate) async fn save_config_with_route_speed_changes(
     state: &Arc<AppState>,
@@ -26,16 +105,18 @@ pub(crate) async fn save_config_with_route_speed_changes(
     home: &std::path::Path,
 ) -> Result<CodeyConfig, String> {
     let catalog_path = home.join(model_catalog::relative_path());
-    // 用户目录只覆盖显式声明。已有的 Codey 目录还要移除没有声明档位的模型及旧账号别名。
+    // 用户目录只覆盖显式声明。已有的 Codey 目录还要随线路、能力、预算与档位同步刷新，
+    // 配置需要 Codey 目录时缺失也应按需补建。
     let catalog_changed = config.local_router_enabled
         && (previous.user_catalog_speed_overrides() != config.user_catalog_speed_overrides()
-            || (previous.runtime_model_speed_tiers() != config.runtime_model_speed_tiers()
-                && catalog_path.try_exists().map_err(|error| {
-                    format!(
-                        "检查 Codey 模型目录失败：{}：{error}",
-                        catalog_path.display()
-                    )
-                })?));
+            || (runtime_catalog_inputs_changed(previous, &config)
+                && (config_requires_codey_catalog_on_disk(&config)
+                    || catalog_path.try_exists().map_err(|error| {
+                        format!(
+                            "检查 Codey 模型目录失败：{}：{error}",
+                            catalog_path.display()
+                        )
+                    })?)));
     if !catalog_changed {
         return save_config_to_store(state, config).await;
     }

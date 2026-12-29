@@ -1,8 +1,9 @@
 // Development-only preview data and a mock Codey bridge API. Loaded from
 // main.tsx via a dynamic import that only exists in Vite dev builds, so this
 // module never ships in the production overlay.
-import type { ProviderStatus, Config, ModelState, OfficialAccount, Profile } from "../App.types";
-import { pluginConfigBusinessValuesEqual, validatePluginConfigText, type CodeyPlugin } from "../codeyPlugins";
+import type { ProviderStatus, Config, ModelState, OfficialAccount, Profile, LocalOlemVersion, OlemStatus } from "../App.types";
+import { pluginConfigBusinessValuesEqual, type CodeyPlugin } from "../codeyPlugins";
+import { parsePluginConfigDocument } from "../pluginConfigDocument";
 import { createCodexExtensionsPreview } from "./codexExtensionsMock";
 import {
   AUTO_REVIEW_MODEL,
@@ -14,11 +15,12 @@ import {
 import { routeModelAlias, routeProviderId } from "../modelRoutes";
 import { fallbackRouteShortName, validateThirdPartyRouteShortName } from "../routeShortNames";
 import { MAX_ROUTE_NAME_CHARACTERS, validateOfficialRouteSettings } from "../officialRouteSettings";
+import type {
+  OfficialAccountCooldownEntry,
+  OfficialAccountFailoverMode,
+  OfficialAccountRecentlyClearedEntry,
+} from "../officialAccountCooldown";
 import { previewOfficialModels, previewUpstreamModels } from "./previewModels";
-import {
-  previewCrashpadPendingStats,
-  previewTraceLogStats,
-} from "./previewTraceLogStats";
 
 function eligiblePreviewOutputDurationMs(item: {
   outputTokens?: number | null;
@@ -36,6 +38,167 @@ function eligiblePreviewOutputDurationMs(item: {
 }
 
 // 在 Vite 开发模式下，若未通过 Codey Bridge/Token 访问，自动注入 Mock 接口方便 UI 调试
+let previewStorageCleanedIds = new Set<string>();
+let previewStorageCancelledScanIds = new Set<string>();
+const previewStorageScanStarts = new Map<string, number>();
+const PREVIEW_STORAGE_SCAN_MS = 1_600;
+const PREVIEW_STORAGE_STAGES = [
+  "旧版本遗留数据", "Codex 临时文件", "更新安装包", "页面补丁缓存", "会话传输暂存", "启动配置备份",
+  "诊断日志历史副本", "插件日志", "Codex 缓存", "Codex 应用缓存", "请求日志",
+  "会话与索引核对", "已删除会话残留", "数据库空闲空间", "空间占用统计",
+];
+const PREVIEW_APP = `${"/Users/demo"}/Library/Application Support/Codex`;
+const PREVIEW_HOME = "/Users/demo";
+const PREVIEW_CONFIG = `${PREVIEW_HOME}/Library/Application Support/com.Codey.Codey`;
+const PREVIEW_STATE = `${PREVIEW_HOME}/.codex-session-delete`;
+const PREVIEW_CODEX = `${PREVIEW_HOME}/.codex`;
+const previewStorageChildren = {
+  "legacy-residues:session-backups": {
+    title: "旧版会话删除备份", path: `${PREVIEW_CONFIG}/session-backups`, count: 1, countUnit: "个目录", sizeBytes: 545_259_520,
+  },
+  "legacy-residues:provider-sync-db": {
+    title: "旧版供应商同步数据库备份", path: `${PREVIEW_CODEX}/backups_state/provider-sync`, count: 5, countUnit: "份备份", sizeBytes: 100_663_296,
+  },
+  "legacy-residues:codey-main": {
+    title: "旧版 Codey 启动注入文件", path: `${PREVIEW_CODEX}/codey-main`, count: 1, countUnit: "个目录", sizeBytes: 2_097_152,
+  },
+  "rotated-logs:diagnostic": {
+    title: "Codey 诊断日志轮转副本", path: PREVIEW_STATE, count: 2, countUnit: "个文件", sizeBytes: 20_971_520,
+  },
+  "rotated-logs:subagent-trace": {
+    title: "子代理追踪归档", path: `${PREVIEW_CODEX}/codey-subagent-gate-v3`, count: 1, countUnit: "个文件", sizeBytes: 8_388_608,
+  },
+  "codex-caches:remote-catalogs": {
+    title: "Codex 应用与插件目录缓存", path: `${PREVIEW_CODEX}/cache`, count: 4, countUnit: "项", sizeBytes: 8_598_323,
+  },
+  "deleted-sessions:history:thread_history_1.sqlite": {
+    title: "线程历史中的已删除会话", path: `${PREVIEW_CODEX}/thread_history_1.sqlite`, count: 471, countUnit: "个会话", sizeBytes: 310_995_889,
+  },
+  "deleted-sessions:session-models": {
+    title: "Codey 会话模型记录", path: `${PREVIEW_CODEX}/codey-session-models`, count: 1582, countUnit: "个文件", sizeBytes: 164_323,
+  },
+  "deleted-sessions:plans": {
+    title: "Codex 计划文件", path: `${PREVIEW_CODEX}/plans`, count: 2, countUnit: "个目录", sizeBytes: 33_418,
+  },
+  "database-space:thread_history_1.sqlite": {
+    title: "thread_history_1.sqlite", path: `${PREVIEW_CODEX}/thread_history_1.sqlite`, count: 1, countUnit: "个数据库", sizeBytes: 594_923_520,
+  },
+  "database-space:state_5.sqlite": {
+    title: "state_5.sqlite", path: `${PREVIEW_CODEX}/state_5.sqlite`, count: 1, countUnit: "个数据库", sizeBytes: 12_394_496,
+  },
+  "codex-temp:arg0": {
+    title: "已退出进程的命令别名目录", path: `${PREVIEW_CODEX}/tmp/arg0`, count: 80, countUnit: "个目录", sizeBytes: 0,
+  },
+  "codex-temp:temp-git": {
+    title: "临时 Git 克隆目录", path: `${PREVIEW_CODEX}/.tmp`, count: 43, countUnit: "个目录", sizeBytes: 0,
+  },
+  "codex-app-cache:render-cache": {
+    title: "渲染与组件缓存", path: PREVIEW_APP, count: 11, countUnit: "个目录", sizeBytes: 58_457_406,
+  },
+  "codex-app-cache:old-logs": {
+    title: "7 天前的应用日志", path: `/Users/demo/Library/Logs/com.openai.codex`, count: 6, countUnit: "项", sizeBytes: 9_437_184,
+  },
+} as const;
+type PreviewStorageChildId = keyof typeof previewStorageChildren;
+
+function previewStorageGroup(
+  id: string,
+  group: "recommended" | "manual",
+  category: string,
+  title: string,
+  sourceLabel: string,
+  basis: string,
+  impact: string,
+) {
+  const children = (Object.keys(previewStorageChildren) as PreviewStorageChildId[])
+    .filter((childId) => childId.startsWith(`${id}:`) && !previewStorageCleanedIds.has(childId))
+    .map((childId) => ({ id: childId, ...previewStorageChildren[childId] }));
+  if (children.length === 0) return false as const;
+  return {
+    id, group, category, title, sourceLabel, basis, impact,
+    count: children.length,
+    countUnit: "项",
+    sizeBytes: children.reduce((sum, child) => sum + child.sizeBytes, 0),
+    showSize: true,
+    selectable: true,
+    defaultSelected: group === "recommended",
+    paths: children.map((child) => ({ path: child.path, sizeBytes: child.sizeBytes, note: child.title })),
+    pathsTruncatedCount: 0,
+    children,
+  };
+}
+
+function previewStorageOverview(cleanable: Array<{ path: string; sizeBytes: number }>) {
+  const roots = [
+    {
+      id: "codex-home", label: "Codex 数据目录", path: PREVIEW_CODEX,
+      entries: [
+        ["thread_history_1.sqlite", "Codex 线程历史数据库", 1_408_249_152, 3, false],
+        ["backups_state", "Codex 与 Codey 维护备份", 101_711_872, 42, true],
+        ["sessions", "会话正文", 96_468_992, 412, true],
+        ["computer-use", "Computer Use 组件", 68_157_440, 1_204, true],
+        ["plugins", "已安装的 Codex 插件", 66_060_288, 2_310, true],
+        [".tmp", "Codex 临时文件", 39_845_888, 980, true],
+        ["state_5.sqlite", "Codex 状态数据库", 20_447_232, 3, false],
+        ["codey-subagent-gate-v3", "Codey 子代理状态", 14_680_064, 70, true],
+        ["cache", "Codex 远端目录缓存", 8_598_323, 4, true],
+        ["codey-main", undefined, 2_097_152, 9, true],
+      ] as const,
+      otherEntriesCount: 61, otherEntriesBytes: 14_155_776,
+    },
+    {
+      id: "codey-config", label: "Codey 配置目录", path: PREVIEW_CONFIG,
+      entries: [
+        ["session-backups", "旧版会话删除备份", 545_259_520, 227, true],
+        ["updates", "Codey 更新安装包", 66_724_349, 3, true],
+        ["notification-outbox.sqlite3", "通知发送队列", 532_480, 2, false],
+        ["config.json", "Codey 配置", 55_861, 1, false],
+      ] as const,
+      otherEntriesCount: 18, otherEntriesBytes: 1_310_720,
+    },
+    {
+      id: "codey-state", label: "Codey 状态目录", path: PREVIEW_STATE,
+      entries: [
+        ["codey.log.1", "Codey 诊断日志", 10_485_760, 1, false],
+        ["codey.log.2", "Codey 诊断日志", 10_485_760, 1, false],
+        ["renderer-patch-cache", "页面补丁缓存", 20_971_520, 38, true],
+        ["route-requests.sqlite3", "本地请求日志", 8_388_608, 3, false],
+        ["codey.log", "Codey 诊断日志", 6_291_456, 1, false],
+      ] as const,
+      otherEntriesCount: 14, otherEntriesBytes: 262_144,
+    },
+    {
+      id: "codex-app", label: "Codex 应用数据目录", path: PREVIEW_APP,
+      entries: [
+        ["artifact-sessions", "产物运行环境", 232_783_872, 1_420, true],
+        ["component_crx_cache", "组件下载缓存", 35_651_584, 12, true],
+        ["Default", "浏览器配置与缓存", 30_408_704, 640, true],
+        ["WasmTtsEngine", "浏览器组件", 24_117_248, 9, true],
+        ["GraphiteDawnCache", "渲染缓存", 13_631_488, 40, true],
+      ] as const,
+      otherEntriesCount: 48, otherEntriesBytes: 29_360_128,
+    },
+  ];
+  return roots.map((root) => {
+    const entries = root.entries
+      .map(([name, description, sizeBytes, fileCount, isDir]) => {
+        const path = `${root.path}/${name}`;
+        const cleanableBytes = Math.min(
+          sizeBytes,
+          cleanable.filter((item) => item.path === path || item.path.startsWith(`${path}/`)).reduce((sum, item) => sum + item.sizeBytes, 0),
+        );
+        return { name, path, description, sizeBytes, fileCount, isDir, cleanableBytes };
+      })
+      .sort((a, b) => b.sizeBytes - a.sizeBytes);
+    const totalBytes = entries.reduce((sum, entry) => sum + entry.sizeBytes, 0) + root.otherEntriesBytes;
+    return {
+      id: root.id, label: root.label, path: root.path, totalBytes,
+      cleanableBytes: Math.min(totalBytes, cleanable.filter((item) => item.path.startsWith(root.path)).reduce((sum, item) => sum + item.sizeBytes, 0)),
+      entries, otherEntriesCount: root.otherEntriesCount, otherEntriesBytes: root.otherEntriesBytes, incomplete: false,
+    };
+  });
+}
+
 if (import.meta.env.DEV) {
   if (!window.__codeyInvokeApi) {
     console.log("[Dev Mode] Auto-injecting Codey Mock API");
@@ -45,6 +208,31 @@ if (import.meta.env.DEV) {
         : new URLSearchParams(window.location.search).get("platform") === "linux"
           ? "linux"
           : "macos";
+    let previewLaunchId = `preview-${Date.now()}`;
+    const previewOlem = new URLSearchParams(window.location.search).get("olem");
+    let previewOlemStatus: OlemStatus = {
+      userConfigured: previewOlem === "external" || previewOlem === "conflict" || previewOlem === "project",
+      externalServerEnabled: previewOlem === "external",
+      serverId: previewOlem === "external" ? "my-olem" : previewOlem === "conflict" || previewOlem === "project" ? "olem" : undefined,
+      projectName: previewOlem === "project" ? "demo" : undefined,
+      detectionFailed: previewOlem === "unknown",
+      unsupported: previewOlem === "unsupported",
+      available: !["missing", "install-error", "unsupported"].includes(previewOlem ?? ""),
+      version: ["missing", "install-error", "unsupported"].includes(previewOlem ?? "") ? undefined : previewOlem === "outdated" ? "1.2.2" : "1.2.3",
+      runningVersion: previewOlem === "outdated" ? "1.2.2" : undefined,
+      latestVersion: previewOlem === "outdated" ? "1.2.3" : undefined,
+    };
+    let previewOlemOperation: { kind: "install" | "check"; version?: string; pollsRemaining: number } | null = null;
+    const localPath = previewClientPlatform === "windows" ? "C:\\Users\\Demo\\AppData\\Local\\olem\\bin\\olem.exe" : "/Users/demo/.local/bin/olem";
+    const exampleLocal = { path: localPath, version: "0.1.16", sha256: "a".repeat(64) };
+    const localPreview = new URLSearchParams(window.location.search).get("localOlem");
+    const manualPath = previewClientPlatform === "windows" ? "C:\\Program Files\\Olem\\olem.exe" : "/opt/homebrew/bin/olem";
+    const olderPath = "/usr/local/bin/olem";
+    const unknownPath = "/Users/demo/Tools/olem";
+    const checkedVersions: Record<string, LocalOlemVersion> = {};
+    let pickedLocal = false;
+    let previewLocalActive: Config["olemLocal"] = previewOlem === "local" ? exampleLocal : null;
+    let previewOlemActive = previewOlem === "outdated" || Boolean(previewLocalActive);
     let previewInjectionMode = new URLSearchParams(window.location.search).get("injection") === "none"
       ? "" : "cli";
     const configRepairPreview = new URLSearchParams(window.location.search).get("configRepair");
@@ -238,12 +426,11 @@ if (import.meta.env.DEV) {
         backup: ["claude-sonnet-4-5", "claude-opus-4-1"],
       },
       defaultModel: "primary/provider-fast-coder",
-      disableTraceLogWrites: true,
-      protectCrashpadPending: true,
       slimCodexPet: true,
       gpuLaunchMode: "off" as const,
       codexLaunchProxy: "",
-      fastContextTools: false,
+      olemEnabled: previewOlemActive || previewOlem === "local-changed",
+      olemLocal: previewOlem === "local-changed" ? exampleLocal : previewLocalActive,
       subagentOptimization: false,
       scopeGuard: false,
       subagentModel: "gpt-5.6-terra",
@@ -269,6 +456,130 @@ if (import.meta.env.DEV) {
       { id: "acct_preview_3", email: "blocked@example.com", planType: "plus", accountId: "acct_preview_3", addedAt: 1_757_200_000, isDefault: false, invalid: true, invalidReason: "官方已撤销该账号的登录凭据，需要重新添加账号" },
     ];
     let previewOfficialLoginPolls = 0;
+    let previewFailoverMode: OfficialAccountFailoverMode = "observe";
+    let previewDisabledFailoverAccountIds = new Set<string>();
+    let previewCooldownsInitialized = false;
+    let previewCooldowns: OfficialAccountCooldownEntry[] = [];
+    let previewRecentlyCleared: OfficialAccountRecentlyClearedEntry[] = [];
+    const previewDisabledAccountIds = () => [...previewDisabledFailoverAccountIds].sort();
+    const createPreviewCooldownSamples = (now: number): {
+      cooldowns: OfficialAccountCooldownEntry[];
+      recentlyCleared: OfficialAccountRecentlyClearedEntry[];
+    } => ({
+      cooldowns: [
+        {
+          accountId: "acct_preview_1",
+          channel: "siwc",
+          limitFamily: "default",
+          kind: "rate_limited",
+          until: now + 45,
+          setAt: now - 15,
+          source: "retry_after",
+          upstreamType: "rate_limit_exceeded",
+          upstreamCode: null,
+          reachedType: null,
+          models: ["gpt-6-astra"],
+          requestId: "preview-cooldown-req-2",
+          hits: 1,
+        },
+        {
+          accountId: "acct_preview_1",
+          channel: "codex",
+          limitFamily: "default",
+          kind: "quota_exhausted",
+          until: now + 3 * 3600 + 12 * 60,
+          setAt: now - 180,
+          source: "resets_at",
+          upstreamType: "usage_limit_reached",
+          upstreamCode: null,
+          reachedType: "primary",
+          models: ["gpt-5.6-sol"],
+          requestId: "preview-cooldown-req-1",
+          hits: 2,
+        },
+        {
+          accountId: "acct_preview_2",
+          channel: "codex",
+          limitFamily: "default",
+          kind: "account_unavailable",
+          until: now + 25 * 60,
+          setAt: now - 90,
+          source: "default",
+          upstreamType: "insufficient_quota",
+          upstreamCode: "billing_hard_limit_reached",
+          reachedType: null,
+          models: ["gpt-5.6-terra"],
+          requestId: "preview-cooldown-req-3",
+          hits: 1,
+        },
+      ],
+      recentlyCleared: [
+        {
+          accountId: "acct_preview_3",
+          channel: "codex",
+          limitFamily: "default",
+          kind: "rate_limited",
+          plannedUntil: now - 8 * 60,
+          clearedAt: now - 12 * 60,
+          clearedBy: "success",
+        },
+      ],
+    });
+    const seedPreviewCooldowns = (now: number) => {
+      const sample = createPreviewCooldownSamples(now);
+      previewCooldowns = sample.cooldowns;
+      previewRecentlyCleared = sample.recentlyCleared;
+      previewCooldownsInitialized = true;
+    };
+    const snapshotPreviewCooldowns = (now: number) => {
+      if (previewFailoverMode === "off") {
+        return {
+          status: "ok",
+          mode: previewFailoverMode,
+          now,
+          cooldowns: [] as OfficialAccountCooldownEntry[],
+          recentlyCleared: [] as OfficialAccountRecentlyClearedEntry[],
+          disabledAccountIds: previewDisabledAccountIds(),
+        };
+      }
+      if (!previewCooldownsInitialized) seedPreviewCooldowns(now);
+      const active: OfficialAccountCooldownEntry[] = [];
+      for (const entry of previewCooldowns) {
+        if (entry.until <= now) {
+          previewRecentlyCleared.unshift({
+            accountId: entry.accountId,
+            channel: entry.channel,
+            limitFamily: entry.limitFamily,
+            kind: entry.kind,
+            plannedUntil: entry.until,
+            clearedAt: now,
+            clearedBy: "expired",
+          });
+        } else {
+          active.push(entry);
+        }
+      }
+      previewCooldowns = active.sort((left, right) =>
+        left.accountId.localeCompare(right.accountId) || left.until - right.until,
+      );
+      previewRecentlyCleared = previewRecentlyCleared
+        .sort((left, right) => right.clearedAt - left.clearedAt)
+        .slice(0, 32);
+      return {
+        status: "ok",
+        mode: previewFailoverMode,
+        now,
+        cooldowns: structuredClone(previewCooldowns),
+        recentlyCleared: structuredClone(previewRecentlyCleared),
+        disabledAccountIds: previewDisabledAccountIds(),
+      };
+    };
+    // 预览重置次数：每次各有过期时间，奇数种子的最近一次在 18 小时内过期。
+    const previewResetCredits = (fetchedAt: number, availableCount: number, expiringSoon: boolean) => {
+      const expiresAt = Array.from({ length: availableCount }, (_, index) =>
+        fetchedAt + (expiringSoon && index === 0 ? 6 * 3600 : (index + 1) * 5 * 86400));
+      return { availableCount, nextExpiresAt: expiresAt[0], expiresAt };
+    };
     const previewDefaultOfficialAccountId = () => previewOfficialAccounts.find((account) => account.isDefault)?.id ?? null;
     const previewOfficialProviderId = (account: { id: string }) =>
       `codey-official-account-${account.id.replace(/[^A-Za-z0-9_-]/g, "-")}`;
@@ -276,7 +587,10 @@ if (import.meta.env.DEV) {
     const previewDeriveOfficialProfiles = () => {
       previewEnsureGeneratedRouteSettings();
       // 编号按全部账号的添加顺序计算；失效账号不生成线路，也不会让其余线路改号。
-      const addedOrder = [...previewOfficialAccounts].sort((left, right) => left.addedAt - right.addedAt);
+      const addedOrder = new Map([...previewOfficialAccounts]
+        .sort((left, right) => left.addedAt - right.addedAt)
+        .map((account, index) => [account.id, index + 1]));
+      const enabled = new Map(previewConfig.profiles.map((profile) => [profile.id, profile.enabled]));
       const defaultId = previewDefaultOfficialAccountId();
       const ordered = previewOfficialAccounts
         .filter((account) => !account.invalid)
@@ -287,10 +601,11 @@ if (import.meta.env.DEV) {
         });
       const officialProfiles: Profile[] = ordered.map((account) => {
         // 默认名称按添加顺序编号，和默认账号排在最前的显示顺序无关。
-        const index = addedOrder.findIndex((item) => item.id === account.id) + 1;
+        const index = addedOrder.get(account.id)!;
+        const id = previewOfficialProviderId(account);
         return {
-          id: previewOfficialProviderId(account),
-          enabled: true,
+          id,
+          enabled: enabled.get(id) ?? true,
           name: account.routeName ?? previewOfficialRouteName(index),
           shortName: account.routeShortName || fallbackRouteShortName(account.routeName ?? previewOfficialRouteName(index)),
           baseUrl: account.baseUrl ?? "",
@@ -323,7 +638,7 @@ if (import.meta.env.DEV) {
           ...Object.fromEntries(
             officialProfiles.map((profile) => [
               profile.id,
-              previewOfficialModels.map((model) => model.slug),
+              previewConfig.selectedModelsByProvider?.[profile.id] ?? previewOfficialModels.map((model) => model.slug),
             ]),
           ),
         },
@@ -345,13 +660,17 @@ if (import.meta.env.DEV) {
       previewConfig.profiles.find(
         (profile) => profile.id === previewConfig.activeProfileId,
       ) || previewConfig.profiles[0];
-    /// 与后端模板一致：GPT 系列模板额外开放 max/ultra，其余模型使用基础档位。
+    /// 与后端模板一致：GPT 系列模板额外开放 max/ultra，6.3 Astra 额外开放 persistent，其余模型使用基础档位。
     const previewReasoningEffortTemplate = (profile: Profile, model: string) => {
-      const upstream = routeModelAlias(profile, model);
+      const alias = routeModelAlias(profile, model);
+      const upstream = alias.slice(alias.lastIndexOf("/") + 1);
       const base = ["low", "medium", "high", "xhigh"];
-      return ["gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"].some(
-        (slug) => modelIdsEqual(slug, upstream),
-      )
+      if (modelIdsEqual("gpt-6.3-astra", upstream)) {
+        return [...base, "max", "ultra", "persistent"];
+      }
+      const key = upstream.trim().toLowerCase();
+      const family = key.slice(key.lastIndexOf("-") + 1);
+      return key.startsWith("gpt-") && ["astra", "sol", "terra", "luna"].includes(family)
         ? [...base, "max", "ultra"]
         : base;
     };
@@ -434,10 +753,6 @@ if (import.meta.env.DEV) {
       const profile = activePreviewProfile();
       if (profile) previewModelState = previewModelStateForProfile(profile);
     };
-    let previewTraceStats: typeof previewTraceLogStats | undefined;
-    let previewCrashpadStats:
-      | typeof previewCrashpadPendingStats
-      | undefined = previewCrashpadPendingStats;
     const previewRouteRequestLogs = Array.from({ length: 47 }, (_, index) => {
       // 预览里按线路区分官方与第三方请求，官方请求额外带上账号，方便核对
       // 请求日志的账号筛选和分账号统计。
@@ -587,12 +902,12 @@ if (import.meta.env.DEV) {
     let pluginConfigContent = pluginPreviewMode === "config-invalid" ? '{ "value": ' : pluginPreviewMode === "config-values" ? JSON.stringify({
       _comments: {
         value: "请求头使用的文本。这里只能修改值，字段名和说明保留在配置文件中。",
-        maxAttempts: "每轮最多尝试次数。达到次数或总时限时停止；修改数字后保存，再重新启用插件即可应用。",
+        maxAttempts: "每轮最多尝试次数。达到次数或总时限时停止。",
         enabled: "是否启用此项功能。",
         rules: "按账号类型和模型分别设置参数。每项的说明显示在对应字段上方。",
         "rules.accountType": "账号类型，例如 pro、plus、go、team。",
         "rules.model": "本项对应的模型。",
-        "rules.allowedStateLengths": "允许的 state 字节长度；数组中的每个值可单独修改。",
+        "rules.allowedStateLengths": "允许的 state 字节长度，可直接编辑整个数组。",
         notes: "多行文本会保留换行。",
       },
       value: "demo",
@@ -607,28 +922,29 @@ if (import.meta.env.DEV) {
       empty: [],
     }, null, 2) + "\n" : '{\n  "_comments": { "value": "请求头的值。" },\n  "value": "demo"\n}\n';
     let activePluginConfigContent: string | null = null;
+    const pluginList = () => ({
+      plugins: structuredClone(previewPlugins).map(plugin => ({
+        ...plugin,
+        restartRequired: plugin.enabled && (plugin.activeVersion !== plugin.version ||
+          activePluginConfigContent === null || !pluginConfigBusinessValuesEqual(activePluginConfigContent, pluginConfigContent)),
+      })),
+      platform: previewClientPlatform,
+      arch: "aarch64",
+    });
     const configHash = async (text: string) => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text))), byte => byte.toString(16).padStart(2, "0")).join("");
     const extensionsPreview = createCodexExtensionsPreview(previewClientPlatform);
-    let computerUseReady = false;
     const previewPackageUploads = new Map<string, { name: string; size: number; signature: string }>();
     window.__codeyInvokeApi = async (command, args) => {
-      console.log(`[Mock API Call] ${command}`, args);
       // Wait a tiny bit to simulate network delay
       await new Promise((resolve) => setTimeout(resolve, 300));
 
       if (command === "codex_extensions") return extensionsPreview(args?.request as Record<string, unknown>);
 
-      if (command === "plugin_marketplace_status" || command === "repair_plugin_marketplace" || command === "prepare_computer_use") {
-        const supported = previewClientPlatform === "macos" || previewClientPlatform === "windows";
-        if (command === "prepare_computer_use") {
-          if (!supported) throw new Error("当前平台不支持桌面工具");
-          computerUseReady = true;
-        }
+      if (command === "plugin_marketplace_status" || command === "repair_plugin_marketplace") {
         return {
           status: "ready", needsRepair: false,
           officialMarketplace: false, remoteMarketplace: true,
           remoteRegistered: true, managedConfigCompatible: true,
-          computerUse: { supported, ready: computerUseReady },
         };
       }
 
@@ -638,35 +954,38 @@ if (import.meta.env.DEV) {
       if (command === "list_codey_plugins") {
         const pluginPreview = new URLSearchParams(window.location.search).get("plugins");
         if (pluginPreview === "error") throw new Error("预览：插件列表暂时不可用，请稍后刷新。");
-        return { plugins: structuredClone(previewPlugins), platform: previewClientPlatform, arch: "aarch64" };
+        return pluginList();
       }
       if (command === "set_codey_plugin_enabled" || command === "save_codey_plugin_config_file") {
         const plugin = previewPlugins.find(item => item.id === args?.pluginId);
         if (!plugin) throw new Error("预览：插件不存在");
         if (command === "set_codey_plugin_enabled") {
-          if (args?.enabled) {
-            const invalid = validatePluginConfigText(pluginConfigContent);
-            if (invalid) throw new Error(invalid);
-          }
-          plugin.enabled = Boolean(args?.enabled); plugin.status = plugin.enabled ? "enabled" : "disabled"; plugin.restartRequired = false;
+          if (typeof args.enabled !== "boolean") throw new Error("enabled 必须是布尔值");
+          if (plugin.enabled === args.enabled) return pluginList();
+          if (args.enabled) parsePluginConfigDocument(pluginConfigContent);
+          plugin.enabled = args.enabled;
+          plugin.status = plugin.enabled ? "enabled" : "disabled";
+          plugin.activeVersion = plugin.enabled ? plugin.version : null;
           activePluginConfigContent = plugin.enabled ? pluginConfigContent : null;
         }
         else {
           const content = args?.content;
           if (typeof content !== "string") throw new Error("配置内容无效");
-          const invalid = validatePluginConfigText(content);
-          if (invalid) throw new Error(invalid);
+          parsePluginConfigDocument(content);
           if (pluginPreviewMode === "config-conflict") pluginConfigContent = '{"value":"external"}\n';
-          if (args?.expectedSha256 !== await configHash(pluginConfigContent)) throw new Error("配置文件已被其他程序修改，请重新加载后再保存。");
+          const previous = pluginConfigContent;
+          if (args.expectedSha256 !== await configHash(previous) || previous !== pluginConfigContent) {
+            throw new Error("配置文件已被其他程序修改，请重新加载后再保存。");
+          }
           pluginConfigContent = content;
-          plugin.restartRequired = plugin.enabled && (activePluginConfigContent === null || !pluginConfigBusinessValuesEqual(activePluginConfigContent, content));
+          if (plugin.activeVersion === plugin.version) activePluginConfigContent = content;
         }
-        return { plugins: structuredClone(previewPlugins), platform: previewClientPlatform, arch: "aarch64" };
+        return pluginList();
       }
       if (command === "uninstall_codey_plugin") {
         const index = previewPlugins.findIndex(item => item.id === args?.pluginId);
         if (index >= 0) previewPlugins.splice(index, 1);
-        return { plugins: structuredClone(previewPlugins), platform: previewClientPlatform, arch: "aarch64" };
+        return pluginList();
       }
       if (command === "open_codey_plugin_directory") {
         const plugin = previewPlugins.find(item => item.id === args?.pluginId);
@@ -685,7 +1004,7 @@ if (import.meta.env.DEV) {
         if (!plugin) throw new Error("预览：插件不存在");
         if (args?.confirmed !== true) throw new Error("清除插件日志需要确认");
         plugin.logSizeBytes = 0;
-        return { plugins: structuredClone(previewPlugins), platform: previewClientPlatform, arch: "aarch64" };
+        return pluginList();
       }
       if (command === "select_codey_plugin_package") return structuredClone(previewPluginPackage);
       if (command === "inspect_codey_plugin") {
@@ -738,7 +1057,7 @@ if (import.meta.env.DEV) {
             logDir: `/preview/codey-plugins/installed/${previewPluginPackage.manifest.id}/logs`,
           });
         }
-        return { plugins: structuredClone(previewPlugins), platform: previewClientPlatform, arch: "aarch64" };
+        return pluginList();
       }
       if (command === "get_codey_plugin_config_file") {
         if (pluginPreviewMode === "config-error") throw new Error("预览：配置文件暂时无法读取");
@@ -747,6 +1066,107 @@ if (import.meta.env.DEV) {
         return { pluginId: plugin.id, version: plugin.version, path: plugin.configPath, content: pluginConfigContent, sha256: await configHash(pluginConfigContent) };
       }
 
+      if (command === "open_olem_repository") {
+        window.open("https://github.com/SuperGness/olem", "_blank", "noopener,noreferrer");
+        return { status: "ok" };
+      }
+      if (command === "discover_local_olem") {
+        const selected = (args?.selected as Config["olemLocal"]) ?? previewConfig.olemLocal ?? null;
+        const changed = previewOlem === "local-changed" && selected?.sha256 === exampleLocal.sha256;
+        const paths = localPreview === "multiple" ? [localPath, olderPath, unknownPath]
+          : localPreview !== null || previewOlem?.startsWith("local") ? [localPath] : [];
+        const versions: Record<string, LocalOlemVersion> = {};
+        if (paths.includes(localPath) && localPreview !== "unknown" && localPreview !== "check-error") {
+          const old = localPreview === "old";
+          versions[localPath] = { version: old ? "0.1.13" : changed ? "0.1.17" : "0.1.16", compatible: !old, source: "binary" };
+        }
+        if (paths.includes(olderPath)) versions[olderPath] = { version: "0.1.13", compatible: false, source: "binary" };
+        if (pickedLocal) versions[manualPath] = { version: "0.1.16", compatible: true, source: "binary" };
+        Object.assign(versions, checkedVersions);
+        if (selected && !changed) versions[selected.path] = { version: selected.version, compatible: true, source: "verified" };
+        return {
+          paths, versions, minimum: "0.1.14", before: "0.2.0", selected,
+          selectedError: changed ? "本地 Olem 文件已更改，请重新验证后使用" : null,
+        };
+      }
+      if (command === "pick_local_olem") {
+        pickedLocal = true;
+        return manualPath;
+      }
+      if (command === "check_local_olem_version") {
+        if (localPreview === "check-error") throw new Error("检查 Olem 版本超时，请重试");
+        const path = String(args.path);
+        const compatible = path !== olderPath && localPreview !== "old";
+        const result: LocalOlemVersion = { version: compatible ? "0.1.16" : "0.1.13", compatible, source: "checked" };
+        checkedVersions[path] = result;
+        return result;
+      }
+      if (command === "verify_local_olem") {
+        if (previewOlem === "local-error") throw new Error("本地 Olem 兼容性检查失败：缺少所需工具 olem_verify");
+        if (previewOlem === "local-changed") return { path: args?.path, version: "0.1.17", sha256: "b".repeat(64) };
+        return { ...exampleLocal, path: args?.path };
+      }
+      if (command === "get_olem_status") {
+        if (!previewOlemOperation) return { ...previewOlemStatus };
+        const operation = previewOlemOperation;
+        if (operation.pollsRemaining > 0) {
+          operation.pollsRemaining -= 1;
+          return {
+            ...previewOlemStatus,
+            installing: operation.kind === "install",
+            checking: operation.kind === "check",
+            downloadedBytes: operation.kind === "install" ? 280_000 : undefined,
+            totalBytes: operation.kind === "install" ? 560_000 : undefined,
+          };
+        }
+        previewOlemOperation = null;
+        if (operation.kind === "install") {
+          previewOlemStatus = {
+            ...previewOlemStatus,
+            available: true,
+            version: operation.version ?? "1.2.3",
+            latestVersion: undefined,
+            installError: undefined,
+          };
+        } else {
+          previewOlemStatus = {
+            ...previewOlemStatus,
+            latestVersion: previewOlemStatus.version === "1.2.2" ? "1.2.3" : undefined,
+          };
+        }
+        return { ...previewOlemStatus, installing: false, checking: false };
+      }
+      if (previewConfig.olemLocal && (command === "check_olem_update" || (command === "install_olem" && args?.version))) {
+        throw new Error("本地 Olem 请通过原安装渠道更新");
+      }
+      if (command === "check_olem_update") {
+        if (previewOlem === "check-error") throw new Error("预览：Olem 更新检查失败");
+        previewOlemOperation = { kind: "check", pollsRemaining: 1 };
+        return { ...previewOlemStatus, checking: true };
+      }
+      if (command === "install_olem") {
+        if (previewOlem === "install-error") throw new Error("预览：下载失败，请检查网络后重试");
+        if (previewOlemStatus.unsupported) throw new Error("预览：当前系统或架构暂不支持 Olem");
+        const version = typeof args?.version === "string" ? args.version : undefined;
+        previewOlemOperation = { kind: "install", version, pollsRemaining: 1 };
+        return { ...previewOlemStatus, installing: true, downloadedBytes: 0, totalBytes: 560_000 };
+      }
+      if (command === "query_olem_gain") {
+        const mode = new URLSearchParams(window.location.search).get("olemGain");
+        if (mode === "error") throw new Error("预览：Olem 统计暂时不可用");
+        const empty = mode === "empty" || mode === "calls-only" || mode === "no-projects";
+        return {
+          noTrustedProjects: mode === "no-projects",
+          toolCalls: mode === "no-history" || mode === "no-projects" ? null : mode === "empty" || mode === "savings-only"
+            ? { explore: 0, apply: 0, impact: 0, verify: 0, codeMode: 0 }
+            : { explore: 386, apply: 72, impact: 29, verify: 48, codeMode: 15 },
+          projectCount: empty ? 0 : 6,
+          eventCount: empty ? 0 : 1248,
+          duplicateReadSavedBytes: empty ? 0 : 1499635,
+          logSavedBytes: empty ? 0 : 3486781,
+          incomplete: mode === "partial",
+        };
+      }
       if (command === "load_codey_config") {
         if (previewConfigLoadFailed) throw new Error("预览：配置路径不存在");
         return {
@@ -757,10 +1177,7 @@ if (import.meta.env.DEV) {
             (account) => account.isDefault,
           ),
           providerStatus: previewProviderStatus(),
-          fastContextToolsStatus: {
-            userConfigured: false,
-            detectionFailed: false,
-          },
+          olemStatus: previewOlemStatus,
         };
       }
       if (command === "runtime_status") {
@@ -782,12 +1199,13 @@ if (import.meta.env.DEV) {
         return {
           running: true,
           appVersion: "0.2.0",
+          codeyLaunchId: previewLaunchId,
           codexAppVersion: "26.601.21317",
           clientPlatform: previewClientPlatform,
           officialAccountAvailable: previewOfficialAccounts.some(
             (account) => account.isDefault,
           ),
-          restartRequired: false,
+          restartRequired: previewConfig.olemEnabled !== previewOlemActive || (previewOlemActive && (previewConfig.olemLocal?.path !== previewLocalActive?.path || previewConfig.olemLocal?.sha256 !== previewLocalActive?.sha256)),
           restartInProgress: false,
           activeProfileId: previewConfig.activeProfileId,
           activeProfileName:
@@ -853,23 +1271,12 @@ if (import.meta.env.DEV) {
               status: "effective",
               detail: "渲染器控制与按需加载 API 可用",
             },
-            {
-              id: "plugin-marketplace-compatibility",
-              name: "插件市场兼容",
-              source: "builtin",
-              visibility: "internal",
-              status: "effective",
-              detail: "插件市场桥接已接管",
-            },
           ],
-          fastContextToolsActive: previewConfig.fastContextTools,
+          olemActive: previewOlemActive,
+          olemLocalActive: previewLocalActive,
           subagentOptimizationActive: previewConfig.subagentOptimization,
           notificationChannelsActive: activeNotificationChannelCount > 0,
           activeNotificationChannelCount,
-          traceLogWriteProtectionActive: previewConfig.disableTraceLogWrites,
-          crashpadDiskProtectionActive:
-            previewClientPlatform === "macos" &&
-            previewConfig.protectCrashpadPending,
         };
       }
       if (command === "list_official_accounts") {
@@ -938,6 +1345,9 @@ if (import.meta.env.DEV) {
       if (command === "remove_official_account") {
         const removed = previewOfficialAccounts.find((account) => account.id === args.accountId);
         previewOfficialAccounts = previewOfficialAccounts.filter((account) => account.id !== args.accountId);
+        if (typeof args.accountId === "string") {
+          previewDisabledFailoverAccountIds.delete(args.accountId);
+        }
         if (removed?.isDefault && previewOfficialAccounts.length > 0) {
           previewOfficialAccounts[0].isDefault = true;
         }
@@ -974,6 +1384,12 @@ if (import.meta.env.DEV) {
         previewDeriveOfficialProfiles();
         return { status: "ok", accounts: previewOfficialAccounts, defaultAccountId: previewDefaultOfficialAccountId(), officialAccountAvailable: true, config: previewConfig, modelState: previewModelState, restartRequired: false };
       }
+      if (command === "query_official_account_subscription") {
+        const account = previewOfficialAccounts.find((item) => item.id === args.accountId);
+        if (!account || account.invalid) return { status: "failed", message: "官方账号不可用" };
+        const days = account.isDefault ? 24 : 5;
+        return { status: "ok", subscriptionExpiresAt: Math.floor(Date.now() / 1000) + days * 86400 };
+      }
       if (command === "query_official_account_usage") {
         const fetchedAt = Math.floor(Date.now() / 1000);
         const accountId = String(args.accountId || "default");
@@ -985,9 +1401,81 @@ if (import.meta.env.DEV) {
         // 预览模式按账号返回不同的额度，避免所有线路显示同一份数据。
         let seed = 0;
         for (const character of accountId) seed = (seed * 31 + character.charCodeAt(0)) % 60;
-        return { status: "ok", fetchedAt, planType: account?.planType, secondary: {
+        // 默认账号同时返回 5 小时与每周两个窗口，其余账号只有每周窗口，覆盖两种排布。
+        const primary = account?.isDefault
+          ? { usedPercent: 10 + (seed % 40), windowMinutes: 300, resetsAt: fetchedAt + 3 * 3600 + 1500 }
+          : undefined;
+        return { status: "ok", fetchedAt, planType: account?.planType, primary, secondary: {
           usedPercent: 20 + seed, windowMinutes: 10080, resetsAt: fetchedAt + 3 * 86400,
-        }, resetCredits: { availableCount: 1 + (seed % 3), nextExpiresAt: fetchedAt + (seed % 2 ? 6 * 3600 : 5 * 86400) } };
+        }, resetCredits: previewResetCredits(fetchedAt, 1 + (seed % 3), seed % 2 === 1) };
+      }
+      if (command === "query_official_account_cooldowns") {
+        return snapshotPreviewCooldowns(Math.floor(Date.now() / 1000));
+      }
+      if (command === "set_official_account_failover_mode") {
+        const mode = args.mode;
+        if (mode !== "off" && mode !== "observe" && mode !== "switch") {
+          return { status: "failed", message: "参数 mode 无效，仅支持 off、observe 或 switch" };
+        }
+        const now = Math.floor(Date.now() / 1000);
+        const previousMode = previewFailoverMode;
+        previewFailoverMode = mode;
+        if (mode === "off") {
+          previewCooldownsInitialized = true;
+          previewCooldowns = [];
+          previewRecentlyCleared = [];
+        } else if (!previewCooldownsInitialized || previousMode === "off") {
+          seedPreviewCooldowns(now);
+        }
+        return snapshotPreviewCooldowns(now);
+      }
+      if (command === "set_official_account_failover_enabled") {
+        const accountId = typeof args.accountId === "string" ? args.accountId.trim() : "";
+        if (!accountId) {
+          return { status: "failed", message: "官方账号 ID 不能为空" };
+        }
+        if (typeof args.enabled !== "boolean") {
+          return { status: "failed", message: "参数 enabled 无效" };
+        }
+        if (args.enabled) {
+          previewDisabledFailoverAccountIds.delete(accountId);
+        } else {
+          if (!previewOfficialAccounts.some((account) => account.id === accountId)) {
+            return { status: "failed", message: `找不到官方账号：${accountId}` };
+          }
+          previewDisabledFailoverAccountIds.add(accountId);
+        }
+        return snapshotPreviewCooldowns(Math.floor(Date.now() / 1000));
+      }
+      if (command === "clear_official_account_cooldown") {
+        const accountId = typeof args.accountId === "string" ? args.accountId.trim() : "";
+        if (!accountId) {
+          return { status: "failed", message: "参数 accountId 不能为空" };
+        }
+        const now = Math.floor(Date.now() / 1000);
+        if (previewFailoverMode !== "off") {
+          snapshotPreviewCooldowns(now);
+          const removed = previewCooldowns.filter((entry) => entry.accountId === accountId);
+          previewCooldowns = previewCooldowns.filter((entry) => entry.accountId !== accountId);
+          for (const entry of removed) {
+            previewRecentlyCleared.unshift({
+              accountId: entry.accountId,
+              channel: entry.channel,
+              limitFamily: entry.limitFamily,
+              kind: entry.kind,
+              plannedUntil: entry.until,
+              clearedAt: now,
+              clearedBy: "manual",
+            });
+          }
+        }
+        return snapshotPreviewCooldowns(now);
+      }
+      if (command === "query_quota_pricing") {
+        return { snapshot: null, stale: false };
+      }
+      if (command === "query_native_quota_usage") {
+        return { groups: [], unassignedGroups: [], partial: false };
       }
       if (command === "query_route_request_log_quota_usage") {
         // 预览按账号与窗口范围汇总示例日志，官方请求视为经公开 API 发送。
@@ -1186,11 +1674,8 @@ if (import.meta.env.DEV) {
           config: previewConfig,
           modelState: previewModelState,
           providerStatus: previewProviderStatus(),
-          fastContextToolsStatus: {
-            userConfigured: false,
-            detectionFailed: false,
-          },
-          restartRequired: false,
+          olemStatus: previewOlemStatus,
+          restartRequired: previewConfig.olemEnabled !== previewOlemActive || (previewOlemActive && (previewConfig.olemLocal?.path !== previewLocalActive?.path || previewConfig.olemLocal?.sha256 !== previewLocalActive?.sha256)),
         };
       }
       if (command === "sync_current_provider") {
@@ -1316,63 +1801,6 @@ if (import.meta.env.DEV) {
           models,
           restartRequired: false,
           modelHotReloaded: true,
-        };
-      }
-      if (command === "clear_diagnostic_storage") {
-        if (args.target !== "trace" && args.target !== "crashpad") {
-          throw new Error("无效的诊断清理目标");
-        }
-        previewTraceStats ??= previewTraceLogStats;
-        previewCrashpadStats ??= previewCrashpadPendingStats;
-        const traceBefore = previewTraceStats;
-        const crashpadBefore = previewCrashpadStats;
-        if (args.target !== "crashpad") previewTraceStats = {
-          ...traceBefore,
-          databaseBytes: 49152,
-        };
-        if (args.target !== "trace") previewCrashpadStats = {
-          ...crashpadBefore,
-          protectionEnabled: previewConfig.protectCrashpadPending,
-          reportsFound: 0,
-          completeReports: 0,
-          filesFound: 0,
-          managedFiles: 0,
-          pendingBytes: 0,
-          managedBytes: 0,
-        };
-        return {
-          status: "ok",
-          traceProtectionEnabled: previewConfig.disableTraceLogWrites,
-          traceLogWriteProtectionActive: previewConfig.disableTraceLogWrites,
-          crashpadProtectionEnabled: previewConfig.protectCrashpadPending,
-          errors: [],
-          traceLogStatsBefore: traceBefore,
-          traceCleanup: {
-            databasesFound: 1,
-            databasesCleaned: 1,
-            rowsDeleted: traceBefore.databaseBytes > previewTraceStats.databaseBytes ? 318757 : 0,
-            bytesBefore: traceBefore.databaseBytes,
-            bytesAfter: previewTraceStats.databaseBytes,
-            bytesReclaimed: Math.max(0, traceBefore.databaseBytes - previewTraceStats.databaseBytes),
-          },
-          crashpadCleanup: {
-            directoriesFound: 2,
-            reportsFound: crashpadBefore.reportsFound,
-            reportsDeleted: crashpadBefore.completeReports - previewCrashpadStats.completeReports,
-            filesFound: crashpadBefore.filesFound,
-            filesDeleted: crashpadBefore.filesFound - previewCrashpadStats.filesFound,
-            orphanFilesDeleted: 0,
-            unmanagedFiles: 0,
-            skippedRecentReports: 0,
-            bytesBefore: crashpadBefore.pendingBytes,
-            bytesAfter: previewCrashpadStats.pendingBytes,
-            bytesReclaimed: Math.max(0, crashpadBefore.pendingBytes - previewCrashpadStats.pendingBytes),
-            limitApplied: false,
-            stillOverLimit: false,
-            errors: [],
-          },
-          traceLogStats: previewTraceStats,
-          crashpadPendingStats: previewCrashpadStats,
         };
       }
       if (command === "save_selected_models") {
@@ -1505,34 +1933,51 @@ if (import.meta.env.DEV) {
         };
       }
       if (command === "save_official_route_models") {
-        const routeId = String(args.routeId || "");
-        const models = uniqueModelIds((args.models as string[]) || []);
-        const targetProfile = previewConfig.profiles.find(
-          (profile) => profile.id === routeId,
-        );
-        if (!targetProfile || targetProfile.authMode !== "officialAccount" || models.length === 0) {
+        const efforts = args.reasoningEfforts;
+        if (efforts !== undefined && (!efforts || typeof efforts !== "object"
+          || Array.isArray(efforts) || Object.keys(efforts).length > 0)) {
+          return { status: "failed", message: "官方线路的思考强度由官方模型目录决定，请移除 reasoningEfforts 参数" };
+        }
+        const routeId = String(args.routeId || "").trim();
+        const targetProfile = previewConfig.profiles.find((profile) => profile.id === routeId);
+        if (targetProfile?.authMode !== "officialAccount") {
+          return { status: "failed", message: "找不到要更新模型的官方账号线路" };
+        }
+        if (!Array.isArray(args.models) || args.models.some((id) => typeof id !== "string")) {
+          return { status: "failed", message: "models 必须是模型 ID 字符串数组" };
+        }
+        const available = new Map(previewOfficialModels.map(({ slug }) => [modelKey(slug), slug]));
+        const models = [];
+        for (const id of uniqueModelIds(args.models)) {
+          const slug = available.get(modelKey(id));
+          if (!slug) return { status: "failed", message: `模型 ${id} 不在官方模型列表中` };
+          models.push(slug);
+        }
+        if (!models.length) {
           return { status: "failed", message: "官方线路至少需要保留一个模型" };
         }
-        if (args.accountId) {
-          const accountId = String(args.accountId).trim();
-          if (!previewOfficialAccounts.some((account) => account.id === accountId)) {
-            return { status: "failed", message: "找不到官方账号" };
-          }
-          const errors = validateOfficialRouteSettings({
-            routeName: String(args.routeName ?? ""),
-            routeShortName: String(args.routeShortName ?? ""),
-            baseUrl: String(args.baseUrl ?? ""),
-            upstreamProxy: String(args.upstreamProxy ?? ""),
-            maxConcurrency: String(args.maxConcurrency ?? targetProfile.maxConcurrency ?? 0),
-          }, previewConfig.profiles, previewOfficialAccounts, accountId);
-          const error = Object.values(errors).find(Boolean);
-          if (error) return { status: "failed", message: error };
+        const accountId = String(args.accountId ?? "").trim();
+        if (accountId && targetProfile.officialAccountId !== accountId) {
+          return { status: "failed", message: "官方账号与要保存的线路不匹配" };
         }
+        if (!accountId && (args.routeName !== undefined || args.routeShortName !== undefined)) {
+          return { status: "failed", message: "保存官方线路名称时必须提供 accountId" };
+        }
+        const account = previewOfficialAccounts.find((item) => item.id === targetProfile.officialAccountId)!;
+        const draft = {
+          routeName: String(args.routeName ?? account.routeName).trim(),
+          routeShortName: String(accountId ? args.routeShortName ?? "" : account.routeShortName).trim(),
+          baseUrl: String(args.baseUrl ?? account.baseUrl ?? "").trim(),
+          upstreamProxy: String(args.upstreamProxy ?? account.upstreamProxy ?? "").trim(),
+          maxConcurrency: String(args.maxConcurrency ?? account.maxConcurrency ?? 0),
+        };
+        const errors = validateOfficialRouteSettings(draft, previewConfig.profiles, previewOfficialAccounts, account.id);
+        const error = Object.values(errors).find(Boolean);
+        if (error) return { status: "failed", message: error };
         const providerId = routeProviderId(targetProfile);
-        const availableModels = previewOfficialModels.map((model) => model.slug);
         previewConfig.modelContextByProvider = { ...previewConfig.modelContextByProvider,
           [providerId]: Object.fromEntries(Object.entries((args.modelContexts as Record<string, import("../App.types").ModelContextConfig> | undefined)
-            ?? previewConfig.modelContextByProvider?.[providerId] ?? {}).filter(([model]) => includesModelId(availableModels, model))) };
+            ?? previewConfig.modelContextByProvider?.[providerId] ?? {}).filter(([model]) => available.has(modelKey(model)))) };
         previewConfig = {
           ...previewConfig,
           settingsRevision: previewConfig.settingsRevision + 1,
@@ -1579,23 +2024,12 @@ if (import.meta.env.DEV) {
             defaultModel,
           };
         }
-        const accountId = String(args.accountId || "").trim();
-        const account = accountId
-          ? previewOfficialAccounts.find((item) => item.id === accountId)
-          : undefined;
-        if (accountId) {
-          if (!account) return { status: "failed", message: "找不到官方账号" };
-          const routeOverride = (value: unknown) => {
-            const text = String(value ?? "").trim();
-            return text ? text : undefined;
-          };
-          account.routeName = String(args.routeName ?? "").trim();
-          account.routeShortName = routeOverride(args.routeShortName);
-          account.upstreamProxy = routeOverride(args.upstreamProxy);
-          if ("baseUrl" in args) account.baseUrl = routeOverride(args.baseUrl);
-          if (args.maxConcurrency !== undefined) account.maxConcurrency = Number(args.maxConcurrency);
-          previewDeriveOfficialProfiles();
-        }
+        account.routeName = draft.routeName;
+        account.routeShortName = draft.routeShortName;
+        account.baseUrl = draft.baseUrl || undefined;
+        account.upstreamProxy = draft.upstreamProxy || undefined;
+        account.maxConcurrency = Number(draft.maxConcurrency);
+        previewDeriveOfficialProfiles();
         return {
           status: "ok",
           config: previewConfig,
@@ -1603,7 +2037,7 @@ if (import.meta.env.DEV) {
           restartRequired: false,
           modelHotReloaded: true,
           customContextsRestored: false,
-          ...(account
+          ...(accountId
             ? {
                 accounts: previewOfficialAccounts,
                 defaultAccountId: previewDefaultOfficialAccountId(),
@@ -1614,6 +2048,11 @@ if (import.meta.env.DEV) {
         };
       }
       if (command === "restart_codey") {
+        previewLaunchId = `preview-${Date.now()}`;
+        previewOlemActive = previewConfig.olemEnabled && (Boolean(previewConfig.olemLocal) || previewOlemStatus.available) &&
+          !previewOlemStatus.userConfigured && !previewOlemStatus.detectionFailed;
+        previewLocalActive = previewOlemActive ? previewConfig.olemLocal : null;
+        previewOlemStatus.runningVersion = previewOlemActive && !previewLocalActive ? previewOlemStatus.version : undefined;
         return { status: "restarting" };
       }
       if (command === "repair_codex_config") {
@@ -1717,6 +2156,482 @@ if (import.meta.env.DEV) {
           status: "ok",
           result: { httpStatus: 200, responsePreview: "preview" },
         };
+      }
+      if (command === "cancel_storage_cleanup_scan") {
+        const scanId = typeof args.scanId === "string" ? args.scanId : "";
+        if (scanId) previewStorageCancelledScanIds.add(scanId);
+        return { status: "ok" };
+      }
+      if (command === "scan_storage_cleanup") {
+        const scanId =
+          typeof args.scanId === "string" && args.scanId
+            ? args.scanId
+            : `mock-scan-${Date.now()}`;
+        previewStorageScanStarts.set(scanId, Date.now());
+        await new Promise((resolve) => setTimeout(resolve, PREVIEW_STORAGE_SCAN_MS));
+        previewStorageScanStarts.delete(scanId);
+        if (previewStorageCancelledScanIds.has(scanId)) {
+          return { status: "cancelled", scanId };
+        }
+        const recommended = [
+          previewStorageGroup(
+            "database-space", "recommended", "databaseSpace", "Codex 数据库空闲空间",
+            `Codex 数据目录（${PREVIEW_CODEX}）`,
+            "数据库中已删除记录留下的空闲页，Codex 启用了增量回收但没有及时整理",
+            "不删除任何记录，只缩小数据库文件；整理期间 Codex 的写入可能短暂等待",
+          ),
+          previewStorageGroup(
+            "deleted-sessions", "recommended", "deletedSessionData", "已删除会话的残留数据",
+            `Codex 数据目录（${PREVIEW_CODEX}）`,
+            "会话 ID 已不在 Codex 会话表、桌面端会话列表、会话索引和任何会话正文中，无法再被打开",
+            "不影响现有会话；已删除会话遗留的历史记录、模型记录和计划文件一并移除",
+          ),
+          previewStorageGroup(
+            "codex-temp", "recommended", "codexTempFiles", "Codex 运行临时文件",
+            `Codex 数据目录（${PREVIEW_CODEX}）`,
+            "Codex 进程运行时创建的命令别名与临时 Git 克隆目录，所属进程已退出或超过一天未使用",
+            "不影响 Codex 功能，需要时会重新创建",
+          ),
+          previewStorageGroup(
+            "legacy-residues", "recommended", "legacyResidue", "旧版本遗留数据",
+            "Codey 配置目录与 Codex 数据目录",
+            "早期 Codey 版本创建、当前版本已不再读写的目录与文件，且最近 30 天没有任何写入",
+            "不影响当前功能；其中的旧备份无法再通过当前版本恢复",
+          ),
+          !previewStorageCleanedIds.has("updates") && {
+            id: "updates",
+            group: "recommended",
+            category: "updates",
+            title: "旧更新安装包和中断下载",
+            sourceLabel: "Codey 更新目录（~/Library/Application Support/com.Codey.Codey/updates）",
+            basis: "已完成安装的下载副本（不高于当前 v0.1.9 且无待安装/回退引用）或已确认中断的 .download 暂存文件",
+            impact: "保留已安装版本，再次使用该安装包需要重新下载",
+            count: 2,
+            countUnit: "个文件",
+            sizeBytes: 34_812_928,
+            showSize: true,
+            selectable: true,
+            defaultSelected: true,
+            paths: [
+              {
+                path: "/Users/demo/Library/Application Support/com.Codey.Codey/updates/v0.1.8/Codey-0.1.8-macos-arm64.zip",
+                sizeBytes: 31_457_280,
+              },
+              {
+                path: "/Users/demo/Library/Application Support/com.Codey.Codey/updates/v0.1.9/.Codey-0.1.9-macos-arm64.zip.download",
+                sizeBytes: 3_355_648,
+              },
+            ],
+            pathsTruncatedCount: 0,
+          },
+          !previewStorageCleanedIds.has("patch-cache") && {
+            id: "patch-cache",
+            group: "recommended",
+            category: "patchCache",
+            title: "页面补丁缓存",
+            sourceLabel: "页面补丁缓存目录（~/.codex-session-delete/renderer-patch-cache）",
+            basis: "Codey 能识别、可按需重建的缓存条目，清理时与后台缓存读写协调",
+            impact: "下次访问时重新生成，首次加载可能稍慢",
+            count: 18,
+            countUnit: "个缓存文件",
+            sizeBytes: 12_582_912,
+            showSize: true,
+            selectable: true,
+            defaultSelected: true,
+            paths: [
+              {
+                path: "/Users/demo/.codex-session-delete/renderer-patch-cache/a1b2c3d4e5f60718-24191.589dcc9878.js",
+                sizeBytes: 9_437_184,
+              },
+              {
+                path: "/Users/demo/.codex-session-delete/renderer-patch-cache/a1b2c3d4e5f60718-asset-scan.json",
+                sizeBytes: 3_145_728,
+              },
+            ],
+            pathsTruncatedCount: 16,
+          },
+          !previewStorageCleanedIds.has("session-transfers") && {
+            id: "session-transfers",
+            group: "recommended",
+            category: "sessionTransfers",
+            title: "会话导入和导出暂存文件",
+            sourceLabel: "会话传输目录（~/.codex/tmp/codey-session-transfers）",
+            basis: "位于专用传输目录的已知 .part 文件，距最后修改至少 6 小时，且确认传输已结束",
+            impact: "清掉残片，保留原始会话和用户已导出的文件",
+            count: 1,
+            countUnit: "个文件",
+            sizeBytes: 4_194_304,
+            showSize: true,
+            selectable: true,
+            defaultSelected: true,
+            paths: [
+              {
+                path: "/Users/demo/.codex/tmp/codey-session-transfers/export-0192b8a0-1111-7000-8000-000000000001.part",
+                sizeBytes: 4_194_304,
+              },
+            ],
+            pathsTruncatedCount: 0,
+          },
+        ].filter((item): item is Exclude<typeof item, false> => Boolean(item));
+
+        const backupChildren = [
+          !previewStorageCleanedIds.has("startup-backup:1732700000000-4102") && {
+            id: "startup-backup:1732700000000-4102",
+            title: "启动配置备份 · 1732700000000-4102",
+            path: "/Users/demo/Library/Application Support/com.Codey.Codey/codex-backups/1732700000000-4102",
+            count: 3,
+            countUnit: "个文件",
+            sizeBytes: 24_576,
+            createdAtMs: 1732700000000,
+          },
+          !previewStorageCleanedIds.has("startup-backup:1732600000000-3980") && {
+            id: "startup-backup:1732600000000-3980",
+            title: "启动配置备份 · 1732600000000-3980",
+            path: "/Users/demo/Library/Application Support/com.Codey.Codey/codex-backups/1732600000000-3980",
+            count: 2,
+            countUnit: "个文件",
+            sizeBytes: 16_384,
+            createdAtMs: 1732600000000,
+          },
+        ].filter((item): item is Exclude<typeof item, false> => Boolean(item));
+
+        const manual = [
+          previewStorageGroup(
+            "rotated-logs", "manual", "rotatedLogs", "诊断日志历史副本",
+            "Codey 状态目录与子代理状态目录",
+            "日志写满后轮转出的旧副本，当前正在写入的日志不在其中",
+            "失去较早的排障记录，当前日志继续正常写入",
+          ),
+          previewStorageGroup(
+            "codex-caches", "manual", "codexCache", "Codex 远端目录缓存",
+            `Codex 数据目录（${PREVIEW_CODEX}）`,
+            "Codex 从远端获取的应用与插件目录缓存",
+            "支持在线清理；正被读写或占用的缓存会自动保留，其余内容在 Codex 下次使用时重新下载或生成",
+          ),
+          previewStorageGroup(
+            "codex-app-cache", "manual", "codexAppCache", "Codex 应用缓存与旧日志",
+            `Codex 应用数据目录（${PREVIEW_APP}）`,
+            "Codex 桌面应用的渲染缓存、组件下载缓存、已处理的崩溃报告和 7 天前的日志",
+            "支持在线清理；正被 Codex 占用的文件会自动保留，已清理的缓存和产物运行环境按需重建，下次启动或预览可能稍慢",
+          ),
+          !previewStorageCleanedIds.has("request-logs") &&
+            previewRouteRequestLogs.length > 0 && {
+              id: "request-logs",
+              group: "manual",
+              category: "requestLogs",
+              title: "全部本地请求日志",
+              sourceLabel: "Codey 状态目录（~/.codex-session-delete）",
+              basis: "作为一个整体清理；沿用现有流程停止日志写入，清理完成后按原设置恢复采集",
+              impact: "请求明细及依赖它们的历史用量、速度和错误统计一并清空",
+              count: 2,
+              countUnit: "个日志文件",
+              sizeBytes: 8_388_608,
+              showSize: true,
+              selectable: true,
+              defaultSelected: false,
+              paths: [
+                {
+                  path: "/Users/demo/.codex-session-delete/route-requests.sqlite3",
+                  sizeBytes: 6_291_456,
+                },
+                {
+                  path: "/Users/demo/.codex-session-delete/route-requests.ndjson",
+                  sizeBytes: 2_097_152,
+                },
+              ],
+              pathsTruncatedCount: 0,
+            },
+          !previewStorageCleanedIds.has("plugin-logs:ppt-bridge") && {
+            id: "plugin-logs:ppt-bridge",
+            group: "manual",
+            category: "pluginLogs",
+            title: "插件诊断日志 · PPT Bridge",
+            sourceLabel: "插件 PPT Bridge 日志目录（~/.codex-session-delete/codey-plugins/installed/ppt-bridge/logs）",
+            basis: "取得该插件日志写入锁后，清空当前及上一份轮转日志",
+            impact: "失去该插件的历史排障记录，保留插件、配置和数据",
+            count: 2,
+            countUnit: "个日志文件",
+            sizeBytes: 524_288,
+            showSize: true,
+            selectable: true,
+            defaultSelected: false,
+            paths: [
+              {
+                path: "/Users/demo/.codex-session-delete/codey-plugins/installed/ppt-bridge/logs/plugin.log",
+                sizeBytes: 393_216,
+              },
+              {
+                path: "/Users/demo/.codex-session-delete/codey-plugins/installed/ppt-bridge/logs/host.log",
+                sizeBytes: 131_072,
+              },
+            ],
+            pathsTruncatedCount: 0,
+          },
+          backupChildren.length > 0 && {
+            id: "startup-backups",
+            group: "manual",
+            category: "startupBackups",
+            title: "旧启动配置备份",
+            sourceLabel: "Codey 启动备份目录（~/Library/Application Support/com.Codey.Codey/codex-backups）",
+            basis: "超出最近五份启动备份保留数量，且没有恢复流程引用（Codey 自身的三份滚动配置备份保留原策略）",
+            impact: "失去从所选旧副本恢复启动配置的能力",
+            count: backupChildren.length,
+            countUnit: "份备份",
+            sizeBytes: backupChildren.reduce((sum, c) => sum + c.sizeBytes, 0),
+            showSize: true,
+            selectable: true,
+            defaultSelected: false,
+            paths: backupChildren.map((c) => ({
+              path: c.path,
+              sizeBytes: c.sizeBytes,
+            })),
+            pathsTruncatedCount: 0,
+            children: backupChildren,
+          },
+        ].filter((item): item is Exclude<typeof item, false> => Boolean(item));
+
+        const protectedItems = [
+          {
+            id: "protected:updates",
+            group: "protected",
+            category: "protectedResource",
+            overridable: true,
+            overridableBytes: 31_911_421,
+            title: "受保护的更新文件或待安装包",
+            sourceLabel: "Codey 更新目录（~/Library/Application Support/com.Codey.Codey/updates）",
+            basis: "高于当前版本 v0.1.9，属于待安装的新版本更新包",
+            impact: "待安装或更新版本的安装包；确认后可手动删除，需要时重新下载，正在下载或安装的部分不会删除",
+            count: 1,
+            countUnit: "项",
+            sizeBytes: 31_911_421,
+            showSize: true,
+            selectable: false,
+            defaultSelected: false,
+            paths: [
+              {
+                path: "/Users/demo/Library/Application Support/com.Codey.Codey/updates/v0.2.0/Codey-0.2.0-macos-arm64-unsigned.zip",
+                sizeBytes: 31_911_421,
+                note: "新版本待安装",
+              },
+            ],
+            pathsTruncatedCount: 0,
+          },
+          {
+            id: "protected:orphan-session:0",
+            group: "protected",
+            category: "orphanSessionRollout",
+            overridable: true,
+            overridableBytes: 184_320,
+            title: "未登记的会话 · 帮我整理一下本周的发布日志",
+            sourceLabel: "Codex 普通会话目录",
+            basis: "会话正文文件里的会话 ID（包括文件名中的所属会话）既不在 Codex 会话表中，也不在会话索引中，Codex 会话列表里看不到它；属于现存会话的历史分段已排除",
+            impact: "常见于导入中断、索引损坏或其他工具写入；这可能是该会话唯一的副本，确认不需要后再手动删除",
+            count: 1,
+            countUnit: "个会话文件",
+            sizeBytes: 184_320,
+            showSize: true,
+            selectable: false,
+            defaultSelected: false,
+            paths: [
+              {
+                path: "/Users/demo/.codex/sessions/2026/12/01/rollout-2026-12-01-01930000-0000-7000-8000-000000000888.jsonl",
+                sizeBytes: 184_320,
+                note: "所属项目：/Users/demo/Desktop/my-app",
+              },
+            ],
+            pathsTruncatedCount: 0,
+            sessionMeta: {
+              sessionId: "01930000-0000-7000-8000-000000000888",
+              project: "/Users/demo/Desktop/my-app",
+              lastActiveMs: Date.now() - 3600_000 * 14,
+              filePath:
+                "/Users/demo/.codex/sessions/2026/12/01/rollout-2026-12-01-01930000-0000-7000-8000-000000000888.jsonl",
+              archived: false,
+              preview: "帮我整理一下本周的发布日志",
+            },
+          },
+          {
+            id: "protected:missing-rollout-index",
+            group: "protected",
+            category: "missingRolloutIndex",
+            title: "会话索引与正文记录不一致",
+            sourceLabel: "会话索引（~/.codex/session_index.jsonl）",
+            basis: "索引中有条目但找不到对应会话正文，交由现有的启动维护流程核对",
+            impact: "按条目数提示，不折算成可释放空间，也不在此页面直接改写索引",
+            count: 2,
+            countUnit: "条索引",
+            sizeBytes: 0,
+            showSize: false,
+            selectable: false,
+            defaultSelected: false,
+            paths: [
+              {
+                path: "/Users/demo/.codex/session_index.jsonl",
+                sizeBytes: 0,
+                note: "2 条索引缺少磁盘会话正文",
+              },
+            ],
+            pathsTruncatedCount: 0,
+          },
+        ];
+
+        const recommendedTotalBytes = recommended.reduce((s, i) => s + i.sizeBytes, 0);
+        const manualTotalBytes = manual.reduce((s, i) => s + i.sizeBytes, 0);
+        const cleanablePaths = [...recommended, ...manual].flatMap((item) => item.paths);
+        return {
+          status: "ok",
+          scanId,
+          scannedAtMs: Date.now(),
+          codexHome: "/Users/demo/.codex",
+          recommended,
+          manual,
+          protected: protectedItems.filter((item) => !previewStorageCleanedIds.has(item.id)),
+          unscannedScopes: [],
+          overview: previewStorageOverview(cleanablePaths),
+          recommendedTotalBytes,
+          cleanableTotalBytes: recommendedTotalBytes + manualTotalBytes,
+          protectedTotalBytes: protectedItems.reduce((s, i) => s + (i.showSize ? i.sizeBytes : 0), 0),
+        };
+      }
+      if (command === "get_storage_cleanup_scan_progress") {
+        const scanId = typeof args.scanId === "string" ? args.scanId : "";
+        const startedAt = previewStorageScanStarts.get(scanId);
+        if (startedAt === undefined) return { status: "idle", scanId };
+        const total = PREVIEW_STORAGE_STAGES.length;
+        const completed = Math.min(total - 1, Math.floor(((Date.now() - startedAt) / PREVIEW_STORAGE_SCAN_MS) * total));
+        return {
+          status: "running",
+          scanId,
+          total,
+          completed,
+          running: [PREVIEW_STORAGE_STAGES[completed], "空间占用统计"].filter((v, i, a) => a.indexOf(v) === i),
+        };
+      }
+      if (command === "execute_storage_cleanup") {
+        if (args.confirmed !== true) {
+          return { status: "failed", message: "永久删除操作必须经过明确确认" };
+        }
+        const scanId = typeof args.scanId === "string" ? args.scanId : "mock-scan";
+        const selectedItemIds = Array.isArray(args.selectedItemIds)
+          ? (args.selectedItemIds as string[])
+          : [];
+        const sizeLookup: Record<string, { title: string; category: string; bytes: number; path: string }> = {
+          updates: {
+            title: "旧更新安装包和中断下载",
+            category: "updates",
+            bytes: 34_812_928,
+            path: "/Users/demo/Library/Application Support/com.Codey.Codey/updates/v0.1.8",
+          },
+          "patch-cache": {
+            title: "页面补丁缓存",
+            category: "patchCache",
+            bytes: 12_582_912,
+            path: "/Users/demo/.codex-session-delete/renderer-patch-cache",
+          },
+          "session-transfers": {
+            title: "会话导入和导出暂存文件",
+            category: "sessionTransfers",
+            bytes: 4_194_304,
+            path: "/Users/demo/.codex/tmp/codey-session-transfers",
+          },
+          "request-logs": {
+            title: "全部本地请求日志",
+            category: "requestLogs",
+            bytes: 8_388_608,
+            path: "/Users/demo/.codex-session-delete/route-requests.sqlite3",
+          },
+          "plugin-logs:ppt-bridge": {
+            title: "插件诊断日志 · PPT Bridge",
+            category: "pluginLogs",
+            bytes: 524_288,
+            path: "/Users/demo/.codex-session-delete/codey-plugins/installed/ppt-bridge/logs",
+          },
+          "startup-backup:1732700000000-4102": {
+            title: "旧启动配置备份（1732700000000-4102）",
+            category: "startupBackups",
+            bytes: 24_576,
+            path: "/Users/demo/Library/Application Support/com.Codey.Codey/codex-backups/1732700000000-4102",
+          },
+          "startup-backup:1732600000000-3980": {
+            title: "旧启动配置备份（1732600000000-3980）",
+            category: "startupBackups",
+            bytes: 16_384,
+            path: "/Users/demo/Library/Application Support/com.Codey.Codey/codex-backups/1732600000000-3980",
+          },
+        };
+        if (args.confirmedProtected === true) {
+          sizeLookup["protected:updates"] = {
+            title: "受保护的更新文件或待安装包",
+            category: "protectedResource",
+            bytes: 31_911_421,
+            path: "/Users/demo/Library/Application Support/com.Codey.Codey/updates/v0.2.0",
+          };
+          sizeLookup["protected:orphan-session:0"] = {
+            title: "待核对会话正文 · 01930000-0000-7000-8000-000000000888",
+            category: "orphanSessionRollout",
+            bytes: 184_320,
+            path: "/Users/demo/.codex/sessions/2026/12/01",
+          };
+        }
+        for (const [childId, child] of Object.entries(previewStorageChildren)) {
+          const [parentId] = childId.split(":");
+          sizeLookup[childId] = {
+            title: `${({
+              "legacy-residues": "旧版本遗留数据",
+              "rotated-logs": "诊断日志历史副本",
+              "codex-caches": "Codex 远端目录缓存",
+              "deleted-sessions": "已删除会话的残留数据",
+              "database-space": "Codex 数据库空闲空间",
+              "codex-temp": "Codex 运行临时文件",
+              "codex-app-cache": "Codex 应用缓存与旧日志",
+            } as Record<string, string>)[parentId] ?? parentId} · ${child.title}`,
+            category: parentId,
+            bytes: child.sizeBytes,
+            path: child.path,
+          };
+        }
+        const cleaned = [];
+        const skipped = [];
+        let actualFreedBytes = 0;
+        for (const id of selectedItemIds) {
+          if (id === "legacy-residues:session-backups") {
+            skipped.push({
+              id: `${id}:skipped`,
+              category: "legacyResidue",
+              title: "旧版本遗留数据 · 旧版会话删除备份",
+              freedBytes: 0,
+              affectedCount: 1,
+              paths: [previewStorageChildren[id].path],
+              reason: "扫描后有文件发生变化或新增，这部分已保留",
+            });
+          }
+          const info = sizeLookup[id];
+          if (!info) continue;
+          previewStorageCleanedIds.add(id);
+          if (id === "request-logs") {
+            previewRouteRequestLogs.length = 0;
+          }
+          actualFreedBytes += info.bytes;
+          cleaned.push({
+            id,
+            category: info.category,
+            title: info.title,
+            freedBytes: info.bytes,
+            affectedCount: 1,
+            paths: [info.path],
+          });
+        }
+        return {
+          status: "ok",
+          scanId,
+          actualFreedBytes,
+          cleaned,
+          skipped,
+          failed: [],
+        };
+      }
+      if (command === "reveal_storage_cleanup_path") {
+        return { status: "ok" };
       }
       return { status: "ok" };
     };

@@ -1,11 +1,11 @@
 // Keep Codex's native model allowlist aligned with the current Codey channel.
 (() => {
-  const patchVersion = "88";
+  const patchVersion = "90";
   const nativeSelectionOnly = window.__codeyNativeModelSelectionOnly === true;
   const officialProviderId = "openai";
   const localRouterProviderId = "codey_router";
   const legacyRemoteCompactionProviderId = "codey_router_remote";
-  const routerProviderIds = new Set([localRouterProviderId, legacyRemoteCompactionProviderId]);
+  // 本地路由模式下，原生 openai 会话保留提供方，由输入中继为恢复请求指定本地地址。
   const gatewayProviderIds = new Set([
     officialProviderId,
     localRouterProviderId,
@@ -19,12 +19,10 @@
   }
   existingPatch?.dispose?.();
 
-  const modelConfigId = "107580212";
   const modelCatalogPath = "/codex-model-catalog";
   const fastServiceTierId = "priority";
   const fastSpeedTierId = "fast";
   const interactionEvents = ["pointerdown", "click", "focusin", "keydown"];
-  const routeSelectionEvents = new Set(["pointerdown", "click"]);
   const groupedMenuStyleId = "codey-model-route-menu-style";
   const groupedMenuSelector = "[role='menu'], [role='listbox']";
   const groupedMenuItemSelector = "[role='menuitem'], [role='menuitemradio'], [role='option']";
@@ -33,34 +31,6 @@
   const modelDiscoverySelector = [subagentModelLabelSelector, modelPickerTriggerSelector,
     ...(nativeSelectionOnly ? [] : [groupedMenuSelector])].join(", ");
   const modelQueryKey = ["models", "list"];
-  const modelResponseEvent = "message";
-  const modelRequestEvent = "codex-message-from-view";
-  const routableOutgoingMessageTypes = new Set([
-    "mcp-request",
-    "thread-prewarm-start",
-  ]);
-  const modelBoundRequestMethods = new Set([
-    "thread/start",
-    "thread/resume",
-    "thread/fork",
-    "thread/settings/update",
-    "turn/start",
-  ]);
-  const threadProviderRequestMethods = new Set([
-    "thread/start",
-    "thread/resume",
-    "thread/fork",
-  ]);
-  const providerBoundExistingThreadMethods = new Set([
-    "thread/resume",
-    "thread/settings/update",
-    "turn/start",
-  ]);
-  const routeMetadataParam = "responsesapiClientMetadata";
-  const routeMetadataKey = "codey_route";
-  const persistedThreadRoutesKey = "codey.thread-route-bindings.v1";
-  const persistedRequestedRoutesKey = "codey.thread-requested-routes.v1";
-  const persistedDefaultModelHistoryKey = "codey.default-model-history.v1";
   const emptyCatalog = () => ({
     loaded: false,
     models: [],
@@ -75,6 +45,11 @@
     routeByAnyProviderSource: new Map(),
     legacyAliases: new Map(),
     nativeProviderId: "",
+    routePrefixByProviderKey: new Map(),
+    historicalRouteProviderKeys: new Set(),
+    officialSendBypassProviderIds: new Set(),
+    streamMaxRetries: null,
+    runtimeSupportsWebsockets: null,
   });
   let catalog = emptyCatalog();
   let refreshTimer = 0;
@@ -84,19 +59,21 @@
   let catalogRequestGeneration = 0;
   let catalogLoadRequest = null;
   let catalogRevision = 0;
+  let menuLabelIndexRevision = -1;
+  let menuLabelIndex = null;
+  let hotReloadGeneration = 0;
+  let lastHotReloadAtSec = 0;
+  const hotReloadedModelGenerations = new Map();
+  const threadCatalogGenerations = new Map();
   let disposed = false;
   const fullReactDiscoveryIntervalMs = 10_000;
-  const maxTrackedModelListRequests = 256;
   const maxKnownModelQueryClients = 8;
   const maxReactScanNodes = 120;
   const maxReactScanVisits = 6_000;
   let nextFullReactDiscoveryAt = 0;
   let nextMountedReactDiscoveryAt = 0;
-  const modelListRequestIds = new Set();
   const knownModelQueryClientAnchors = new Map();
   const unreadableModelQueryClients = new WeakSet();
-  let originalDispatchEvent = null;
-  let patchedDispatchEvent = null;
   let groupedMenuTimer = 0;
   let interactionDeliveryTimer = 0;
   let interactionDiscoveryPending = false;
@@ -112,63 +89,13 @@
   const subagentModelLabels = new Map();
   const modelPickerTriggers = new Map();
   const nonPickerFibers = new WeakMap();
-  const patchedProviderKey = Symbol("codeyPatchedModelProvider");
-  const patchedRouteKey = Symbol("codeyPatchedRoute");
-  const blockedProviderRequestKey = Symbol("codeyBlockedProviderRequest");
-  // Codex persists a thread's original provider in rollout data, while Codey
-  // can resume that same thread through the local router for this process.
-  // Keep the two identities separate so a later thread/list response cannot
-  // erase a successful runtime migration.
   const threadPersistedProviders = new Map();
-  const threadRuntimeProviders = new Map();
-  const unconfirmedThreadProviders = new Set();
-  const threadRoutes = new Map();
-  // Explicit picker choices can be newer than the last turn saved by app-server.
-  const threadModelSelections = new Map();
-  // History restoration is session-local evidence, not an unsent picker choice.
-  const restoredThreadModels = new Map();
-  const restoredRequestEfforts = new WeakMap();
-  const threadEffortRevisions = new Map();
-  // Durable selections are read from the native store on restoration. Browser
-  // storage cannot observe choices made through another app-server entry point.
-  const confirmedThreadModelSelections = new Map();
-  const selectionPreviousRoutes = new Map();
-  const selectionRevisions = new Map();
-  const confirmedSelectionRevisions = new Map();
-  const failedSelectionRevisions = new Map();
-  const rememberThreadModelSelection = (threadId, model) => {
-    if (!threadId || previewingPortableRoute) return;
-    if (!selectionPreviousRoutes.has(threadId)) {
-      rememberBoundedMap(selectionPreviousRoutes, threadId, threadRoutes.get(threadId), maxTrackedThreadProviders);
-    }
-    if (!threadModelSelections.has(threadId) || threadModelSelections.get(threadId) !== model) {
-      rememberBoundedMap(selectionRevisions, threadId, (selectionRevisions.get(threadId) || 0) + 1, maxTrackedThreadProviders);
-      failedSelectionRevisions.delete(threadId);
-    }
-    rememberBoundedMap(threadModelSelections, threadId, model, maxTrackedThreadProviders);
-  };
-  // A blocked provider migration is an intent for the next process, not an active
-  // binding. Keep it separate so reopening a loaded thread cannot fake migration.
-  const threadRequestedRoutes = new Map();
-  const pendingThreadRequests = new Map();
   const maxTrackedThreadProviders = 2048;
-  const maxPendingThreadRequests = 256;
-  const pendingRouteIntentMaxAgeMs = 5 * 60 * 1000;
-  let pendingRouteIntent = null;
   const supersededModelMenuLabels = new Map();
   const maxSupersededModelMenuLabels = 512;
-  const supersededDefaultRoutes = [];
-  const maxSupersededDefaultRoutes = 8;
-  // The default most recently delivered to this renderer. Codex keeps its own
-  // saved model preference, which outranks the catalog default, so a default
-  // that changed while Codex was closed (or before a patch reload) must still
-  // be recognised as stale on the next launch.
-  let lastDeliveredDefaultRoute = null;
   let providerMismatchNoticeTimer = 0;
   let deliveryState = {
     revision: 0,
-    statsigClients: 0,
-    notifiedClients: 0,
     queryClients: 0,
     queryEntries: 0,
     pendingQueryEntries: 0,
@@ -197,71 +124,6 @@
       providerId,
       maxTrackedThreadProviders,
     );
-  };
-  const rememberBoundedThreadRuntimeProvider = (threadId, providerId) => {
-    rememberBoundedMap(
-      threadRuntimeProviders,
-      threadId,
-      providerId,
-      maxTrackedThreadProviders,
-    );
-  };
-  let previewingPortableRoute = false;
-  const persistThreadRoutes = (routes = threadRoutes, key = persistedThreadRoutesKey) => {
-    if (previewingPortableRoute) return;
-    try {
-      window.localStorage?.setItem(
-        key,
-        JSON.stringify(Array.from(routes.entries())),
-      );
-    } catch {
-      // Routing remains safe for this launch when renderer storage is unavailable.
-    }
-  };
-  const rememberBoundedThreadRoute = (threadId, route, routes = threadRoutes, key = persistedThreadRoutesKey) => {
-    if (previewingPortableRoute) return;
-    const routeProviderId = requestProviderId(route?.routeProviderId);
-    const sourceModel = typeof route?.sourceModel === "string"
-      ? route.sourceModel.trim()
-      : "";
-    if (!threadId || !routeProviderId || !sourceModel) return;
-    const previous = routes.get(threadId);
-    const changed = !previous
-      || modelKey(previous.routeProviderId) !== modelKey(routeProviderId)
-      || modelKey(previous.sourceModel) !== modelKey(sourceModel);
-    rememberBoundedMap(
-      routes,
-      threadId,
-      { routeProviderId, sourceModel },
-      maxTrackedThreadProviders,
-    );
-    // Refresh the in-memory LRU on every turn, but avoid synchronously
-    // serializing the entire binding table when the persisted value is unchanged.
-    if (changed) persistThreadRoutes(routes, key);
-  };
-  const clearRequestedThreadRoute = (threadId) => {
-    if (previewingPortableRoute) return;
-    if (threadRequestedRoutes.delete(threadId)) persistThreadRoutes(threadRequestedRoutes, persistedRequestedRoutesKey);
-  };
-  const restoreThreadRoutes = (routes = threadRoutes, key = persistedThreadRoutesKey) => {
-    try {
-      const entries = JSON.parse(window.localStorage?.getItem(key) || "[]");
-      if (!Array.isArray(entries)) return;
-      for (const entry of entries.slice(-maxTrackedThreadProviders)) {
-        if (!Array.isArray(entry) || entry.length !== 2) continue;
-        const threadId = typeof entry[0] === "string" ? entry[0].trim() : "";
-        const route = entry[1];
-        const routeProviderId = requestProviderId(route?.routeProviderId);
-        const sourceModel = typeof route?.sourceModel === "string"
-          ? route.sourceModel.trim()
-          : "";
-        if (threadId && routeProviderId && sourceModel) {
-          routes.set(threadId, { routeProviderId, sourceModel });
-        }
-      }
-    } catch {
-      // Ignore stale or user-cleared renderer storage.
-    }
   };
 
   const modelKey = (value) => String(value || "").trim().toLowerCase();
@@ -302,14 +164,6 @@
   const requestProviderId = (providerId) => (
     typeof providerId === "string" ? providerId.trim() : ""
   );
-  const paramsProviderId = (params) => {
-    if (!params || typeof params !== "object") return "";
-    for (const value of [params.modelProvider, params.model_provider]) {
-      const providerId = requestProviderId(value);
-      if (providerId) return providerId;
-    }
-    return "";
-  };
   const isGatewayProviderId = (providerId) => (
     gatewayProviderIds.has(modelKey(providerId))
   );
@@ -317,47 +171,12 @@
     route?.officialAccount === true
     || modelKey(route?.routeProviderId) === officialProviderId
   );
-  const providersAreCompatible = (currentProviderId, targetProviderId) => (
-    modelKey(currentProviderId) === modelKey(targetProviderId)
-    || (routerProviderIds.has(modelKey(currentProviderId))
-      && routerProviderIds.has(modelKey(targetProviderId)))
-  );
-  const markPatchedProvider = (params, providerId) => {
-    try {
-      Object.defineProperty(params, patchedProviderKey, {
-        value: providerId,
-        configurable: true,
-      });
-    } catch {
-      // Ignore non-extensible request objects; the serialized request payload is unchanged.
-    }
-    return params;
-  };
-  const markPatchedRoute = (params, route) => {
-    try {
-      Object.defineProperty(params, patchedRouteKey, {
-        value: route,
-        configurable: true,
-      });
-    } catch {
-      // Ignore non-extensible request objects; the serialized request payload is unchanged.
-    }
-    return params;
-  };
   const threadIdFromParams = (params) => (
     typeof params?.threadId === "string" ? params.threadId.trim() : ""
   );
-  const boundThreadProvider = (params) => {
-    const threadId = threadIdFromParams(params);
-    return requestProviderId(threadRuntimeProviders.get(threadId))
-      || requestProviderId(threadPersistedProviders.get(threadId));
-  };
-  const knownThreadProvider = (params) => boundThreadProvider(params) || paramsProviderId(params);
-  const usesCodeyRouter = (providerId) => routerProviderIds.has(modelKey(providerId));
-  const withoutProviderConfig = (config) => Object.fromEntries(Object.entries(config).filter(([key]) => (
-    key !== "model_provider" && !key.startsWith("model_provider.")
-    && key !== "model_providers" && !key.startsWith("model_providers.")
-  )));
+  const boundThreadProvider = (params) => (
+    requestProviderId(threadPersistedProviders.get(threadIdFromParams(params)))
+  );
   const isCodeySelector = (model) => {
     const key = modelKey(model);
     const route = routeForModel(model);
@@ -365,120 +184,6 @@
       && !catalog.modelNamesByKey.has(key) && !catalog.routesBySourceKey.has(key))
       || (route && modelKey(route.selectorModel) !== modelKey(route.sourceModel)
         && modelKey(route.selectorModel) === key));
-  };
-  const resumeWithSavedProvider = (source, stripLegacyModel = false) => {
-    const config = source.config;
-    const cleanedConfig = config && typeof config === "object" ? withoutProviderConfig(config) : config;
-    const stripModel = stripLegacyModel || isCodeySelector(source.model);
-    if (!Object.hasOwn(source, "modelProvider") && !Object.hasOwn(source, "model_provider")
-      && !stripModel && (!(config && typeof config === "object")
-        || Object.keys(config).length === Object.keys(cleanedConfig).length)) return source;
-    const next = { ...source };
-    delete next.modelProvider;
-    delete next.model_provider;
-    if (cleanedConfig !== config) next.config = cleanedConfig;
-    if (stripModel) delete next.model;
-    return next;
-  };
-  const markBlockedProviderRequest = (params, detail) => {
-    try {
-      Object.defineProperty(params, blockedProviderRequestKey, {
-        value: detail,
-        configurable: true,
-      });
-    } catch {
-      // Frozen payloads are cloned by routedRequestParams before this point.
-    }
-    return params;
-  };
-  const collaborationSettingsForRequest = (method, params) => {
-    if (method !== "turn/start") return null;
-    const mode = params?.collaborationMode;
-    const settings = mode && typeof mode === "object" && !Array.isArray(mode) ? mode.settings : null;
-    return settings && typeof settings === "object" && !Array.isArray(settings)
-      && Object.hasOwn(settings, "model") ? settings : null;
-  };
-  const routedRequestParams = (method, source, model, route) => {
-    const routeProviderId = requestProviderId(route?.routeProviderId);
-    const threadId = threadIdFromParams(source);
-    const currentProviderId = providerBoundExistingThreadMethods.has(method)
-      ? (threadId ? knownThreadProvider(source) : paramsProviderId(source))
-      : "";
-    const routedProviderId = localRouterProviderId;
-    // The native catalog declares capabilities for each selector. Keep that
-    // identity through turn/start so the gateway can distinguish a new choice
-    // from route metadata retained by app-server from an earlier turn.
-    const routedModel = cleanText(route?.selectorModel) || model;
-    const next = { ...source };
-    // null 表示沿用对话模型；空字符串会让 app-server 报没有可用模型。
-    if (routedModel) next.model = routedModel;
-    const collaborationSettings = collaborationSettingsForRequest(method, source);
-    if (collaborationSettings && routedModel) {
-      // Native collaboration mode owns the effective turn model, including Resume.
-      next.collaborationMode = { ...source.collaborationMode,
-        settings: { ...collaborationSettings, model: routedModel } };
-    }
-    delete next.model_provider;
-    if (method === "thread/resume") {
-      delete next.modelProvider;
-      if (source.config && typeof source.config === "object") next.config = withoutProviderConfig(source.config);
-    } else if (threadProviderRequestMethods.has(method)) {
-      next.modelProvider = routedProviderId;
-      // Request-local config has higher priority than launch defaults. Keep
-      // provider transport owned by the launcher even for restored tasks.
-      if (source.config && typeof source.config === "object") {
-        next.config = withoutProviderConfig(source.config);
-      }
-    } else {
-      // `turn/start` has no modelProvider field.
-      delete next.modelProvider;
-    }
-    if (method === "turn/start" && routeProviderId) {
-      const existingMetadata = source[routeMetadataParam];
-      next[routeMetadataParam] = {
-        ...(existingMetadata && typeof existingMetadata === "object"
-          ? existingMetadata
-          : {}),
-        [routeMetadataKey]: routeProviderId,
-      };
-    } else if (collaborationSettings && source[routeMetadataParam]) {
-      const metadata = { ...source[routeMetadataParam] };
-      delete metadata[routeMetadataKey];
-      if (Object.keys(metadata).length) next[routeMetadataParam] = metadata;
-      else delete next[routeMetadataParam];
-    }
-    let blocked = false;
-    if (providerBoundExistingThreadMethods.has(method) && method !== "thread/resume") {
-      if (
-        threadId
-        && ((unconfirmedThreadProviders.has(threadId) && !usesCodeyRouter(currentProviderId))
-          || !currentProviderId || !providersAreCompatible(currentProviderId, routedProviderId))
-      ) {
-        blocked = true;
-        markBlockedProviderRequest(next, {
-          method,
-          threadId,
-          model,
-          targetProviderId: routedProviderId,
-          currentProviderId,
-          routeName: cleanText(route?.routeName),
-          reason: "provider_migration_required",
-        });
-        if (routeProviderId) rememberBoundedThreadRoute(
-          threadId, route, threadRequestedRoutes, persistedRequestedRoutesKey,
-        );
-      }
-    }
-    if (!blocked && method === "thread/settings/update" && (route || !catalog.loaded)
-      && typeof model === "string" && model.trim()) {
-      rememberThreadModelSelection(threadId, model);
-    }
-    if (!blocked && threadId && routeProviderId && !threadProviderRequestMethods.has(method)) {
-      rememberBoundedThreadRoute(threadId, route);
-      clearRequestedThreadRoute(threadId);
-    }
-    markPatchedRoute(next, route);
-    return markPatchedProvider(next, routedProviderId);
   };
   const cleanText = (value) => (
     typeof value === "string" ? value.trim().replace(/\s+/g, " ") : ""
@@ -699,6 +404,10 @@
       historicalRouteProviderKeys,
       officialSendBypassProviderIds,
       nativeProviderId: nativeSelectionOnly ? requestProviderId(value.native_model_provider) : "",
+      streamMaxRetries: Number.isInteger(value.stream_max_retries) ? value.stream_max_retries : null,
+      runtimeSupportsWebsockets: typeof value.runtime_supports_websockets === "boolean"
+        ? value.runtime_supports_websockets
+        : null,
     };
   };
 
@@ -974,6 +683,10 @@
       && leftMetadata.effective_context_window_percent === rightMetadata.effective_context_window_percent
       && leftMetadata.auto_compact_token_limit === rightMetadata.auto_compact_token_limit
       && leftMetadata.codey_context_source === rightMetadata.codey_context_source
+      && leftMetadata.prefer_websockets === rightMetadata.prefer_websockets
+      && leftMetadata.supports_native_web_search === rightMetadata.supports_native_web_search
+      && leftMetadata.supports_image_detail_original === rightMetadata.supports_image_detail_original
+      && leftMetadata.supports_remote_compaction === rightMetadata.supports_remote_compaction
       && leftMetadata.display_name === rightMetadata.display_name
       && leftMetadata.route_name === rightMetadata.route_name
       && leftMetadata.route_prefix === rightMetadata.route_prefix
@@ -995,6 +708,8 @@
     && sameModelNames(left.models, right.models)
     && left.defaultModel === right.defaultModel
     && left.nativeProviderId === right.nativeProviderId
+    && left.streamMaxRetries === right.streamMaxRetries
+    && left.runtimeSupportsWebsockets === right.runtimeSupportsWebsockets
     && left.legacyAliases.size === right.legacyAliases.size
     && Array.from(left.legacyAliases).every(([alias, source]) => right.legacyAliases.get(alias) === source)
     && sameModelMetadata(left.modelMetadata, right.modelMetadata, right.models)
@@ -1124,123 +839,6 @@
     return { changed, recognized, value: changed ? next : value };
   };
 
-  const patchedModelConfig = (config) => {
-    if (
-      !catalog.loaded
-      || !config
-      || typeof config !== "object"
-      || !config.value
-      || typeof config.value !== "object"
-    ) {
-      return config;
-    }
-    const value = config.value;
-    if (
-      sameModelNames(value.available_models, catalog.models)
-      && (nativeSelectionOnly || value.default_model === catalog.defaultModel)
-    ) {
-      return config;
-    }
-    const nextConfig = {
-      ...config,
-      value: {
-        ...value,
-        available_models: [...catalog.models],
-        ...(nativeSelectionOnly ? {} : { default_model: catalog.defaultModel }),
-      },
-    };
-    try {
-      config.value = nextConfig.value;
-      if (config.value === nextConfig.value) return config;
-    } catch {
-      // Frozen Statsig results are returned as a shallow copy by the wrapper.
-    }
-    return nextConfig;
-  };
-
-  const addConfigReference = (references, parent, key) => {
-    if (!parent || typeof parent !== "object" || !(key in parent)) return;
-    references.push({ parent, key });
-  };
-
-  const statsigModelConfigReferences = (client) => {
-    const references = [];
-    const memoCache = client?._memoCache;
-    if (memoCache && typeof memoCache === "object") {
-      Object.keys(memoCache)
-        .filter((key) => key.includes(modelConfigId))
-        .forEach((key) => addConfigReference(references, memoCache, key));
-    }
-    [
-      client?._store?._valuesForExternalUse?.dynamic_configs,
-      client?._store?._values?._values?.dynamic_configs,
-      client?._store?._values?.dynamic_configs,
-    ].forEach((configs) => addConfigReference(references, configs, modelConfigId));
-    return references;
-  };
-
-  const patchStatsigClient = (client) => {
-    if (!client || typeof client !== "object") return false;
-    let changed = false;
-    const memoCache = client._memoCache;
-    if (memoCache instanceof Map) {
-      for (const [key, current] of memoCache.entries()) {
-        if (!String(key).includes(modelConfigId)) continue;
-        const alreadyPatched = (
-          sameModelNames(current?.value?.available_models, catalog.models)
-          && (nativeSelectionOnly || current?.value?.default_model === catalog.defaultModel)
-        );
-        const next = patchedModelConfig(current);
-        if (next !== current) {
-          try {
-            memoCache.set(key, next);
-          } catch {
-            // The getDynamicConfig wrapper still fixes immutable cache entries.
-          }
-        }
-        if (!alreadyPatched) changed = true;
-      }
-    }
-    for (const { parent, key } of statsigModelConfigReferences(client)) {
-      const current = parent[key];
-      const alreadyPatched = (
-        sameModelNames(current?.value?.available_models, catalog.models)
-        && (nativeSelectionOnly || current?.value?.default_model === catalog.defaultModel)
-      );
-      const next = patchedModelConfig(current);
-      if (next !== current) {
-        try {
-          parent[key] = next;
-        } catch {
-          // The getDynamicConfig wrapper still fixes immutable cache entries.
-        }
-      }
-      if (!alreadyPatched) changed = true;
-    }
-
-    const currentGetter = client.getDynamicConfig;
-    if (
-      typeof currentGetter === "function"
-      && currentGetter.__codeyModelWhitelistPatchVersion !== patchVersion
-    ) {
-      const originalGetter = currentGetter.bind(client);
-      const wrappedGetter = (name, options) => {
-        const result = originalGetter(name, options);
-        return String(name) === modelConfigId ? patchedModelConfig(result) : result;
-      };
-      Object.defineProperty(wrappedGetter, "__codeyModelWhitelistPatchVersion", {
-        value: patchVersion,
-      });
-      try {
-        client.getDynamicConfig = wrappedGetter;
-        changed = client.getDynamicConfig === wrappedGetter || changed;
-      } catch {
-        // A later refresh retries if Statsig temporarily exposes a readonly API.
-      }
-    }
-    return changed;
-  };
-
   const statsigClients = window.__codeySharedRuntime.statsigClients;
 
   const offlineStatsigMarker = "codey_offline_statsig";
@@ -1282,7 +880,6 @@
     if (typeof adapter?.setData !== "function" || typeof client.updateUserSync !== "function") {
       return false;
     }
-    if (catalog.loaded) patchStatsigClient(client);
     const values = {
       feature_gates: {},
       dynamic_configs: {},
@@ -1300,7 +897,6 @@
     } catch {
       return false;
     }
-    if (catalog.loaded) patchStatsigClient(client);
     return true;
   };
 
@@ -1341,29 +937,9 @@
     return seededAny;
   };
 
-  const notifyStatsigClients = () => {
-    let notified = 0;
-    for (const client of statsigClients()) {
-      if (typeof client.$emt !== "function") continue;
-      try {
-        client.$emt({ name: "values_updated" });
-        notified += 1;
-      } catch {
-        // A later refresh retries transient Statsig subscription failures.
-      }
-    }
-    return notified;
-  };
-
   const applyModelWhitelist = () => {
     if (disposed) return false;
-    ensureForkReadinessFallback();
-    if (!catalog.loaded) return false;
-    let changed = false;
-    statsigClients().forEach((client) => {
-      if (patchStatsigClient(client)) changed = true;
-    });
-    return changed;
+    return ensureForkReadinessFallback();
   };
 
   const ensureGroupedMenuStyles = () => {
@@ -1638,13 +1214,10 @@
     return true;
   };
 
-  const enhanceGroupedModelMenus = (roots = null) => {
-    if (nativeSelectionOnly) return;
-    if (!catalog.loaded || disposed) return;
-    const requestedRoots = roots == null ? null : uniqueGroupedMenuRoots(roots);
-    if (requestedRoots?.length === 0) return;
-    if (!requestedRoots && typeof document.querySelectorAll !== "function") return;
-    ensureGroupedMenuStyles();
+  const menuLabelIndexForCatalog = () => {
+    if (menuLabelIndex && menuLabelIndexRevision === catalogRevision) {
+      return menuLabelIndex;
+    }
     const byMenuLabel = new Map();
     for (const modelName of catalog.models) {
       const presentation = modelPresentation(modelName);
@@ -1654,6 +1227,19 @@
         if (menuLabel) byMenuLabel.set(menuLabel, { modelName, presentation, menuLabel });
       }
     }
+    menuLabelIndexRevision = catalogRevision;
+    menuLabelIndex = byMenuLabel;
+    return byMenuLabel;
+  };
+
+  const enhanceGroupedModelMenus = (roots = null) => {
+    if (nativeSelectionOnly) return;
+    if (!catalog.loaded || disposed) return;
+    const requestedRoots = roots == null ? null : uniqueGroupedMenuRoots(roots);
+    if (requestedRoots?.length === 0) return;
+    if (!requestedRoots && typeof document.querySelectorAll !== "function") return;
+    ensureGroupedMenuStyles();
+    const byMenuLabel = menuLabelIndexForCatalog();
     const containers = requestedRoots
       ? requestedRoots.flatMap((root) => {
           const container = groupedMenuContainer(root);
@@ -1896,10 +1482,47 @@
     return null;
   };
 
+  const pickerRoutableModel = (model) => (
+    typeof model === "string"
+    && Boolean(
+      (!nativeSelectionOnly && catalog.routeBySelectorKey.has(modelKey(model)))
+      || pickerModelText(model),
+    )
+  );
+
+  const selectionLabelModel = (element, node) => {
+    for (
+      let current = node?.parentElement;
+      current && current !== element;
+      current = current.parentElement
+    ) {
+      if (
+        current.getAttribute?.("aria-hidden") === "true"
+        || (typeof current.className === "string" && /\bsr-only\b/.test(current.className))
+      ) {
+        return "";
+      }
+      const raw = current.getAttribute?.("data-model-selection-label");
+      if (typeof raw === "string" && raw.trim()) {
+        const model = cleanText(raw);
+        return pickerRoutableModel(model) ? model : "";
+      }
+    }
+    return "";
+  };
+
   const pickerFallbackText = (model, text) => {
     const parts = /^(\s*)(Custom|自定义|自訂)(?=\s|·|$)([\s\S]*)$/i.exec(text);
     if (!parts) return null;
-    if (typeof model !== "string" || !pickerModelText(model)) return null;
+    if (!pickerRoutableModel(model)) return null;
+    return { model, prefix: parts[1], nativeLabel: parts[2], suffix: parts[3], nativeText: text };
+  };
+
+  const pickerSelectionLabelText = (element, node, text) => {
+    const model = selectionLabelModel(element, node);
+    if (!model || !text.trim()) return null;
+    const parts = /^(\s*)([\s\S]*?)((?:\s+·\s+[^·]+)?\s*)$/.exec(text);
+    if (!parts || !parts[2]) return null;
     return { model, prefix: parts[1], nativeLabel: parts[2], suffix: parts[3], nativeText: text };
   };
 
@@ -1931,8 +1554,9 @@
     for (const node of nodes) {
       let text = node.nodeValue || "";
       let textState = state.nodes.get(node);
+      const activeFallbackModel = selectionLabelModel(element, node) || model;
       if (textState?.fallback && text === textState.renderedText
-        && model !== textState.model) {
+        && activeFallbackModel !== textState.model) {
         restorePickerText(node, textState);
         text = node.nodeValue || "";
         textState = null;
@@ -1943,7 +1567,8 @@
         const previousLabel = textState && `${textState.prefix}${textState.displayName}`;
         const retainedLabel = previousLabel && text.startsWith(previousLabel)
           && /^(?:\s|·|$)/.test(text.slice(previousLabel.length));
-        const fallbackState = pickerFallbackText(model, text) || pickerDisplayText(model, text);
+        const fallbackState = pickerSelectionLabelText(element, node, text)
+          || pickerFallbackText(model, text) || pickerDisplayText(model, text);
         textState = fallbackState
           ? { ...fallbackState, fallback: true }
           : retainedLabel
@@ -1979,7 +1604,7 @@
     if (!modelPickerTriggers.has(element)) {
       const text = element.textContent;
       props = modelPickerProps(element);
-      if (!props) {
+      if (!props && !element.querySelector?.("[data-model-selection-label]")) {
         const cached = nonPickerFibers.get(element);
         if (cached && cached.text === text && cached.revision === catalogRevision) return false;
         if (!pickerTextNodes(element).some((node) => pickerModelText(node.nodeValue || ""))) {
@@ -2346,12 +1971,7 @@
         if (!currentDelivery(revision)) return;
         const settledPass = await patchModelQueryClients({ invalidate: false });
         if (!currentDelivery(revision)) return;
-        const notifiedClients = notifyStatsigClients();
-        updateDeliveryState({
-          ...settledPass,
-          statsigClients: statsigClients().length,
-          notifiedClients,
-        }, revision);
+        updateDeliveryState(settledPass, revision);
       }).catch((error) => console.warn("[Codey] model query refresh failed", error));
     }
     return {
@@ -2368,8 +1988,6 @@
     if (deliveryState.revision !== revision) {
       deliveryState = {
         revision,
-        statsigClients: 0,
-        notifiedClients: 0,
         queryClients: 0,
         queryEntries: 0,
         pendingQueryEntries: 0,
@@ -2377,8 +1995,6 @@
         responsePatchInstalled: true,
       };
     }
-    deliveryState.statsigClients = report.statsigClients;
-    deliveryState.notifiedClients = Math.max(deliveryState.notifiedClients, report.notifiedClients);
     deliveryState.queryClients = report.queryClients;
     deliveryState.queryEntries = report.queryEntries;
     deliveryState.pendingQueryEntries = report.pendingQueryEntries;
@@ -2392,7 +2008,7 @@
   } = {}) => {
     if (!catalog.loaded || disposed) return false;
     const revision = catalogRevision;
-    const statsigChanged = applyModelWhitelist();
+    applyModelWhitelist();
     const firstPass = await patchModelQueryClients({
       forceScan: invalidate,
       discover: discoverQueryClients,
@@ -2400,23 +2016,11 @@
       knownClientsOnly,
     });
     if (!currentDelivery(revision)) return false;
-    const shouldNotify = (
-      invalidate
-      || statsigChanged
-      || deliveryState.notifiedClients === 0
-      || firstPass.changedEntries > 0
-      || firstPass.reactContainers > 0
-    );
-    const notifiedClients = shouldNotify ? notifyStatsigClients() : 0;
     const finalPass = invalidate
       ? await patchModelQueryClients({ invalidate: false })
       : firstPass;
     if (!currentDelivery(revision)) return false;
-    updateDeliveryState({
-      ...finalPass,
-      statsigClients: statsigClients().length,
-      notifiedClients,
-    }, revision);
+    updateDeliveryState(finalPass, revision);
     scheduleGroupedModelMenuEnhancement();
     refreshSubagentModelLabels();
     refreshModelPickerTriggers();
@@ -2440,7 +2044,10 @@
       if (catalog.loaded) {
         if (!refreshDeliveryInFlight) {
           refreshDeliveryInFlight = true;
-          void deliverModelCatalog({ invalidate: false }).then(
+          void deliverModelCatalog({
+            discoverQueryClients: knownModelQueryClientAnchors.size === 0,
+            invalidate: false,
+          }).then(
             () => {
               refreshDeliveryInFlight = false;
             },
@@ -2467,14 +2074,72 @@
     refreshTimer = window.setTimeout(tick, 0);
   };
 
+  const modelCatalogReloadSignature = (targetCatalog, modelName) => {
+    const metadata = modelName && targetCatalog?.modelMetadata?.[modelName];
+    if (!metadata || typeof metadata !== "object") return "";
+    return JSON.stringify({
+      supported_reasoning_efforts: metadata.supported_reasoning_efforts ?? null,
+      default_reasoning_effort: metadata.default_reasoning_effort ?? null,
+      service_tiers: metadata.service_tiers ?? null,
+      additional_speed_tiers: metadata.additional_speed_tiers ?? null,
+      default_service_tier: metadata.default_service_tier ?? null,
+      context_window: metadata.context_window ?? null,
+      auto_compact_token_limit: metadata.auto_compact_token_limit ?? null,
+      prefer_websockets: metadata.prefer_websockets ?? null,
+      supports_native_web_search: metadata.supports_native_web_search ?? null,
+      supports_image_detail_original: metadata.supports_image_detail_original ?? null,
+      supports_remote_compaction: metadata.supports_remote_compaction ?? null,
+      route_provider_id: metadata.route_provider_id ?? null,
+      upstream_model: metadata.upstream_model ?? null,
+    });
+  };
+  const hostedRpcResult = async (call) => {
+    const pending = call();
+    try { return await pending; } finally { try { pending?.[Symbol.dispose]?.(); } catch {} }
+  };
+  const clearHostPrewarmedThreads = () => {
+    const client = globalThis.__codeyAppServerRequestClients?.get("local");
+    if (typeof client?.clearPrewarmedThreads === "function") {
+      void hostedRpcResult(() => client.clearPrewarmedThreads()).catch(() => {});
+    }
+  };
+  const rememberHotReloadedModels = (previousCatalog, nextCatalog) => {
+    hotReloadGeneration += 1;
+    lastHotReloadAtSec = Math.floor(Date.now() / 1000);
+    const providerConfigChanged = (
+      previousCatalog.streamMaxRetries !== nextCatalog.streamMaxRetries
+      || previousCatalog.runtimeSupportsWebsockets !== nextCatalog.runtimeSupportsWebsockets
+    );
+    for (const modelName of nextCatalog.models) {
+      const key = modelKey(modelName);
+      if (!key) continue;
+      const previousName = previousCatalog.modelNamesByKey.get(key);
+      if (
+        providerConfigChanged
+        || !previousName
+        || modelCatalogReloadSignature(previousCatalog, previousName)
+          !== modelCatalogReloadSignature(nextCatalog, modelName)
+      ) {
+        hotReloadedModelGenerations.set(key, hotReloadGeneration);
+      }
+    }
+  };
+
   const applyModelCatalog = async (nextCatalog) => {
     if (disposed) return false;
+    const wasLoaded = catalog.loaded === true;
+    const previousCatalog = catalog;
     const changed = !sameCatalog(catalog, nextCatalog);
     if (changed) {
       rememberSupersededModelMenuItems(catalog, nextCatalog);
-      rememberSupersededDefaultRoute(catalog, nextCatalog);
+      if (wasLoaded) {
+        rememberHotReloadedModels(previousCatalog, nextCatalog);
+      }
       catalogRevision += 1;
       catalog = nextCatalog;
+      if (wasLoaded) {
+        clearHostPrewarmedThreads();
+      }
     }
     syncOfficialSendBypass(nextCatalog);
     const revision = catalogRevision;
@@ -2556,13 +2221,33 @@
       : null;
   };
 
+  const resolveQuotaRoute = (model) => {
+    const key = modelKey(model);
+    if (!key) return null;
+    const direct = catalog.modelNamesByKey.get(key);
+    if (direct) {
+      const route = routeForModel(direct);
+      if (route) return { canonicalModel: direct, route };
+    }
+    const aliased = catalog.legacyAliases.get(key);
+    if (aliased) {
+      const route = routeForModel(aliased);
+      if (route) return { canonicalModel: aliased, route };
+    }
+    const candidates = catalog.routesBySourceKey.get(key);
+    if (Array.isArray(candidates) && candidates.length === 1) {
+      const route = candidates[0];
+      return { canonicalModel: route.selectorModel || model, route };
+    }
+    return null;
+  };
+
   const isThirdPartyModel = ({ hostId, model } = {}) => {
     if (hostId !== "local" || !catalog.loaded || disposed || nativeSelectionOnly
       || typeof model !== "string" || !model.trim()) return false;
-    const canonicalModel = catalog.modelNamesByKey.get(modelKey(model));
-    if (!canonicalModel) return false;
-    const route = routeForModel(canonicalModel);
-    if (!route || isOfficialRoute(route)) return false;
+    const resolved = resolveQuotaRoute(model);
+    if (!resolved || !resolved.route || isOfficialRoute(resolved.route)) return false;
+    const { canonicalModel, route } = resolved;
     return ![canonicalModel, route.routeProviderId, route.providerId].some((value) => {
       const key = modelKey(value);
       return key === "codey-official-account" || key.startsWith("codey-official-account-");
@@ -2572,43 +2257,21 @@
   const officialRouteProviderId = ({ hostId, model } = {}) => {
     if (hostId !== "local" || !catalog.loaded || disposed || nativeSelectionOnly
       || typeof model !== "string" || !model.trim()) return "";
-    const canonicalModel = catalog.modelNamesByKey.get(modelKey(model));
-    if (!canonicalModel) return "";
-    const route = routeForModel(canonicalModel);
-    if (!route || !isOfficialRoute(route)) return "";
-    return requestProviderId(route.routeProviderId);
+    const resolved = resolveQuotaRoute(model);
+    if (!resolved || !resolved.route || !isOfficialRoute(resolved.route)) return "";
+    return requestProviderId(resolved.route.routeProviderId);
   };
 
-  let officialSendBypassSignature = "";
-  // 额度提示展示的是启动账号的快照，切换默认账号后内容已经过期；bypass
-  // 名单更新时连同提示一起清掉，避免挡住刚切换的账号。
-  const dismissStaleQuotaNotices = () => {
-    const helper = window.__codeyQuotaNoticeDismiss;
-    if (typeof helper?.scan !== "function" || typeof helper?.dismiss !== "function") return;
-    try { helper.scan(document); } catch { return; }
-    let notices = [];
-    try {
-      notices = [...(document.querySelectorAll?.('[data-codey-quota-notice="true"]') || [])];
-    } catch { return; }
-    for (const notice of notices) {
-      if (notice.getAttribute?.("data-codey-quota-notice-dismissed") === "true") continue;
-      try { helper.dismiss(notice); } catch {}
-    }
-  };
   // quota-unlock 注入在本补丁之后，最后一份 bypass 名单留在补丁上，
   // helper 安装时通过 officialSendBypassProviderIds() 回读，不靠注入顺序。
-  let latestOfficialSendBypass = [];
+  const latestOfficialSendBypass = [];
   const syncOfficialSendBypass = (sourceCatalog) => {
     const ids = sourceCatalog?.officialSendBypassProviderIds;
-    latestOfficialSendBypass = ids ? [...ids] : [];
+    latestOfficialSendBypass.length = 0;
+    if (ids) latestOfficialSendBypass.push(...ids);
     try {
       window.__codeyQuotaUnlock?.setOfficialSendBypass?.(latestOfficialSendBypass);
     } catch {}
-    const signature = ids?.size ? [...ids].sort().join("|") : "";
-    if (signature && signature !== officialSendBypassSignature) {
-      dismissStaleQuotaNotices();
-    }
-    officialSendBypassSignature = signature;
   };
 
   // Stored official accounts use their own router credentials. The desktop
@@ -2648,124 +2311,6 @@
     }
   };
 
-  const defaultRouteRecord = (sourceCatalog) => {
-    if (!sourceCatalog?.loaded || !sourceCatalog.defaultModel) return null;
-    const route = sourceCatalog.routeMetadata?.[sourceCatalog.defaultModel];
-    return {
-      selectorModel: sourceCatalog.defaultModel,
-      routeProviderId: requestProviderId(route?.routeProviderId),
-      sourceModel: typeof route?.sourceModel === "string" && route.sourceModel.trim()
-        ? route.sourceModel.trim()
-        : sourceCatalog.defaultModel,
-    };
-  };
-
-  const normalizedDefaultRouteRecord = (value) => {
-    const selectorModel = typeof value?.selectorModel === "string"
-      ? value.selectorModel.trim()
-      : "";
-    if (!selectorModel) return null;
-    return {
-      selectorModel,
-      routeProviderId: requestProviderId(value?.routeProviderId),
-      sourceModel: typeof value?.sourceModel === "string" && value.sourceModel.trim()
-        ? value.sourceModel.trim()
-        : selectorModel,
-    };
-  };
-
-  const sameDefaultRouteRecord = (left, right) => (
-    Boolean(left) === Boolean(right)
-    && (!left || (
-      modelKey(left.selectorModel) === modelKey(right.selectorModel)
-      && modelKey(left.routeProviderId) === modelKey(right.routeProviderId)
-      && modelKey(left.sourceModel) === modelKey(right.sourceModel)
-    ))
-  );
-
-  const persistDefaultModelHistory = () => {
-    try {
-      window.localStorage?.setItem(
-        persistedDefaultModelHistoryKey,
-        JSON.stringify({
-          lastDefault: lastDeliveredDefaultRoute,
-          superseded: supersededDefaultRoutes,
-        }),
-      );
-    } catch {
-      // The in-memory history still covers this launch when storage is unavailable.
-    }
-  };
-
-  const addSupersededDefaultRoute = (record) => {
-    const key = modelKey(record.selectorModel);
-    const duplicate = supersededDefaultRoutes.findIndex(
-      (candidate) => modelKey(candidate.selectorModel) === key,
-    );
-    if (duplicate >= 0) supersededDefaultRoutes.splice(duplicate, 1);
-    supersededDefaultRoutes.push(record);
-    while (supersededDefaultRoutes.length > maxSupersededDefaultRoutes) {
-      supersededDefaultRoutes.shift();
-    }
-  };
-
-  const restoreDefaultModelHistory = () => {
-    // Native selection leaves the default to Codex itself.
-    if (nativeSelectionOnly) return;
-    try {
-      const history = JSON.parse(
-        window.localStorage?.getItem(persistedDefaultModelHistoryKey) || "null",
-      );
-      lastDeliveredDefaultRoute = normalizedDefaultRouteRecord(history?.lastDefault);
-      const superseded = Array.isArray(history?.superseded) ? history.superseded : [];
-      for (const entry of superseded.slice(-maxSupersededDefaultRoutes)) {
-        const record = normalizedDefaultRouteRecord(entry);
-        if (record) addSupersededDefaultRoute(record);
-      }
-    } catch {
-      // Ignore stale or user-cleared renderer storage.
-    }
-  };
-
-  const rememberSupersededDefaultRoute = (previousCatalog, nextCatalog) => {
-    if (nativeSelectionOnly) return;
-    const next = defaultRouteRecord(nextCatalog);
-    if (!next) return;
-    // A live catalog swap knows the previous default directly. On a cold
-    // renderer the persisted record stands in for it, so a default that
-    // changed between launches still supersedes Codex's saved preference.
-    const previous = defaultRouteRecord(previousCatalog) || lastDeliveredDefaultRoute;
-    let changed = false;
-    if (previous && modelKey(previous.selectorModel) !== modelKey(next.selectorModel)) {
-      addSupersededDefaultRoute(previous);
-      changed = true;
-    }
-    const current = supersededDefaultRoutes.findIndex(
-      (candidate) => modelKey(candidate.selectorModel) === modelKey(next.selectorModel),
-    );
-    if (current >= 0) {
-      supersededDefaultRoutes.splice(current, 1);
-      changed = true;
-    }
-    if (!sameDefaultRouteRecord(lastDeliveredDefaultRoute, next)) {
-      lastDeliveredDefaultRoute = next;
-      changed = true;
-    }
-    if (changed) persistDefaultModelHistory();
-  };
-
-  const requestUsesSupersededDefault = (requestedModel) => {
-    const requestedKey = modelKey(requestedModel);
-    if (!requestedKey || requestedKey === modelKey(catalog.defaultModel)) return false;
-    return supersededDefaultRoutes.some((record) => (
-      requestedKey === modelKey(record.selectorModel)
-      || (
-        requestedKey === modelKey(record.sourceModel)
-        && modelKey(record.sourceModel) !== modelKey(routeForModel(catalog.defaultModel)?.sourceModel)
-      )
-    ));
-  };
-
   const historicalSourceModel = (modelName) => {
     const key = modelKey(modelName);
     // A configured raw id such as codey/vendor/model always keeps its meaning.
@@ -2802,28 +2347,6 @@
     ) || uniqueRouteForRawModel(historicalSourceModel(model));
   };
 
-  const routeMatchesModel = (route, model) => (
-    modelKey(route?.selectorModel) === modelKey(model)
-    || modelKey(route?.sourceModel) === modelKey(model)
-  );
-  const routeForThread = (threadId) => {
-    const binding = threadRoutes.get(threadId);
-    if (!binding) return null;
-    const route = routeFromNestedIndex(
-      catalog.routeByRouteProviderSource,
-      binding.routeProviderId,
-      binding.sourceModel,
-    ) || uniqueRouteForRawModel(binding.sourceModel);
-    if (route) rememberBoundedThreadRoute(threadId, route);
-    // Keep unresolved history until the user chooses a replacement; dropping
-    // it would make the next model-less resume silently use the global default.
-    return route;
-  };
-  const routeForThreadModel = (threadId, model) => {
-    const route = routeForThread(threadId);
-    return route && (routeMatchesModel(route, model)
-      || modelKey(route.sourceModel) === modelKey(historicalSourceModel(model))) ? route : null;
-  };
   const uniqueRouteForRawModel = (model) => {
     const matches = catalog.routesBySourceKey.get(modelKey(model)) || [];
     return matches.length === 1 ? matches[0] : null;
@@ -2844,746 +2367,28 @@
     );
     return uniqueMatches.size === 1 ? uniqueMatches.values().next().value : null;
   };
-  const routeForHintedRawModel = (routeProviderId, model) => routeFromNestedIndex(
-    catalog.routeByRouteProviderSource,
-    routeProviderId,
-    model,
-  );
-  const routeForThreadDisplayModel = (thread) => {
-    if (!catalog.loaded || !thread || typeof thread !== "object") return null;
-    const model = typeof thread.model === "string" ? thread.model.trim() : "";
-    if (!model) return null;
-    const threadId = typeof thread.id === "string" ? thread.id.trim() : "";
-    const providerId = providerFromThread(thread);
-    const routeHint = requestProviderId(thread[routeMetadataParam]?.[routeMetadataKey]);
-    if (routeHint) {
-      const hintedRoute = routeForHintedRawModel(routeHint, model);
-      if (hintedRoute?.selectorModel) return hintedRoute;
-    }
-    const threadRoute = routeForThreadModel(threadId, model);
-    if (threadRoute?.selectorModel) return threadRoute;
-    // A third-party raw id can also be an official catalog entry. Resolve
-    // its known route before treating the model as an existing selector.
-    if (catalog.modelNamesByKey.has(modelKey(model))) return null;
-    const providerModel = (() => {
-      if (!providerId || !model) return model;
-      const prefix = `${providerId}/`;
-      return model.toLowerCase().startsWith(prefix.toLowerCase())
-        ? model.slice(prefix.length).trim()
-        : model;
-    })();
-    const providerRoute = providerId && !routerProviderIds.has(modelKey(providerId))
-      ? uniqueRouteForProviderModel(providerId, providerModel)
-      : null;
-    if (providerRoute?.selectorModel) return providerRoute;
-    const aliasRoute = routeForProviderAlias(model);
-    if (aliasRoute?.selectorModel) return aliasRoute;
-    const rawRoute = uniqueRouteForRawModel(model);
-    return rawRoute?.selectorModel ? rawRoute : null;
-  };
-  const patchedThreadDisplayModel = (thread) => {
-    if (!nativeSelectionOnly && (threadModelSelections.has(thread?.id) || restoredThreadModels.has(thread?.id))) {
-      const selected = threadModelSelections.has(thread.id)
-        ? threadModelSelections.get(thread.id) : restoredThreadModels.get(thread.id);
-      if (selected && selected !== thread.model) thread = { ...thread, model: selected };
-    }
-    const route = routeForThreadDisplayModel(thread);
-    const selectorModel = typeof route?.selectorModel === "string"
-      ? route.selectorModel.trim()
-      : "";
-    if (
-      !selectorModel
-      || !thread
-      || typeof thread !== "object"
-      || modelKey(thread.model) === modelKey(selectorModel)
-    ) return thread;
-    return { ...thread, model: selectorModel };
-  };
-  const dataLooksLikeThreadList = (value) => (
-    Array.isArray(value)
-    && value.length > 0
-    && value.every((item) => (
-      item
-      && typeof item === "object"
-      && typeof item.id === "string"
-    ))
-    && value.some((item) => typeof item.model === "string")
-    && !value.some((item) => (
-      item
-      && typeof item === "object"
-      && (
-        Array.isArray(item.supportedReasoningEfforts)
-        || Array.isArray(item.serviceTiers)
-        || Object.hasOwn(item, "displayName")
-      )
-    ))
-  );
-  const patchedThreadDisplayPayload = (value) => {
-    if (!value || typeof value !== "object") {
-      return { changed: false, value };
-    }
-    let changed = false;
-    const next = { ...value };
-    const runtimeProvider = requestProviderId(value.modelProvider)
-      || requestProviderId(threadRuntimeProviders.get(value.thread?.id))
-      || providerFromThread(value.thread);
-    if (value.thread && typeof value.thread === "object"
-      && (!runtimeProvider || usesCodeyRouter(runtimeProvider))) {
-      const thread = patchedThreadDisplayModel(value.thread);
-      if (thread !== value.thread) {
-        next.thread = thread;
-        changed = true;
-      }
-      if (Object.hasOwn(value, "model") && (threadModelSelections.has(thread.id) || restoredThreadModels.has(thread.id)) && value.model !== thread.model) {
-        next.model = thread.model;
-        changed = true;
-      }
-    }
-    if (dataLooksLikeThreadList(value.data)) {
-      const data = value.data.map((thread) => patchedThreadDisplayModel(thread));
-      if (data.some((thread, index) => thread !== value.data[index])) {
-        next.data = data;
-        changed = true;
-      }
-    }
-    return { changed, value: changed ? next : value };
-  };
-  const applyThreadDisplayPatch = (value) => {
-    const patched = patchedThreadDisplayPayload(value);
-    if (!patched.changed || patched.value === value) return false;
-    let applied = false;
-    for (const key of ["thread", "data", "model"]) {
-      if (!(key in patched.value) || patched.value[key] === value[key]) continue;
-      try {
-        value[key] = patched.value[key];
-        applied = true;
-      } catch {
-        // Immutable bridge payloads remain unchanged; later requests still route safely.
-      }
-    }
-    return applied;
-  };
-  const replaceThreadDisplayPayload = (parent, key) => {
-    const value = parent?.[key];
-    const patched = patchedThreadDisplayPayload(value);
-    if (!patched.changed || patched.value === value) return false;
-    try {
-      parent[key] = patched.value;
-      if (parent[key] === patched.value) return true;
-    } catch {
-      // A mutable nested payload can still be repaired in place below.
-    }
-    return applyThreadDisplayPatch(value);
-  };
-
-  const rememberMenuRouteIntent = (event) => {
-    if (!routeSelectionEvents.has(event?.type) || !catalog.loaded) return;
-    const item = event?.target?.closest?.(groupedMenuItemSelector);
-    const selectorModel = typeof item?.dataset?.codeyRouteModel === "string"
-      ? item.dataset.codeyRouteModel.trim()
-      : "";
-    const route = selectorModel ? routeForModel(selectorModel) : null;
-    if (!route) return;
-    pendingRouteIntent = {
-      selectorModel,
-      routeProviderId: route.routeProviderId,
-      sourceModel: route.sourceModel,
-      selectedAt: Date.now(),
-    };
-  };
-  const pendingIntentRouteForRequest = () => {
-    const intent = pendingRouteIntent;
-    if (!intent) return null;
-    if (Date.now() - intent.selectedAt > pendingRouteIntentMaxAgeMs) {
-      pendingRouteIntent = null;
-      return null;
-    }
-    const route = routeForHintedRawModel(intent.routeProviderId, intent.sourceModel);
-    if (!route) {
-      pendingRouteIntent = null;
-      return null;
-    }
-    // The capture-phase menu event is the freshest user intent. Codex can
-    // enqueue a prewarm/settings request carrying the previous model before
-    // its React state commits, so requiring the payload to already match the
-    // clicked selector makes the first click appear to do nothing.
-    return route;
-  };
-
-  const paramsWithoutUnverifiedRouteMetadata = (source, requestedModel) => {
-    const metadata = source?.[routeMetadataParam];
-    const routeHint = requestProviderId(metadata?.[routeMetadataKey]);
-    if (!routeHint) return source;
-    const threadId = threadIdFromParams(source);
-    const binding = threadRoutes.get(threadId);
-    const matchesBinding = binding
-      && modelKey(binding.routeProviderId) === modelKey(routeHint)
-      && (
-        !requestedModel
-        || modelKey(binding.sourceModel) === modelKey(requestedModel)
-      );
-    if (matchesBinding) return source;
-    const nextMetadata = { ...metadata };
-    delete nextMetadata[routeMetadataKey];
-    const next = { ...source };
-    if (Object.keys(nextMetadata).length > 0) next[routeMetadataParam] = nextMetadata;
-    else delete next[routeMetadataParam];
-    return next;
-  };
-
-  const patchedRequestParams = (method, params) => {
-    if (!modelBoundRequestMethods.has(method)) return params;
-    let source = params && typeof params === "object" ? params : {};
-    const boundProvider = boundThreadProvider(source);
-    if (method === "thread/resume" && !usesCodeyRouter(boundProvider)) {
-      return resumeWithSavedProvider(source);
-    }
-    const collaborationSettings = collaborationSettingsForRequest(method, source);
-    if (collaborationSettings) source = { ...source, model: collaborationSettings.model };
-    if (providerBoundExistingThreadMethods.has(method) && boundProvider && !usesCodeyRouter(boundProvider)
-      && !isCodeySelector(source.model) && !pendingIntentRouteForRequest()
-      && !source[routeMetadataParam]?.[routeMetadataKey]) return params;
-    if (method === "thread/resume" && restoredRequestEfforts.has(source)) {
-      const evidence = restoredRequestEfforts.get(source);
-      const effort = evidence.revision === threadEffortRevisions.get(threadIdFromParams(source))
-        ? evidence.effort : undefined;
-      const config = { ...source.config };
-      if (effort === undefined) delete config.model_reasoning_effort;
-      else config.model_reasoning_effort = effort;
-      source = { ...source, config };
-    }
-    const hasModelOverride = Boolean(collaborationSettings) || (Object.hasOwn(source, "model")
-      && (method === "thread/settings/update" || source.model != null));
-    const userIntentRoute = catalog.loaded ? pendingIntentRouteForRequest() : null;
-    // Invalid native selections must reach validation unchanged, never a saved route.
-    if (collaborationSettings && !userIntentRoute
-      && (typeof source.model !== "string" || !source.model.trim())) {
-      return routedRequestParams(method, source, "", null);
-    }
-    // Opening history can include the composer's global default before the
-    // thread's settings arrive. Explicit picker intent and settings updates
-    // still take precedence over the saved route.
-    const resumeWithDefault = method === "thread/resume" && catalog.loaded
-      && !userIntentRoute && !source[patchedRouteKey]
-      && routeMatchesModel(routeForModel(catalog.defaultModel), source.model);
-    if (method === "thread/resume" && catalog.loaded && hasModelOverride && !resumeWithDefault && !previewingPortableRoute) {
-      rememberBounded(selectedThreadModels, threadIdFromParams(source), maxTrackedThreadProviders);
-    }
-    const restoreSelection = method === "thread/resume" && !userIntentRoute
-      && (!catalog.loaded || !hasModelOverride || resumeWithDefault) && threadModelSelections.has(threadIdFromParams(source));
-    if (restoreSelection) source = { ...source, model: threadModelSelections.get(threadIdFromParams(source)) };
-    const restoredBinding = (!restoreSelection && (!hasModelOverride || resumeWithDefault)
-      && (method === "thread/resume" || method === "thread/fork" || method === "turn/start"))
-      ? threadRoutes.get(threadIdFromParams(source)) : null;
-    if (restoredBinding) source = { ...source, model: restoredBinding.sourceModel };
-    const requestedModel = typeof source.model === "string"
-      ? source.model.trim()
-      : "";
-    if (method === "thread/settings/update") {
-      // Null settings are native no-ops, including effort-only updates.
-      if (!hasModelOverride || source.model === null) return params;
-      rememberBounded(selectedThreadModels, threadIdFromParams(source), maxTrackedThreadProviders);
-      // Preserve an explicit invalid value so app-server can report it instead
-      // of silently replacing it with a route default.
-      if (!requestedModel) return params;
-    }
-    const requestedProvider = paramsProviderId(source);
-    if (!catalog.loaded) {
-      // Before the catalog arrives there is no safe way to distinguish a
-      // legacy route alias from a legitimate upstream model containing `/`.
-      // Preserve the model byte-for-byte before the catalog arrives.
-      const safeSource = method === "turn/start"
-        ? paramsWithoutUnverifiedRouteMetadata(source, requestedModel)
-        : source;
-      return routedRequestParams(method, safeSource, requestedModel, null);
-    }
-    const requestedModelForProvider = (() => {
-      if (!requestedProvider || !requestedModel) return requestedModel;
-      const prefix = `${requestedProvider}/`;
-      return requestedModel.toLowerCase().startsWith(prefix.toLowerCase())
-        ? requestedModel.slice(prefix.length).trim()
-        : requestedModel;
-    })();
-    const canonicalRequestedModel = catalog.modelNamesByKey.get(modelKey(requestedModel)) || "";
-    const canonicalRoute = canonicalRequestedModel
-      ? routeForModel(canonicalRequestedModel)
-      : null;
-    const explicitRoute = canonicalRoute && (
-      method === "thread/settings/update"
-      || modelKey(canonicalRoute.selectorModel) !== modelKey(canonicalRoute.sourceModel)
-    ) ? canonicalRoute : null;
-    const metadataRouteProviderId = requestProviderId(
-      source[routeMetadataParam]?.[routeMetadataKey],
-    );
-    const metadataRoute = metadataRouteProviderId
-      ? routeForHintedRawModel(metadataRouteProviderId, historicalSourceModel(requestedModel) || requestedModel)
-      : null;
-    const previouslyPatchedRoute = source[patchedRouteKey]
-      && routeMatchesModel(source[patchedRouteKey], requestedModel)
-      ? routeForHintedRawModel(
-          source[patchedRouteKey].routeProviderId,
-          requestedModel,
-        )
-      : null;
-    const threadId = threadIdFromParams(source);
-    const requestedBinding = threadRequestedRoutes.get(threadId);
-    const requestedThreadRoute = requestedBinding && method !== "thread/start" && method !== "thread/fork"
-      && (!collaborationSettings || routeMatchesModel(requestedBinding, requestedModel))
-      ? routeForHintedRawModel(requestedBinding.routeProviderId, requestedBinding.sourceModel) : null;
-    const threadRoute = requestedModel
-      ? routeForThreadModel(threadId, requestedModel)
-      : null;
-    const stickyThreadRoute = (
-      (method === "turn/start" || method === "thread/resume" || method === "thread/fork")
-      && !hasModelOverride
-    ) ? routeForThread(threadId) : null;
-    const existingRoute = requestedProvider
-      && !isGatewayProviderId(requestedProvider)
-      && requestedModel
-      ? routeFromNestedIndex(
-          catalog.routeByAnyProviderSource,
-          requestedProvider,
-          requestedModelForProvider,
-        )
-      : null;
-    const aliasRoute = routeForProviderAlias(requestedModel);
-    const uniqueRawRoute = requestedModel
-      ? uniqueRouteForRawModel(requestedModel)
-      : null;
-    const defaultRoute = routeForModel(catalog.defaultModel);
-    const matchingDefaultRoute = (
-      requestedModel
-      && !restoredBinding
-      && threadProviderRequestMethods.has(method)
-      && routeMatchesModel(defaultRoute, requestedModel)
-    ) ? defaultRoute : null;
-    const refreshedDefaultRoute = (
-      method === "thread/start"
-      && !userIntentRoute
-      && requestUsesSupersededDefault(requestedModel)
-    ) ? defaultRoute : null;
-    const staleExplicitAliasRoute = (() => {
-      if (collaborationSettings) return null;
-      if (!requestedProvider || isGatewayProviderId(requestedProvider)) return null;
-      const prefix = `${requestedProvider}/`;
-      if (!requestedModel.toLowerCase().startsWith(prefix.toLowerCase())) return null;
-      return {
-        selectorModel: requestedModel,
-        providerId: localRouterProviderId,
-        routeProviderId: requestedProvider,
-        sourceModel: requestedModel,
-        routeName: requestedProvider,
-      };
-    })();
-    const route = userIntentRoute
-      || refreshedDefaultRoute
-      // A current selector is an explicit route identity. Persisted bindings
-      // and response metadata may describe the previous turn, so only use
-      // them when the request still carries an unqualified upstream model.
-      || explicitRoute
-      || (method !== "thread/settings/update" ? requestedThreadRoute : null)
-      || (restoredBinding ? routeForThread(threadId) : null)
-      || metadataRoute
-      || previouslyPatchedRoute
-      || aliasRoute
-      // `thread/settings/update` is the model picker's explicit new sticky
-      // choice. Its selector must replace the previous thread binding. Later
-      // raw `turn/start` requests can then reuse that stored route safely.
-      || (method === "thread/settings/update" ? canonicalRoute : threadRoute)
-      || (method === "thread/settings/update" ? threadRoute : canonicalRoute)
-      || existingRoute
-      || uniqueRawRoute
-      || stickyThreadRoute
-      || matchingDefaultRoute
-      || staleExplicitAliasRoute;
-    if (route) {
-      const routed = routedRequestParams(
-        method,
-        source,
-        route.selectorModel || route.sourceModel,
-        route,
-      );
-      if (userIntentRoute && !previewingPortableRoute) pendingRouteIntent = null;
-      return routed;
-    }
-    if (canonicalRequestedModel) {
-      return routedRequestParams(
-        method,
-        source,
-        canonicalRequestedModel,
-        null,
-      );
-    }
-    // Preserve unknown models so the selected provider can report them.
-    if (method === "thread/resume" || method === "thread/fork") {
-      return routedRequestParams(method, source, requestedModel, null);
-    }
-    // An explicit unknown or deleted model must never be silently replaced by
-    // an unrelated default. Preserve it so the caller can surface the exact
-    // invalid selection instead of sending a different model than the user chose.
-    if (requestedModel || !catalog.defaultModel) {
-      return routedRequestParams(method, source, requestedModel, null);
-    }
-    return routedRequestParams(
-      method,
-      source,
-      defaultRoute?.selectorModel || catalog.defaultModel,
-      defaultRoute,
-    );
-  };
-
-  const outgoingRequestParts = (request) => {
-    const wrappedMethod = request?.method === "send-cli-request-for-host"
-      && typeof request.params?.method === "string"
-      ? request.params.method
-      : "";
-    return {
-      wrappedMethod,
-      method: wrappedMethod || String(request?.method || ""),
-      params: wrappedMethod ? request.params?.params : request?.params,
-    };
-  };
-
-  const requestIdKey = (request) => (
-    request?.id == null ? "" : String(request.id)
-  );
-  const isLocalMessage = (detail) => {
-    const hosts = [detail?.hostId, detail?.message?.hostId, detail?.response?.hostId,
-      detail?.request?.method === "send-cli-request-for-host" ? detail.request.params?.hostId : null];
-    return hosts.every((host) => host == null || host === "local");
-  };
-  const rememberOutgoingThreadRequest = (detail) => {
-    if (!isLocalMessage(detail)) return;
-    const request = detail?.request;
-    const requestId = requestIdKey(request);
-    if (!requestId) return;
-    const { method, params } = outgoingRequestParts(request);
-    if (method === "thread/settings/update" && typeof params?.effort === "string" && params.effort.trim()) {
-      const threadId = threadIdFromParams(params);
-      if (threadId) rememberBoundedMap(threadEffortRevisions, threadId,
-        (threadEffortRevisions.get(threadId) || 0) + 1, maxTrackedThreadProviders);
-    }
-    const nativeModelUpdate = nativeSelectionOnly && method === "thread/settings/update"
-      && typeof params?.model === "string" && Boolean(params.model.trim());
-    if (!nativeModelUpdate && !["thread/start", "thread/resume", "thread/fork", "thread/read", "thread/settings/update", "turn/start"].includes(method)) {
-      return;
-    }
-    rememberBoundedMap(
-      pendingThreadRequests,
-      requestId,
-      {
-        method,
-        threadId: threadIdFromParams(params),
-        providerId: paramsProviderId(params),
-        route: params?.[patchedRouteKey] || null,
-        nativeModelUpdate,
-        selection: method === "thread/settings/update" && !nativeSelectionOnly
-          && Object.hasOwn(params || {}, "model") && !params?.[blockedProviderRequestKey]
-          && threadModelSelections.has(threadIdFromParams(params))
-          && threadModelSelections.get(threadIdFromParams(params)) === params.model
-          ? { model: params.model, revision: selectionRevisions.get(threadIdFromParams(params)) || 0 } : null,
-      },
-      maxPendingThreadRequests,
-    );
-  };
-
   const providerFromThread = (thread) => requestProviderId(
     thread?.modelProvider || thread?.model_provider,
   );
-  const rememberThreadPersistedProvider = (thread, fallbackProvider = "") => {
-    const threadId = typeof thread?.id === "string" ? thread.id.trim() : "";
-    const fallback = requestProviderId(fallbackProvider);
-    const providerId = providerFromThread(thread)
-      || fallback;
-    if (!threadId || !providerId) return;
-    rememberBoundedThreadPersistedProvider(threadId, providerId);
-  };
-  const rememberThreadRuntimeProvider = (thread, providerId) => {
-    const threadId = typeof thread === "string"
-      ? thread.trim()
-      : typeof thread?.id === "string"
-        ? thread.id.trim()
-        : "";
-    const provider = requestProviderId(providerId);
-    if (!threadId || !provider) return;
-    rememberBoundedThreadRuntimeProvider(threadId, provider);
-    if (nativeSelectionOnly && modelKey(provider) === modelKey(catalog.nativeProviderId)
-      && threadRoutes.delete(threadId)) persistThreadRoutes();
-  };
-  const restoredThreadRuntimePayload = (method, value) => {
-    // The startup wrapper exposes OpenAI to the prediction helper while keeping
-    // the actual carrier in this explicit marker. Request ids are shared with
-    // normal page resumes, so they cannot distinguish those two consumers.
-    if ((method && method !== "thread/resume" && method !== "send-cli-request-for-host")
-      || value?.modelProvider !== officialProviderId
-      || !usesCodeyRouter(value?.codeyRuntimeModelProvider)
-      || typeof value?.thread?.id !== "string" || !value.thread.id.trim()
-      || Array.isArray(value.data)) return value;
-    const next = { ...value, modelProvider: value.codeyRuntimeModelProvider };
-    delete next.codeyRuntimeModelProvider;
-    return next;
-  };
   const rewrittenIncomingResult = (method, value, hostId) => {
     if (disposed || (hostId != null && hostId !== "local")) return value;
     if (method === "model/list") return patchedModelPayload(value).value;
-    const restored = restoredThreadRuntimePayload(method, value);
-    if (restored !== value) {
-      // Source-patched resolvers run before the observational response event.
-      rememberThreadRuntimeProvider(restored.thread, restored.modelProvider);
-      unconfirmedThreadProviders.delete(restored.thread.id);
+    if ((method === "thread/start" || method === "thread/resume" || method === "thread/fork")
+      && typeof value?.thread?.id === "string" && value.thread.id.trim()) {
+      rememberBoundedMap(
+        threadCatalogGenerations,
+        value.thread.id.trim(),
+        hotReloadGeneration,
+        maxTrackedThreadProviders,
+      );
     }
-    return patchedThreadDisplayPayload(restored).value;
-  };
-  const rememberThreadRoute = (thread, fallbackRoute = null) => {
-    const threadId = typeof thread?.id === "string" ? thread.id.trim() : "";
-    if (!threadId) return;
-    if (threadModelSelections.has(threadId) || restoredThreadModels.has(threadId)) {
-      const selected = threadModelSelections.has(threadId)
-        ? threadModelSelections.get(threadId) : restoredThreadModels.get(threadId);
-      rememberBoundedThreadRoute(threadId, routeForModel(selected) || routeForProviderAlias(selected));
-      return;
-    }
-    const model = typeof thread?.model === "string" ? thread.model.trim() : "";
-    if (nativeSelectionOnly) {
-      if (catalog.nativeProviderId
-        && modelKey(threadRuntimeProviders.get(threadId)) === modelKey(catalog.nativeProviderId)) return;
-      const sourceModel = historicalSourceModel(model);
-      if (sourceModel) rememberBoundedThreadRoute(threadId, {
-        routeProviderId: providerFromThread(thread) || localRouterProviderId,
-        sourceModel,
-      });
-      return;
-    }
-    const route = fallbackRoute
-      || (model ? routeForThreadModel(threadId, model) : null)
-      || (model ? routeForProviderAlias(model) : null)
-      || (model ? uniqueRouteForProviderModel(providerFromThread(thread), model) : null)
-      || (model ? uniqueRouteForRawModel(model) : null);
-    rememberBoundedThreadRoute(threadId, route);
-  };
-  const rememberThreadProvidersFromResponse = (data, message) => {
-    if (!isLocalMessage(data) || !message || typeof message !== "object") return;
-    const notificationThread = message?.params?.thread;
-    if (message.method === "thread/started") {
-      rememberThreadPersistedProvider(notificationThread);
-      rememberThreadRuntimeProvider(notificationThread, providerFromThread(notificationThread));
-      rememberThreadRoute(notificationThread);
-    }
-    const requestId = message.id == null ? "" : String(message.id);
-    const pending = requestId ? pendingThreadRequests.get(requestId) : null;
-    if (requestId) pendingThreadRequests.delete(requestId);
-    if (pending?.selection) {
-      const threadId = pending.threadId;
-      const current = (selectionRevisions.get(threadId) || 0) === pending.selection.revision;
-      const newer = pending.selection.revision >= (confirmedSelectionRevisions.get(threadId) || 0);
-      if (message.error && current) {
-        rememberBoundedMap(failedSelectionRevisions, threadId, pending.selection.revision, maxTrackedThreadProviders);
-        if (confirmedThreadModelSelections.has(threadId)) {
-          rememberBoundedMap(threadModelSelections, threadId, confirmedThreadModelSelections.get(threadId), maxTrackedThreadProviders);
-        } else threadModelSelections.delete(threadId);
-        const previous = selectionPreviousRoutes.get(threadId);
-        if (previous) rememberBoundedThreadRoute(threadId, previous);
-        else if (threadRoutes.delete(threadId)) persistThreadRoutes();
-        selectedThreadModels.delete(threadId);
-      } else if (!message.error && newer) {
-        restoredThreadModels.delete(threadId);
-        rememberBoundedMap(confirmedSelectionRevisions, threadId, pending.selection.revision, maxTrackedThreadProviders);
-        rememberBoundedMap(confirmedThreadModelSelections, threadId, pending.selection.model, maxTrackedThreadProviders);
-        if (failedSelectionRevisions.get(threadId) === selectionRevisions.get(threadId)) {
-          rememberBoundedMap(threadModelSelections, threadId, pending.selection.model, maxTrackedThreadProviders);
-          if (pending.route) rememberBoundedThreadRoute(threadId, pending.route);
-          failedSelectionRevisions.delete(threadId);
-        }
-      }
-      if (current) selectionPreviousRoutes.delete(threadId);
-      else if (!message.error && newer) {
-        rememberBoundedMap(selectionPreviousRoutes, threadId, pending.route || undefined, maxTrackedThreadProviders);
-      }
-    }
-    if (message.error) return;
-    if (pending?.method === "turn/start" && pending.route?.selectorModel && restoredThreadModels.has(pending.threadId)) {
-      rememberBoundedMap(restoredThreadModels, pending.threadId, pending.route.selectorModel, maxTrackedThreadProviders);
-      rememberBoundedThreadRoute(pending.threadId, pending.route);
-    }
-    if (pending?.nativeModelUpdate && threadRoutes.delete(pending.threadId)) persistThreadRoutes();
-    const method = pending?.method || data?.requestMethod || message.requestMethod
-      || (modelListRequestIds.has(requestId) ? "model/list" : "");
-    const result = restoredThreadRuntimePayload(method, message.result);
-    if (result !== message.result) {
-      try {
-        message.result = result;
-      } catch {
-        // A frozen envelope can still contain a mutable result below.
-      }
-      if (message.result !== result) {
-        try {
-          message.result.modelProvider = result.modelProvider;
-          delete message.result.codeyRuntimeModelProvider;
-        } catch {
-          // Native resolver hooks use the returned clone for immutable payloads.
-        }
-      }
-    }
-    const resultThread = (result?.thread || (pending?.threadId && result?.model)) && {
-      id: pending?.threadId,
-      ...result.thread,
-      model: result.thread?.model || result.model,
-      modelProvider: result.thread?.modelProvider || result.modelProvider,
-    };
-    const fallbackProvider = threadPersistedProviders.get(resultThread?.id || pending?.threadId);
-    const resultProvider = requestProviderId(result?.modelProvider) || fallbackProvider;
-    // Top-level modelProvider reports the live carrier; thread.modelProvider
-    // can still describe the persisted rollout after a successful resume.
-    const reportedRuntimeProvider = requestProviderId(result?.modelProvider);
-    const resultThreadId = resultThread?.id || pending?.threadId;
-    if (reportedRuntimeProvider) unconfirmedThreadProviders.delete(resultThreadId);
-    else if (resultThreadId && threadProviderRequestMethods.has(pending?.method)) {
-      rememberBounded(unconfirmedThreadProviders, resultThreadId, maxTrackedThreadProviders);
-    }
-    const runtimeProvider = reportedRuntimeProvider
-      || threadRuntimeProviders.get(resultThread?.id || pending?.threadId);
-    rememberThreadPersistedProvider(resultThread, resultProvider);
-    rememberThreadRuntimeProvider(resultThread || pending?.threadId, runtimeProvider);
-    const routeProvider = threadProviderRequestMethods.has(pending?.method)
-      ? reportedRuntimeProvider : runtimeProvider;
-    const confirmedRoute = pending?.route && routeProvider && providersAreCompatible(
-      routeProvider, pending.providerId || pending.route.providerId,
-    ) ? pending.route : null;
-    if (pending?.method === "thread/resume" && confirmedRoute?.selectorModel && restoredThreadModels.has(resultThreadId)) {
-      rememberBoundedMap(restoredThreadModels, resultThreadId, confirmedRoute.selectorModel, maxTrackedThreadProviders);
-    }
-    if (pending?.method === "thread/resume" && pending.route && !confirmedRoute) {
-      rememberBoundedThreadRoute(resultThread?.id || pending.threadId,
-        pending.route, threadRequestedRoutes, persistedRequestedRoutesKey);
-    }
-    if (confirmedRoute) clearRequestedThreadRoute(resultThread?.id || pending?.threadId);
-    if (!pending?.route || confirmedRoute) rememberThreadRoute(resultThread, confirmedRoute);
-    for (const thread of Array.isArray(result?.data) ? result.data : []) {
-      rememberThreadPersistedProvider(thread);
-      rememberThreadRoute(thread);
-    }
-    const directThread = data?.thread;
-    rememberThreadPersistedProvider(directThread, resultProvider);
-    rememberThreadRuntimeProvider(directThread || pending?.threadId, runtimeProvider);
-    if (!pending?.route || confirmedRoute) rememberThreadRoute(directThread, confirmedRoute);
+    return value;
   };
 
-  const rememberOutgoingModelListRequest = (detail) => {
-    if (!isLocalMessage(detail)) return;
-    const request = detail?.request;
-    if (
-      !request
-      || typeof request !== "object"
-      || request.id == null
-    ) return;
-    const { method } = outgoingRequestParts(request);
-    if (method !== "model/list") return;
-    rememberBounded(
-      modelListRequestIds,
-      String(request.id),
-      maxTrackedModelListRequests,
-    );
-  };
-
-  const patchedNativeRequestParams = (method, params) => {
-    if (!modelBoundRequestMethods.has(method) || !params || typeof params !== "object") return params;
-    if (method === "thread/settings/update" && params.model === null) return params;
-    if (catalog.loaded && catalog.models.length === 0) {
-      return markBlockedProviderRequest({ ...params }, {
-        reason: "provider_disabled",
-        message: "当前线路已禁用，请先在 Codey 中启用线路或切换到可用线路后重试。",
-      });
-    }
-    const threadId = threadIdFromParams(params);
-    const model = typeof params.model === "string" ? params.model.trim() : "";
-    const binding = !Object.hasOwn(params, "model") ? threadRoutes.get(threadId) : null;
-    const historicalSource = historicalSourceModel(model);
-    const currentProvider = knownThreadProvider(params);
-    const oldCarrier = routerProviderIds.has(modelKey(currentProvider))
-      || (modelKey(currentProvider) === "codey" && modelKey(catalog.nativeProviderId) !== "codey");
-    if (!historicalSource && !binding && !oldCarrier) return params;
-    if (method === "thread/resume") return resumeWithSavedProvider(params, Boolean(oldCarrier && historicalSource));
-    const sourceModel = historicalSource || binding?.sourceModel || model;
-    const canonical = catalog.modelNamesByKey.get(modelKey(sourceModel));
-    const targetProvider = catalog.nativeProviderId;
-    const next = { ...params };
-    const needsResume = method === "turn/start" && currentProvider && targetProvider
-      && modelKey(currentProvider) !== modelKey(targetProvider);
-    if (!catalog.loaded || !targetProvider || (sourceModel && !canonical) || needsResume) {
-      return markBlockedProviderRequest(next, {
-        reason: "historical_route_unavailable",
-        message: needsResume
-          ? "该任务仍使用旧线路。请启用原线路，或从原对话创建分支后选择当前线路。"
-          : !catalog.loaded
-            ? "模型目录尚未加载，请稍后重试。"
-            : !targetProvider
-              ? "无法确认当前原生线路，请刷新设置后重试。"
-            : `历史线路已不可用，当前线路未确认支持模型 ${sourceModel || model}，请重新选择可用模型。`,
-      });
-    }
-    if (canonical) next.model = canonical;
-    delete next.model_provider;
-    if (threadProviderRequestMethods.has(method)) next.modelProvider = targetProvider;
-    else delete next.modelProvider;
-    const metadata = params[routeMetadataParam];
-    if (metadata && typeof metadata === "object") {
-      const cleanMetadata = { ...metadata };
-      delete cleanMetadata[routeMetadataKey];
-      if (Object.keys(cleanMetadata).length) next[routeMetadataParam] = cleanMetadata;
-      else delete next[routeMetadataParam];
-    }
-    return next;
-  };
-
-  const rewrittenOutgoingMessage = (detail) => {
-    if (disposed || !isLocalMessage(detail)) return detail;
-    if (portablePendingMessages.has(detail)) return detail;
-    const request = detail?.request;
-    rememberOutgoingModelListRequest(detail);
-    if (
-      !routableOutgoingMessageTypes.has(detail?.type)
-      || !request
-      || typeof request !== "object"
-    ) return detail;
-    const { wrappedMethod, method, params } = outgoingRequestParts(request);
-    const nextParams = nativeSelectionOnly
-      ? patchedNativeRequestParams(method, params)
-      : patchedRequestParams(method, params);
-    const localClient = window.__codeyAppServerRequestClients?.get?.("local");
-    if (nextParams && typeof nextParams === "object") portableReentryFor(localClient, method, params)?.approved.add(nextParams);
-    if (nextParams === params) {
-      rememberOutgoingThreadRequest(detail);
-      return detail;
-    }
-    const nextRequest = { ...request };
-    if (wrappedMethod) {
-      nextRequest.params = {
-        ...(request.params || {}),
-        params: nextParams,
-      };
-    } else {
-      nextRequest.params = nextParams;
-    }
-    const rewritten = { ...detail, request: nextRequest };
-    rememberOutgoingThreadRequest(rewritten);
-    return rewritten;
-  };
-
-  const blockedProviderRequest = (detail) => {
-    const request = detail?.request;
-    if (!request || typeof request !== "object") return null;
-    const { params } = outgoingRequestParts(request);
-    return params?.[blockedProviderRequestKey] || null;
-  };
-
-  const showBlockedProviderNotice = (detail) => {
-    const blocked = blockedProviderRequest(detail);
-    if (!blocked) return false;
-    const target = blocked.routeName || "所选线路";
-    const message = blocked.message || (blocked.currentProviderId && !usesCodeyRouter(blocked.currentProviderId)
-      ? `此任务不能原地切到 ${target}。请从原对话创建分支后切换线路。`
-      : `暂时无法确认此任务的线路配置。请重启 Codex 后恢复任务，或用 ${target} 新建任务。`);
-    console.warn("[Codey] provider migration required before routed turn", blocked);
+  const showBlockedProviderNotice = (message) => {
+    const text = typeof message === "string" ? message.trim() : "";
+    if (!text) return false;
+    console.warn("[Codey] provider migration required before routed turn", text);
     try {
       const noticeId = "codey-provider-mismatch-notice";
       let notice = document.getElementById?.(noticeId);
@@ -3609,7 +2414,7 @@
         });
         document.body.appendChild(notice);
       }
-      if (notice) notice.textContent = message;
+      if (notice) notice.textContent = text;
       window.clearTimeout(providerMismatchNoticeTimer);
       providerMismatchNoticeTimer = window.setTimeout(() => notice?.remove?.(), 9000);
     } catch {
@@ -3618,75 +2423,8 @@
     return true;
   };
 
-  const patchOutgoingModelRequest = (detail) => {
-    const rewritten = rewrittenOutgoingMessage(detail);
-    if (rewritten === detail) return false;
-    try {
-      detail.request = rewritten.request;
-    } catch {
-      // The startup renderer gate uses the returned clone when the event detail
-      // is immutable; the later CustomEvent remains observational only.
-    }
-    return true;
-  };
-
-  const handleModelRequest = (event) => {
-    patchOutgoingModelRequest(event?.detail);
-  };
-
-  const installModelRequestDispatchPatch = () => {
-    if (typeof window.dispatchEvent !== "function") return;
-    if (window.dispatchEvent.__codeyModelRequestPatchVersion === patchVersion) return;
-    originalDispatchEvent = window.dispatchEvent;
-    patchedDispatchEvent = function codeyModelRequestDispatchEvent(event) {
-      try {
-        if (event?.type === modelRequestEvent) {
-          patchOutgoingModelRequest(event.detail);
-        }
-      } catch (error) {
-        console.warn("[Codey] model request repair failed", error);
-      }
-      return originalDispatchEvent.call(this, event);
-    };
-    Object.defineProperty(patchedDispatchEvent, "__codeyModelRequestPatchVersion", {
-      value: patchVersion,
-    });
-    window.dispatchEvent = patchedDispatchEvent;
-  };
-
-  const handleModelResponse = (event) => {
-    if (disposed) return;
-    const data = event?.data;
-    if (data?.type !== "mcp-response" || !isLocalMessage(data)) return;
-    const message = data.message || data.response;
-    rememberThreadProvidersFromResponse(data, message);
-    const requestId = message?.id == null ? "" : String(message.id);
-    const isModelListResponse = (
-      modelListRequestIds.has(requestId)
-      || data.requestMethod === "model/list"
-      || message?.requestMethod === "model/list"
-    );
-    if (!isModelListResponse) {
-      if (nativeSelectionOnly) return;
-      replaceThreadDisplayPayload(message, "result");
-      applyThreadDisplayPatch(data);
-      return;
-    }
-    modelListRequestIds.delete(requestId);
-    const patched = patchedModelPayload(message?.result);
-    if (!patched.changed) return;
-    try {
-      message.result = patched.value;
-    } catch {
-      // Immutable bridge messages fall back to cached-query patching.
-    }
-    scheduleRefresh(1000);
-  };
-
-  // The wrapped getDynamicConfig already patches results on read, so the
-  // interaction-driven re-apply is only a safety net for clients created
-  // between events. Rescanning every Statsig memo cache on every pointerdown
-  // and focusin is far more often than that safety net needs.
+  // Coalesce rapid pointer/focus/click events while refreshing cached model
+  // queries and picker labels on interaction.
   let lastInteractionApply = 0;
   const interactionApplyIntervalMs = 2_000;
   // A short trailing window coalesces the pointer, focus and click sequence
@@ -3723,9 +2461,6 @@
     }
     installGroupedModelMenuObserver();
     if (nativeSelectionOnly && !pickerInteraction) return;
-    if (!nativeSelectionOnly && pickerInteraction) {
-      rememberMenuRouteIntent(event);
-    }
     if (pickerInteraction || groupedMenuTextObservers.size > 0) {
       scheduleGroupedModelMenuEnhancement();
     }
@@ -3745,16 +2480,8 @@
     document.addEventListener(eventName, handleInteraction, true);
   });
   installGroupedModelMenuObserver();
-  restoreThreadRoutes();
-  if (!nativeSelectionOnly) restoreThreadRoutes(threadRequestedRoutes, persistedRequestedRoutesKey);
-  restoreDefaultModelHistory();
   window.addEventListener?.("focus", handleFocus);
-  if (!nativeSelectionOnly) installModelRequestDispatchPatch();
-  if (typeof window.addEventListener === "function") {
-    window.addEventListener(modelRequestEvent, handleModelRequest, true);
-    window.addEventListener(modelResponseEvent, handleModelResponse, true);
-    deliveryState.responsePatchInstalled = true;
-  }
+  deliveryState.responsePatchInstalled = true;
 
   // Retain unconfirmed resources across patch replacement until their token is cleaned.
   const portableQueues = window.__codeyPortableCompactionQueues ||= new Map();
@@ -3763,10 +2490,8 @@
   const portableReentryFor = (client, method, params) => {
     const entry = client && portableReentry.get(client);
     return entry && entry.state.generation === entry.generation && entry.method === method
-      && (entry.params === params || entry.approved.has(params)) ? entry : null;
+      && entry.params === params ? entry : null;
   };
-  const portablePendingMessages = new WeakSet();
-  const selectedThreadModels = new Set();
   const portableAbort = (message = "模型请求校验已重新加载") => Object.assign(new Error(message), { name: "AbortError" });
   const portableThreadState = (threadId) => {
     if (!portableQueues.has(threadId)) portableQueues.set(threadId, {
@@ -3907,99 +2632,14 @@
   };
   const needsPortableInterruptWait = (method, params) => !nativeSelectionOnly && method === "turn/start"
     && Boolean(portableQueues.get(threadIdFromParams(params))?.needsInterrupt);
-  const needsHistoricalModel = (method, params) => !nativeSelectionOnly
-    && method === "thread/resume" && Boolean(threadIdFromParams(params))
-    && (!boundThreadProvider(params) || usesCodeyRouter(boundThreadProvider(params)))
-    && !threadModelSelections.has(threadIdFromParams(params))
-    && (!catalog.loaded || !selectedThreadModels.has(threadIdFromParams(params)))
-    && !params?.[patchedRouteKey] && !pendingIntentRouteForRequest()
-    && (!catalog.loaded || params?.model == null
-      || routeMatchesModel(routeForModel(catalog.defaultModel), params.model));
-  const restoreHistoricalModel = async (params, request) => {
-    const threadId = threadIdFromParams(params);
-    const knownRouter = usesCodeyRouter(boundThreadProvider(params));
-    // An unknown binding must still be able to open natively if Codey's
-    // metadata is unavailable. Only known routed threads need it to restore.
-    const bridge = window.__codexSessionDeleteBridge;
-    if (typeof bridge !== "function") {
-      if (knownRouter) throw portableFailure("会话模型读取服务尚未就绪，请稍后重试。");
-      return;
-    }
-    if (!catalog.loaded) await request.checked(loadModelCatalog());
-    request.check();
-    if (!catalog.loaded) {
-      if (knownRouter) throw portableFailure("无法读取模型列表，已暂停恢复会话，请稍后重试。");
-      return;
-    }
-    if (!needsHistoricalModel("thread/resume", params)) return;
-    let saved;
-    const effortRevision = threadEffortRevisions.get(threadId);
-    try { saved = await request.checked(bridge("/session/model", { threadId }, { timeoutMs: 20_000 })); }
-    catch {
-      request.check();
-      if (knownRouter && !threadModelSelections.has(threadId)) throw portableFailure("无法读取会话保存的模型，已暂停恢复会话，请稍后重试。");
-      return;
-    }
-    request.check();
-    // A newer explicit selection also wins over a late failed metadata read.
-    if (pendingIntentRouteForRequest() || selectedThreadModels.has(threadId) || threadModelSelections.has(threadId)) return;
-    if (saved?.threadId === threadId) {
-      rememberThreadPersistedProvider({ id: threadId, modelProvider: saved.indexedModelProvider });
-    }
-    const provider = boundThreadProvider(params);
-    if (provider && !usesCodeyRouter(provider)) return;
-    if (saved?.status === "missing" && saved.threadId === threadId) {
-      if (!knownRouter) return;
-      restoredThreadModels.delete(threadId);
-      if (threadRoutes.delete(threadId)) persistThreadRoutes();
-      clearRequestedThreadRoute(threadId);
-      rememberBoundedThreadRoute(threadId, routeForModel(catalog.defaultModel));
-      return;
-    }
-    if (saved?.status !== "ok" || saved.threadId !== threadId
-      || typeof saved.model !== "string" || !saved.model.trim()) {
-      if (knownRouter) throw portableFailure("无法确认会话保存的模型，已暂停恢复会话，请稍后重试。");
-      return;
-    }
-    if (!usesCodeyRouter(provider)) return;
-    const route = routeForModel(saved.model) || routeForProviderAlias(saved.model)
-      || uniqueRouteForProviderModel(saved.modelProvider, saved.model)
-      || uniqueRouteForRawModel(saved.model)
-      || { routeProviderId: saved.modelProvider || localRouterProviderId, sourceModel: saved.model };
-    rememberBoundedThreadRoute(threadId, route);
-    rememberBoundedMap(restoredThreadModels, threadId, route.selectorModel || saved.model.trim(), maxTrackedThreadProviders);
-    clearRequestedThreadRoute(threadId);
-    if (effortRevision !== threadEffortRevisions.get(threadId)
-      || saved.reasoningEffort === null) {
-      // Native resume rejects a null config value; omission uses its defaults.
-      restoredRequestEfforts.set(params, { effort: undefined, revision: effortRevision });
-    } else if (typeof saved.reasoningEffort === "string" && saved.reasoningEffort.trim()) {
-      restoredRequestEfforts.set(params, { effort: saved.reasoningEffort, revision: effortRevision });
-    }
-  };
-  const portableTarget = (method, params) => {
-    if (nativeSelectionOnly) return null;
-    // Prepare history only when sending a turn, never while selecting or reopening a model.
-    if (method !== "turn/start" || !threadIdFromParams(params)) return null;
-    const binding = boundThreadProvider(params);
-    if (binding && !usesCodeyRouter(binding)) return null;
-    let next;
-    previewingPortableRoute = true;
-    try { next = nativeSelectionOnly ? patchedNativeRequestParams(method, params) : patchedRequestParams(method, params); }
-    finally { previewingPortableRoute = false; }
-    const route = next?.[patchedRouteKey];
-    const targetProviderId = route?.routeProviderId || (nativeSelectionOnly ? catalog.nativeProviderId : "");
-    const targetModel = route?.sourceModel || next?.model;
-    return targetProviderId && targetModel ? { threadId: threadIdFromParams(params), targetProviderId, targetModel } : null;
-  };
   const portableFailure = (message) => {
-    if (!disposed) showBlockedProviderNotice({ request: { params: { [blockedProviderRequestKey]: { message } } } });
+    if (!disposed) showBlockedProviderNotice(message);
     return new Error(message);
   };
   const preparePortableCompaction = async (target, send, request, compactionSettled = null) => {
     const bridge = window.__codexSessionDeleteBridge;
     if (typeof bridge !== "function") throw portableFailure("切换线路前的摘要服务尚未就绪，请稍后重试。");
-    let ticket, preparedTicket, timer, pollTimer, listener, completeCleanup;
+    let ticket, preparedTicket, timer, pollTimer, completeCleanup;
     const cleanupConfirmed = () => {
       request.cleanupConfirmed = true;
       request.cleanupError = null;
@@ -4046,23 +2686,11 @@
       const thread = await checked(send("thread/read", { threadId: target.threadId, includeTurns: false }));
       const status = thread?.thread?.status;
       if (status !== "idle" && status?.type !== "idle") throw new Error("任务仍在运行或状态尚未确认，请等待任务完成后切换线路。");
-      let startedItem = null;
-      let completed = false;
-      // 宿主托管的会话不经页面消息通道转发通知，改由宿主任务状态确认压缩轮次已结束。
-      if (!compactionSettled) listener = (event) => {
-        const data = event?.data;
-        if (data?.type !== "mcp-notification" || data.hostId !== "local" || data.params?.threadId !== target.threadId) return;
-        const { item, turnId } = data.params;
-        if (item?.type !== "contextCompaction" || !item.id || !turnId) return;
-        if (data.method === "item/started") startedItem = { id: item.id, turnId };
-        if (data.method === "item/completed" && startedItem?.id === item.id && startedItem.turnId === turnId) completed = true;
-      };
-      if (listener) window.addEventListener("message", listener);
       await checked(send("thread/compact/start", { threadId: target.threadId }));
       while (true) {
         const state = await checked(bridge("/session/portable-compaction/status", { threadId: target.threadId, token: ticket.token }));
         if (state?.status !== "ok" || ["failed", "expired"].includes(state.state)) throw new Error(typeof state?.message === "string" && state.message.trim() ? state.message : "交接摘要未完成，已保留原线路，请稍后重试。");
-        if (state.state === "completed" && (compactionSettled ? await checked(compactionSettled()) : completed)) {
+        if (state.state === "completed" && (!compactionSettled || await checked(compactionSettled()))) {
           const confirming = Promise.resolve(bridge("/session/portable-compaction/confirm", { threadId: target.threadId, token: ticket.token })).then((result) => {
             if (result?.status === "ok") cleanupConfirmed();
             return result;
@@ -4093,24 +2721,128 @@
     } finally {
       window.clearTimeout(timer);
       window.clearTimeout(pollTimer);
-      if (listener) window.removeEventListener("message", listener);
     }
+  };
+  const resolveCatalogReloadTarget = (method, params, hosted) => {
+    if (
+      nativeSelectionOnly
+      || !catalog.loaded
+      || method !== "turn/start"
+      || hotReloadGeneration <= 0
+      || (hosted && hosted.idle !== true)
+    ) {
+      return null;
+    }
+    const threadId = threadIdFromParams(params);
+    if (!threadId) return null;
+    const candidateModel = [
+      hosted?.requestedModel,
+      params?.collaborationMode?.settings?.model,
+      params?.model,
+      hosted?.selectorModel,
+      hosted?.target?.selectorModel,
+      hosted?.target?.targetProviderId && hosted?.target?.targetModel
+        ? `${hosted.target.targetProviderId}/${hosted.target.targetModel}`
+        : "",
+    ].find((value) => typeof value === "string" && value.trim())?.trim() || "";
+    if (!candidateModel) return null;
+    const canonicalModel = catalog.modelNamesByKey.get(modelKey(candidateModel))
+      || routeForModel(candidateModel)?.selectorModel
+      || candidateModel;
+    const requiredGen = hotReloadedModelGenerations.get(modelKey(canonicalModel)) || 0;
+    const threadGen = threadCatalogGenerations.get(threadId) || 0;
+    if (requiredGen <= threadGen) return null;
+    return { threadId, effectiveModel: canonicalModel };
+  };
+  const reloadThreadCatalogBeforeTurn = async (reloadTarget, send, rawSend, request) => {
+    const { threadId, effectiveModel } = reloadTarget;
+    if ((threadCatalogGenerations.get(threadId) || 0) >= hotReloadGeneration) return;
+    let readResult;
+    try {
+      readResult = await request.checked(send("thread/read", { threadId, includeTurns: false }));
+    } catch (error) {
+      if (error?.name === "AbortError") throw error;
+      return;
+    }
+    const thread = readResult?.thread;
+    const status = thread?.status;
+    if (status !== "idle" && status?.type !== "idle") return;
+    const threadProvider = providerFromThread(thread);
+    if (threadProvider && !isGatewayProviderId(threadProvider)) return;
+    if (
+      thread?.ephemeral
+      || thread?.parentThreadId
+      || thread?.attachedToThreadId
+      || typeof thread?.path !== "string"
+      || !thread.path.trim()
+    ) {
+      return;
+    }
+    if (
+      typeof thread?.createdAt === "number"
+      && lastHotReloadAtSec > 0
+      && thread.createdAt > lastHotReloadAtSec
+    ) {
+      rememberBoundedMap(threadCatalogGenerations, threadId, hotReloadGeneration, maxTrackedThreadProviders);
+      return;
+    }
+    if (typeof thread?.preview !== "string" || !thread.preview.length) {
+      // 尚未落盘 rollout 的 0 轮次新会话无法通过 resume 重载；热更新前已创建的草稿不记入当前代，待首轮落盘后下轮重挂。
+      if (!(typeof thread?.createdAt === "number" && lastHotReloadAtSec > 0 && thread.createdAt < lastHotReloadAtSec)) {
+        rememberBoundedMap(threadCatalogGenerations, threadId, hotReloadGeneration, maxTrackedThreadProviders);
+      }
+      return;
+    }
+    request.check();
+    const recoverResume = () => Promise.resolve()
+      .then(() => rawSend("thread/resume", { threadId, codeyRefreshModelCatalog: true }, request))
+      .catch(() => {});
+    const unsubscribing = Promise.resolve().then(() => (
+      rawSend("thread/unsubscribe", { threadId }, request)
+    ));
+    try {
+      await request.checked(unsubscribing);
+    } catch (error) {
+      if (error?.name === "AbortError" || request.cancelError || disposed) {
+        void unsubscribing.then(() => recoverResume(), () => {});
+        throw error;
+      }
+      return;
+    }
+    let resuming = null;
+    try {
+      request.check();
+      resuming = Promise.resolve().then(() => rawSend("thread/resume", {
+        threadId,
+        ...(effectiveModel ? { model: effectiveModel } : {}),
+        codeyRefreshModelCatalog: true,
+      }, request));
+      await request.checked(resuming);
+    } catch (resumeError) {
+      if (!resuming) {
+        await recoverResume();
+      } else if (resumeError?.name === "AbortError" || request.cancelError || disposed) {
+        void resuming.catch(() => recoverResume());
+      } else {
+        await recoverResume();
+      }
+      throw resumeError;
+    }
+    rememberBoundedMap(threadCatalogGenerations, threadId, hotReloadGeneration, maxTrackedThreadProviders);
   };
   // Return null for an unguarded request so existing synchronous dispatch remains intact.
   const guardOutgoingRequest = (client, method, params, proceed, send = (name, value) => client.enqueueRequest(name, value), hosted = null) => {
     if (client?.hostId !== "local" || disposed) return null;
-    const detail = { request: { method, params } };
-    if (!isLocalMessage(detail)) return null;
-    ({ method, params } = outgoingRequestParts(detail.request));
+    method = String(method || "");
     const threadId = threadIdFromParams(params);
     if (!nativeSelectionOnly && method === "turn/interrupt" && threadId) {
       interruptPortableThread(threadId);
       return null;
     }
     if (portableReentryFor(client, method, params)) return null;
-    const restoreHistory = needsHistoricalModel(method, params);
-    const target = hosted ? hosted.target : portableTarget(method, params);
-    if (!target && !restoreHistory && !needsPortableInterruptWait(method, params)) return null;
+    const target = hosted?.target || null;
+    const catalogReload = resolveCatalogReloadTarget(method, params, hosted);
+    if (!target && !needsPortableInterruptWait(method, params) && !catalogReload) return null;
     const state = portableThreadState(threadId);
     // A new explicit send retries a failed cleanup once; no background retries.
     if (state.needsInterrupt && !state.cleanup) void cleanupPortableInterrupt(threadId, state);
@@ -4149,17 +2881,17 @@
       request.check();
       if (state.needsInterrupt) throw portableFailure(`上次停止后的摘要清理未完成：${state.cleanupError?.message || "服务未确认完成"}。请再次发送重试。`);
       request.status = "preparing";
-      if (restoreHistory) await restoreHistoricalModel(params, request);
-      if (target) await preparePortableCompaction(target, (name, value) => {
+      const checkedSend = (name, value) => {
         request.check();
         return send(name, value, request);
-      }, request, hosted?.compactionSettled);
+      };
+      if (target) await preparePortableCompaction(target, checkedSend, request, hosted?.compactionSettled);
+      if (catalogReload) await reloadThreadCatalogBeforeTurn(catalogReload, checkedSend, send, request);
       request.check();
       request.status = "sent";
-      portableReentry.set(client, { method, params, state, generation, approved: new WeakSet() });
+      portableReentry.set(client, { method, params, state, generation });
       try { return proceed(); } finally {
         portableReentry.delete(client);
-        restoredRequestEfforts.delete(params);
       }
     });
     const pending = Promise.race([task, aborted]);
@@ -4170,49 +2902,43 @@
       if (request.status !== "cancelled") request.status = "finished";
       portableCancels.delete(cancel);
       state.requests.delete(request);
-      restoredRequestEfforts.delete(params);
       if (state.tail === pending) state.tail = null;
       releasePortableThread(threadId, state);
     }).catch(() => {});
     return pending;
   };
-  const guardDirectBridgeMessage = (detail, proceed) => {
-    if (disposed) return true;
-    const { method, params } = outgoingRequestParts(detail?.request);
-    if (!isLocalMessage(detail)) return true;
-    if (!nativeSelectionOnly && method === "turn/interrupt" && threadIdFromParams(params)) {
-      interruptPortableThread(threadIdFromParams(params));
-      return true;
-    }
-    if (portableReentryFor(window.__codeyAppServerRequestClients?.get?.("local"), method, params)) return true;
-    if (!portableTarget(method, params) && !needsHistoricalModel(method, params) && !needsPortableInterruptWait(method, params)) return true;
-    // Codex emits its tracking event synchronously after this bridge call.
-    // Ignore that event until preparation allows the actual transport rewrite.
-    portablePendingMessages.add(detail);
-    const client = { hostId: "local" };
-    const send = async (method, value, request) => {
-      const actual = window.__codeyAppServerRequestClients?.get?.("local");
-      request.check();
-      if (actual?.hostId !== "local" || typeof actual.enqueueRequest !== "function") {
-        throw new Error("模型请求校验尚未就绪");
-      }
-      return actual.enqueueRequest(method, value);
-    };
-    return guardOutgoingRequest(client, method, params, () => {
-      portablePendingMessages.delete(detail);
-      return proceed();
-    }, send).finally(() => portablePendingMessages.delete(detail));
-  };
   // 宿主托管会话（会话管理器在桌面宿主进程）不经页面请求客户端，资源补丁把输入框
-  // 的发送入口改为调用这里。只在线程空闲时准备交接：运行中的消息会被宿主引导或排队，
+  // 的发送与停止入口改为调用这里。只在线程空闲时准备交接：运行中的消息会被宿主引导或排队，
   // 准备凭据会拦住进行中的请求。目标无法确认时原样发送，由本地路由按历史拒绝。
-  const hostedRpcResult = async (call) => {
-    const pending = call();
-    try { return await pending; } finally { try { pending?.[Symbol.dispose]?.(); } catch {} }
-  };
   const hostedThreadIdle = async (rpc, threadId) => {
     const state = await hostedRpcResult(() => rpc.getThreadExecutionState(threadId));
     return state != null && state.inProgress !== true;
+  };
+  // 手动压缩会把临时轮次的 minimal 写入执行状态，但保留了原会话设置（#69084）。
+  const hostedForkEffort = async (rpc, hostId, threadId, state) => {
+    const effort = state?.latestReasoningEffort ?? null;
+    if (disposed || hostId !== "local" || effort !== "minimal" || !state.latestModel) return effort;
+    const name = catalog.modelNamesByKey.get(modelKey(state.latestModel));
+    const metadata = name && catalog.modelMetadata[name];
+    const supported = reasoningEffortDescriptors(metadata?.supported_reasoning_efforts).map(reasoningEffortName);
+    if (supported.includes(effort)) return effort;
+
+    let settings;
+    try {
+      settings = await hostedRpcResult(() => rpc.getConversationActionSettings(threadId));
+    } catch (error) {
+      // 额外的设置查询失败时，只修正目录明确不支持的档位。
+      console.warn("[Codey] cannot read parent thread settings before fork", error);
+    }
+    try {
+      const saved = settings?.latestThreadSettings;
+      if (saved?.model === state.latestModel && saved.effort && (!supported.length || supported.includes(saved.effort))) {
+        return saved.effort;
+      }
+      return supported.length ? modelDescriptor(name).defaultReasoningEffort : effort;
+    } finally {
+      settings?.[Symbol.dispose]?.();
+    }
   };
   const hostedTurnModel = (options) => {
     for (const source of [options?.request, options]) {
@@ -4228,25 +2954,45 @@
     let model = requestedModel;
     let provider = "";
     const binding = boundThreadProvider({ threadId });
-    if (binding && !usesCodeyRouter(binding)) return null;
-    if (!model) {
-      // 未改模型时沿用会话最近确认的设置，宿主每次更新设置都会写入这份记录。
+    if (binding && !isGatewayProviderId(binding)) return null;
+    // 多个官方账号提供同名模型时，裸模型名也需要按会话创建账号选择线路。
+    const needsAccount = model && !routeForModel(model) && !routeForProviderAlias(model)
+      && catalog.routesBySourceKey.get(modelKey(model))?.filter(isOfficialRoute).length > 1;
+    if (!model || needsAccount) {
       const bridge = window.__codexSessionDeleteBridge;
       if (typeof bridge !== "function") return null;
       const saved = await bridge("/session/model", { threadId }, { timeoutMs: 20_000 });
       if (saved?.status !== "ok" || saved.threadId !== threadId || typeof saved.model !== "string") return null;
-      if (saved.indexedModelProvider && !usesCodeyRouter(saved.indexedModelProvider)) return null;
-      model = saved.model.trim();
-      provider = typeof saved.modelProvider === "string" ? saved.modelProvider : "";
+      if (saved.indexedModelProvider && !isGatewayProviderId(saved.indexedModelProvider)) return null;
+      provider = requestProviderId(saved.nativeRouteProviderId);
+      if (!model) {
+        model = saved.model.trim();
+        provider ||= requestProviderId(saved.modelProvider);
+      }
     }
     const route = model && (routeForModel(model) || routeForProviderAlias(model)
-      || (provider && uniqueRouteForProviderModel(provider, model)) || uniqueRouteForRawModel(model));
+      || (provider && uniqueRouteForProviderModel(provider, model))
+      || catalog.routesBySourceKey.get(modelKey(model))?.find(isOfficialRoute)
+      || uniqueRouteForRawModel(model));
     return route?.routeProviderId && route.sourceModel
-      ? { threadId, targetProviderId: route.routeProviderId, targetModel: route.sourceModel }
+      ? {
+        target: {
+          threadId,
+          targetProviderId: route.routeProviderId,
+          targetModel: route.sourceModel,
+        },
+        selectorModel: route.selectorModel,
+      }
       : null;
   };
   const hostedTurnCall = async (rpc, method, threadId, options, ...rest) => {
     const proceed = () => rpc[method](threadId, options, ...rest);
+    if (method === "interruptConversation") {
+      if (!disposed && !nativeSelectionOnly && typeof threadId === "string" && threadId.trim()) {
+        interruptPortableThread(threadId.trim());
+      }
+      return proceed();
+    }
     if (disposed || nativeSelectionOnly || globalThis.__codeyAppServerManagerHosted !== true
       || typeof threadId !== "string" || !threadId.trim()) return proceed();
     const requestedModel = hostedTurnModel(options);
@@ -4264,28 +3010,33 @@
         if (!binding) throw portableFailure("无法确认当前对话的提供方，请重新打开对话后再试。");
         if (!disposed) rememberBoundedThreadPersistedProvider(threadId, binding);
       }
-      if (!usesCodeyRouter(binding)) {
+      // 原生对话依赖当前中继。读取期间补丁已卸载时不能再保证目标线路。
+      if (!isGatewayProviderId(binding) || (disposed && modelKey(binding) === officialProviderId)) {
         throw portableFailure("此任务不能原地切到 Codey 线路。请从原对话创建分支后切换线路。");
       }
     }
     let target = null;
+    let selectorModel = "";
+    let idle = false;
     try {
-      if (await hostedThreadIdle(rpc, threadId)) target = await hostedPortableTarget(threadId, requestedModel);
+      idle = Boolean(await hostedThreadIdle(rpc, threadId));
+      if (idle) {
+        const resolved = await hostedPortableTarget(threadId, requestedModel);
+        target = resolved?.target || null;
+        selectorModel = resolved?.selectorModel || "";
+      }
     } catch {
       target = null;
+      selectorModel = "";
     }
     const guarded = guardOutgoingRequest({ hostId: "local" }, "turn/start", { threadId }, proceed,
       (name, value) => hostedRpcResult(() => rpc.sendRequest(name, value)),
-      { target, compactionSettled: () => hostedThreadIdle(rpc, threadId) });
+      { target, selectorModel, idle, requestedModel, compactionSettled: () => hostedThreadIdle(rpc, threadId) });
     return guarded ?? proceed();
   };
   const ensureRequestGate = () => {
     if (disposed) return Promise.reject(new Error("模型请求校验已重新加载"));
-    if (
-      nativeSelectionOnly
-      || globalThis.__codeyModelRequestSourceGateInstalled === true
-      || globalThis.__codeyAppServerManagerHosted === true
-    ) {
+    if (nativeSelectionOnly || globalThis.__codeyAppServerManagerHosted === true) {
       return Promise.resolve(true);
     }
     return Promise.reject(new Error("模型请求校验尚未就绪"));
@@ -4303,25 +3054,9 @@
     isRoutedOfficialAccountModel,
     ensureRequestGate,
     guardOutgoingRequest,
-    guardDirectBridgeMessage,
     hostedTurnCall,
-    // The Codex renderer calls electronBridge before emitting its diagnostic
-    // CustomEvent. The startup source gate invokes this synchronous hook at the
-    // real transport boundary so thread/start receives modelProvider in time.
-    rewriteOutgoingMessage: rewrittenOutgoingMessage,
+    hostedForkEffort,
     rewriteIncomingResult: rewrittenIncomingResult,
-    trackOutgoingMessage: (detail) => {
-      if (disposed || portablePendingMessages.has(detail)) return detail;
-      // AppServerRequestClient runs rewriteOutgoingMessage before createRequest
-      // assigns an id. Track the concrete request too, otherwise a later native
-      // model/list reply can bypass the response patch and replace Codey's hot
-      // catalog after a completed turn.
-      rememberOutgoingModelListRequest(detail);
-      rememberOutgoingThreadRequest(detail);
-      return detail;
-    },
-    isBlockedOutgoingMessage: (detail) => Boolean(blockedProviderRequest(detail)),
-    notifyBlockedOutgoingMessage: showBlockedProviderNotice,
     enhanceModelMenus: enhanceGroupedModelMenus,
     presentModel: (modelName, current) => modelPresentation(modelName, current),
     delivery: () => ({ ...deliveryState }),
@@ -4372,35 +3107,13 @@
         document.removeEventListener(eventName, handleInteraction, true);
       });
       window.removeEventListener?.("focus", handleFocus);
-      window.removeEventListener?.(modelRequestEvent, handleModelRequest, true);
-      window.removeEventListener?.(modelResponseEvent, handleModelResponse, true);
-      if (patchedDispatchEvent && window.dispatchEvent === patchedDispatchEvent) {
-        window.dispatchEvent = originalDispatchEvent;
-      }
-      originalDispatchEvent = null;
-      patchedDispatchEvent = null;
       knownModelQueryClientAnchors.clear();
-      modelListRequestIds.clear();
-      pendingThreadRequests.clear();
       threadPersistedProviders.clear();
-      threadRuntimeProviders.clear();
-      unconfirmedThreadProviders.clear();
-      threadRoutes.clear();
-      threadRequestedRoutes.clear();
-      threadModelSelections.clear();
-      restoredThreadModels.clear();
-      threadEffortRevisions.clear();
-      confirmedThreadModelSelections.clear();
-      selectionPreviousRoutes.clear();
-      selectionRevisions.clear();
-      confirmedSelectionRevisions.clear();
-      failedSelectionRevisions.clear();
+      hotReloadedModelGenerations.clear();
+      threadCatalogGenerations.clear();
+      lastHotReloadAtSec = 0;
       supersededModelMenuLabels.clear();
-      supersededDefaultRoutes.length = 0;
-      selectedThreadModels.clear();
-      lastDeliveredDefaultRoute = null;
       latestOfficialSendBypass.length = 0;
-      pendingRouteIntent = null;
       // Keep the public snapshot readable after disposal without retaining the route indexes.
       const { loaded, models, defaultModel } = catalog;
       catalog = { ...emptyCatalog(), loaded, models, defaultModel };

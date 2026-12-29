@@ -24,6 +24,13 @@ impl std::fmt::Display for UpstreamResponseDeadline {
 
 impl std::error::Error for UpstreamResponseDeadline {}
 
+#[cfg(test)]
+thread_local! {
+    // Override the body budget in current-thread tests that exercise real TCP I/O.
+    pub(crate) static TEST_UPSTREAM_RESPONSE_BODY_TIMEOUT: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(UPSTREAM_RESPONSE_TIMEOUT) };
+}
+
 /// 上游响应读取超时的统一判定：请求发送失败的超时、响应体总期限和每次读取
 /// 的空闲期限都算同一种超时，调用方据此返回结构化 504。
 pub(crate) fn is_upstream_timeout_error(error: &anyhow::Error) -> bool {
@@ -38,7 +45,11 @@ pub(crate) fn is_upstream_timeout_error(error: &anyhow::Error) -> bool {
 /// by this budget already; error bodies share it so an upstream that keeps
 /// dribbling a few bytes cannot outlive the successful path.
 pub(crate) fn upstream_response_body_deadline() -> tokio::time::Instant {
-    tokio::time::Instant::now() + UPSTREAM_RESPONSE_TIMEOUT
+    #[cfg(test)]
+    let timeout = TEST_UPSTREAM_RESPONSE_BODY_TIMEOUT.get();
+    #[cfg(not(test))]
+    let timeout = UPSTREAM_RESPONSE_TIMEOUT;
+    tokio::time::Instant::now() + timeout
 }
 
 pub(crate) struct PreparedUpstreamResponse {
@@ -566,8 +577,7 @@ pub(crate) async fn write_proxy_response_with_budget(
 }
 
 pub(crate) const REQUEST_LOG_TAP_CHUNK_BYTES: usize = 8 * 1024;
-pub(crate) const REQUEST_LOG_TAP_QUEUE_CHUNKS: usize = 64;
-pub(crate) const REQUEST_LOG_USAGE_KEY_BYTES: usize = 64;
+pub(crate) const REQUEST_LOG_TAP_QUEUE_CHUNKS: usize = 256;
 /// 完整投影的字符串上限。键都很短，模型名可能较长，因此比键上限宽松。
 pub(crate) const REQUEST_LOG_METADATA_STRING_BYTES: usize = 256;
 pub(crate) const REQUEST_LOG_USAGE_SCALAR_BYTES: usize = 64;
@@ -581,6 +591,7 @@ mod tests {
         body: &[u8],
         validate_responses: bool,
         retry_after: Option<&str>,
+        fragment_size: usize,
     ) -> (Vec<u8>, Result<()>) {
         let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_address = upstream_listener.local_addr().unwrap();
@@ -596,7 +607,12 @@ mod tests {
                 body.len()
             );
             stream.write_all(headers.as_bytes()).await.unwrap();
-            stream.write_all(&body).await.unwrap();
+            for (index, part) in body.chunks(fragment_size).enumerate() {
+                if index % 7 == 4 {
+                    tokio::time::sleep(Duration::from_millis(1 + index as u64 % 3)).await;
+                }
+                stream.write_all(part).await.unwrap();
+            }
         });
         let response = test_http_client()
             .get(format!("http://{upstream_address}/responses"))
@@ -770,10 +786,34 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_fragmented_sse_never_mixes_streams_or_confirms_a_cutoff() {
+        let mut jobs = tokio::task::JoinSet::new();
+        for size in 1..=16 {
+            jobs.spawn(async move {
+                let mut wire = format!(": ping\r\ndata: {{\"type\":\"response.output_text.delta\",\r\ndata: \"delta\":\"第{size}次，测试分片\"}}\r\n\r\n");
+                let complete = size % 3 != 0;
+                if complete {
+                    wire.push_str("data: {\"type\":\"response.completed\"}\n\n");
+                }
+                let (forwarded, result) = proxy_sse_for_test(wire.as_bytes(), true, None, size).await;
+                assert_eq!(forwarded, wire.as_bytes(), "分块大小 {size}");
+                if complete {
+                    result.unwrap();
+                } else {
+                    assert!(result.unwrap_err().to_string().contains("终态事件前断开"));
+                }
+            });
+        }
+        while let Some(job) = jobs.join_next().await {
+            job.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn native_sse_proxy_normalizes_failures_without_changing_image_streams() {
         let body = b"id: failure\r\nevent: error\r\ndata: {\"type\":\"error\",\"error\":{\"code\":\"invalid_request_error\",\"message\":\"invalid model\"}}\r\n\r\n";
-        let (output, result) = proxy_sse_for_test(body, true, None).await;
+        let (output, result) = proxy_sse_for_test(body, true, None, body.len()).await;
         result.unwrap();
         assert!(output.starts_with(b"id: failure\r\nevent: response.failed\r\n"));
         let mut cursor = SseCursor::default();
@@ -784,7 +824,7 @@ mod tests {
             event["response"]["error"]["codey"]["originalCode"],
             "invalid_request_error"
         );
-        let (output, result) = proxy_sse_for_test(body, false, None).await;
+        let (output, result) = proxy_sse_for_test(body, false, None, body.len()).await;
         result.unwrap();
         assert_eq!(output, body);
     }
@@ -793,11 +833,11 @@ mod tests {
     async fn native_sse_proxy_preserves_normal_tail_and_rejects_missing_terminal() {
         let complete =
             b"\xef\xbb\xbfdata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp\"}}";
-        let (output, result) = proxy_sse_for_test(complete, true, None).await;
+        let (output, result) = proxy_sse_for_test(complete, true, None, complete.len()).await;
         result.unwrap();
         assert_eq!(output, complete);
         let incomplete = b"data: {\"type\":\"response.created\"}\n\n";
-        let (output, result) = proxy_sse_for_test(incomplete, true, None).await;
+        let (output, result) = proxy_sse_for_test(incomplete, true, None, incomplete.len()).await;
         assert_eq!(output, incomplete);
         assert!(result.unwrap_err().to_string().contains("终态事件前断开"));
     }
@@ -805,7 +845,7 @@ mod tests {
     #[tokio::test]
     async fn native_sse_proxy_preserves_retry_after_advice_for_stream_errors() {
         let body = b"event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"server_error\",\"message\":\"busy\"}}\n\n";
-        let (output, result) = proxy_sse_for_test(body, true, Some("2")).await;
+        let (output, result) = proxy_sse_for_test(body, true, Some("2"), body.len()).await;
         result.unwrap();
         let mut cursor = SseCursor::default();
         let frame = take_next_sse_frame(&output, &mut cursor).unwrap();

@@ -162,6 +162,20 @@ pub(crate) struct NativeResponsesHistory {
     observed_rejection_epoch: u64,
     history: AdaptedResponsesHistory,
     unavailable: Option<anyhow::Error>,
+    account_switch: Option<Box<AccountSwitchRollback>>,
+}
+
+/// The first account's history while a same-turn automatic switch stages the turn under the
+/// target's identity.
+struct AccountSwitchRollback {
+    owner: Option<[u8; 32]>,
+    route_identity: Option<(String, [u8; 32], String)>,
+    refresh_scope: Option<[u8; 32]>,
+    continuation_rejected: bool,
+    latest: Option<Arc<AdaptedResponsesHistory>>,
+    latest_continuation_rejected: bool,
+    observed_rejection_epoch: u64,
+    unavailable: Option<anyhow::Error>,
 }
 
 pub(crate) fn native_history_key(
@@ -240,6 +254,15 @@ impl NativeResponsesHistory {
         self.continuation_rejected || self.history.requires_native_http
     }
 
+    pub(crate) fn matches_pending_owner(&self, owner: [u8; 32]) -> bool {
+        self.owner == Some(owner)
+            && self.pending_previous_response.is_some()
+            && self
+                .unavailable
+                .as_ref()
+                .is_none_or(|error| error.is::<MissingResponseHistory>())
+    }
+
     pub(crate) fn requires_http_for_websocket(
         &self,
         body: &Value,
@@ -282,6 +305,43 @@ impl NativeResponsesHistory {
     pub(crate) fn clear_pending(&mut self) {
         self.history.clear_pending();
         self.pending_previous_response = None;
+    }
+
+    /// Keeps the first account's history before a same-turn automatic switch stages the turn
+    /// for the target, which replaces it.
+    pub(crate) fn save_for_account_switch(&mut self) {
+        if self.account_switch.is_some() {
+            return;
+        }
+        self.account_switch = Some(Box::new(AccountSwitchRollback {
+            owner: self.owner,
+            route_identity: self.route_identity.clone(),
+            refresh_scope: self.refresh_scope,
+            continuation_rejected: self.continuation_rejected,
+            latest: self.latest.clone(),
+            latest_continuation_rejected: self.latest_continuation_rejected,
+            observed_rejection_epoch: self.observed_rejection_epoch,
+            // Staging always sets this again.
+            unavailable: self.unavailable.take(),
+        }));
+    }
+
+    /// Ends a same-turn automatic switch. A target response that never reached `completed`
+    /// or `incomplete` gives the connection back the first account's history, so the client's
+    /// retry from that account's last response can still be moved before sending.
+    pub(crate) fn settle_account_switch(&mut self) {
+        let Some(saved) = self.account_switch.take() else {
+            return;
+        };
+        self.clear_pending();
+        self.owner = saved.owner;
+        self.route_identity = saved.route_identity;
+        self.refresh_scope = saved.refresh_scope;
+        self.continuation_rejected = saved.continuation_rejected;
+        self.latest = saved.latest;
+        self.latest_continuation_rejected = saved.latest_continuation_rejected;
+        self.observed_rejection_epoch = saved.observed_rejection_epoch;
+        self.unavailable = saved.unavailable;
     }
 
     pub(crate) fn prepare(&mut self, owner: [u8; 32], body: &mut Value) {
@@ -504,7 +564,7 @@ impl NativeResponsesHistory {
         }
     }
 
-    pub(crate) fn observe(&mut self, event: &Value) {
+    pub(crate) fn observe(&mut self, event: &Value) -> bool {
         if (event.get("error").is_some() || event.get("response").is_some())
             && [
                 event.get("error").and_then(|e| e.get("code")),
@@ -528,10 +588,18 @@ impl NativeResponsesHistory {
         {
             self.mark_continuation_rejected();
         }
-        if self.history.pending_input.is_none() {
-            return;
-        }
         let event_type = event.get("type").and_then(Value::as_str);
+        if matches!(
+            event_type,
+            Some("response.completed" | "response.incomplete")
+        ) {
+            // A delivered generation keeps the history a same-turn switch moved to its
+            // account, even when missing or oversized output leaves it unavailable.
+            self.account_switch = None;
+        }
+        if self.history.pending_input.is_none() {
+            return false;
+        }
         if !matches!(
             event_type,
             Some("response.completed" | "response.failed" | "response.incomplete" | "error")
@@ -549,7 +617,7 @@ impl NativeResponsesHistory {
             ) {
                 self.history.record_output_item(event);
             }
-            return;
+            return false;
         }
         let response = &event["response"];
         let compacting = self.history.pending_input.as_ref().is_some_and(|input| {
@@ -607,6 +675,7 @@ impl NativeResponsesHistory {
                 NATIVE_HISTORY_REJECTION_EPOCH.load(std::sync::atomic::Ordering::Acquire);
             self.latest = Some(history);
         }
+        remembered
     }
 }
 
@@ -701,7 +770,9 @@ pub(crate) fn validate_native_tool_history_for_restore<'a>(
                 anyhow::bail!("压缩历史缺少完整加密内容，请重新发送完整上下文");
             }
             Some("reasoning") if !replayable_reasoning_item(item) => {
-                anyhow::bail!("推理历史缺少可恢复内容，请重新发送完整上下文");
+                // 快照无法完整展开，通知客户端从本地历史重发，不能跳过推理项。
+                return Err(anyhow::Error::new(MissingResponseHistory)
+                    .context("推理历史缺少可恢复内容，请重新发送完整上下文"));
             }
             _ => {}
         }
@@ -734,7 +805,7 @@ fn replayable_native_history(input: &[Arc<Value>]) -> Vec<Value> {
         .collect()
 }
 
-fn replayable_reasoning_item(item: &Value) -> bool {
+pub(super) fn replayable_reasoning_item(item: &Value) -> bool {
     item.get("encrypted_content")
         .and_then(Value::as_str)
         .is_some_and(|content| !content.is_empty())
@@ -891,6 +962,120 @@ mod tests {
                 .is_err()
         );
         assert_eq!(unchanged, unknown);
+    }
+
+    #[test]
+    fn a_same_turn_switch_returns_the_history_unless_the_target_completes() {
+        let (config, provider, model) = router_config("http://127.0.0.1:9/v1".into());
+        let snapshot = RouterSnapshot::from_config(&config);
+        let first = snapshot.routes[&provider].as_ref().clone();
+        let mut target = first.clone();
+        target.provider_id.push_str("-target");
+        let first_auth = UpstreamWebSocketAuthIdentity {
+            authorization: Some([1; 32]),
+            account_id: Some([2; 32]),
+        };
+        let target_auth = UpstreamWebSocketAuthIdentity {
+            authorization: Some([3; 32]),
+            account_id: Some([4; 32]),
+        };
+        let source = RouteBinding {
+            provider_id: provider,
+            generation: 1,
+            upstream_model: model.clone(),
+            context_config: Some(first.context_config),
+            portable: false,
+        };
+        let answer = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]});
+        let retry = || json!({"model":model,"previous_response_id":"resp-first","input":"next"});
+        for ending in ["failed", "error", "cut", "completed", "missing", "overflow"] {
+            let mut history = NativeResponsesHistory::default();
+            history.prepare_for_route(
+                &first,
+                first_auth,
+                &mut json!({"model":model,"input":"task"}),
+            );
+            history.observe(&completed("resp-first", vec![answer.clone()]));
+            // The switch restages the turn under the first account, then moves it to the target.
+            let mut turn = retry();
+            let owner = history.prepare_for_route(&first, first_auth, &mut turn);
+            assert!(history.restore_for_http(owner, &mut turn, true).unwrap());
+            let first_identity = history.route_identity.clone();
+            let first_latest = Arc::clone(history.latest.as_ref().unwrap());
+            history.save_for_account_switch();
+            let mut staged = json!({"model":model,"input":turn["input"].take()});
+            history.prepare_for_route(&target, target_auth, &mut staged);
+            assert_ne!(history.route_identity, first_identity);
+            // Restaging again before the terminal must still roll back to the original owner.
+            history.save_for_account_switch();
+            match ending {
+                "failed" => {
+                    history.observe(&json!({"type":"response.failed","response":{
+                        "id":"resp-target","status":"failed","error":{"code":"server_error"}}}));
+                }
+                "error" => {
+                    history.observe(&json!({"type":"error","error":{"code":"server_error"}}));
+                }
+                // The stream broke before any terminal event.
+                "cut" => {}
+                "completed" => {
+                    history.observe(&completed("resp-target", vec![answer.clone()]));
+                }
+                // Delivered responses whose output cannot be remembered.
+                "missing" => {
+                    history.observe(&json!({"type":"response.completed","response":{
+                        "id":"resp-target","status":"completed"}}));
+                }
+                _ => {
+                    for index in 0..513 {
+                        history.observe(&json!({"type":"response.output_item.done",
+                            "output_index":index,"item":{"type":"message","role":"assistant",
+                                "id":format!("message-{index}"),"content":[]}}));
+                    }
+                    history.observe(&completed("resp-target", vec![]));
+                }
+            }
+            history.clear_pending();
+            history.settle_account_switch();
+            let mut retried = retry();
+            let returned = history.restore_for_account_switch(&source, &mut retried);
+            if matches!(ending, "completed" | "missing" | "overflow") {
+                // The target's generation stands, even where it is unavailable.
+                assert!(returned.is_err(), "{ending}");
+                assert_eq!(retried, retry(), "{ending}");
+                let kept = history
+                    .latest
+                    .as_ref()
+                    .and_then(|latest| latest.last.as_ref());
+                assert_eq!(
+                    kept.map(|(id, _)| id.as_str()),
+                    (ending == "completed").then_some("resp-target"),
+                    "{ending}"
+                );
+                assert_eq!(
+                    history.unavailable.is_some(),
+                    ending == "overflow",
+                    "{ending}"
+                );
+            } else {
+                assert_eq!(history.route_identity, first_identity, "{ending}");
+                assert!(Arc::ptr_eq(history.latest.as_ref().unwrap(), &first_latest));
+                assert!(returned.unwrap(), "{ending}");
+                assert_eq!(
+                    retried["input"],
+                    json!([
+                        {"role":"user","content":"task"},
+                        answer,
+                        {"role":"user","content":"next"}
+                    ]),
+                    "{ending}"
+                );
+            }
+            // Settling again changes nothing.
+            let identity = history.route_identity.clone();
+            history.settle_account_switch();
+            assert_eq!(history.route_identity, identity);
+        }
     }
 
     fn call(custom: bool, id: &str) -> Value {
@@ -1794,7 +1979,10 @@ mod tests {
             write_json_response(
                 &mut http,
                 200,
-                &completed("resp-continued", vec![])["response"],
+                &completed(
+                    "resp-continued",
+                    vec![json!({"type":"reasoning","id":"rs-empty","summary":[]})],
+                )["response"],
             )
             .await
             .unwrap();
@@ -1845,21 +2033,31 @@ mod tests {
         assert_eq!(continuation["type"], "response.completed", "{continuation}");
         assert_eq!(continuation["response"]["id"], "resp-continued");
         upstream.await.unwrap();
-        client
-            .send(WebSocketMessage::Text(
-                json!({
-                    "type":"response.create","model":model,
-                    "previous_response_id":"resp-missing",
-                    "input":[{"type":"compaction_trigger"}]
-                })
-                .to_string()
-                .into(),
-            ))
-            .await
-            .unwrap();
-        let failure = terminal(&mut client).await;
-        assert_eq!(failure["type"], "error");
-        assert_eq!(failure["error"]["code"], "previous_response_not_found");
+        for previous in ["resp-continued", "resp-missing"] {
+            client
+                .send(WebSocketMessage::Text(
+                    json!({
+                        "type":"response.create","model":model,
+                        "previous_response_id":previous,
+                        "input":[{"type":"compaction_trigger"}]
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            let failure = terminal(&mut client).await;
+            assert_eq!(failure["type"], "error", "{failure}");
+            assert_eq!(failure["error"]["code"], "previous_response_not_found");
+            if previous == "resp-continued" {
+                assert!(
+                    failure["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("推理历史")
+                );
+            }
+        }
         client.close(None).await.unwrap();
         router.stop().await.unwrap();
     }
@@ -2402,6 +2600,38 @@ mod tests {
             let error = error.to_string();
             assert!(error.contains("工具结果缺少对应的完整调用历史"), "{error}");
             assert!(error.contains("call_id=missing-call"), "{error}");
+        }
+    }
+
+    #[test]
+    fn compact_restores_streamed_reasoning_or_requests_full_history() {
+        let owner = [1; 32];
+        let empty = json!({"type":"reasoning","id":"rs-1","summary":[]});
+        let full =
+            json!({"encrypted_content":"opaque","type":"reasoning","id":"rs-1","summary":[]});
+        for streamed in [true, false] {
+            let mut history = NativeResponsesHistory::default();
+            history.prepare(owner, &mut json!({"input":"task"}));
+            if streamed {
+                history.observe(&json!({
+                    "type":"response.output_item.done","output_index":0,"item":full
+                }));
+            }
+            history.observe(&completed("resp", vec![empty.clone()]));
+            let mut next =
+                json!({"previous_response_id":"resp","input":[{"type":"compaction_trigger"}]});
+            history.prepare(owner, &mut next);
+            let result = history.restore_for_http(owner, &mut next, true);
+            if streamed {
+                assert!(result.unwrap());
+                assert_eq!(
+                    next["input"],
+                    json!([{"role":"user","content":"task"},full,{"type":"compaction_trigger"}])
+                );
+            } else {
+                assert!(result.unwrap_err().is::<MissingResponseHistory>());
+                assert_eq!(next["previous_response_id"], "resp");
+            }
         }
     }
 

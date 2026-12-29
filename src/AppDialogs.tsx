@@ -27,7 +27,7 @@ import {
   nextVisibleModelCount,
   visibleModelOptions,
 } from "./modelPickerPagination";
-import { canConfigureUltrafast, modelKey } from "./modelIds";
+import { canConfigureUltrafast, indexModelSettings, modelKey, modelSetting } from "./modelIds";
 import {
   Badge,
   Button,
@@ -127,14 +127,12 @@ function ModelPickerDialogComponent({
     if (!open) return [];
     return filterModelOptions(thirdPartyModelOptions, customModelInput);
   }, [customModelInput, open, thirdPartyModelOptions]);
+  const contexts = indexModelSettings(draftModelContexts);
   const officialModelCatalog = useMemo(() => {
     const available = new Map(modelState.officialModels.map((model) => [modelKey(model.slug), model]));
-    const ids = modelState.officialModelIds.length > 0
-      ? modelState.officialModelIds
-      : modelState.officialModels.map((model) => model.slug);
     const seen = new Set<string>();
     const models: Array<{ model: OfficialModelState; haystack: string }> = [];
-    for (const id of ids) {
+    for (const id of modelState.officialModelIds) {
       const key = modelKey(id);
       if (seen.has(key)) continue;
       seen.add(key);
@@ -316,7 +314,9 @@ function ModelPickerDialogComponent({
               <div className="m-0.5 flex items-center justify-between gap-3 rounded-[7px] bg-[var(--codey-blue-soft,#f1f5fb)] px-2.5 py-2">
                 <div className="grid gap-0.5">
                   <strong className="text-xs font-semibold text-[var(--codey-text,#1d1d1f)]">官方模型</strong>
-                  <small className="text-[10px] leading-[1.35] text-[var(--codey-muted,#6e6e73)]">来自本次 Codex 官方账号登录</small>
+                  <small className="text-[10px] leading-[1.35] text-[var(--codey-muted,#6e6e73)]">
+                    {modelSyncWarning ? "来自该线路上次同步的模型列表" : "来自本次 Codex 官方账号登录"}
+                  </small>
                 </div>
                 <Badge variant="info">
                   {filteredOfficialModels.length === officialModelCatalog.length
@@ -336,7 +336,7 @@ function ModelPickerDialogComponent({
                   <div className="grid min-w-0 flex-1 gap-px">
                     <strong className="break-words text-xs font-semibold text-[var(--codey-text,#1d1d1f)]">{model.displayName}</strong>
                   </div>
-                  {!routeConfigReadOnly && <ModelSettingsFields model={model.slug} policy={draftModelContexts[model.slug]} disabled={isBusy}
+                  {!routeConfigReadOnly && <ModelSettingsFields model={model.slug} policy={contexts.get(modelKey(model.slug))} disabled={isBusy}
                     ultrafast={{ synced: syncedUltrafast.has(modelKey(model.slug)) }}
                     onChange={(policy) => onUpdateDraftModelContext(model.slug, policy)} />}
                 </div>
@@ -433,7 +433,7 @@ function ModelPickerDialogComponent({
                   <ModelSettingsFields
                     model={model}
                     disabled={isBusy}
-                    policy={draftModelContexts[model]}
+                    policy={contexts.get(key)}
                     onChange={(policy) => onUpdateDraftModelContext(model, policy)}
                     ultrafast={canConfigureUltrafast(model) ? {
                       synced: syncedUltrafast.has(key),
@@ -441,9 +441,9 @@ function ModelPickerDialogComponent({
                       onChange: (value) => onUpdateDraftModelUltrafast(model, value),
                     } : undefined}
                     reasoning={{
-                      efforts: draftReasoningEfforts[key] ?? [],
-                      autoEfforts: reasoningEffortAutoByModel[key] ?? [],
-                      supportedLevels: reasoningEffortCapabilities[key],
+                      efforts: modelSetting(draftReasoningEfforts, key) ?? [],
+                      autoEfforts: modelSetting(reasoningEffortAutoByModel, key) ?? [],
+                      supportedLevels: modelSetting(reasoningEffortCapabilities, key),
                       onChange: (efforts) => onUpdateDraftReasoningEffort(model, efforts),
                       onReset: () => onResetDraftReasoningEffort(model),
                     }}
@@ -502,7 +502,7 @@ function ModelPickerDialogComponent({
             取消
           </Button>
           <Button
-            disabled={isBusy || loading}
+            disabled={isBusy || loading || (officialOnly && officialModelCatalog.length === 0)}
             onClick={onSave}
           >
             {busy === "save-models"
@@ -526,7 +526,7 @@ type ConfirmationDialogProps = {
 function releaseCategoryTone(title: string) {
   if (title === "新增功能") return "text-success";
   if (title === "问题修复") return "text-warning";
-  if (title === "体验优化") return "text-accent";
+  if (title === "体验优化") return "text-link";
   return "text-muted";
 }
 
@@ -575,7 +575,7 @@ function ConfirmationDialogComponent({
                   <h3 className="sticky top-0 z-10 m-0 flex items-center gap-2 bg-[var(--overlay)] px-4 pb-1.5 pt-3 text-sm font-semibold text-foreground">
                     {releaseVersionLabel(section.version)}
                     {sectionIndex === 0 && noteSections.length > 1 && (
-                      <span className="rounded-full bg-accent/10 px-2 py-0.5 text-[11px] font-medium leading-none text-accent">最新</span>
+                      <span className="rounded-full bg-accent/10 px-2 py-0.5 text-[11px] font-medium leading-none text-link">最新</span>
                     )}
                   </h3>
                 )}

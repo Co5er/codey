@@ -294,3 +294,67 @@ fn quota_usage_validates_queries_and_distinguishes_empty_from_unavailable() {
         assert!(serde_json::from_str::<RouteRequestLogQuotaQuery>(json).is_err());
     }
 }
+
+#[test]
+fn quota_usage_includes_opening_request_by_completion_time_and_excludes_zero_content_failures_from_missing_usage()
+ {
+    let directory = tempfile::tempdir().unwrap();
+    let connection = quota_database(directory.path());
+    connection
+        .execute_batch(
+            "ALTER TABLE route_request_logs ADD COLUMN total_duration_ms INTEGER;
+             ALTER TABLE route_request_logs ADD COLUMN status TEXT;
+             ALTER TABLE route_request_logs ADD COLUMN downstream_first_content_ms INTEGER;
+             INSERT INTO route_request_logs(
+                 request_id,timestamp_unix_ms,total_duration_ms,provider,official_account_id,model,
+                 status,downstream_first_content_ms,input_tokens,output_tokens,total_tokens
+             ) VALUES
+             -- Finished well before the 5h window started (excluded).
+             ('prev-window', 1000000, 15000, 'p', 'acct-1', 'gpt-6.2-astra', 'succeeded', 1000, 500, 50, 550),
+             -- Started 22.5s before nominal window start (1_100_000), finished right at 1_099_900 (within 10s skew -> included).
+             ('opening-turn', 1077400, 22500, 'p', 'acct-1', 'gpt-6.2-astra', 'succeeded', 8000, 320000, 400, 320400),
+             -- Regular request inside window.
+             ('inside-turn', 1105000, 12000, 'p', 'acct-1', 'gpt-6.2-astra', 'succeeded', 6000, 321000, 100, 321100),
+             -- Rejected 429 / SIWC limit before any content -> does NOT inflate missing_usage.
+             ('rejected-429', 1120000, 5000, 'p', 'acct-1', 'gpt-6.2-astra', 'failed', NULL, NULL, NULL, NULL),
+             -- Mid-stream failure after content started -> DOES count as missing_usage.
+             ('midstream-fail', 1130000, 9000, 'p', 'acct-1', 'gpt-6.2-astra', 'failed', 3000, NULL, NULL, NULL),
+             -- Cancelled request without usage -> DOES count as missing_usage.
+             ('cancelled-turn', 1140000, 4000, 'p', 'acct-1', 'gpt-6.2-astra', 'cancelled', NULL, NULL, NULL, NULL),
+             -- Succeeded request missing upstream usage -> DOES count as missing_usage.
+             ('succeeded-no-usage', 1150000, 3000, 'p', 'acct-1', 'gpt-6.2-astra', 'succeeded', 1200, NULL, NULL, NULL);",
+        )
+        .unwrap();
+    let result = query(
+        directory.path(),
+        RouteRequestLogQuotaQuery {
+            from_unix_ms: 1_100_000,
+            to_unix_ms: 1_200_000,
+            provider: None,
+            official_account_id: Some("acct-1".into()),
+        },
+    );
+    assert_eq!(result.total_calls, 6);
+    assert_eq!(result.groups.len(), 2);
+    let long = result
+        .groups
+        .iter()
+        .find(|group| group.long_context)
+        .unwrap();
+    assert_eq!((long.calls, long.missing_usage), (2, 0));
+    assert_eq!(long.input_tokens, 641_000);
+    assert_eq!(long.output_tokens, 500);
+    assert_eq!(long.total_tokens, 641_500);
+
+    let short = result
+        .groups
+        .iter()
+        .find(|group| !group.long_context)
+        .unwrap();
+    // All four have unknown token counts. Only the early rejection has no missing usage.
+    assert_eq!((short.calls, short.missing_usage), (4, 3));
+    assert_eq!(
+        (short.input_tokens, short.output_tokens, short.total_tokens),
+        (0, 0, 0)
+    );
+}

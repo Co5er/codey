@@ -11,7 +11,7 @@ struct LogLocks(Vec<File>);
 impl Drop for LogLocks {
     fn drop(&mut self) {
         for lock in &self.0 {
-            let _ = fs2::FileExt::unlock(lock);
+            let _ = (lock).unlock();
         }
     }
 }
@@ -34,6 +34,156 @@ fn file_size(path: &Path) -> Result<Option<u64>, String> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.to_string()),
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PluginLogFileStat {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub fingerprint: crate::fs_util::FileFingerprint,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PluginLogScanState {
+    Empty,
+    Cleanable(Vec<PluginLogFileStat>),
+    Busy(Vec<PluginLogFileStat>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PluginLogClearOutcome {
+    Cleared {
+        freed_bytes: u64,
+        paths: Vec<PathBuf>,
+    },
+    Busy,
+}
+
+pub(crate) fn inspect(plugin_dir: &Path) -> Result<PluginLogScanState, String> {
+    let Some(directory) = directory(plugin_dir)? else {
+        return Ok(PluginLogScanState::Empty);
+    };
+    let mut files = Vec::new();
+    for name in LOG_NAMES {
+        for candidate in [name.to_owned(), format!("{name}.1")] {
+            let path = directory.join(candidate);
+            match fs::symlink_metadata(&path) {
+                Ok(metadata)
+                    if metadata.is_file()
+                        && !crate::fs_util::is_symlink_or_reparse_point(&metadata) =>
+                {
+                    if metadata.len() > 0 {
+                        files.push(PluginLogFileStat {
+                            path,
+                            size_bytes: metadata.len(),
+                            fingerprint: crate::fs_util::FileFingerprint::from_metadata(&metadata),
+                        });
+                    }
+                }
+                Ok(_) => return Err("日志文件必须是普通文件，不能是符号链接".into()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+    }
+    let mut busy = false;
+    for name in LOG_NAMES {
+        let lock_path = directory.join(format!("{name}.lock"));
+        match fs::symlink_metadata(&lock_path) {
+            Ok(metadata) => {
+                if !metadata.is_file() || crate::fs_util::is_symlink_or_reparse_point(&metadata) {
+                    return Err("日志锁文件必须是普通文件，不能是符号链接".into());
+                }
+                match OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(false)
+                    .open(&lock_path)
+                {
+                    Ok(lock) => match lock.try_lock() {
+                        Ok(()) => {
+                            let _ = lock.unlock();
+                        }
+                        Err(error) if crate::fs_util::file_lock_is_contended(&error) => {
+                            busy = true;
+                        }
+                        Err(_) => {
+                            busy = true;
+                        }
+                    },
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => {
+                        busy = true;
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    if busy {
+        Ok(PluginLogScanState::Busy(files))
+    } else if files.is_empty() {
+        Ok(PluginLogScanState::Empty)
+    } else {
+        Ok(PluginLogScanState::Cleanable(files))
+    }
+}
+
+pub(crate) fn clear_measuring_bytes(plugin_dir: &Path) -> Result<PluginLogClearOutcome, String> {
+    let Some(directory) = directory(plugin_dir)? else {
+        return Ok(PluginLogClearOutcome::Cleared {
+            freed_bytes: 0,
+            paths: Vec::new(),
+        });
+    };
+    let mut locks = LogLocks(Vec::new());
+    for name in LOG_NAMES {
+        let path = directory.join(format!("{name}.lock"));
+        file_size(&path)?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|error| error.to_string())?;
+        match lock.try_lock() {
+            Ok(()) => locks.0.push(lock),
+            Err(error) if crate::fs_util::file_lock_is_contended(&error) => {
+                return Ok(PluginLogClearOutcome::Busy);
+            }
+            Err(_) => return Ok(PluginLogClearOutcome::Busy),
+        }
+    }
+    let mut files: Vec<(PathBuf, File, u64)> = Vec::new();
+    for name in LOG_NAMES {
+        for candidate in [name.to_owned(), format!("{name}.1")] {
+            let path = directory.join(candidate);
+            if let Some(len) = file_size(&path)? {
+                let file = OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .map_err(|error| error.to_string())?;
+                let actual_len = file.metadata().map(|meta| meta.len()).unwrap_or(len);
+                files.push((path, file, actual_len));
+            }
+        }
+    }
+    let mut freed_bytes = 0u64;
+    let mut cleared_paths = Vec::new();
+    for (path, file, actual_len) in files {
+        file.set_len(0)
+            .map_err(|error| format!("清除日志失败，部分日志可能已清除：{error}"))?;
+        if actual_len > 0 {
+            freed_bytes = freed_bytes.saturating_add(actual_len);
+            cleared_paths.push(path);
+        }
+    }
+    Ok(PluginLogClearOutcome::Cleared {
+        freed_bytes,
+        paths: cleared_paths,
+    })
 }
 
 pub(super) fn size(plugin_dir: &Path) -> Result<u64, String> {
@@ -65,7 +215,7 @@ pub(super) fn clear(plugin_dir: &Path) -> Result<(), String> {
             .truncate(false)
             .open(path)
             .map_err(|error| error.to_string())?;
-        fs2::FileExt::try_lock_exclusive(&lock)
+        lock.try_lock()
             .map_err(|_| "日志正在写入或无法锁定，请稍后重试".to_string())?;
         locks.0.push(lock);
     }
@@ -137,7 +287,7 @@ mod tests {
             .truncate(false)
             .open(logs.join("plugin.log.lock"))
             .unwrap();
-        fs2::FileExt::lock_exclusive(&lock).unwrap();
+        lock.lock().unwrap();
         assert!(clear(root.path()).unwrap_err().contains("日志正在写入"));
         assert_eq!(fs::read(logs.join("host.log")).unwrap(), b"keep");
     }

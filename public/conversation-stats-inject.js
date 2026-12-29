@@ -2,7 +2,7 @@
 // /session/stats 返回统计范围；会话 id 取自可见 composer，隐藏会话不参与。
 (() => {
   const PROBE_KEY = "__codeyConversationStats";
-  const VERSION = 23;
+  const VERSION = 26;
   const previous = window[PROBE_KEY];
   if (previous?.installed && (previous.version === VERSION || !previous.dispose)) return;
   previous?.dispose?.();
@@ -14,9 +14,10 @@
   const conversationAttribute = "data-above-composer-conversation-id";
   // 与 codey-inject.js 的会话识别保持同一优先级：先看可见 composer，再看
   // 会话元素属性、活动侧边栏项，最后退回 URL。
+  const composerRootAttribute = "data-codex-composer-root";
+  const isCodexAnchor = (anchor) => Boolean(anchor?.parentElement?.hasAttribute(composerRootAttribute));
   const sessionIdAttributes = [
     conversationAttribute,
-    "data-conversation-id",
   ];
   const sessionAttributeSelector = sessionIdAttributes
     .map((attribute) => `[${attribute}]`)
@@ -25,6 +26,7 @@
   const conversationTurnSelector = "[data-turn-key]";
   const contextAttributes = [
     ...sessionIdAttributes,
+    composerRootAttribute,
     "data-app-action-sidebar-thread-active",
     "data-app-action-sidebar-thread-id",
     "hidden",
@@ -95,10 +97,6 @@
 
   const composerInputSelector =
     "textarea, [contenteditable='true'], [role='textbox']";
-  const fallbackSessionAttributes = sessionIdAttributes.slice(1);
-  const fallbackSessionAttributeSelector = fallbackSessionAttributes
-    .map((attribute) => `[${attribute}]`)
-    .join(", ");
   const rescanNodeSelector = [
     sessionAttributeSelector,
     activeThreadSelector,
@@ -164,30 +162,11 @@
 
   const resolveSessionId = (anchor = findVisibleComposerAnchor()) => {
     // 可见输入框的空标识表示会话尚未建立，不从旧 URL 或侧边栏取回旧会话。
-    if (anchor) return normalizeSessionId(anchor.getAttribute(conversationAttribute));
-    const candidates = [
-      ...(document.querySelectorAll?.(fallbackSessionAttributeSelector) || []),
-    ];
-    if (candidates.length) {
-      const renderedCandidates = candidates.filter(isRendered);
-      for (const attribute of fallbackSessionAttributes) {
-        const value = renderedCandidates
-          .find((element) => element.hasAttribute?.(attribute))
-          ?.getAttribute(attribute);
-        const normalized = normalizeSessionId(value);
-        if (normalized) return normalized;
-      }
-    } else {
-      for (const attribute of fallbackSessionAttributes) {
-        const value = visibleSessionElement(`[${attribute}]`)?.getAttribute(attribute);
-        const normalized = normalizeSessionId(value);
-        if (normalized) return normalized;
-      }
-    }
+    if (anchor) return isCodexAnchor(anchor) ? normalizeSessionId(anchor.getAttribute(conversationAttribute)) : "";
     const activeThread = visibleSessionElement(activeThreadSelector)
       ?.getAttribute("data-app-action-sidebar-thread-id");
     if (activeThread) return normalizeSessionId(activeThread);
-    const match = location.pathname.match(/(?:\/c\/|\/conversation\/|\/session\/)([A-Za-z0-9_-]+)/);
+    const match = location.pathname.match(/\/local\/([A-Za-z0-9_-]+)/);
     if (match) return match[1];
     const params = new URLSearchParams(location.search);
     return normalizeSessionId(params.get("conversation_id") || params.get("session_id"));
@@ -215,7 +194,7 @@
     if (!force && !contextDirty && cachedAnchorStillValid(cachedAnchor)) {
       return {
         anchor: cachedAnchor,
-        sessionId: normalizeSessionId(cachedAnchor.getAttribute(conversationAttribute)),
+        sessionId: resolveSessionId(cachedAnchor),
       };
     }
     const anchor = findVisibleComposerAnchor();
@@ -232,7 +211,7 @@
       ${styleScope} .codey-cs-live::after { animation: none; }
       ${styleScope} .codey-cs-summary, ${styleScope} .codey-cs-icon { transition: none; }`;
     style.textContent = `
-      [${conversationAttribute}] ~ :last-child { margin-bottom: var(--codey-cs-space, 34px) !important; }
+      [data-codex-composer-root] > [${conversationAttribute}] ~ :last-child { margin-bottom: var(--codey-cs-space, 34px) !important; }
       ${styleScope} { --cs-text: var(--text-primary, CanvasText); --cs-muted: color-mix(in srgb, var(--cs-text) 58%, transparent); --cs-soft: color-mix(in srgb, var(--cs-text) 84%, transparent); --cs-line: color-mix(in srgb, var(--cs-text) 9%, transparent); --cs-line-strong: color-mix(in srgb, var(--cs-text) 14%, transparent); --cs-fill: color-mix(in srgb, var(--cs-text) 5%, transparent); --cs-platter: light-dark(color-mix(in srgb, var(--cs-text) 4.2%, #ffffff80), color-mix(in srgb, var(--cs-text) 5.5%, #ffffff05)); --cs-shine: light-dark(#ffffffb3, #ffffff1f); --cs-surface: light-dark(color-mix(in srgb, var(--bg-primary, Canvas) 82%, #ffffff), color-mix(in srgb, var(--bg-primary, Canvas) 80%, #242428)); --cs-live: light-dark(#248a3d, #30d158); --cs-accent: light-dark(#007aff, #0a84ff); --cs-cyan: light-dark(#0088a3, #32ade6); --cs-violet: light-dark(#8944ab, #bf5af2); --cs-amber: light-dark(#c46a00, #ff9f0a); --cs-seg-cached: color-mix(in srgb, var(--cs-text) 24%, transparent); --cs-seg-input: var(--cs-accent); --cs-seg-output: var(--cs-violet); --cs-seg-write: var(--cs-amber); --cs-seg-model: var(--cs-accent); --cs-seg-tool: var(--cs-cyan); -webkit-app-region: no-drag !important; pointer-events: auto !important; position: relative; box-sizing: border-box; width: 100%; min-width: 0; padding: 6px 4px 0; color: var(--cs-text); font: 12px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif; font-variant-numeric: tabular-nums; }
       #${barId} { position: fixed; left: 0; top: 0; z-index: 20; pointer-events: none !important; }
       ${styleScope} *, ${styleScope} *::before, ${styleScope} *::after { box-sizing: border-box; }
@@ -335,7 +314,8 @@
   const observeComposerLayout = (host) => {
     const card = host?.lastElementChild ?? null;
     if (composerHost === host && observedCard === card) return;
-    layoutResizeObserver?.disconnect();
+    if (layoutResizeObserver?.disconnect) layoutResizeObserver.disconnect();
+    else if (composerHost) layoutResizeObserver?.unobserve?.(composerHost);
     if (composerHost && composerHost !== host) {
       composerHost.style.removeProperty("--codey-cs-space");
       delete composerHost.__codeyCsStyle?.["--codey-cs-space"];
@@ -343,15 +323,24 @@
     composerHost = host;
     observedCard = card;
     if (!host) return;
-    const changed = () => schedulePanelPosition({ type: "resize" });
+    const changed = (entries) => {
+      if (disposed) return;
+      if (entries?.some(entry => entry.target === composerHost && entry.contentRect?.width === 0)) {
+        scheduleRescan();
+      } else if (composerHost?.hasAttribute(composerRootAttribute)) {
+        schedulePanelPosition({ type: "resize" });
+      }
+    };
     const Observer = typeof ResizeObserver === "function" ? ResizeObserver : window.ResizeObserver;
     if (typeof Observer === "function") {
       layoutResizeObserver ||= new Observer(changed);
-      layoutResizeObserver.observe(host);
-      if (card) layoutResizeObserver.observe(card);
-      for (let element = host.parentElement; element; element = element.parentElement) {
-        layoutResizeObserver.observe(element);
+      if (host.hasAttribute(composerRootAttribute)) {
+        if (card) layoutResizeObserver.observe(card);
+        for (let element = host.parentElement; element; element = element.parentElement) {
+          layoutResizeObserver.observe(element);
+        }
       }
+      layoutResizeObserver.observe(host);
     }
   };
 
@@ -413,7 +402,7 @@
 
   const ensureBar = (anchor = findVisibleComposerAnchor()) => {
     const host = anchor?.parentElement;
-    if (!host) return null;
+    if (!isCodexAnchor(anchor)) return null;
     const root = document.body || document.documentElement;
     let bar = document.getElementById(barId) || statsElement;
     if (!bar?.__codeyCs) {
@@ -608,7 +597,7 @@
   const measurePanelPosition = (anchor, onlyIfMoved = false) => {
     const refs = statsElement?.__codeyCs;
     if (!refs?.active) return;
-    if (!statsElement.isConnected || !(anchor === undefined ? findVisibleComposerAnchor() : anchor)) return () => setExpanded(false);
+    if (!statsElement.isConnected || !isCodexAnchor(anchor === undefined ? findVisibleComposerAnchor() : anchor)) return () => setExpanded(false);
     const computed = window.getComputedStyle?.(statsElement);
     const theme = computed && themeProperties.map((name) => [name, computed.getPropertyValue(name).trim()])
       .filter(([name, value]) => refs.overlay.style.getPropertyValue(name) !== value);
@@ -662,7 +651,7 @@
       resizePending = false;
       if (disposed) return;
       const placePanel = measurePanelPosition();
-      const densityChanged = shouldPositionBar ? positionBar(undefined, null, true) : false;
+      const densityChanged = shouldPositionBar && !statsElement?.hidden ? positionBar(undefined, null, true) : false;
       if (densityChanged && statsElement && !clearTimer) syncSummaryText(statsElement);
       placePanel?.();
     });
@@ -708,6 +697,7 @@
   const resetSession = (sessionId) => {
     currentSessionId = sessionId;
     sessionGeneration += 1;
+    window.__codeySetUsageSession?.(sessionId, "");
     stats = null;
     lastResult = null;
     lastFetchOk = false;
@@ -807,13 +797,13 @@
     return speedChanged || activityChanged || totalChanged;
   };
 
-  const render = (anchor) => {
+  const render = (anchor = resolveSessionContext().anchor) => {
     if (disposed) return;
     clearTimeout(clearTimer);
     clearTimer = 0;
     const bar = ensureBar(anchor);
     if (!bar) {
-      observeComposerLayout(null);
+      observeComposerLayout(anchor?.parentElement ?? null);
       barGeometryDirty = true;
       // 输入框不可见（例如离开会话页）时，若旧宿主仍在隐藏会话里，显式
       // 隐藏状态条，避免恢复可见时短暂展示过期数据。
@@ -995,6 +985,7 @@
         fetchAttempted = true;
         lastResult = result ?? null;
         if (result?.status === "ok") {
+          window.__codeySetUsageSession?.(requestSessionId, result.usageProvider || "");
           lastFetchOk = true;
           stats = result.stats ?? null;
           const statsKey = JSON.stringify(stats);
@@ -1155,7 +1146,7 @@
       version: VERSION,
       snapshot: () => ({
         sessionId: currentSessionId,
-        anchorFound: Boolean(findVisibleComposerAnchor()),
+        anchorFound: isCodexAnchor(findVisibleComposerAnchor()),
         mounted: statsElement?.isConnected === true,
         hidden: statsElement?.hidden !== false,
         density: currentDensity,

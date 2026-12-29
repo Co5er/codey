@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use crate::sha2::{Digest, Sha256};
+use crate::uuid::Uuid;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -16,7 +18,6 @@ use reqwest::header::{
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -36,7 +37,6 @@ use tokio_tungstenite::tungstenite::{
     Error as WebSocketError, Message as WebSocketMessage, Utf8Bytes as WebSocketText,
 };
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, accept_hdr_async_with_config};
-use uuid::Uuid;
 
 use crate::cdp::decompress_embedded_asset;
 use crate::config::{
@@ -48,7 +48,7 @@ use crate::route_request_log::{
     FirstByteSource, RequestBodySummary, RequestProtocol, RouteRequestLogClearResult,
     RouteRequestLogController, RouteRequestLogGuard, RouteRequestLogProbe, RouteRequestLogQuery,
     RouteRequestLogReconfigure, RouteRequestLogStart, UpstreamTransport,
-    observe_upstream_response_model,
+    observe_upstream_response_model, usage_fields, valid_usage,
 };
 use crate::system_proxy_client::SystemProxyClient;
 
@@ -161,6 +161,24 @@ const UPSTREAM_WEBSOCKET_PONG_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_WEBSOCKET_MAX_REUSE_AGE: Duration = Duration::from_secs(55 * 60);
 const RESPONSES_WEBSOCKET_BETA: &str = "responses_websockets=2026-02-06";
 const RESPONSES_WEBSOCKET_PATHS: [&str; 2] = ["/v1/responses", "/responses"];
+
+// 原生会话的临时地址不能用于控制台、账号或日志接口。
+fn native_inference_path(path: &str) -> Option<(&str, &'static str)> {
+    let (token, endpoint) = path.strip_prefix("/v1/native/")?.split_once('/')?;
+    let path = match endpoint {
+        "responses" => "/v1/responses",
+        "responses/compact" => "/v1/responses/compact",
+        "images/generations" => "/v1/images/generations",
+        "images/edits" => "/v1/images/edits",
+        _ => return None,
+    };
+    Some((token, path))
+}
+
+fn responses_websocket_path(path: &str) -> bool {
+    RESPONSES_WEBSOCKET_PATHS.contains(&path)
+        || matches!(native_inference_path(path), Some((_, "/v1/responses")))
+}
 const REQUEST_LOG_PAGE_PATH: &str = "/codey/request-logs";
 const REQUEST_LOG_SCRIPT_PATH: &str = "/codey/request-logs.js";
 const REQUEST_LOG_ICON_PATH: &str = "/codey/request-logs-icon.png";
@@ -189,6 +207,9 @@ tokio::task_local! {
 // The router used to be one 18.7K-line file. Each submodule owns one concern
 // and exposes `pub(crate)` items; the glob re-exports keep every existing
 // `local_router::…` path (and the `use super::*` inside submodules) working.
+mod account_ciphertext;
+pub(crate) mod account_cooldown;
+mod account_failover;
 mod adapt;
 mod anthropic_request;
 mod auth;
@@ -206,6 +227,9 @@ mod http;
 mod lifecycle;
 mod native_history;
 mod native_response_fix;
+#[cfg(test)]
+pub(crate) mod plugin_transport;
+#[cfg(not(test))]
 mod plugin_transport;
 mod portable_compaction;
 mod portable_history;
@@ -275,9 +299,20 @@ pub(crate) use xai::*;
 pub(crate) async fn load_runtime_context_metadata()
 -> BTreeMap<String, serde_json::Map<String, Value>> {
     let home = crate::codex_config::codex_home().to_path_buf();
-    tokio::task::spawn_blocking(move || crate::model_catalog::runtime_context_metadata(&home))
+    match tokio::task::spawn_blocking(move || crate::model_catalog::runtime_context_metadata(&home))
         .await
-        .unwrap_or_default()
+    {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            record_router_failure_nonblocking(
+                "local_router_context_metadata_load_failed",
+                "load_runtime_context_metadata",
+                error.to_string(),
+                json!({ "requestId": current_router_request_id() }),
+            );
+            BTreeMap::new()
+        }
+    }
 }
 
 #[cfg(test)]

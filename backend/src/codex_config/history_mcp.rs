@@ -1,14 +1,14 @@
 use super::{RuntimeRouterEndpoint, Value, push_runtime_override_value};
-use sha2::{Digest, Sha256};
+use crate::sha2::{Digest, Sha256};
 
 pub(crate) const CODEY_HISTORY_MCP_SERVER_ID: &str = "codey_history";
 pub(super) const CODEY_HISTORY_MCP_NAMESPACE: &str = "mcp__codey_history";
 
 pub(crate) fn bearer_token(router_token: &str) -> String {
-    let digest = Sha256::new()
-        .chain_update(b"codey-history-mcp-auth-v1:")
-        .chain_update(router_token.as_bytes())
-        .finalize();
+    let mut hasher = Sha256::new();
+    hasher.update(b"codey-history-mcp-auth-v1:");
+    hasher.update(router_token.as_bytes());
+    let digest = hasher.finalize();
     format!("{digest:x}")
 }
 

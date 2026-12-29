@@ -1,9 +1,9 @@
 import { formatCompactUsageNumber } from "./usageFormatters";
 
-// 官方账号卡片按额度窗口汇总本地请求日志，并按 OpenAI API 官方价目估算费用。
+// 官方账号卡片按额度窗口汇总路由与原生用量，按公开 API 价格估算费用。
 // 估算只用于横向比较，不等于订阅额度的实际消耗。
 export const API_PRICING_SOURCE = "https://developers.openai.com/api/docs/pricing";
-export const API_PRICING_CHECKED = "2026-11-23";
+export const API_PRICING_CHECKED = "2026-12-19";
 
 export type PricingTier = "standard" | "fast" | "ultrafast" | "flex" | "batch";
 /** USD / 1M token：输入、缓存读取、缓存写入（30 分钟）、输出；缓存价为 null 时按输入价计。 */
@@ -11,6 +11,8 @@ type Rates = readonly [input: number, cachedInput: number | null, cacheWrite: nu
 /** long 为输入超过 272K token 时整次请求适用的价格；模型未区分时所有请求用 short。 */
 type TierPrice = { readonly short: Rates; readonly long?: Rates };
 type ModelPrice = Partial<Record<PricingTier, TierPrice>>;
+export type PriceSnapshot = { syncedAt: number; models: Record<string, TierPrice> };
+export type PriceSync = { snapshot: PriceSnapshot | null; stale: boolean; unsaved?: boolean };
 
 const LONG_CONTEXT_NOTE = "272K";
 
@@ -18,6 +20,11 @@ const LONG_CONTEXT_NOTE = "272K";
 // GPT-6.2 取自各自的模型页：长上下文输入与缓存价翻倍、输出 1.5 倍，Batch 为标准价一半，
 // Fast 为同上下文标准价 2 倍，Ultrafast 至 2027-02-28 为标准价 3 倍（含长上下文）。
 export const MODEL_PRICES: Readonly<Record<string, ModelPrice>> = {
+  "gpt-6.3-astra": {
+    standard: { short: [8, 0.4, 10, 40], long: [16, 0.8, 20, 60] },
+    batch: { short: [4, 0.2, 5, 20], long: [8, 0.4, 10, 30] },
+    fast: { short: [16, 0.8, 20, 80], long: [32, 1.6, 40, 120] },
+  },
   "gpt-6.2-astra": {
     standard: { short: [8, 0.4, 10, 40], long: [16, 0.8, 20, 60] },
     batch: { short: [4, 0.2, 5, 20], long: [8, 0.4, 10, 30] },
@@ -63,10 +70,10 @@ export const MODEL_PRICES: Readonly<Record<string, ModelPrice>> = {
     fast: { short: [4, 0.4, 5, 20], long: [8, 0.8, 10, 30] },
   },
   "gpt-5.6-sol": {
-    standard: { short: [4, 0.4, 5, 20], long: [8, 0.8, 10, 30] },
-    batch: { short: [2, 0.2, 2.5, 10], long: [4, 0.4, 5, 15] },
-    flex: { short: [2, 0.2, 2.5, 10], long: [4, 0.4, 5, 15] },
-    fast: { short: [8, 0.8, 10, 40], long: [16, 1.6, 20, 60] },
+    standard: { short: [5, 0.5, 6.25, 30], long: [10, 1, 12.5, 45] },
+    batch: { short: [2.5, 0.25, 3.125, 15], long: [5, 0.5, 6.25, 22.5] },
+    flex: { short: [2.5, 0.25, 3.125, 15], long: [5, 0.5, 6.25, 22.5] },
+    fast: { short: [10, 1, 12.5, 60], long: [20, 2, 25, 90] },
   },
   "gpt-5.6-terra": {
     standard: { short: [2, 0.2, 2.5, 12], long: [4, 0.4, 5, 18] },
@@ -157,7 +164,10 @@ export type QuotaUsageResult = {
   groups: QuotaUsageGroup[];
   totalCalls: number;
   recordingHealth?: RecordingHealth;
+  nativeCalls?: number;
+  nativePartial?: boolean;
 };
+export type NativeOverview = { groups: QuotaUsageGroup[]; unassignedGroups: QuotaUsageGroup[]; partial: boolean };
 export type WindowUsageSummary = {
   calls: number;
   tokens: number;
@@ -174,7 +184,8 @@ export function normalizePriceModel(model: string): string {
   const key = model.trim().toLowerCase();
   // 官方账号线路的请求模型带「线路/模型」前缀，计价只看最后一段。
   const base = key.slice(key.lastIndexOf("/") + 1);
-  return base.replace(/-\d{4}-\d{2}-\d{2}$/, "");
+  const id = base.replace(/-\d{4}-\d{2}-\d{2}$/, "");
+  return id === "gpt-5.6" ? "gpt-5.6-sol" : id;
 }
 
 function normalizeTier(value: string | null): PricingTier | null | undefined {
@@ -209,17 +220,21 @@ function tierPrice(model: string, tier: PricingTier, atUnixMs: number): TierPric
 }
 
 /** 单个分组的估算费用（USD）；没有已核对价格时返回 null。 */
-export function groupCostUsd(group: QuotaUsageGroup, atUnixMs: number): number | null {
+export function groupCostUsd(group: QuotaUsageGroup, atUnixMs: number, snapshot?: PriceSnapshot | null): number | null {
   const model = normalizePriceModel(group.model);
   if (FREE_MODELS.has(model)) return 0;
-  const prices = MODEL_PRICES[model];
+  const prices = Object.prototype.hasOwnProperty.call(MODEL_PRICES, model) ? MODEL_PRICES[model] : undefined;
   const tier = billingTier(group);
-  if (!prices || !tier) return null;
-  const price = tierPrice(model, tier, atUnixMs);
+  if (!tier) return null;
+  // models.dev 只更新标准价。不能把它乘以一个系数推算未知档位或长上下文价。
+  const synced = tier === "standard" && snapshot && Object.prototype.hasOwnProperty.call(snapshot.models, model)
+    ? snapshot.models[model] : undefined;
+  const builtin = prices && tierPrice(model, tier, atUnixMs);
+  const price = synced ?? builtin;
   if (!price) return null;
   // 长上下文阈值属于模型：模型区分长上下文而该档位未公布长上下文价时不计价。
-  const modelHasLong = Object.values(prices).some((entry) => entry?.long);
-  const rates = group.longContext && modelHasLong ? price.long : price.short;
+  const modelHasLong = price.long || (prices && Object.values(prices).some((entry) => entry?.long));
+  const rates = group.longContext && modelHasLong ? price.long ?? builtin?.long : price.short;
   if (!rates) return null;
   const [inputRate, cachedRate, writeRate, outputRate] = rates;
   const input = count(group.inputTokens);
@@ -230,15 +245,18 @@ export function groupCostUsd(group: QuotaUsageGroup, atUnixMs: number): number |
     + writes * (writeRate ?? inputRate) + count(group.outputTokens) * outputRate) / 1_000_000;
 }
 
-export function summarizeWindowUsage(groups: readonly QuotaUsageGroup[], atUnixMs: number): WindowUsageSummary {
+export function summarizeWindowUsage(groups: readonly QuotaUsageGroup[], atUnixMs: number, snapshot?: PriceSnapshot | null): WindowUsageSummary {
   const summary: WindowUsageSummary = { calls: 0, tokens: 0, costUsd: 0, unpricedCalls: 0, missingUsageCalls: 0 };
   for (const group of groups) {
     summary.calls += count(group.calls);
     summary.tokens += count(group.totalTokens);
     summary.missingUsageCalls += count(group.missingUsage);
     // 没有任何用量的分组（如失败请求）不影响费用，也不算未计价。
-    if (count(group.inputTokens) + count(group.outputTokens) === 0) continue;
-    const cost = groupCostUsd(group, atUnixMs);
+    if (count(group.inputTokens) + count(group.outputTokens) === 0) {
+      if (count(group.totalTokens) > 0) summary.unpricedCalls += count(group.calls);
+      continue;
+    }
+    const cost = groupCostUsd(group, atUnixMs, snapshot);
     if (cost == null) summary.unpricedCalls += count(group.calls);
     else summary.costUsd += cost;
   }
@@ -287,18 +305,23 @@ export function formatWindowTokens(summary: WindowUsageSummary, incomplete: bool
 }
 
 export function formatWindowCost(summary: WindowUsageSummary, incomplete: boolean) {
+  if (summary.costUsd === 0 && (summary.unpricedCalls > 0 || summary.missingUsageCalls > 0)) return "未计价";
   const prefix = incomplete || summary.unpricedCalls > 0 || summary.missingUsageCalls > 0 ? "≥" : "";
   return prefix + formatUsd(summary.costUsd);
 }
 
-export function windowUsageTitle(summary: WindowUsageSummary, incomplete: boolean) {
+export function windowUsageTitle(summary: WindowUsageSummary, incomplete: boolean, nativeCalls = 0, syncedAt?: number) {
+  const priceSource = syncedAt ? `models.dev 标准价（${new Date(syncedAt).toLocaleString("zh-CN")} 同步），其余使用内置分档价`
+    : `内置 OpenAI API 分档价（${API_PRICING_CHECKED}）`;
   const lines = [
     `本窗口本地记录 ${summary.calls.toLocaleString("en-US")} 次请求，共 ${summary.tokens.toLocaleString("en-US")} token`,
-    `估算费用 $${summary.costUsd.toFixed(4)}：按 OpenAI API 分档价（${API_PRICING_CHECKED} 核对，`
-      + `输入超过 ${LONG_CONTEXT_NOTE} 用长上下文价），仅供参考，不等于订阅额度的实际消耗`,
+    `Codey 路由 ${Math.max(0, summary.calls - nativeCalls)} 次，原生会话补充 ${nativeCalls} 次`,
+    `${formatWindowCost(summary, incomplete) === "未计价" ? "未计价" : `估算费用 $${summary.costUsd.toFixed(4)}`}，${priceSource}`,
+    `输入超过 ${LONG_CONTEXT_NOTE} 用长上下文价，仅供参考，不等于订阅额度的实际消耗`,
   ];
-  if (summary.unpricedCalls > 0) lines.push(`${summary.unpricedCalls} 次请求的模型或档位没有已核对价格，未计入费用`);
+  if (nativeCalls > 0) lines.push("原生会话未注明速度档位时按标准价估算。");
+  if (summary.unpricedCalls > 0) lines.push(`${summary.unpricedCalls} 次请求缺少模型单价、档位价格或用量明细，未计入费用`);
   if (summary.missingUsageCalls > 0) lines.push(`${summary.missingUsageCalls} 次请求未记录用量`);
-  if (incomplete) lines.push("请求日志未完整记录（已关闭、采样或有丢弃），数字可能偏低");
+  if (incomplete) lines.push("请求日志或原生会话记录不完整，数字可能偏低");
   return lines.join("\n");
 }

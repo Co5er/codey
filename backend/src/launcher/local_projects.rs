@@ -2,11 +2,11 @@
 //! Restore only missing, database-backed local entries while Codex is stopped.
 use std::{collections::HashSet, fs, path::Path, time::Duration};
 
+use crate::sha2::{Digest, Sha256};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 
 const STATE: &str = ".codex-global-state.json";
 const ACCOUNT_STATE: &str = "electron-account-renderer-state-v1";

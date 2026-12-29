@@ -138,12 +138,12 @@ export type Config = {
   }>>;
   modelAliasHistory?: Record<string, string>;
   defaultModel: string;
-  disableTraceLogWrites: boolean;
-  protectCrashpadPending: boolean;
   slimCodexPet: boolean;
   gpuLaunchMode: "off" | "disableGpu" | "disableGpuRasterization";
   codexLaunchProxy: string;
-  fastContextTools: boolean;
+  /** 留空时使用 Codey 管理的 Olem。 */
+  olemLocal?: LocalOlem | null;
+  olemEnabled: boolean;
   subagentOptimization: boolean;
   scopeGuard: boolean;
   subagentModel: string;
@@ -181,10 +181,40 @@ export type ModelState = {
   defaultModel: string;
 };
 
-export type FastContextToolsStatus = {
+export type LocalOlem = { path: string; version: string; sha256: string };
+export type LocalOlemVersion = {
+  version: string;
+  compatible: boolean;
+  source: "binary" | "package" | "checked" | "verified";
+};
+export type LocalOlemDiscovery = {
+  paths: string[];
+  versions: Record<string, LocalOlemVersion>;
+  minimum: string;
+  before: string;
+  selected: LocalOlem | null;
+  selectedError: string | null;
+};
+
+export type OlemStatus = {
   userConfigured: boolean;
+  externalServerEnabled: boolean;
   detectionFailed: boolean;
   serverId?: string;
+  projectName?: string;
+  /** Codey 独立管理的版本是否可用。 */
+  available: boolean;
+  version?: string;
+  unsupported?: boolean;
+  /** 当前运行的 Codex 实例实际加载的版本。 */
+  runningVersion?: string;
+  /** 有可更新版本时返回。 */
+  latestVersion?: string;
+  installing?: boolean;
+  checking?: boolean;
+  downloadedBytes?: number;
+  totalBytes?: number;
+  installError?: string;
 };
 
 export type Maintenance = {
@@ -260,6 +290,7 @@ export type RuntimeStatus = {
     blockingRoutes: Array<{ routeId: string; routeName: string; reason: string }>;
   };
   appVersion?: string;
+  codeyLaunchId?: string;
   availableUpdate?: UpdateCheck;
   codexAppVersion?: string;
   clientPlatform?: string;
@@ -272,17 +303,16 @@ export type RuntimeStatus = {
   codexAppPath?: string;
   maintenance?: Maintenance;
   injectionScripts?: InjectionScriptStatus[];
-  fastContextToolsActive?: boolean;
+  /** 本次启动实际注册的工具与本地来源。 */
+  olemActive?: boolean;
+  olemLocalActive?: LocalOlem | null;
   subagentOptimizationActive?: boolean;
   notificationChannelsActive?: boolean;
   activeNotificationChannelCount?: number;
-  traceLogWriteProtectionActive?: boolean;
-  crashpadDiskProtectionActive?: boolean;
 };
 
 export type PluginMarketplaceStatus = {
   status: "ready" | "needs_repair" | "error";
-  computerUse?: { supported: boolean; ready: boolean };
   needsRepair?: boolean;
   officialMarketplace?: boolean;
   officialPath?: string | null;
@@ -333,32 +363,6 @@ export type Confirmation = {
   run: () => void;
   /// 用户点"稍后"/关闭对话框时触发，用于记录"本次不再提示"。
   onDismiss?: () => void;
-};
-
-export type TraceLogCleanup = {
-  databasesFound: number;
-  databasesCleaned: number;
-  rowsDeleted: number;
-  bytesBefore: number;
-  bytesAfter: number;
-  bytesReclaimed: number;
-};
-
-export type CrashpadCleanup = {
-  directoriesFound: number;
-  reportsFound: number;
-  reportsDeleted: number;
-  filesFound: number;
-  filesDeleted: number;
-  orphanFilesDeleted: number;
-  unmanagedFiles: number;
-  skippedRecentReports: number;
-  bytesBefore: number;
-  bytesAfter: number;
-  bytesReclaimed: number;
-  limitApplied: boolean;
-  stillOverLimit: boolean;
-  errors: string[];
 };
 
 export type RollbackDirective = { id: string; sourceVersion: string; targetVersion: string; reason: string };

@@ -36,6 +36,7 @@ const INSPECT_NATIVE_HISTORY: &str = "inspect Responses history with Value";
 /// whenever the visitor encounters history that requires rewriting.
 #[derive(Default)]
 struct NativeChecks {
+    switched: bool,
     history_text_bytes: u64,
     handoff_unsupported: bool,
     third_party: bool,
@@ -139,6 +140,7 @@ struct NativeFieldVisitor<'a> {
     message_content: bool,
     keep_text: bool,
     check_arguments: bool,
+    switched: bool,
     checks: Option<&'a mut NativeChecks>,
 }
 
@@ -180,7 +182,9 @@ impl<'de> Visitor<'de> for NativeFieldVisitor<'_> {
         self,
         text: &'de str,
     ) -> std::result::Result<Self::Value, E> {
-        if self.check_arguments && json_str_has_duplicate_object_keys(text) {
+        if (self.switched && account_ciphertext::switched(text))
+            || (self.check_arguments && json_str_has_duplicate_object_keys(text))
+        {
             return Err(E::custom(INSPECT_NATIVE_HISTORY));
         }
         let mut field = NativeField::new(RequestInputState::String);
@@ -191,7 +195,9 @@ impl<'de> Visitor<'de> for NativeFieldVisitor<'_> {
         Ok(field)
     }
     fn visit_str<E: serde::de::Error>(self, text: &str) -> std::result::Result<Self::Value, E> {
-        if self.check_arguments && json_str_has_duplicate_object_keys(text) {
+        if (self.switched && account_ciphertext::switched(text))
+            || (self.check_arguments && json_str_has_duplicate_object_keys(text))
+        {
             return Err(E::custom(INSPECT_NATIVE_HISTORY));
         }
         let mut field = NativeField::new(RequestInputState::String);
@@ -267,6 +273,8 @@ impl<'de> Visitor<'de> for NativeFieldVisitor<'_> {
                 keep_text: matches!(key.as_ref(), "type" | "role" | "id" | "name" | "namespace")
                     || (self.history_item && key == "status"),
                 check_arguments: self.checks.is_some() && key == "arguments",
+                switched: key == "encrypted_content"
+                    && self.checks.as_ref().is_some_and(|checks| checks.switched),
                 checks: self.checks.as_deref_mut(),
             })?;
             if handoff_selection::counts_history_field(&key) {
@@ -416,7 +424,10 @@ impl<'de> Deserialize<'de> for NativeMetadata {
             ) -> std::result::Result<Self::Value, A::Error> {
                 let mut fields = serde_json::Map::new();
                 let mut summary = RequestBodySummary::from_responses_body(&Value::Null, None);
-                let mut checks = NativeChecks::default();
+                let mut checks = NativeChecks {
+                    switched: account_ciphertext::tracks_switched(),
+                    ..Default::default()
+                };
                 while let Some(BorrowedJsonKey(key)) = map.next_key()? {
                     if key.starts_with("$serde_json::private::") {
                         return Err(serde::de::Error::custom("use serde_json Value semantics"));
@@ -593,7 +604,7 @@ impl RouterServer {
             }
         }
         let header_budget = REQUEST_READ_TIMEOUT.saturating_sub(header_started.elapsed());
-        let pending =
+        let mut pending =
             match tokio::time::timeout(header_budget, read_http_request_head(&mut stream)).await {
                 Ok(Ok(request)) => request,
                 Ok(Err(error)) if error.is::<RequestBodyTooLarge>() => {
@@ -701,7 +712,15 @@ impl RouterServer {
         if pending.request.path == "/mcp/history" {
             return history_mcp::handle(self, &mut stream, pending).await;
         }
-        if !self.authorized(&pending.request) {
+        let authorized = if let Some((token, path)) = native_inference_path(&pending.request.path) {
+            let valid = pending.request.method == "POST"
+                && constant_time_eq(token.as_bytes(), self.native_resume_token.as_bytes());
+            pending.request.path = path.into();
+            valid
+        } else {
+            self.authorized(&pending.request)
+        };
+        if !authorized {
             self.record_rejected_request(
                 &pending.request,
                 "http_rejected",
@@ -713,6 +732,24 @@ impl RouterServer {
                 401,
                 "invalid_router_token",
                 "Codey 本地路由认证失败",
+                None,
+            )
+            .await?;
+            return Ok(());
+        }
+        if !Self::is_known_authenticated_endpoint(
+            pending.request.method.as_str(),
+            pending.request.path.as_str(),
+        ) {
+            self.record_rejected_request(&pending.request, "http_rejected", 404, "not_found");
+            write_error_response(
+                &mut stream,
+                404,
+                "route_not_found",
+                format!(
+                    "Codey 本地路由不支持 {} {}；常用入口为 POST /v1/responses、POST /v1/responses/compact、GET /v1/models",
+                    pending.request.method, pending.request.path
+                ),
                 None,
             )
             .await?;
@@ -812,14 +849,25 @@ impl RouterServer {
                             .filter(|auth| !auth.accepts_incoming_authorization)
                         {
                             let client = self.default_client(&route).await;
-                            let _ = maybe_refresh_non_default_official_account(
+                            if let Err(error) = maybe_refresh_non_default_official_account(
                                 route_auth,
                                 route.upstream_proxy.as_deref(),
                                 &self.official_auth_cache,
                                 &client,
                                 &self.proxied_clients,
                             )
-                            .await;
+                            .await
+                            {
+                                record_router_failure_nonblocking(
+                                    "official_account_usage_refresh_failed",
+                                    "query_official_account_usage",
+                                    format!("{error:#}"),
+                                    json!({
+                                        "routeId": route.provider_id.as_str(),
+                                        "requestId": current_router_request_id(),
+                                    }),
+                                );
+                            }
                         }
                         let auth_path = route
                             .official_auth
@@ -829,13 +877,22 @@ impl RouterServer {
                         let account_cache =
                             self.account_usage_cache.cache_for_auth_path(&auth_path);
                         let mut cache = account_cache.lock().await;
-                        crate::account_usage::query_snapshot_at(
+                        let usage = crate::account_usage::query_snapshot_at(
                             &mut cache,
                             &auth_path,
                             args.force_refresh.unwrap_or(false),
                             route.upstream_proxy.as_deref(),
                         )
-                        .await
+                        .await;
+                        drop(cache);
+                        if let Some(auth) = &route.official_auth {
+                            account_cooldown::reconcile_account_usage(
+                                &auth.account_id,
+                                route.uses_siwc(),
+                                &usage,
+                            );
+                        }
+                        usage
                     }
                 };
                 write_json_response(&mut stream, 200, &value).await?;
@@ -1040,6 +1097,31 @@ impl RouterServer {
             }
         }
         Ok(())
+    }
+
+    fn is_known_authenticated_endpoint(method: &str, path: &str) -> bool {
+        matches!(
+            (method, path),
+            ("GET", "/codey/concurrency" | "/v1/models" | "/models")
+                | (
+                    "POST",
+                    "/codey/api/query_official_account_usage"
+                        | "/codey/api/list_official_accounts"
+                        | "/codey/api/load_codey_config"
+                        | "/codey/api/query_route_request_log_models"
+                        | "/codey/api/query_route_request_logs"
+                        | "/codey/api/query_route_request_log_stats"
+                        | "/codey/api/clear_route_request_logs"
+                        | "/v1/responses"
+                        | "/responses"
+                        | "/v1/images/generations"
+                        | "/images/generations"
+                        | "/v1/images/edits"
+                        | "/images/edits"
+                        | "/v1/responses/compact"
+                        | "/responses/compact"
+                )
+        )
     }
 
     /// Waits briefly for request-buffer budget, then reads the body under the
@@ -1695,6 +1777,7 @@ impl RouterServer {
         let captured_context = Arc::clone(&handshake_context);
         let token = self.token.clone();
         let bearer_token = self.bearer_token.clone();
+        let native_resume_token = self.native_resume_token.clone();
         let request_id = current_router_request_id();
         let websocket_config = downstream_websocket_config();
         let socket = tokio::time::timeout(
@@ -1702,13 +1785,20 @@ impl RouterServer {
             accept_hdr_async_with_config(
                 WebSocketIngress::new(stream, Arc::clone(&self.request_body_budget)),
                 move |request: &WebSocketRequest, mut response: WebSocketResponse| {
-                    if !RESPONSES_WEBSOCKET_PATHS.contains(&request.uri().path()) {
+                    let path = request.uri().path();
+                    if !responses_websocket_path(path) {
                         return Err(websocket_handshake_error(
                             WebSocketStatusCode::NOT_FOUND,
                             "Codey 本地路由不支持该 WebSocket 路径",
                         ));
                     }
-                    if !websocket_request_authorized(request, &token, &bearer_token) {
+                    let authorized = match native_inference_path(path) {
+                        Some((provided, _)) => {
+                            constant_time_eq(provided.as_bytes(), native_resume_token.as_bytes())
+                        }
+                        None => websocket_request_authorized(request, &token, &bearer_token),
+                    };
+                    if !authorized {
                         return Err(websocket_handshake_error(
                             WebSocketStatusCode::UNAUTHORIZED,
                             "Codey 本地路由 WebSocket 认证失败",
@@ -1935,6 +2025,9 @@ impl RouterServer {
                         .await;
                     downstream.adapted_history.clear_pending();
                     downstream.native_history.clear_pending();
+                    // On every exit of the request: a same-turn switch whose target never
+                    // completed its response gives back the first account's history.
+                    downstream.native_history.settle_account_switch();
                     if let Err(error) = result {
                         if error.is::<CompactionInterrupted>() {
                             downstream.finish_compaction_interrupt().await?;
@@ -2399,7 +2492,7 @@ impl RouterServer {
             ..Default::default()
         };
         let binding_keys = request_binding_keys(&request);
-        let (portable_attempt, previous_binding) = {
+        let (portable_attempt, previous_binding, previous_failover) = {
             let mut bindings = self
                 .bindings
                 .lock()
@@ -2415,7 +2508,9 @@ impl RouterServer {
                 .iter()
                 .find_map(|key| bindings.routes.get(key))
                 .cloned();
-            (attempt, previous_binding)
+            let previous_failover =
+                account_failover::committed_by_failover(&bindings, previous_binding.as_ref());
+            (attempt, previous_binding, previous_failover)
         };
         let mut portable_attempt = match portable_attempt {
             Ok(attempt) => attempt,
@@ -2670,7 +2765,7 @@ impl RouterServer {
         let subagent_request = request_is_subagent(&request);
         // Resolve against the current binding, but do not replace it until the
         // request passes local cross-route history validation.
-        let resolved = if let Some(attempt) = &portable_attempt {
+        let mut resolved = if let Some(attempt) = &portable_attempt {
             route_decision.reason = if attempt.uses_target {
                 crate::route_request_log::RouteDecisionReason::PortableTargetHandoff
             } else {
@@ -2694,9 +2789,20 @@ impl RouterServer {
                         .as_ref()
                         .map(|binding| binding.provider_id.as_str()),
                 },
-                decision_probe.as_ref().map(|_| &mut route_decision),
+                (compacting || decision_probe.is_some()).then_some(&mut route_decision),
             )
         };
+        if compacting
+            && portable_attempt.is_none()
+            && let Ok(selected) = &mut resolved
+        {
+            account_failover::prefer_compaction_binding(
+                &snapshot,
+                previous_binding.as_ref(),
+                selected,
+                &mut route_decision,
+            );
+        }
         if let Some(probe) = decision_probe {
             probe.record_route_decision(route_decision);
         }
@@ -2709,33 +2815,22 @@ impl RouterServer {
                 return Ok(());
             }
         };
-        // 只保留亲自观测到的完整输入；压缩响应校验成功后才建立对应关系。
-        let portable_checkpoint = if compacting
-            && portable_attempt.is_none()
-            && resolved.route.supports_remote_compaction
-            && resolved.protocol == UpstreamProtocol::OpenAiResponses
-        {
-            portable_request_key(&request).and_then(|key| {
-                let cache = self
-                    .portable_history_cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .snapshot();
-                cache.capture(&key, &resolved.route, &resolved.upstream_model, &body)
-            })
-        } else {
-            None
-        };
+        let mut failover = account_failover::AccountFailover::begin(
+            &snapshot,
+            &resolved,
+            &body,
+            compacting,
+            portable_attempt.is_some(),
+            downstream,
+        );
         let route_changed = previous_binding.as_ref().is_some_and(|binding| {
             binding.provider_id != resolved.provider_id
                 || (!binding.upstream_model.is_empty()
                     && binding.context_config != Some(resolved.route.context_config))
         });
-        if metadata
-            .projection
-            .as_mut()
-            .is_some_and(|(_, checks)| checks.needs_dom(&resolved, route_changed))
-        {
+        if metadata.projection.as_mut().is_some_and(|(_, checks)| {
+            failover.wants_full_body() || checks.needs_dom(&resolved, route_changed)
+        }) {
             let Some(bytes) = encoded_body.take() else {
                 return write_incomplete_projected_body(downstream, &resolved.route).await;
             };
@@ -2780,6 +2875,15 @@ impl RouterServer {
             encoded_body = Some(bytes);
             metadata.projection = None;
         }
+        let (resolved, route_changed) = failover.pre_skip(
+            resolved,
+            route_changed,
+            previous_binding.as_ref(),
+            downstream,
+            &mut body,
+            &mut encoded_body,
+            &mut body_mutated,
+        );
         // Release the separately budgeted wire frame as soon as the destination is known.
         if metadata.precompressed_zstd.is_some()
             && (body_mutated
@@ -2792,7 +2896,8 @@ impl RouterServer {
         {
             metadata.precompressed_zstd = None;
         }
-        let official_account_switch = route_changed
+        let replays_official_history = route_changed
+            && !failover.is_auto()
             && previous_binding.as_ref().is_some_and(|binding| {
                 binding.can_replay_official_history(
                     &snapshot,
@@ -2800,6 +2905,9 @@ impl RouterServer {
                     &resolved.upstream_model,
                 )
             });
+        // A return from automatic failover uses the destination's issuer history.
+        let leaving_failover = replays_official_history && previous_failover;
+        let official_account_switch = replays_official_history && !previous_failover;
         let verify_replay = snapshot.portable_handoff_v2
             && (official_account_switch
                 || (!compacting
@@ -2885,6 +2993,19 @@ impl RouterServer {
             && portable_attempt.is_none()
             && resolved.route.supports_remote_compaction
             && bridge == ProtocolBridge::NativeResponses;
+        // 先确定跳过冷却账号后的实际线路，再为该身份保存完整输入。
+        let portable_checkpoint = if native_compaction {
+            portable_request_key(&request).and_then(|key| {
+                let cache = self
+                    .portable_history_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .snapshot();
+                cache.capture(&key, &resolved.route, &resolved.upstream_model, &body)
+            })
+        } else {
+            None
+        };
         let compaction_phase = match portable_attempt.as_ref() {
             Some(attempt) if attempt.uses_target => GatewayCompactionPhase::TargetRouteHandoff,
             Some(_) => GatewayCompactionPhase::SourceRouteHandoff,
@@ -3039,7 +3160,7 @@ impl RouterServer {
                 }
             }
         }
-        if official_account_switch {
+        if official_account_switch || leaving_failover {
             match downstream.restore_native_account_switch_context(
                 previous_binding.as_ref().expect("validated source binding"),
                 &mut body,
@@ -3050,6 +3171,9 @@ impl RouterServer {
                 }
                 Ok(false) => {}
                 Err(error) => {
+                    if leaving_failover {
+                        account_failover::record_return_blocked(downstream, &resolved);
+                    }
                     return downstream
                         .write_error(
                             400,
@@ -3061,8 +3185,22 @@ impl RouterServer {
                 }
             }
         }
+        let returning_from_official_failover = route_changed
+            && previous_failover
+            && resolved.route.official_account
+            && previous_binding.as_ref().is_some_and(|binding| {
+                snapshot
+                    .routes
+                    .get(&binding.provider_id)
+                    .is_some_and(|source| source.official_account)
+            });
         let validate_switched_context = if official_account_switch {
             validate_official_account_switch_context
+        } else if leaving_failover
+            || returning_from_official_failover
+            || (failover.is_auto() && resolved.route.official_account)
+        {
+            validate_official_failover_context
         } else {
             validate_cross_route_context
         };
@@ -3070,6 +3208,9 @@ impl RouterServer {
             && route_changed
             && let Err(error) = validate_switched_context(&body)
         {
+            if leaving_failover {
+                account_failover::record_return_blocked(downstream, &resolved);
+            }
             return downstream
                 .write_error(
                     400,
@@ -3099,12 +3240,19 @@ impl RouterServer {
         });
         let discard_opaque_reasoning =
             (route_changed && !official_account_switch) || restoring_adapted_history;
+        let own_only = resolved.route.official_account
+            && !restoring_adapted_history
+            && ((failover.is_auto() && route_changed) || leaving_failover);
         if bridge == ProtocolBridge::NativeResponses {
+            if account_ciphertext::filter(&mut body, &resolved.route, own_only) {
+                body_mutated = true;
+                encoded_body = None;
+            }
             if prepare_native_responses_body(
                 &mut body,
                 resolved.route.official_account,
                 compacting,
-                discard_opaque_reasoning,
+                discard_opaque_reasoning && !own_only,
                 None,
             ) {
                 body_mutated = true;
@@ -3217,8 +3365,8 @@ impl RouterServer {
                     .await;
             }
         };
-        let _official_permit = match self.admit_official(&resolved.route, downstream).await {
-            Ok(permit) => permit,
+        let mut official_permit = match self.admit_official(&resolved.route, downstream).await {
+            Ok(permit) => Some(permit),
             Err(error) if error.is::<AdmissionEnded>() => return Ok(()),
             Err(error) => return Err(error),
         };
@@ -3234,6 +3382,9 @@ impl RouterServer {
                 return Ok(());
             }
         };
+        if failover.isolate_turn_state(&resolved.route, &mut headers, &mut upstream_body) {
+            body_mutated = true;
+        }
         // 请求体的模型名已还原为上游模型名，路由提示头里的模型名必须保持一致；
         // HTTP、WebSocket 握手和压缩请求共用这份头。
         align_routing_hint_model(&mut headers, &resolved.upstream_model);
@@ -3256,7 +3407,10 @@ impl RouterServer {
             let refresh_session_binding = !subagent_request
                 && incoming_header(&request, "x-codex-parent-thread-id").is_none()
                 && (route_hint.is_some() || incoming_header(&request, "thread-id").is_none());
-            if native_compaction || verify_replay {
+            if failover.defers_binding(refresh_session_binding)
+                || native_compaction
+                || verify_replay
+            {
                 native_compaction_binding = Some(PendingNativeCompactionBinding::prepare(
                     &self.bindings,
                     &binding_keys,
@@ -3320,7 +3474,14 @@ impl RouterServer {
             && !resolved.route.official_account
             && chat_reasoning_summaries.iter().any(Option::is_some))
         .then_some(chat_reasoning_summaries);
-        let (result, stream_failure) = COLLABORATION_ALIAS.scope(collaboration_alias.clone(), CURRENT_LIFECYCLE_FAILURE.scope(std::cell::RefCell::new(None), async {
+        let issuer =
+            account_ciphertext::Issuer::of(&resolved.route, compacting, failover.is_auto());
+        // Box the large delivery future to bound stack use while the scopes retain
+        // ownership and drop it with their task-local values installed on cancellation.
+        let (result, stream_failure) = account_cooldown::scoping_sse(
+            Arc::clone(&resolved.route),
+            resolved.upstream_model.clone(),
+            account_ciphertext::issuing(issuer, COLLABORATION_ALIAS.scope(collaboration_alias.clone(), CURRENT_LIFECYCLE_FAILURE.scope(std::cell::RefCell::new(None), Box::pin(async {
         let result: Result<()> = async {
         let downstream = &mut observed;
         // Every downstream socket owns its upstream WebSocket cache. Subagents
@@ -3347,12 +3508,14 @@ impl RouterServer {
                     body_mutated = true;
                     encoded_body = None;
                 }
-                let websocket_attempt = downstream
-                    .try_proxy_upstream_websocket(
-                        &resolved.route,
+                let websocket_attempt = failover
+                    .websocket(
+                        downstream,
+                        &resolved,
                         &headers,
                         &mut upstream_body,
                         discard_opaque_reasoning,
+                        account_failover::Retry { server: self, request: &request, permit: &mut official_permit, stream_requested, subagent: subagent_request },
                     )
                     .await?;
                 let fallback_reason = match websocket_attempt {
@@ -3497,6 +3660,10 @@ impl RouterServer {
                     body_mutated = true;
                     encoded_body = None;
                 }
+                if account_ciphertext::filter(&mut upstream_body, &resolved.route, false) {
+                    body_mutated = true;
+                    encoded_body = None;
+                }
             }
         }
         // 原生请求可能刚被 WebSocket 回退展开，摘要要在这份最终正文上还原。
@@ -3630,9 +3797,10 @@ impl RouterServer {
             upstream_url,
             upstream_stream_requested,
         };
-        let Some(received) = execution.send(
-            downstream, &mut lifecycle, &upstream_client, &mut headers, HttpPayload { plain: encoded, precompressed_zstd },
+        let Some((received, failover_route)) = failover.send(
+            &execution, downstream, &mut lifecycle, &upstream_client, &mut headers, HttpPayload { plain: encoded, precompressed_zstd },
             chat_reasoning_summaries.unwrap_or_default(),
+            account_failover::Retry { server: self, request: &request, permit: &mut official_permit, stream_requested, subagent: subagent_request },
         ).await? else {
             return Ok(());
         };
@@ -3644,8 +3812,13 @@ impl RouterServer {
                 || matches!(error.pointer("/error/code").and_then(Value::as_str),
                     Some("invalid_encrypted_content" | "invalid_encrypted_output"));
         }
+        let portable_checkpoint = if native_compaction && failover_route.is_some() {
+            failover.take_compaction_checkpoint()
+        } else {
+            portable_checkpoint
+        };
         ResponseDelivery {
-            resolved: &resolved,
+            resolved: failover_route.as_ref().unwrap_or(&resolved),
             bridge,
             request_kind,
             stream_requested,
@@ -3661,7 +3834,7 @@ impl RouterServer {
         ).await
         }.await;
         (result, CURRENT_LIFECYCLE_FAILURE.with(|failure| failure.borrow_mut().take()))
-        })).await;
+        }))))).await;
         if let Some((status, code)) = stream_failure {
             observed.status = Some(status);
             observed.error = Some(code);
@@ -3690,18 +3863,19 @@ impl RouterServer {
                 .is_some_and(|status| (200..300).contains(&status))
             && let Some(binding) = native_compaction_binding.take()
         {
-            if native_compaction {
-                binding.complete();
-            } else {
-                binding.commit(
-                    false,
-                    history_portable,
-                    observed_history,
-                    incremental_history,
-                );
-            }
+            failover.commit_binding(
+                binding,
+                &resolved,
+                native_compaction,
+                history_portable,
+                observed_history,
+                incremental_history,
+                &self.bindings,
+                &binding_keys,
+            );
         } else if native_compaction_binding.is_some()
             && verify_replay
+            && !failover.switched()
             && (replay_history_rejected
                 || matches!(
                     observed.error.as_deref(),
@@ -4133,6 +4307,47 @@ mod native_metadata_tests {
         let mut pending = inspect();
         record_rejected_reasoning_item("rs_p2_native_projection");
         assert!(pending.needs_dom(&resolved, false));
+    }
+
+    #[tokio::test]
+    async fn projection_materializes_only_a_known_switched_ciphertext_in_switch_mode() {
+        use account_cooldown::FailoverMode;
+        let _mode = account_failover::tests::ModeGuard::new().await;
+        let route = account_ciphertext::tests::route("projection-owner", false);
+        let raw = br#"{"input":[{"type":"reasoning","encrypted_content":"projection\u002bitem"}]}"#;
+        let inspect = |bytes: &[u8]| inspect_responses_body(bytes.to_vec(), None, true);
+        account_cooldown::set_mode(FailoverMode::Switch);
+        assert!(inspect(raw).await.unwrap().2.projection.is_some());
+        account_ciphertext::issuing(account_ciphertext::Issuer::of(&route, false, true), async {
+            account_ciphertext::observe_event(&json!({"type":"response.output_item.done",
+                "item":{"type":"reasoning","encrypted_content":"projection+item"}}));
+        })
+        .await;
+        for raw in [
+            raw.as_slice(),
+            br#"{"input":[{"encrypted_content":"projection+item","type":"reasoning"}]}"#,
+        ] {
+            let (_, body, meta, _) = inspect(raw).await.unwrap();
+            assert!(meta.projection.is_none());
+            assert_eq!(
+                body.unwrap()["input"][0]["encrypted_content"],
+                "projection+item"
+            );
+        }
+        assert!(
+            inspect(
+                br#"{"input":[{"type":"reasoning","encrypted_content":"projection-unknown"}]}"#
+            )
+            .await
+            .unwrap()
+            .2
+            .projection
+            .is_some()
+        );
+        for mode in [FailoverMode::Observe, FailoverMode::Off] {
+            account_cooldown::set_mode(mode);
+            assert!(inspect(raw).await.unwrap().2.projection.is_some());
+        }
     }
 
     #[tokio::test]

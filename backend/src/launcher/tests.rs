@@ -891,36 +891,7 @@ fn validate_router_provider_reads_legacy_codey_global_after_resume_shim() {
 }
 
 #[tokio::test]
-async fn initial_storage_guards_wait_for_crashpad_after_trace_failure() {
-    let trace = tokio::spawn(async { anyhow::bail!("trace guard failed") });
-    let (release, released) = oneshot::channel();
-    let crashpad = tokio::spawn(async move {
-        released.await.unwrap();
-        crashpad_pending_guard::CrashpadGuardRun {
-            cleanup: Default::default(),
-            snapshot: crashpad_pending_guard::CrashpadPendingStatsSnapshot {
-                files_found: 7,
-                ..crashpad_pending_guard::CrashpadPendingStatsSnapshot::idle(true)
-            },
-        }
-    });
-    let trace_active = AtomicBool::new(false);
-    let stats = CrashpadPendingStatsHandle::idle(true);
-    let wait = await_initial_storage_guards(trace, true, &trace_active, crashpad, true, &stats);
-    tokio::pin!(wait);
-
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), &mut wait)
-            .await
-            .is_err()
-    );
-    release.send(()).unwrap();
-    assert_eq!(wait.await.unwrap_err().to_string(), "trace guard failed");
-    assert_eq!(serde_json::to_value(&stats).unwrap()["filesFound"], 7);
-}
-
-#[tokio::test]
-async fn startup_storage_waits_for_guards_when_app_resolution_fails() {
+async fn prepare_startup_storage_rejects_invalid_app_path() {
     let home = tempfile::tempdir().unwrap();
     let config = CodeyConfig {
         codex_app_path: home
@@ -930,41 +901,12 @@ async fn startup_storage_waits_for_guards_when_app_resolution_fails() {
             .to_string(),
         ..CodeyConfig::default()
     };
-    let trace = tokio::spawn(async { anyhow::bail!("secondary trace failure") });
-    let (release, released) = oneshot::channel();
-    let crashpad = tokio::spawn(async move {
-        released.await.unwrap();
-        crashpad_pending_guard::CrashpadGuardRun {
-            cleanup: Default::default(),
-            snapshot: crashpad_pending_guard::CrashpadPendingStatsSnapshot {
-                files_found: 9,
-                ..crashpad_pending_guard::CrashpadPendingStatsSnapshot::idle(true)
-            },
-        }
-    });
-    let trace_active = AtomicBool::new(false);
-    let stats = CrashpadPendingStatsHandle::idle(true);
     let mut timings = StartupStageTimings::default();
-    let preparation = prepare_startup_storage(
-        home.path(),
-        &config,
-        None,
-        InitialStorageGuards { trace, crashpad },
-        &trace_active,
-        &stats,
-        &mut timings,
-    );
-    tokio::pin!(preparation);
-
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), &mut preparation)
-            .await
-            .is_err()
-    );
-    release.send(()).unwrap();
-    let error = preparation.await.err().expect("invalid app path must fail");
+    let error = prepare_startup_storage(home.path(), &config, None, &mut timings)
+        .await
+        .err()
+        .expect("invalid app path must fail");
     assert_eq!(error.to_string(), CODEX_APP_PATH_INVALID_ERROR);
-    assert_eq!(serde_json::to_value(&stats).unwrap()["filesFound"], 9);
 }
 
 #[tokio::test]
@@ -1061,11 +1003,10 @@ fn macos_launch_forces_a_new_app_instance() {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn macos_running_check_does_not_match_an_unrelated_app_path() {
-    let running = macos_codex_is_running(std::path::Path::new(
-        "/Applications/Definitely Not Codex.app",
-    ))
-    .await
-    .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let running = stop_running_macos_codex(&temp.path().join("Missing.app"))
+        .await
+        .unwrap();
     assert!(!running);
 }
 
@@ -1088,7 +1029,7 @@ fn macos_running_check_matches_only_the_app_main_executable() {
 }
 
 #[test]
-fn owned_codex_tree_includes_bundle_helpers_and_external_descendants() {
+fn prelaunch_cleanup_includes_bundle_helpers_and_external_descendants() {
     let processes = crate::process_tree::parse_unix_process_snapshot(
         b"100 1 100 Thu Jul 23 19:23:12 2026 /Applications/ChatGPT.app/Contents/MacOS/ChatGPT --inspect\n\
           101 100 100 Thu Jul 23 19:23:13 2026 /Applications/ChatGPT.app/Contents/Resources/codex app-server\n\
@@ -1097,15 +1038,118 @@ fn owned_codex_tree_includes_bundle_helpers_and_external_descendants() {
           200 1 200 Thu Jul 23 19:23:16 2026 unrelated\n",
     );
     assert_eq!(
-        owned_unix_codex_process_ids(
-            &processes,
-            Path::new("/Applications/ChatGPT.app"),
-            None,
-            None,
-            Some("--inspect"),
-        ),
+        installed_codex_process_ids(&processes, Path::new("/Applications/ChatGPT.app")),
         HashSet::from([100, 101, 102, 103])
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_cleanup_tracks_the_launched_tree_across_open_exit_and_pid_reuse() {
+    let mut launch = UnixCodexProcesses::for_child(Some(90));
+    let executable = Path::new("/Applications/ChatGPT.app/Contents/MacOS/ChatGPT");
+    let mut initial = crate::process_tree::parse_unix_process_snapshot(
+        b"90 80 90 Thu Jul 23 19:23:12 2026 open -n -W -a /Applications/ChatGPT.app\n\
+          100 1 100 Thu Jul 23 19:23:12 2026 /Applications/ChatGPT.app/Contents/MacOS/ChatGPT --remote-debugging-port=9229\n\
+          101 100 100 Thu Jul 23 19:23:13 2026 /Applications/ChatGPT.app/Contents/Resources/codex app-server\n\
+          102 101 102 Thu Jul 23 19:23:14 2026 node ./mcp/server.mjs\n\
+          103 100 103 Thu Jul 23 19:23:15 2026 /Applications/ChatGPT.app/Contents/Frameworks/browser_crashpad_handler\n\
+          200 1 200 Thu Jul 23 19:23:16 2026 /Applications/ChatGPT.app/Contents/MacOS/ChatGPT --remote-debugging-port=92290\n\
+          300 1 300 Thu Jul 23 19:23:16 2026 /other/app --remote-debugging-port=9229\n",
+    );
+    initial[0].parent_process_id = std::process::id();
+    assert!(launch.capture_app(&initial, executable, "--remote-debugging-port=9229"));
+    let mut running = initial.clone();
+    running.extend(crate::process_tree::parse_unix_process_snapshot(
+        b"104 101 104 Thu Jul 23 19:24:01 2026 node ./another-server.mjs\n",
+    ));
+    assert_eq!(
+        launch.owned_ids(&running),
+        HashSet::from([90, 100, 101, 102, 103, 104])
+    );
+
+    let orphaned = crate::process_tree::parse_unix_process_snapshot(
+        b"105 1 100 Thu Jul 23 19:24:01 2026 /Applications/ChatGPT.app/Contents/Resources/codex app-server\n\
+          201 1 201 Thu Jul 23 20:23:12 2026 /Applications/ChatGPT.app/Contents/MacOS/ChatGPT\n",
+    );
+    assert_eq!(launch.owned_ids(&orphaned), HashSet::from([105]));
+
+    // open 与主程序的进程号都已复用，独立运行的旧助手仍保留原身份。
+    let after_exit = crate::process_tree::parse_unix_process_snapshot(
+        b"90 1 90 Thu Jul 23 20:23:12 2026 unrelated\n\
+          100 1 100 Thu Jul 23 20:23:12 2026 /Applications/ChatGPT.app/Contents/MacOS/ChatGPT --remote-debugging-port=9229\n\
+          110 100 100 Thu Jul 23 20:23:12 2026 /Applications/ChatGPT.app/Contents/Resources/codex app-server\n\
+          103 1 103 Thu Jul 23 19:23:15 2026 /Applications/ChatGPT.app/Contents/Frameworks/browser_crashpad_handler\n",
+    );
+    assert_eq!(launch.owned_ids(&after_exit), HashSet::from([103]));
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_cleanup_spares_the_app_started_after_the_first_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let executable = temp.path().join("ChatGPT");
+    std::os::unix::fs::symlink("/bin/sh", &executable).unwrap();
+    let marker = format!("--remote-debugging-port={}", std::process::id());
+    let spawn_app = || {
+        Command::new(&executable)
+            .args(["-c", "read -r line", &marker])
+            .stdin(std::process::Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    let mut original = spawn_app();
+    let mut launch = UnixCodexProcesses::for_child(None);
+    let processes = crate::process_tree::unix_process_snapshot().await.unwrap();
+    assert!(launch.capture_app(&processes, &executable, &marker));
+    assert_eq!(
+        launch.owned_ids(&processes),
+        HashSet::from([original.id().unwrap()])
+    );
+    let mut updated = spawn_app();
+    launch.stop_from_snapshot(processes).await.unwrap();
+    assert!(
+        original.try_wait().unwrap().is_some(),
+        "旧版 Codex 仍在运行"
+    );
+    assert!(
+        updated.try_wait().unwrap().is_none(),
+        "轮询期间误关了新版 Codex"
+    );
+    updated.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn unix_shutdown_spares_a_relaunched_app_at_the_same_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let app = temp.path().join("ChatGPT.app");
+    let executable = app.join("Contents/MacOS/ChatGPT");
+    std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+    // 部分 Linux 发行版的 sleep 会拒绝以 ChatGPT 为程序名启动。
+    std::os::unix::fs::symlink("/bin/sh", &executable).unwrap();
+    let mut previous = Command::new(&executable)
+        .args(["-c", "exit 0"])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let previous_id = previous.id();
+    assert!(previous.wait().await.unwrap().success());
+
+    let mut updated = Command::new(&executable)
+        .args(["-c", "read -r line"])
+        .stdin(std::process::Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    UnixCodexProcesses::for_child(previous_id)
+        .stop()
+        .await
+        .unwrap();
+    assert!(updated.try_wait().unwrap().is_none(), "新版 Codex 被误关");
+    updated.kill().await.unwrap();
 }
 
 #[tokio::test]
@@ -1116,14 +1160,10 @@ async fn unix_shutdown_terminates_the_spawned_process_group() {
     let mut child = command.spawn().expect("spawn process tree");
     let process_id = child.id().expect("child process id");
 
-    terminate_unix_codex_processes(
-        Path::new("/definitely-not-a-real-codex-app"),
-        Some(process_id),
-        Some(process_id),
-        None,
-    )
-    .await
-    .expect("terminate process tree");
+    UnixCodexProcesses::for_child(Some(process_id))
+        .stop()
+        .await
+        .expect("terminate process tree");
 
     tokio::time::timeout(Duration::from_secs(2), child.wait())
         .await
@@ -1165,7 +1205,7 @@ async fn startup_patch_cleanup_retains_process_identity_until_stop_succeeds() {
     let mut spawned = SpawnedCodex {
         child: Some(child),
         process_id,
-        process_group_id: process_id,
+        unix_processes: UnixCodexProcesses::for_child(process_id),
         performance_status: String::new(),
         performance_detail: String::new(),
         startup_injection_mode: String::new(),
@@ -1196,7 +1236,11 @@ async fn failed_renderer_injection_retains_cleanup_until_process_tree_stop_succe
         let config_path = temp.path().join("config.toml");
         std::fs::write(&config_path, "runtime config").unwrap();
         let router = LocalRouter::start(&CodeyConfig::default()).await.unwrap();
-        let router_url = router.endpoint().base_url;
+        let router_endpoint = router.endpoint();
+        let router_health_url = format!(
+            "{}/codey/concurrency",
+            router_endpoint.base_url.trim_end_matches("/v1")
+        );
         let child = Command::new("sleep")
             .arg("30")
             .process_group(0)
@@ -1208,7 +1252,7 @@ async fn failed_renderer_injection_retains_cleanup_until_process_tree_stop_succe
             home: temp.path().to_path_buf(),
             app_dir: temp.path().join("missing-codex-app"),
             process_id,
-            process_group_id: process_id,
+            unix_processes: UnixCodexProcesses::for_child(process_id),
             child: Arc::new(Mutex::new(Some(child))),
             local_router_enabled: true,
             local_router: Mutex::new(None),
@@ -1244,7 +1288,7 @@ async fn failed_renderer_injection_retains_cleanup_until_process_tree_stop_succe
             let retained = state.failed_runtime_start.lock().await.clone().unwrap();
             assert!(Arc::ptr_eq(&retained, &cleanup));
             assert_eq!(retained.process_id, process_id);
-            assert_eq!(retained.process_group_id, process_id);
+            assert_eq!(retained.unix_processes.process_group_id, process_id);
             assert_eq!(
                 retained.child.lock().await.as_ref().unwrap().id(),
                 process_id
@@ -1253,7 +1297,19 @@ async fn failed_renderer_injection_retains_cleanup_until_process_tree_stop_succe
                 std::fs::read_to_string(&config_path).unwrap(),
                 "runtime config"
             );
-            assert!(client.get(&router_url).send().await.is_ok());
+            assert_eq!(
+                client
+                    .get(&router_health_url)
+                    .header(
+                        crate::local_router::ROUTER_AUTH_HEADER,
+                        &router_endpoint.token
+                    )
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                reqwest::StatusCode::OK
+            );
             // 生产 stop 的保留与重试分支继续使用同一清理对象。
             let failed =
                 crate::commands::cleanup_pending_runtime_start_with(&state, |pending| async move {
@@ -1274,19 +1330,24 @@ async fn failed_renderer_injection_retains_cleanup_until_process_tree_stop_succe
                 std::fs::read_to_string(&config_path).unwrap(),
                 "runtime config"
             );
-            assert!(client.get(&router_url).send().await.is_ok());
+            assert_eq!(
+                client
+                    .get(&router_health_url)
+                    .header(
+                        crate::local_router::ROUTER_AUTH_HEADER,
+                        &router_endpoint.token
+                    )
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                reqwest::StatusCode::OK
+            );
         }
         let cleaned =
             crate::commands::cleanup_pending_runtime_start_with(&state, |pending| async move {
                 pending
-                    .stop_with_cleanup(
-                        stop_codex_processes(
-                            &pending.app_dir,
-                            pending.process_id,
-                            pending.process_group_id,
-                        ),
-                        restore(),
-                    )
+                    .stop_with_cleanup(pending.stop_processes(), restore())
                     .await
             })
             .await
@@ -1299,7 +1360,17 @@ async fn failed_renderer_injection_retains_cleanup_until_process_tree_stop_succe
             std::fs::read_to_string(&config_path).unwrap(),
             "restored config"
         );
-        assert!(client.get(&router_url).send().await.is_err());
+        assert!(
+            client
+                .get(&router_health_url)
+                .header(
+                    crate::local_router::ROUTER_AUTH_HEADER,
+                    &router_endpoint.token
+                )
+                .send()
+                .await
+                .is_err()
+        );
     }
 }
 
@@ -1310,7 +1381,7 @@ async fn completed_renderer_failure_cleanup_preserves_native_fallback_cause() {
         home: temp.path().to_path_buf(),
         app_dir: temp.path().join("missing-codex-app"),
         process_id: None,
-        process_group_id: None,
+        unix_processes: UnixCodexProcesses::default(),
         child: Arc::new(Mutex::new(None)),
         local_router_enabled: false,
         local_router: Mutex::new(None),
@@ -1338,7 +1409,11 @@ async fn runtime_stop_preserves_resources_on_failure_and_allows_retry() {
     std::fs::write(&config_path, "runtime config").unwrap();
     let config = CodeyConfig::default();
     let router = LocalRouter::start(&config).await.unwrap();
-    let router_url = router.endpoint().base_url;
+    let router_endpoint = router.endpoint();
+    let router_health_url = format!(
+        "{}/codey/concurrency",
+        router_endpoint.base_url.trim_end_matches("/v1")
+    );
     let child = Command::new("sleep")
         .arg("30")
         .kill_on_drop(true)
@@ -1365,6 +1440,13 @@ async fn runtime_stop_preserves_resources_on_failure_and_allows_retry() {
             startup_injection_mode: String::new(),
         },
         context_budgets: Default::default(),
+        global_context_budget: Default::default(),
+        context_budget_lease_active: false,
+        startup_used_codey_catalog: false,
+        has_active_model_catalog: AtomicBool::new(false),
+        active_model_catalog_pointer: Mutex::new(Default::default()),
+        runtime_catalog_sync_enabled: false,
+        runtime_catalog_test_paths: None,
         context_budget_restart_required: AtomicBool::new(false),
         applied_model_config: RwLock::new(AppliedModelConfig::new(config.clone())),
         applied_subagent_config: RwLock::new(std::sync::Arc::new(
@@ -1372,20 +1454,18 @@ async fn runtime_stop_preserves_resources_on_failure_and_allows_retry() {
         )),
         subagent_route_catalog_installed: false,
         subagent_restart_config: RwLock::new(None),
+        olem_active: config.olem_enabled,
         applied_config: config,
         injection_statuses: Arc::new(RwLock::new(Arc::from([]))),
         injection_scripts: cdp::prepare_injection_scripts(false, false, false, &[]),
         injection_websocket_url: Arc::new(RwLock::new(Arc::from(""))),
         child,
         process_id,
-        process_group_id: process_id,
+        unix_processes: UnixCodexProcesses::for_child(process_id),
         watchdog_shutdown: Mutex::new(Some(watchdog_shutdown)),
         watchdog_task: Mutex::new(Some(watchdog_task)),
         exit_watchdog_shutdown: Mutex::new(Some(exit_shutdown)),
         exit_watchdog_task: Mutex::new(Some(exit_task)),
-        crashpad_guard_enabled: Arc::new(AtomicBool::new(false)),
-        crashpad_guard_shutdown: Mutex::new(None),
-        crashpad_guard_task: Mutex::new(None),
         session_official_account_id: Mutex::new(None),
         local_router: Some(router),
     };
@@ -1427,7 +1507,19 @@ async fn runtime_stop_preserves_resources_on_failure_and_allows_retry() {
             .is_finished()
     );
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    assert!(client.get(&router_url).send().await.is_ok());
+    assert_eq!(
+        client
+            .get(&router_health_url)
+            .header(
+                crate::local_router::ROUTER_AUTH_HEADER,
+                &router_endpoint.token
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
 
     // 最终退出的精确回收必须从 watcher 取回 Child，不能终止无关进程，
     // 也不能将局部回收视为整个进程树清理成功而恢复配置或关闭路由。
@@ -1444,22 +1536,26 @@ async fn runtime_stop_preserves_resources_on_failure_and_allows_retry() {
         std::fs::read_to_string(&config_path).unwrap(),
         "runtime config"
     );
-    assert!(client.get(&router_url).send().await.is_ok());
+    assert_eq!(
+        client
+            .get(&router_health_url)
+            .header(
+                crate::local_router::ROUTER_AUTH_HEADER,
+                &router_endpoint.token
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
     unrelated_child.kill().await.unwrap();
 
     // 配置恢复失败后仍保留路由，后续完整清理成功才将它关闭。
     let failure = runtime
-        .stop_with_cleanup(
-            stop_codex_processes(
-                &runtime.codex_app_path,
-                process_id,
-                #[cfg(unix)]
-                process_id,
-            ),
-            async {
-                std::fs::write(config_path.join("invalid-child"), "config").map_err(Into::into)
-            },
-        )
+        .stop_with_cleanup(runtime.unix_processes.stop(), async {
+            std::fs::write(config_path.join("invalid-child"), "config").map_err(Into::into)
+        })
         .await
         .unwrap_err();
     assert!(failure.to_string().contains("恢复 Codex 配置失败"));
@@ -1467,7 +1563,19 @@ async fn runtime_stop_preserves_resources_on_failure_and_allows_retry() {
         .await
         .unwrap();
     assert!(runtime.child.lock().await.is_none());
-    assert!(client.get(&router_url).send().await.is_ok());
+    assert_eq!(
+        client
+            .get(&router_health_url)
+            .header(
+                crate::local_router::ROUTER_AUTH_HEADER,
+                &router_endpoint.token
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
     runtime
         .stop_with_cleanup(async { Ok(()) }, restore())
         .await
@@ -1476,7 +1584,17 @@ async fn runtime_stop_preserves_resources_on_failure_and_allows_retry() {
         std::fs::read_to_string(&config_path).unwrap(),
         "restored config"
     );
-    assert!(client.get(&router_url).send().await.is_err());
+    assert!(
+        client
+            .get(&router_health_url)
+            .header(
+                crate::local_router::ROUTER_AUTH_HEADER,
+                &router_endpoint.token
+            )
+            .send()
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

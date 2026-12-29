@@ -118,6 +118,7 @@ pub(super) fn test_server(config: &CodeyConfig) -> RouterServer {
     let official_concurrency = Arc::new(OfficialConcurrency::default());
     official_concurrency.update(&RouterSnapshot::from_config(config));
     RouterServer {
+        native_resume_token: crate::uuid::Uuid::new_v4().to_string(),
         endpoint: RuntimeRouterEndpoint {
             base_url: "http://127.0.0.1:9/v1".into(),
             token: "test-router".into(),
@@ -1432,15 +1433,19 @@ async fn cancellation_after_headers_releases_the_replay_body_and_reports_cancell
         cancel_signal: Some(cancel),
         ..Default::default()
     };
-    let (plugin, mut events) = recording_plugin(move |method, _| {
+    // 终态通知在实例忙时允许跳过。让后一个插件触发取消，确保记录插件已经退出回调。
+    let (plugin, mut events) = recording_plugin(|_, _| json!({"action":"continue"}));
+    let waiter = TestPlugin::new("wait-after-router-test", move |method, _| {
         if method == "request.afterHeaders" {
             notify.notify_one();
-            json!({"action":"wait","token":"after-headers","pollAfterMs":50})
-        } else if method == "request.resume" {
-            json!({"action":"wait","token":"after-headers","pollAfterMs":50})
-        } else {
-            json!({"action":"continue"})
         }
+        Ok(
+            if matches!(method, "request.afterHeaders" | "request.resume") {
+                json!({"action":"wait","token":"after-headers","pollAfterMs":50})
+            } else {
+                json!({"action":"continue"})
+            },
+        )
     });
     let available = server.request_body_budget.available_permits();
     let permit = server
@@ -1458,7 +1463,7 @@ async fn cancellation_after_headers_releases_the_replay_body_and_reports_cancell
         _body_budget_permit: Some(permit),
     };
     let result = with_test_plugins(
-        vec![plugin],
+        vec![plugin, waiter],
         server.proxy_parsed_responses_inner(
             request,
             body,
@@ -1473,7 +1478,9 @@ async fn cancellation_after_headers_releases_the_replay_body_and_reports_cancell
     assert_eq!(server.request_body_budget.available_permits(), available);
     assert_eq!(downstream.status, None);
     assert!(!downstream.delivered.load(Ordering::SeqCst));
-    assert_eq!(terminal(&mut events).await.0, "request.cancelled");
+    let (method, params) = terminal(&mut events).await;
+    assert_eq!(method, "request.cancelled");
+    assert_eq!(params["stage"], "afterHeaders");
 }
 
 #[tokio::test]

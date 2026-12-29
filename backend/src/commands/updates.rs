@@ -5,12 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::semver::Version;
+use crate::sha2::{Digest, Sha256};
 use futures_util::StreamExt;
 use reqwest::header::USER_AGENT;
-use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::AppState;
@@ -21,6 +21,7 @@ const UPDATE_CHECK_CACHE_TTL: Duration = Duration::from_secs(30);
 const UPDATE_DOWNLOAD_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_UPDATE_MANIFEST_BYTES: usize = 1024 * 1024;
 static DEVICE_IDENTITY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static INSTALL_REPORT_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const MAX_REJECTED_REGISTRATIONS: usize = 64;
 static REJECTED_REGISTRATIONS: std::sync::Mutex<VecDeque<String>> =
     std::sync::Mutex::new(VecDeque::new());
@@ -227,7 +228,14 @@ pub(super) async fn invoke(
         }
         "get_device_machine_no" => get_device_machine_no(state).await,
         "download_update" => download_update(state, args).await,
-        "update_install_report" => update_install_report(state).await,
+        "update_install_report" => {
+            let consume = match args.get("consume") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(consume)) => *consume,
+                Some(_) => return Err("参数 consume 必须是布尔值".to_string()),
+            };
+            update_install_report(state, consume).await
+        }
         "install_downloaded_update" => {
             install_downloaded_update(state, super::string_argument(args, "filePath")?).await
         }
@@ -287,17 +295,27 @@ pub async fn download_update(state: &Arc<AppState>, args: &Value) -> Result<Valu
     serde_json::to_value(download).map_err(|error| error.to_string())
 }
 
-/// 读取上一次更新安装留给本次启动的结果，读完即清除，保证只提示一次。
-pub async fn update_install_report(state: &Arc<AppState>) -> Result<Value, String> {
+/// 读取上一次更新安装留给本次启动的结果；`consume=false` 时只读取不清除，由前端
+/// 在可见状态下实际处理后再显式消费，避免设置面板提前关闭导致提示丢失。
+pub async fn update_install_report(state: &Arc<AppState>, consume: bool) -> Result<Value, String> {
     let config_path = state.store.path().to_path_buf();
-    let Some(report) = crate::update_helper::read_update_install_report(&config_path) else {
-        return Ok(Value::Null);
+    let report = {
+        let _guard = INSTALL_REPORT_FILE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(report) = crate::update_helper::read_update_install_report(&config_path) else {
+            return Ok(Value::Null);
+        };
+        if report.is_stale(crate::update_helper::current_unix_timestamp()) {
+            crate::update_helper::clear_update_install_report(&config_path);
+            return Ok(Value::Null);
+        }
+        if consume {
+            crate::update_helper::clear_update_install_report(&config_path);
+        }
+        report
     };
-    if report.is_stale(crate::update_helper::current_unix_timestamp()) {
-        crate::update_helper::clear_update_install_report(&config_path);
-        return Ok(Value::Null);
-    }
-    if let Some(pending) = read_pending_device_update(state).await {
+    if consume && let Some(pending) = read_pending_device_update(state).await {
         let final_status = match report.status.as_str() {
             "installed" => Some("installed"),
             "failed" | "unverified" => Some("failed"),
@@ -320,7 +338,6 @@ pub async fn update_install_report(state: &Arc<AppState>) -> Result<Value, Strin
             }
         }
     }
-    crate::update_helper::clear_update_install_report(&config_path);
     serde_json::to_value(report).map_err(|error| error.to_string())
 }
 
@@ -558,7 +575,11 @@ async fn load_or_register_device(
         Some(identity) => identity,
         None => {
             let identity = DeviceIdentity {
-                install_key: format!("{}:{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4()),
+                install_key: format!(
+                    "{}:{}",
+                    crate::uuid::Uuid::new_v4(),
+                    crate::uuid::Uuid::new_v4()
+                ),
                 machine_no: String::new(),
                 pending: true,
             };
@@ -1271,6 +1292,58 @@ fn update_download_dir(store: &ConfigStore) -> Result<PathBuf, String> {
     Ok(parent.join("updates"))
 }
 
+static ACTIVE_UPDATE_DOWNLOADS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+> = std::sync::OnceLock::new();
+
+fn active_update_downloads_set() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    ACTIVE_UPDATE_DOWNLOADS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+struct ActiveUpdateDownloadGuard {
+    temp_path: PathBuf,
+    dir_path: PathBuf,
+}
+
+impl ActiveUpdateDownloadGuard {
+    fn enter(dir_path: &Path, temp_path: &Path) -> Self {
+        let mut set = active_update_downloads_set()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        set.insert(dir_path.to_path_buf());
+        set.insert(temp_path.to_path_buf());
+        Self {
+            temp_path: temp_path.to_path_buf(),
+            dir_path: dir_path.to_path_buf(),
+        }
+    }
+}
+
+impl Drop for ActiveUpdateDownloadGuard {
+    fn drop(&mut self) {
+        let mut set = active_update_downloads_set()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        set.remove(&self.temp_path);
+        set.remove(&self.dir_path);
+    }
+}
+
+pub(crate) fn is_update_path_actively_downloading(path: &Path) -> bool {
+    let set = active_update_downloads_set()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    set.contains(path)
+}
+
+#[cfg(test)]
+pub(crate) fn mark_update_downloading_for_test(
+    dir_path: &Path,
+    temp_path: &Path,
+) -> impl Drop + use<> {
+    ActiveUpdateDownloadGuard::enter(dir_path, temp_path)
+}
+
 async fn download_update_asset(
     client: &reqwest::Client,
     store: &ConfigStore,
@@ -1286,6 +1359,7 @@ async fn download_update_asset(
         .map_err(|error| format!("创建更新缓存目录失败：{error}"))?;
     let destination = directory.join(&asset.file_name);
     let temporary = directory.join(format!(".{}.download", asset.file_name));
+    let _active_download_guard = ActiveUpdateDownloadGuard::enter(&directory, &temporary);
     let _ = tokio::fs::remove_file(&temporary).await;
 
     let response = client
@@ -1305,9 +1379,10 @@ async fn download_update_asset(
     }
 
     let verified_download = async {
-        let mut file = tokio::fs::File::create(&temporary)
-            .await
+        let std_file = std::fs::File::create(&temporary)
             .map_err(|error| format!("创建更新缓存文件失败：{error}"))?;
+        let _ = std_file.try_lock();
+        let mut file = tokio::fs::File::from_std(std_file);
         let mut stream = response.bytes_stream();
         let mut hasher = Sha256::new();
         let mut bytes_written = 0u64;
@@ -1498,8 +1573,9 @@ fn spawn_update_installer(update_path: &Path, asset: &UpdateAssetInfo) -> Result
 
 #[cfg(target_os = "macos")]
 fn spawn_update_installer(update_path: &Path, asset: &UpdateAssetInfo) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
 
     if !update_path
         .extension()
@@ -1510,105 +1586,32 @@ fn spawn_update_installer(update_path: &Path, asset: &UpdateAssetInfo) -> Result
     }
     let app_bundle = current_macos_app_bundle()
         .ok_or_else(|| "当前 Codey 不是从 .app 包运行，无法自动替换".to_string())?;
-    let script_path = update_path
+    let update_dir = update_path
         .parent()
-        .ok_or_else(|| "更新安装包路径无父目录".to_string())?
-        .join(format!(
-            ".install-codey-update-{}-{}.sh",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-    let mut script = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&script_path)
-        .map_err(|error| format!("创建更新安装脚本失败：{error}"))?;
-    if let Err(error) = script.write_all(
-        r#"#!/bin/sh
-set -eu
-rm -f "$0"
-parent_pid="$1"
-archive="$2"
-app_bundle="$3"
-app_parent="$(dirname "$app_bundle")"
-app_name="$(basename "$app_bundle")"
-stage_dir=""
-tmp_dir=""
-backup_bundle=""
-replacement_committed=0
-cleanup() {
-  status=$?
-  trap - EXIT HUP INT TERM
-  if [ "$replacement_committed" -ne 1 ] && [ -n "$backup_bundle" ] && [ -e "$backup_bundle" ]; then
-    rm -rf "$app_bundle"
-    /bin/mv "$backup_bundle" "$app_bundle" || true
-  fi
-  if [ -n "$stage_dir" ]; then rm -rf "$stage_dir"; fi
-  if [ -n "$tmp_dir" ]; then rm -rf "$tmp_dir"; fi
-  exit "$status"
-}
-trap cleanup EXIT HUP INT TERM
-while kill -0 "$parent_pid" 2>/dev/null; do
-  sleep 0.2
-done
-expected_size="$4"
-expected_sha256="$5"
-archive_parent="$(dirname "$archive")"
-archive_name="$(basename "$archive")"
-stage_dir="$(/usr/bin/mktemp -d "$archive_parent/.codey-update-stage.XXXXXX")"
-/bin/chmod 700 "$stage_dir"
-staged_archive="$stage_dir/$archive_name"
-/bin/mv "$archive" "$staged_archive"
-/bin/chmod 400 "$staged_archive"
-actual_size="$(/usr/bin/stat -f '%z' "$staged_archive")"
-test "$actual_size" = "$expected_size"
-actual_sha256="$(/usr/bin/shasum -a 256 "$staged_archive" | /usr/bin/awk '{print $1}')"
-test "$(printf '%s' "$actual_sha256" | /usr/bin/tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "$expected_sha256" | /usr/bin/tr '[:upper:]' '[:lower:]')"
-tmp_dir="$app_parent/.${app_name}.codey-update.$$"
-rm -rf "$tmp_dir"
-mkdir -p "$tmp_dir"
-/usr/bin/ditto -x -k "$staged_archive" "$tmp_dir"
-test -d "$tmp_dir/$app_name"
-backup_bundle="$app_parent/.${app_name}.codey-backup.$$"
-rm -rf "$backup_bundle"
-if [ -e "$app_bundle" ]; then
-  /bin/mv "$app_bundle" "$backup_bundle"
-fi
-if ! /bin/mv "$tmp_dir/$app_name" "$app_bundle"; then
-  exit 1
-fi
-if ! /usr/bin/open "$app_bundle"; then
-  exit 1
-fi
-replacement_committed=1
-if [ -e "$backup_bundle" ]; then rm -rf "$backup_bundle"; fi
-"#
-        .as_bytes(),
-    ) {
-        let _ = fs::remove_file(&script_path);
-        return Err(format!("写入更新安装脚本失败：{error}"));
-    }
-    if let Err(error) = script.sync_all() {
-        let _ = fs::remove_file(&script_path);
-        return Err(format!("刷新更新安装脚本失败：{error}"));
-    }
-    drop(script);
-    if let Err(error) = fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700)) {
-        let _ = fs::remove_file(&script_path);
-        return Err(format!("设置更新安装脚本权限失败：{error}"));
-    }
-    let spawn_result = std::process::Command::new("/bin/sh")
-        .arg(&script_path)
+        .ok_or_else(|| "更新安装包路径无父目录".to_string())?;
+    let log = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(update_dir.join("install-codey-update.log"))
+        .map_err(|error| format!("打开更新安装日志失败：{error}"))?;
+    // 安装脚本要在旧版退出后继续运行，不能依赖旧进程组和它的标准流。
+    std::process::Command::new("/bin/sh")
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(log)
+        .arg("-c")
+        .arg(include_str!("../../resources/install-codey-update.sh"))
+        .arg("install-codey-update")
         .arg(std::process::id().to_string())
         .arg(update_path)
         .arg(app_bundle)
         .arg(asset.size.to_string())
         .arg(&asset.sha256)
-        .spawn();
-    if let Err(error) = spawn_result {
-        let _ = fs::remove_file(&script_path);
-        return Err(format!("启动更新安装脚本失败：{error}"));
-    }
+        .spawn()
+        .map_err(|error| format!("启动更新安装脚本失败：{error}"))?;
     Ok(())
 }
 
@@ -2878,5 +2881,72 @@ mod tests {
                 .unwrap_err()
                 .contains("下载缓存")
         );
+    }
+
+    #[tokio::test]
+    async fn update_install_report_supports_non_destructive_peek_and_single_consume() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("config.json");
+        let state = Arc::new(AppState {
+            store: ConfigStore::new(config_path.clone()),
+            ..AppState::default()
+        });
+        state.config.write().await.release_admin_url.clear();
+
+        write_pending_device_update(
+            &state,
+            &PendingDeviceUpdate {
+                publish_id: "publish-1".to_string(),
+                version: "1.2.0".to_string(),
+                status: None,
+                message: None,
+            },
+        )
+        .await
+        .unwrap();
+        let report = crate::update_helper::UpdateInstallReport {
+            version: "1.2.0".to_string(),
+            status: "failed".to_string(),
+            message: "磁盘空间不足".to_string(),
+            written_at: crate::update_helper::current_unix_timestamp(),
+        };
+        crate::update_helper::write_update_install_report(&config_path, &report);
+
+        // 非破坏读取：保留磁盘文件，且不提前消费或清理挂起的设备回报记录。
+        for _ in 0..2 {
+            let peeked = invoke(
+                &state,
+                "update_install_report",
+                &json!({ "consume": false }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(peeked["version"], "1.2.0");
+            assert_eq!(peeked["status"], "failed");
+            assert_eq!(peeked["message"], "磁盘空间不足");
+        }
+        assert!(crate::update_helper::update_install_report_path(&config_path).is_file());
+        assert!(read_pending_device_update(&state).await.is_some());
+
+        // 显式消费（及默认空参数兼容语义）：清除磁盘报告并结清挂起状态。
+        let consumed = invoke(&state, "update_install_report", &json!({ "consume": true }))
+            .await
+            .unwrap();
+        assert_eq!(consumed["version"], "1.2.0");
+        assert!(!crate::update_helper::update_install_report_path(&config_path).is_file());
+        assert!(read_pending_device_update(&state).await.is_none());
+
+        let after_consume = invoke(&state, "update_install_report", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(after_consume, Value::Null);
+
+        // 默认未传 consume 时同样按一次性消费语义清理。
+        crate::update_helper::write_update_install_report(&config_path, &report);
+        let default_consumed = invoke(&state, "update_install_report", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(default_consumed["version"], "1.2.0");
+        assert!(!crate::update_helper::update_install_report_path(&config_path).is_file());
     }
 }

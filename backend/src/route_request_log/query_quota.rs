@@ -7,12 +7,21 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::super::{RouteRequestLogQuery, SQLITE_FILE_NAME};
-use super::{open_query_connection, row_optional_u64, sqlite_query_filters};
+use super::{open_query_connection, row_optional_u64, sqlite_query_filters, to_i64};
 use crate::config::RouteRequestLogBackend;
 use crate::sqlite_util::table_columns;
+use rusqlite::types::Value as SqlValue;
+
+#[path = "quota_native.rs"]
+mod native;
+pub(crate) use native::query_native_quota_usage;
 
 /// OpenAI 按单次请求输入是否超过 272K token 区分长上下文价格。
 const LONG_CONTEXT_INPUT_TOKENS: u64 = 272_000;
+/// 索引回溯上限：覆盖单次长耗时请求（发起于窗口起点之前、完成于窗口内）同时避免全表扫描。
+const MAX_WINDOW_DURATION_LOOKBACK_MS: u64 = 15 * 60_000;
+/// OpenAI `resets_at` 为整秒且常见 ±5 秒抖动；按完成时间归属官方账号窗口时留出小幅时钟容差。
+const WINDOW_START_SKEW_MS: u64 = 10_000;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -84,7 +93,14 @@ pub(crate) fn query_route_request_log_quota_usage(
     if query.official_account_id.is_some() && !has_account {
         return Ok(result);
     }
-    let (filter, values) = sqlite_query_filters(&query, has_account);
+    let has_duration = columns.contains("total_duration_ms");
+    let has_status = columns.contains("status");
+    let has_downstream_content = columns.contains("downstream_first_content_ms");
+    let (filter, values) = if has_duration {
+        quota_duration_filters(&query, has_account)
+    } else {
+        sqlite_query_filters(&query, has_account)
+    };
     let tiers = if columns.contains("service_tier") && columns.contains("requested_service_tier") {
         "service_tier, requested_service_tier"
     } else {
@@ -95,10 +111,17 @@ pub(crate) fn query_route_request_log_quota_usage(
     } else {
         "NULL"
     };
+    let status_column = if has_status { "status" } else { "NULL" };
+    let content_column = if has_downstream_content {
+        "downstream_first_content_ms"
+    } else {
+        "NULL"
+    };
     // 按时间倒序读取，分组名称保留最近一次的模型写法；不物化原始记录或分页。
     let sql = format!(
         "SELECT model, requested_model, {tiers}, {authority}, input_tokens, output_tokens,
-            total_tokens, cached_input_tokens, cache_creation_input_tokens
+            total_tokens, cached_input_tokens, cache_creation_input_tokens,
+            {status_column}, {content_column}
          FROM route_request_logs{filter}
          ORDER BY timestamp_unix_ms DESC, request_id DESC"
     );
@@ -126,8 +149,20 @@ pub(crate) fn query_route_request_log_quota_usage(
         let total = row_optional_u64(row, 7)?.or_else(|| Some(input?.saturating_add(output?)));
         let cached = row_optional_u64(row, 8)?.unwrap_or_default();
         let writes = row_optional_u64(row, 9)?.unwrap_or_default();
+        let status: Option<String> = row.get(10)?;
+        let downstream_first_content_ms = row_optional_u64(row, 11)?;
         let input_tokens = input.unwrap_or_default();
         let long_context = input_tokens > LONG_CONTEXT_INPUT_TOKENS;
+        // 请求在产生任何内容前就失败（如 429 额度耗尽、参数/模型拒绝）不会计费，
+        // 不应计入 missing_usage 导致前端把整个窗口标成 `≥`。
+        let failed_before_content = status
+            .as_deref()
+            .is_some_and(|value| value.eq_ignore_ascii_case("failed"))
+            && input.is_none()
+            && output.is_none()
+            && downstream_first_content_ms.is_none();
+        let missing_usage =
+            u64::from((input.is_none() || output.is_none()) && !failed_before_content);
         let key = (
             model.to_lowercase(),
             service_tier.clone(),
@@ -156,10 +191,7 @@ pub(crate) fn query_route_request_log_quota_usage(
             (&mut group.total_tokens, total.unwrap_or_default()),
             (&mut group.cached_input_tokens, billed_cached),
             (&mut group.cache_creation_input_tokens, billed_writes),
-            (
-                &mut group.missing_usage,
-                u64::from(input.is_none() || output.is_none()),
-            ),
+            (&mut group.missing_usage, missing_usage),
         ] {
             *sum = sum.saturating_add(value);
         }
@@ -169,6 +201,51 @@ pub(crate) fn query_route_request_log_quota_usage(
     drop(statement);
     transaction.commit()?;
     Ok(result)
+}
+
+/// 带 `total_duration_ms` 列的库按请求完成时间归属窗口起点：OpenAI 滚动窗口往往在首笔
+/// 请求完成计费时开启，若只按发起时间过滤会把开启窗口的第一笔大请求切掉。
+fn quota_duration_filters(
+    query: &RouteRequestLogQuery,
+    has_official_account_column: bool,
+) -> (String, Vec<SqlValue>) {
+    let mut clauses: Vec<String> = Vec::new();
+    let mut values = Vec::new();
+    if let (Some(from), Some(to)) = (query.from_unix_ms, query.to_unix_ms) {
+        let skew = if query.official_account_id.is_some() {
+            WINDOW_START_SKEW_MS
+        } else {
+            0
+        };
+        let effective_from = from.saturating_sub(skew);
+        let index_from = effective_from.saturating_sub(MAX_WINDOW_DURATION_LOOKBACK_MS);
+        clauses.push(format!(
+            "timestamp_unix_ms >= ? AND timestamp_unix_ms < ? AND \
+             (timestamp_unix_ms + MIN(MAX(0, COALESCE(total_duration_ms, 0)), {MAX_WINDOW_DURATION_LOOKBACK_MS})) >= ?"
+        ));
+        values.extend([
+            SqlValue::Integer(to_i64(index_from)),
+            SqlValue::Integer(to_i64(to)),
+            SqlValue::Integer(to_i64(effective_from)),
+        ]);
+    }
+    if let Some(provider) = &query.provider {
+        clauses.push("provider = ? COLLATE NOCASE".into());
+        values.push(SqlValue::Text(provider.clone()));
+    }
+    if let Some(account_id) = &query.official_account_id {
+        if has_official_account_column {
+            clauses.push("official_account_id = ?".into());
+            values.push(SqlValue::Text(account_id.clone()));
+        } else {
+            clauses.push("1 = 0".into());
+        }
+    }
+    if clauses.is_empty() {
+        (String::new(), values)
+    } else {
+        (format!(" WHERE {}", clauses.join(" AND ")), values)
+    }
 }
 
 /// api.openai.com 及其区域端点回显实际处理档位；ChatGPT 后端对 Fast 请求仍回显

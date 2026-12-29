@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
-use fs2::FileExt;
 
 use super::STATE_DIRECTORY;
 
@@ -91,10 +90,10 @@ fn remove_unlocked_file(path: &Path) -> bool {
     let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
         return false;
     };
-    if file.try_lock_exclusive().is_err() {
+    if file.try_lock().is_err() {
         return false;
     }
-    let _ = FileExt::unlock(&file);
+    let _ = file.unlock();
     drop(file);
     fs::remove_file(path).is_ok()
 }
@@ -140,7 +139,7 @@ fn remove_unlocked_session_dir(dir: &Path) -> bool {
             let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
                 return false;
             };
-            if file.try_lock_exclusive().is_err() {
+            if file.try_lock().is_err() {
                 return false;
             }
             locks.push((path, file));
@@ -152,9 +151,20 @@ fn remove_unlocked_session_dir(dir: &Path) -> bool {
         return false;
     }
     for (path, file) in locks {
-        let _ = FileExt::unlock(&file);
-        drop(file);
-        let _ = fs::remove_file(path);
+        #[cfg(unix)]
+        {
+            // 在仍持有排他 flock 时先解除目录项链接，避免并发等待者在解锁后锁定旧 inode
+            // 并在 unlink 前通过路径一致性校验导致双锁破坏互斥。
+            let _ = fs::remove_file(&path);
+            let _ = file.unlock();
+            drop(file);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = file.unlock();
+            drop(file);
+            let _ = fs::remove_file(&path);
+        }
     }
     fs::remove_dir(dir).is_ok()
 }

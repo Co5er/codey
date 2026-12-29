@@ -72,12 +72,12 @@ function updateLock(lock, packages, sourceVersion, version) {
   });
 }
 
-export async function prepareReleaseVersion(build, root = process.cwd()) {
+export async function prepareReleaseVersion(build, root = process.cwd(), { staged = false } = {}) {
   const version = validateReleaseVersion(build.version);
   if (!/^[a-f0-9]{40}$/.test(build.source_sha || "")) throw new Error("源码提交参数无效");
   const git = async (args) => (await execute("git", args, { cwd: root, maxBuffer: 4 * 1024 * 1024 })).stdout;
   if ((await git(["rev-parse", "HEAD"])).trim() !== build.source_sha) throw new Error("当前 git HEAD 与固定源码提交不一致");
-  const source = async (path) => git(["show", `${build.source_sha}:${path}`]);
+  const source = async (path) => git(["show", `${staged ? "" : build.source_sha}:${path}`]);
   const [packageText, cargoText, lockText] = await Promise.all(["package.json", "Cargo.toml", "Cargo.lock"].map(source));
   const sourceVersion = validateSourceVersions(packageText, cargoText);
   const packages = new Set();

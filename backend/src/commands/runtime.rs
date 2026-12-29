@@ -1,6 +1,6 @@
 use std::path::PathBuf;
-use std::sync::{Arc, atomic::Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, OnceLock, atomic::Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use serde_json::{Value, json};
@@ -62,19 +62,25 @@ pub(super) struct CodexAppVersionCache {
 }
 
 fn runtime_feature_status_value(
-    fast_context_tools_active: bool,
+    olem_active: bool,
     subagent_optimization_active: bool,
     active_notification_channel_count: usize,
-    trace_log_write_protection_active: bool,
-    crashpad_disk_protection_active: bool,
 ) -> Value {
     json!({
-        "fastContextToolsActive": fast_context_tools_active,
+        "olemActive": olem_active,
         "subagentOptimizationActive": subagent_optimization_active,
         "notificationChannelsActive": active_notification_channel_count > 0,
         "activeNotificationChannelCount": active_notification_channel_count,
-        "traceLogWriteProtectionActive": trace_log_write_protection_active,
-        "crashpadDiskProtectionActive": crashpad_disk_protection_active,
+    })
+}
+
+fn codey_launch_id() -> &'static str {
+    static LAUNCH_ID: OnceLock<String> = OnceLock::new();
+    LAUNCH_ID.get_or_init(|| {
+        let started_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis());
+        format!("{}-{started_ms}", std::process::id())
     })
 }
 
@@ -88,12 +94,9 @@ pub(super) async fn runtime_status_with_options(
 ) -> Result<Value, String> {
     let runtime = state.runtime.lock().await.clone();
     // 先读取运行时状态，避免持配置读锁跨 await 阻塞后续配置写入。
-    let (subagent_restart_config, crashpad_disk_protection_active) = match runtime.as_ref() {
-        Some(runtime) => tokio::join!(
-            runtime.subagent_restart_config(),
-            runtime.crashpad_pending_protection_active(),
-        ),
-        None => (None, false),
+    let subagent_restart_config = match runtime.as_ref() {
+        Some(runtime) => runtime.subagent_restart_config().await,
+        None => None,
     };
     let config = state.config.read().await;
     let profile = config.active_profile();
@@ -114,11 +117,10 @@ pub(super) async fn runtime_status_with_options(
         .map(|runtime| runtime.codex_app_path.clone());
     let apply_status = super::config_apply::status(state);
     let restart_required = runtime.as_ref().is_some_and(|runtime| {
-        runtime_requires_restart(runtime, subagent_restart_config.as_ref(), &config)
+        (config.managed_olem_enabled() && state.olem.pending_restart())
+            || runtime_requires_restart(runtime, subagent_restart_config.as_ref(), &config)
     });
-    let fast_context_tools_active = runtime
-        .as_ref()
-        .is_some_and(|runtime| runtime.applied_config.fast_context_tools);
+    let olem_active = runtime.as_ref().is_some_and(|runtime| runtime.olem_active);
     let subagent_optimization_active = runtime
         .as_ref()
         .is_some_and(|runtime| runtime.applied_config.subagent_optimization);
@@ -127,9 +129,6 @@ pub(super) async fn runtime_status_with_options(
         &config,
         runtime.as_ref().map(|runtime| &runtime.applied_config),
     );
-    let trace_log_write_protection_active = state
-        .trace_log_write_protection_active
-        .load(Ordering::Acquire);
     drop(config);
     let notification_watcher_active = runtime.is_some()
         && state
@@ -147,6 +146,7 @@ pub(super) async fn runtime_status_with_options(
         "configApply": apply_status,
         "running": runtime.is_some(),
         "appVersion": env!("CARGO_PKG_VERSION"),
+        "codeyLaunchId": codey_launch_id(),
         "codeyUpdatePolicy": codey_update_policy,
         "clientPlatform": current_update_platform(),
         "activeProfileId": active_profile_id,
@@ -154,17 +154,16 @@ pub(super) async fn runtime_status_with_options(
         "officialAccountAvailable": official_account_available,
         "officialAccountStatus": official_account_status,
         "restartRequired": restart_required,
+        "olemLocalActive": runtime.as_ref().filter(|r| r.olem_active).and_then(|r| r.applied_config.olem_local.as_ref()),
         "remoteCompaction": remote_compaction,
         "restartInProgress": state.restart_in_progress.load(Ordering::Acquire),
     });
     if let (Some(status), Some(feature_status)) = (
         status.as_object_mut(),
         runtime_feature_status_value(
-            fast_context_tools_active,
+            olem_active,
             subagent_optimization_active,
             active_notification_channel_count,
-            trace_log_write_protection_active,
-            crashpad_disk_protection_active,
         )
         .as_object(),
     ) {
@@ -569,9 +568,6 @@ async fn launch_codey_inner_locked_for_intent(
     let (runtime, codex_exit, reconciled_subagents) = match CodeyRuntime::start_for_launch(
         &config,
         handler,
-        &state.trace_log_write_protection_active,
-        state.trace_log_guard_state.clone(),
-        state.crashpad_pending_stats.clone(),
         Arc::clone(&state.account_usage_cache),
     )
     .await
@@ -598,6 +594,7 @@ async fn launch_codey_inner_locked_for_intent(
     }
     *state.runtime.lock().await = Some(Arc::new(runtime));
     let runtime_generation = state.runtime_generation.fetch_add(1, Ordering::AcqRel) + 1;
+    crate::olem_manager::after_launch(state, config.managed_olem_enabled(), runtime_generation);
     super::sync_wechat_claw_service(state).await;
     if let Some(initial_scan_task) = initial_scan_task {
         start_waiting_webhook_watcher(state, initial_scan_task).await;
@@ -1036,19 +1033,32 @@ mod tests {
     #[test]
     fn runtime_feature_status_has_a_stable_public_json_contract() {
         assert_eq!(
-            runtime_feature_status_value(true, false, 2, true, false),
+            runtime_feature_status_value(true, false, 2),
             serde_json::json!({
-                "fastContextToolsActive": true,
+                "olemActive": true,
                 "subagentOptimizationActive": false,
                 "notificationChannelsActive": true,
                 "activeNotificationChannelCount": 2,
-                "traceLogWriteProtectionActive": true,
-                "crashpadDiskProtectionActive": false,
             })
         );
         assert_eq!(
-            runtime_feature_status_value(false, true, 0, false, true)["notificationChannelsActive"],
+            runtime_feature_status_value(false, true, 0)["notificationChannelsActive"],
             serde_json::Value::Bool(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_status_keeps_one_launch_id_per_codey_process() {
+        let state = Arc::new(AppState::default());
+        let first = super::runtime_status(&state).await.unwrap()["codeyLaunchId"].clone();
+        let launch_id = first.as_str().expect("launch id must be a string");
+
+        assert!(launch_id.starts_with(&format!("{}-", std::process::id())));
+        assert_eq!(
+            super::runtime_status(&Arc::new(AppState::default()))
+                .await
+                .unwrap()["codeyLaunchId"],
+            first
         );
     }
 

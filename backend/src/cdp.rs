@@ -104,8 +104,6 @@ static QUOTA_NOTICE_DISMISS_SCRIPT: LazyLock<String> =
 static QUOTA_UNLOCK_SCRIPT: LazyLock<String> =
     embedded_script!("../../dist-overlay/inject/quota-unlock.js.gz");
 const SETTINGS_OVERLAY_SCRIPT_GZ: &[u8] = include_bytes!("../../dist-overlay/codey-overlay.js.gz");
-static PLUGIN_MARKETPLACE_FIX_SCRIPT: LazyLock<String> =
-    embedded_script!("../../dist-overlay/inject/plugin-marketplace-fix.js.gz");
 static PROMPT_OPTIMIZE_SCRIPT: LazyLock<String> =
     embedded_script!("../../dist-overlay/inject/prompt-optimize.js.gz");
 static CONVERSATION_STATS_SCRIPT: LazyLock<String> =
@@ -225,8 +223,13 @@ pub struct InjectionScriptStatus {
     pub error: Option<String>,
 }
 
+#[cfg(windows)]
+mod skydive;
+
 #[derive(Clone)]
 pub struct PreparedInjectionScripts {
+    #[cfg(windows)]
+    portable_skydive: Option<std::path::PathBuf>,
     scripts: Arc<[String]>,
     descriptors: Arc<[InjectionScriptDescriptor]>,
     disable_pet: bool,
@@ -375,6 +378,8 @@ pub fn prepare_injection_scripts(
         descriptors.push(descriptor);
     }
     PreparedInjectionScripts {
+        #[cfg(windows)]
+        portable_skydive: None,
         scripts: Arc::from(scripts),
         descriptors: Arc::from(descriptors),
         disable_pet: slim_codex_pet,
@@ -504,6 +509,10 @@ fn build_builtin_injection_scripts(
               if (window.__codeyRendererCoreLoaded !== true
                 || typeof window.__codeyRendererScan !== "function"
                 || typeof window.__codeyLoadSessionTools !== "function") return "";
+              if (window.__codeyAppServerManagerHosted !== true)
+                return { effective: false, detail: "渲染器控制已加载，等待 Codex 桌面宿主就绪" };
+              if (!window.__codeySharedRuntime?.appServerRequestClient?.())
+                return { effective: false, detail: "渲染器控制已加载，等待本机 RPC 连接" };
               return "渲染器控制与按需加载 API 可用";
             })()"#
                 .to_string(),
@@ -515,17 +524,6 @@ fn build_builtin_injection_scripts(
             CONVERSATION_STATS_SCRIPT.as_str(),
             r#"window.__codeyConversationStats?.installed === true
               ? "会话状态条已就绪" : """#
-                .to_string(),
-            Internal,
-        ),
-        (
-            "plugin-marketplace-compatibility",
-            "插件市场兼容",
-            PLUGIN_MARKETPLACE_FIX_SCRIPT.as_str(),
-            r#"window.__codeyPluginMarketplaceFixInstalled === true
-              && typeof window.__codeyEnsurePluginBridge === "function"
-              && window.electronBridge?.sendMessageFromView?.__codeyPatched === true
-              ? "插件市场桥接已接管" : """#
                 .to_string(),
             Internal,
         ),
@@ -557,9 +555,11 @@ fn build_builtin_injection_scripts(
               if (!status) return "";
               if (typeof helper.allowsLocalSend !== "function")
                 return { effective: false, detail: "本机独立线路发送额度判断未就绪" };
-              return status.enabled === true
+              if (!status.enabled)
+                return { effective: false, inactive: true, detail: "额度状态兼容已关闭" };
+              return window.__codeyComposerQuotaReady === true
                 ? { effective: true, detail: "本机独立线路发送额度判断已启用" }
-                : { effective: false, inactive: true, detail: "额度状态兼容已关闭" };
+                : { effective: false, detail: "等待输入框执行发送额度判断" };
             })()"#
                 .to_string(),
             Feature,
@@ -597,6 +597,8 @@ fn build_builtin_injection_scripts(
     core_bundle.push_str("\n//# sourceURL=codey/inject/core-bundle.js");
     CachedBuiltinInjectionScripts {
         empty_user_scripts: PreparedInjectionScripts {
+            #[cfg(windows)]
+            portable_skydive: None,
             scripts: Arc::new([core_bundle]),
             descriptors: Arc::from(descriptors),
             disable_pet: slim_codex_pet,
@@ -1246,7 +1248,7 @@ fn judge_readiness(probe: ReadinessProbe) -> std::result::Result<ReadinessProbe,
 }
 
 /// 校验脚本返回 JSON 而不是抛异常：页面侧能分清「还没就绪」与「补丁根本没
-/// 装上」，宿主据此决定轮询还是重装。waitedMs/polls/sourceGate 是页内等待的
+/// 装上」，宿主据此决定轮询还是重装。waitedMs/polls/hostManaged 是页内等待的
 /// 运行画像：门禁通常要等 Codex 自己把 request client 建好，逐次 evaluate +
 /// 指数退避只会放大检出延迟，所以等待被放进单次 evaluate 里完成。
 #[derive(Debug, Deserialize)]
@@ -1260,8 +1262,6 @@ struct RequestGateVerdict {
     waited_ms: u64,
     #[serde(default)]
     polls: u32,
-    #[serde(default)]
-    source_gate: bool,
     #[serde(default)]
     host_managed: bool,
     #[serde(default)]
@@ -1295,7 +1295,6 @@ const REQUEST_GATE_VERIFY_SCRIPT_TEMPLATE: &str = r#"(async () => {
     patchPresent: patchPresent(), budgetExhausted,
     waitedMs: Date.now() - started,
     polls,
-    sourceGate: window.__codeyModelRequestSourceGateInstalled === true,
     hostManaged: window.__codeyAppServerManagerHosted === true,
   });
   for (;;) {
@@ -1446,7 +1445,7 @@ fn record_request_gate_verdict(
     verdict: &RequestGateVerdict,
     settle_ms: Option<u64>,
 ) {
-    // sourceGate/hostManaged 区分源码补丁与桌面宿主托管两条就绪路径；
+    // hostManaged 记录桌面宿主托管的 AppServerManager 就绪状态；
     // patchSession 记录补丁服务是否赶在首个文档前挂上该页面。
     let _ = codey_runtime_core::diagnostic_log::append_diagnostic_log(
         event,
@@ -1456,7 +1455,6 @@ fn record_request_gate_verdict(
             "waitedMs": verdict.waited_ms,
             "polls": verdict.polls,
             "settleMs": settle_ms,
-            "sourceGate": verdict.source_gate,
             "hostManaged": verdict.host_managed,
             "patchSession": crate::renderer_asset_patch::page_stats(target_id),
         }),
@@ -1612,6 +1610,11 @@ async fn establish_injection(
     );
     drop(wait);
     let handler = with_lazy_loaders(handler, websocket_url.clone());
+    #[cfg(windows)]
+    let handler = match &scripts.portable_skydive {
+        Some(app) => skydive::bridge(handler, websocket_url.clone(), app.clone()),
+        None => handler,
+    };
     phase.store(InjectionPhase::InstallBridge as u8, Ordering::Release);
     let (pump, install_probe) = install_bridge_with_timings(
         &websocket_url,
@@ -1653,6 +1656,16 @@ async fn verify_injection(
         }
     };
     let probe = ReadinessProbe::from_response(&response).map_err(VerifyFailure::retain)?;
+    // 若冷启动时 Page.enable 超时跳过了 addScriptToEvaluateOnNewDocument，而页面仍停在 about:blank，
+    // 不能盲目保留该桥接（主文档提交后脚本将完全不执行），必须触发重装以补齐持久注册。
+    let href = probe.href.trim();
+    if !bridge.pump.persistent_scripts_registered()
+        && (href.is_empty() || href.eq_ignore_ascii_case("about:blank"))
+    {
+        return Err(VerifyFailure::reinstall(anyhow::anyhow!(
+            "Page.enable 降级导致空白文档缺少持久新文档脚本，需重新安装桥接"
+        )));
+    }
     judge_readiness(probe)
 }
 
@@ -1686,6 +1699,16 @@ async fn probe_readiness(
 }
 
 impl PreparedInjectionScripts {
+    #[cfg(windows)]
+    pub(crate) fn enable_portable_skydive(&mut self, app: &std::path::Path) {
+        if self.portable_skydive.is_none() && app.join(skydive::EXE).is_file() {
+            self.portable_skydive = Some(app.to_owned());
+            let mut scripts = self.scripts.to_vec();
+            scripts.push(include_str!("cdp/skydive.js").to_owned());
+            self.scripts = Arc::from(scripts);
+        }
+    }
+
     pub fn statuses_with_error(&self, error: impl Into<String>) -> Arc<[InjectionScriptStatus]> {
         let error: String = error.into();
         let error = truncate_chars(&error, MAX_INJECTION_ERROR_CHARS);
@@ -1810,7 +1833,12 @@ pub async fn reload_mcp_servers(websocket_url: &str) -> Result<()> {
     try {
       const client = pickClient();
       if (client) {
-        await client.sendRequest("config/mcpServer/reload", {});
+        const pending = client.sendRequest("config/mcpServer/reload", {});
+        try {
+          await pending;
+        } finally {
+          try { pending?.[Symbol.dispose]?.(); } catch {}
+        }
         return true;
       }
       if (typeof window.__codeyReloadMcpServers === "function") {
@@ -1903,10 +1931,8 @@ fn model_whitelist_refresh_script(expected_catalog: &serde_json::Value) -> Strin
     && snapshot.defaultModel === expectedDefaultModel
   );
   const catalogAccepted = (delivery) => (
-    delivery?.responsePatchInstalled === true
-    && Number(delivery.statsigClients) > 0
-    && Number(delivery.notifiedClients) > 0
-    && Number(delivery.pendingQueryEntries || 0) === 0
+    (delivery?.responsePatchInstalled === true || window.__codeyAppServerManagerHosted === true)
+    && Number(delivery?.pendingQueryEntries || 0) === 0
   );
   const reachedActiveModelPicker = (delivery) => (
     catalogAccepted(delivery)
@@ -1914,7 +1940,7 @@ fn model_whitelist_refresh_script(expected_catalog: &serde_json::Value) -> Strin
     && Number(delivery.queryEntries) > 0
   );
   const deliverySummary = (delivery) => delivery
-    ? `（statsigClients=${{Number(delivery.statsigClients)}}, notifiedClients=${{Number(delivery.notifiedClients)}}, queryClients=${{Number(delivery.queryClients)}}, queryEntries=${{Number(delivery.queryEntries)}}, pendingQueryEntries=${{Number(delivery.pendingQueryEntries || 0)}}）`
+    ? `（hostManaged=${{window.__codeyAppServerManagerHosted === true}}, queryClients=${{Number(delivery.queryClients)}}, queryEntries=${{Number(delivery.queryEntries)}}, pendingQueryEntries=${{Number(delivery.pendingQueryEntries || 0)}}）`
     : "";
   let snapshot = null;
   let delivery = null;
@@ -1947,14 +1973,12 @@ fn model_whitelist_refresh_script(expected_catalog: &serde_json::Value) -> Strin
         // Catalog is on the transport patch; waiting for a mounted picker
         // would only upgrade deferred to active while holding evaluate open.
         return JSON.stringify({{ ok: true, delivered: "deferred", snapshot, delivery }});
-      }} else if (delivery?.responsePatchInstalled !== true) {{
+      }} else if (delivery?.responsePatchInstalled !== true && window.__codeyAppServerManagerHosted !== true) {{
         lastError = "模型响应补丁未安装";
-      }} else if (Number(delivery.statsigClients) < 1) {{
-        lastError = "未找到 Codex 的 Statsig 客户端";
       }} else if (Number(delivery.pendingQueryEntries) > 0) {{
         lastError = "Codex 已有模型查询缓存尚未更新";
       }} else {{
-        lastError = "未能通知 Codex 的 Statsig 客户端";
+        lastError = "模型目录尚未送达 Codex";
       }}
     }} catch (error) {{
       lastError = error instanceof Error ? error.message : String(error);
@@ -2044,6 +2068,8 @@ fn injection_status_snapshot_script(descriptors: &[InjectionScriptDescriptor]) -
           entry.status = "effective";
         }} else if (inactive) {{
           entry.status = "inactive";
+        }} else if (structured) {{
+          entry.status = "executed";
         }}
         if (detail) entry.detail = String(detail);
       }} catch (error) {{
@@ -2477,7 +2503,7 @@ mod tests {
             decompress_embedded_asset("codey-overlay.js.gz", SETTINGS_OVERLAY_SCRIPT_GZ).unwrap();
         let session_tools =
             decompress_embedded_asset("codey-inject.js.gz", CODEY_SESSION_TOOLS_SCRIPT_GZ).unwrap();
-        let scripts: [(&str, &str); 12] = [
+        let scripts: [(&str, &str); 11] = [
             ("codey-overlay.js", &overlay),
             ("inject/codey-bridge.js", &CODEY_BRIDGE_SCRIPT),
             (
@@ -2496,10 +2522,6 @@ mod tests {
                 &QUOTA_NOTICE_DISMISS_SCRIPT,
             ),
             ("inject/quota-unlock.js", &QUOTA_UNLOCK_SCRIPT),
-            (
-                "inject/plugin-marketplace-fix.js",
-                &PLUGIN_MARKETPLACE_FIX_SCRIPT,
-            ),
             ("inject/prompt-optimize.js", &PROMPT_OPTIMIZE_SCRIPT),
             (
                 "inject/conversation-stats-inject.js",
@@ -3729,12 +3751,13 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
         let overlay =
             decompress_embedded_asset("codey-overlay.js.gz", SETTINGS_OVERLAY_SCRIPT_GZ).unwrap();
         assert!(core.len() < overlay.len());
-        assert!(core.contains("插件市场兼容 injection failed"));
+        assert!(core.contains("会话状态条 injection failed"));
+        assert!(!core.contains("plugin-marketplace-compatibility"));
         assert!(core.contains("window.__codeyInjectionStatus"));
         assert!(prepared.scripts[1].contains("window.userScriptRan = true;"));
         assert!(prepared.scripts[1].contains(r#"status = "executed""#));
         assert!(prepared.scripts[1].contains("用户脚本 1 injection failed"));
-        assert_eq!(prepared.descriptors.len(), 12);
+        assert_eq!(prepared.descriptors.len(), 11);
         let user_script = prepared
             .descriptors
             .iter()
@@ -3745,16 +3768,12 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
             prepared.descriptors[0].visibility,
             InjectionScriptVisibility::Internal
         );
+        assert_eq!(prepared.descriptors[4].id, "quota-notice-dismiss");
+        assert!(core.contains("window.__codeyQuotaNoticeDismissInstalled"));
         assert_eq!(prepared.descriptors[6].id, "renderer-controls");
         assert_eq!(
             prepared.descriptors[6].visibility,
             InjectionScriptVisibility::Internal
-        );
-        assert!(
-            prepared
-                .descriptors
-                .iter()
-                .any(|descriptor| descriptor.id == "quota-notice-dismiss")
         );
         assert!(
             prepared
@@ -3771,7 +3790,7 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
         assert!(snapshot_script.contains("[\"executed\", \"effective\", \"inactive\"].includes"));
         assert!(snapshot_script.contains("Object.prototype.hasOwnProperty.call"));
         assert!(snapshot_script.contains("模型目录已加载"));
-        assert!(snapshot_script.contains("插件市场桥接已接管"));
+        assert!(snapshot_script.contains("会话状态条已就绪"));
         assert!(snapshot_script.contains("for (const delay of [50, 200, 750])"));
         assert!(!snapshot_script.contains("user-script-1\": () =>"));
         let overlay_load_script = prepared_settings_overlay_load_script();
@@ -3818,6 +3837,54 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
                 .descriptors
                 .iter()
                 .any(|descriptor| descriptor.id == "quota-unlock")
+        );
+    }
+
+    #[test]
+    fn injection_status_requires_live_rpc_and_an_executed_composer_gate() {
+        let prepared = prepare_injection_scripts(true, false, false, &[]);
+        let script = injection_status_snapshot_script(&prepared.descriptors);
+        let harness = r#"
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const controls = { status: 'executed' }, quota = { status: 'executed' };
+let client = null, enabled = true;
+const window = {
+  __codeyInjectionStatus: { 'renderer-controls': controls, 'quota-unlock': quota },
+  __codeyRendererCoreLoaded: true, __codeyRendererScan() {}, __codeyLoadSessionTools() {},
+  __codeySharedRuntime: { appServerRequestClient: () => client },
+  __codeyQuotaUnlock: { status: () => ({ enabled }), allowsLocalSend() {} },
+};
+const check = () => vm.runInNewContext(process.argv[1], { window, setTimeout: fn => fn() });
+(async () => {
+  await check();
+  assert.equal(controls.status, 'executed');
+  assert.match(controls.detail, /桌面宿主/);
+  window.__codeyAppServerManagerHosted = true;
+  await check();
+  assert.equal(controls.status, 'executed');
+  assert.match(controls.detail, /RPC/);
+  assert.equal(quota.status, 'executed');
+  client = { sendRequest() {} };
+  window.__codeyComposerQuotaReady = true;
+  await check();
+  assert.equal(controls.status, 'effective');
+  assert.equal(quota.status, 'effective');
+  client = null;
+  enabled = false;
+  await check();
+  assert.equal(controls.status, 'executed');
+  assert.equal(quota.status, 'inactive');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"#;
+        let output = std::process::Command::new("node")
+            .args(["-e", harness, &script])
+            .output()
+            .expect("Node should run the status probes");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 

@@ -27,10 +27,7 @@ fn run() -> anyhow::Result<()> {
 
     codey_lib::install_crash_log_hook("codey", "runtime.codey");
     match command {
-        Some("--codey-fastctx-route-hook") => codey_lib::run_fastctx_route_hook_if_requested(),
-        Some("--codey-subagent-gate-hook" | "--codey-subagent-gate-hook-with-fastctx") => {
-            codey_lib::run_subagent_gate_hook_if_requested()
-        }
+        Some("--codey-subagent-gate-hook") => codey_lib::run_subagent_gate_hook_if_requested(),
         Some("--codey-scope-guard-hook") => codey_lib::run_scope_guard_hook_if_requested(),
         Some("--codey-record-error") => codey_lib::run_error_log_helper_if_requested(),
         _ => {

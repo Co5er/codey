@@ -208,9 +208,9 @@ impl Drop for BusyGuard {
     }
 }
 
-static PLUGINS: OnceLock<arc_swap::ArcSwap<Vec<Arc<LifecyclePlugin>>>> = OnceLock::new();
-fn plugins() -> &'static arc_swap::ArcSwap<Vec<Arc<LifecyclePlugin>>> {
-    PLUGINS.get_or_init(|| arc_swap::ArcSwap::from_pointee(Vec::new()))
+static PLUGINS: OnceLock<crate::arc_swap::ArcSwap<Vec<Arc<LifecyclePlugin>>>> = OnceLock::new();
+fn plugins() -> &'static crate::arc_swap::ArcSwap<Vec<Arc<LifecyclePlugin>>> {
+    PLUGINS.get_or_init(|| crate::arc_swap::ArcSwap::from_pointee(Vec::new()))
 }
 
 /// 与 [`LifecycleRequest::new`] 同一快照源：测试优先 `TEST_PLUGINS`，否则 ArcSwap。
@@ -961,11 +961,15 @@ async fn dispatch_one(
 #[cfg(test)]
 tokio::task_local! { static TEST_PLUGINS: Arc<Vec<Arc<LifecyclePlugin>>>; }
 #[cfg(test)]
+#[derive(Clone)]
 pub(crate) struct TestPlugin {
     pub(super) plugin: Arc<LifecyclePlugin>,
 }
 #[cfg(test)]
 impl TestPlugin {
+    pub(crate) fn deactivate(&self) {
+        self.plugin.set_active(false);
+    }
     pub(crate) fn new(
         id: &str,
         callback: impl Fn(&str, Value) -> Result<Value, String> + Send + Sync + 'static,

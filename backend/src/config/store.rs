@@ -1,8 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::directories::ProjectDirs;
 use anyhow::{Context, Result};
-use directories::ProjectDirs;
 
 use super::CodeyConfig;
 

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
+#[cfg(any(windows, target_os = "macos", test))]
 use std::path::Path;
 use std::time::Duration;
 
@@ -17,6 +18,8 @@ use super::recovery;
 use super::{SpawnedCodex, reap_child_after_cleanup};
 #[cfg(windows)]
 use crate::error_log;
+#[cfg(unix)]
+use crate::process_tree::{self, UnixProcessIdentity, UnixProcessInfo};
 
 #[cfg(windows)]
 const WINDOWS_CODEX_STOP_TIMEOUT: Duration = Duration::from_secs(8);
@@ -44,6 +47,20 @@ struct WindowsDesktopProcessIdentity {
 
 #[cfg(windows)]
 impl WindowsStartupProcess {
+    pub(super) fn is_unpackaged(&self) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::{APPMODEL_ERROR_NO_PACKAGE, HANDLE};
+        use windows::Win32::Storage::Packaging::Appx::GetPackageFullName;
+        use windows::core::PWSTR;
+
+        // 只有明确无包标识时才使用便携入口，不能把查询失败当成便携版。
+        let mut len = 0;
+        unsafe {
+            GetPackageFullName(HANDLE(self.0.as_raw_handle()), &mut len, PWSTR::null())
+                == APPMODEL_ERROR_NO_PACKAGE
+        }
+    }
+
     pub(super) fn package_full_name(&self) -> Result<String> {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::Foundation::HANDLE;
@@ -418,112 +435,9 @@ impl std::fmt::Display for WindowsPackageChanged {
 impl std::error::Error for WindowsPackageChanged {}
 
 #[cfg(windows)]
-pub(super) fn registered_windows_packages(package_full_name: &str) -> Result<Vec<String>> {
-    use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
-    use windows::Win32::Storage::Packaging::Appx::{
-        FindPackagesByPackageFamily, PACKAGE_FILTER_HEAD,
-    };
-    use windows::core::{PCWSTR, PWSTR};
-
-    let app_id =
-        codey_runtime_core::app_paths::packaged_app_user_model_id(Path::new(package_full_name))
-            .context("无法识别 Windows Store Codex 包标识")?;
-    let (family, _) = app_id
-        .split_once('!')
-        .context("Windows Store Codex 包标识无效")?;
-    let family = family.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
-    let mut count = 0;
-    let mut length = 0;
-    let status = unsafe {
-        FindPackagesByPackageFamily(
-            PCWSTR(family.as_ptr()),
-            PACKAGE_FILTER_HEAD,
-            &mut count,
-            None,
-            &mut length,
-            PWSTR::null(),
-            None,
-        )
-    };
-    if status != ERROR_INSUFFICIENT_BUFFER {
-        status.ok().context("查询当前用户的 Codex 注册包失败")?;
-        return Ok(Vec::new());
-    }
-    let mut names = vec![PWSTR::null(); count as usize];
-    let mut buffer = vec![0u16; length as usize];
-    unsafe {
-        FindPackagesByPackageFamily(
-            PCWSTR(family.as_ptr()),
-            PACKAGE_FILTER_HEAD,
-            &mut count,
-            Some(names.as_mut_ptr()),
-            &mut length,
-            PWSTR(buffer.as_mut_ptr()),
-            None,
-        )
-    }
-    .ok()
-    .context("读取当前用户的 Codex 注册包失败")?;
-    names[..count as usize]
-        .iter()
-        .map(|name| unsafe { name.to_string() }.map_err(Into::into))
-        .collect()
-}
-
-#[cfg(windows)]
-pub(super) fn refresh_windows_packaged_app_dir(app_dir: &Path) -> Result<std::path::PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
-    use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
-    use windows::Win32::Storage::Packaging::Appx::GetPackagePathByFullName;
-    use windows::core::{PCWSTR, PWSTR};
-
-    let Some(previous) = windows_package_full_name(app_dir) else {
-        return Ok(app_dir.to_path_buf());
-    };
-    let packages = registered_windows_packages(&previous)?;
-    anyhow::ensure!(
-        packages.len() == 1,
-        "无法唯一确定当前用户的 Windows Store Codex 注册包"
-    );
-    let current = &packages[0];
-    // Keep an explicit executable selection within the same registered package.
-    // Re-resolving its package root can lose that selection when layouts coexist.
-    if previous == *current && app_dir.try_exists()? {
-        return Ok(app_dir.to_path_buf());
-    }
-    let name = current.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
-    let mut length = 0;
-    let status =
-        unsafe { GetPackagePathByFullName(PCWSTR(name.as_ptr()), &mut length, PWSTR::null()) };
-    if status != ERROR_INSUFFICIENT_BUFFER {
-        status
-            .ok()
-            .context("查询 Windows Store Codex 安装路径失败")?;
-    }
-    anyhow::ensure!(length > 1, "Windows Store Codex 安装路径为空");
-    let mut buffer = vec![0u16; length as usize];
-    unsafe {
-        GetPackagePathByFullName(
-            PCWSTR(name.as_ptr()),
-            &mut length,
-            PWSTR(buffer.as_mut_ptr()),
-        )
-    }
-    .ok()
-    .context("读取 Windows Store Codex 安装路径失败")?;
-    let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(
-        &buffer[..length as usize - 1],
-    ));
-    let path = codey_runtime_core::app_paths::normalize_codex_app_path_checked(&path)
-        .context("无法确定当前 Windows Store Codex 包的启动程序")?;
-    if previous != *current {
-        let _ = codey_runtime_core::diagnostic_log::append_diagnostic_log(
-            "launcher.windows_package_refreshed",
-            serde_json::json!({ "previousPackage": previous, "package": current }),
-        );
-    }
-    Ok(path)
-}
+pub(super) use codey_runtime_core::app_paths::{
+    refresh_windows_packaged_app_dir, registered_windows_packages,
+};
 
 #[cfg(any(windows, test))]
 pub(super) fn normalized_windows_path(path: &std::path::Path) -> String {
@@ -542,11 +456,18 @@ pub(super) fn windows_codex_launch_environment(
     let home = home.to_str().context("Codex 配置目录不是有效 UTF-8")?;
     let mut environment = environment
         .iter()
-        .filter(|(name, _)| !name.eq_ignore_ascii_case("CODEX_HOME"))
+        .filter(|(name, _)| {
+            !name.eq_ignore_ascii_case("CODEX_HOME")
+                && !name.eq_ignore_ascii_case("CODEX_ELECTRON_ENABLE_WINDOWS_COMPUTER_USE")
+        })
         .cloned()
         .collect::<Vec<_>>();
-    // Store 激活不继承 Codey 进程的环境，显式使用准备配置时的同一目录。
+    // Store 激活不继承 Codey 进程的环境，显式使用准备配置时的同一目录，并解锁内置 Windows Computer Use。
     environment.push(("CODEX_HOME".to_string(), home.to_string()));
+    environment.push((
+        "CODEX_ELECTRON_ENABLE_WINDOWS_COMPUTER_USE".to_string(),
+        "1".to_string(),
+    ));
     Ok(environment)
 }
 
@@ -926,81 +847,104 @@ pub(super) fn build_fresh_macos_open_command(
 }
 
 #[cfg(unix)]
-pub(super) fn owned_unix_codex_process_ids(
-    processes: &[crate::process_tree::UnixProcessInfo],
+#[derive(Default)]
+pub(super) struct UnixCodexProcesses {
+    // spawn_command 用 process_group(0) 为直属子进程创建独立进程组。
+    pub(super) process_group_id: Option<u32>,
+    // macOS 的 open -W 与实际应用分属两个进程组。
+    app_group_id: Option<u32>,
+    app_processes: HashMap<u32, UnixProcessIdentity>,
+}
+
+#[cfg(unix)]
+impl UnixCodexProcesses {
+    pub(super) fn for_child(process_group_id: Option<u32>) -> Self {
+        Self {
+            process_group_id,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn capture_app(
+        &mut self,
+        processes: &[UnixProcessInfo],
+        executable: &Path,
+        launch_marker: &str,
+    ) -> bool {
+        let matcher = process_tree::CanonicalPathMatcher::new(executable);
+        let Some(main) = processes.iter().find(|process| {
+            matcher.matches_command(&process.command)
+                && process_tree::command_has_argument(&process.command, launch_marker)
+        }) else {
+            return false;
+        };
+        // 主进程先退出时，稍后启动的助手可能已经由系统接管，但仍在原进程组。
+        self.app_group_id = (main.process_group_id == main.process_id).then_some(main.process_id);
+        let ids = process_tree::process_ids_with_descendants(
+            processes,
+            [main.process_id],
+            std::process::id(),
+        );
+        self.app_processes = process_tree::identities_for_process_ids(processes, &ids);
+        true
+    }
+
+    pub(super) fn owned_ids(&self, processes: &[UnixProcessInfo]) -> HashSet<u32> {
+        let mut roots = process_tree::matching_process_ids(processes, &self.app_processes);
+        // 组长仍在时必须核对身份，防止清理重试时组号已被其他应用复用。
+        let child_group = self.process_group_id.filter(|group| {
+            !processes
+                .iter()
+                .any(|p| p.process_id == *group && p.parent_process_id != std::process::id())
+        });
+        let app_group = self.app_group_id.filter(|group| {
+            roots.contains(group) || !processes.iter().any(|p| p.process_id == *group)
+        });
+        roots.extend(processes.iter().filter_map(|process| {
+            let group = Some(process.process_group_id);
+            (group == child_group || group == app_group).then_some(process.process_id)
+        }));
+        process_tree::process_ids_with_descendants(processes, roots, std::process::id())
+    }
+
+    pub(super) async fn stop(&self) -> Result<()> {
+        self.stop_from_snapshot(process_tree::unix_process_snapshot().await?)
+            .await
+    }
+
+    pub(super) async fn stop_from_snapshot(&self, processes: Vec<UnixProcessInfo>) -> Result<()> {
+        let owned = self.owned_ids(&processes);
+        terminate_unix_codex_processes(processes, owned, self.process_group_id).await
+    }
+}
+
+// 仅在启动前接管所选安装目录。运行中的实例退出时，更新器可能已经从同一路径启动新版。
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub(super) fn installed_codex_process_ids(
+    processes: &[UnixProcessInfo],
     app_dir: &Path,
-    process_id: Option<u32>,
-    process_group_id: Option<u32>,
-    launch_marker: Option<&str>,
 ) -> HashSet<u32> {
-    let current_process_id = std::process::id();
+    let matcher = process_tree::CanonicalPathMatcher::new(app_dir);
     let roots = processes.iter().filter_map(|process| {
-        let matches_root = Some(process.process_id) == process_id
-            || Some(process.process_group_id) == process_group_id
-            || crate::process_tree::command_uses_path(&process.command, app_dir)
-            || launch_marker.is_some_and(|marker| {
-                crate::process_tree::command_has_argument(&process.command, marker)
-            });
-        matches_root.then_some(process.process_id)
+        matcher
+            .matches_command(&process.command)
+            .then_some(process.process_id)
     });
-    crate::process_tree::process_ids_with_descendants(processes, roots, current_process_id)
+    process_tree::process_ids_with_descendants(processes, roots, std::process::id())
 }
 
 #[cfg(unix)]
-fn owned_unix_process_group(
-    processes: &[crate::process_tree::UnixProcessInfo],
-    app_dir: &Path,
-    process_id: Option<u32>,
+async fn terminate_unix_codex_processes(
+    mut processes: Vec<UnixProcessInfo>,
+    initially_owned: HashSet<u32>,
     process_group_id: Option<u32>,
-    launch_marker: Option<&str>,
-) -> Option<u32> {
-    let process_group_id = process_group_id?;
-    processes
-        .iter()
-        .any(|process| {
-            process.process_group_id == process_group_id
-                && (Some(process.process_id) == process_id
-                    || crate::process_tree::command_uses_path(&process.command, app_dir)
-                    || launch_marker.is_some_and(|marker| {
-                        crate::process_tree::command_has_argument(&process.command, marker)
-                    }))
-        })
-        .then_some(process_group_id)
-}
-
-#[cfg(unix)]
-pub(super) async fn terminate_unix_codex_processes(
-    app_dir: &Path,
-    process_id: Option<u32>,
-    process_group_id: Option<u32>,
-    launch_marker: Option<&str>,
-) -> Result<usize> {
-    let mut known_processes = HashMap::new();
-    let mut processes = crate::process_tree::unix_process_snapshot().await?;
-    let initially_owned = owned_unix_codex_process_ids(
-        &processes,
-        app_dir,
-        process_id,
-        process_group_id,
-        launch_marker,
-    );
-    known_processes.extend(crate::process_tree::identities_for_process_ids(
-        &processes,
-        &initially_owned,
-    ));
-
-    let owned_process_group = owned_unix_process_group(
-        &processes,
-        app_dir,
-        process_id,
-        process_group_id,
-        launch_marker,
-    );
-    crate::process_tree::signal_process_group(owned_process_group, libc::SIGTERM)?;
-    crate::process_tree::signal_processes(
-        &known_processes.keys().copied().collect(),
-        libc::SIGTERM,
-    )?;
+) -> Result<()> {
+    let mut known_processes =
+        process_tree::identities_for_process_ids(&processes, &initially_owned);
+    let owned_process_group = process_group_id.filter(|group| initially_owned.contains(group));
+    process_tree::signal_process_group(owned_process_group, libc::SIGTERM)?;
+    process_tree::signal_processes(&initially_owned, libc::SIGTERM)?;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let poll_delays = [
@@ -1010,40 +954,33 @@ pub(super) async fn terminate_unix_codex_processes(
         Duration::from_millis(550),
         Duration::from_millis(800),
     ];
-    let mut poll_index = 0usize;
-    let remaining = loop {
-        let currently_owned = owned_unix_codex_process_ids(
+    let mut remaining = initially_owned;
+    for delay in poll_delays {
+        if remaining.is_empty() || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep_until((tokio::time::Instant::now() + delay).min(deadline)).await;
+        processes = process_tree::unix_process_snapshot().await?;
+        // 后续只追踪仍能确认身份的旧进程及其新派生的子进程。
+        remaining = process_tree::matching_process_ids(&processes, &known_processes);
+        let currently_owned = process_tree::process_ids_with_descendants(
             &processes,
-            app_dir,
-            process_id,
-            process_group_id,
-            launch_marker,
+            remaining.iter().copied(),
+            std::process::id(),
         );
         let newly_discovered = currently_owned
             .into_iter()
             .filter(|process_id| !known_processes.contains_key(process_id))
             .collect::<HashSet<_>>();
         if !newly_discovered.is_empty() {
-            crate::process_tree::signal_processes(&newly_discovered, libc::SIGTERM)?;
-            known_processes.extend(crate::process_tree::identities_for_process_ids(
+            process_tree::signal_processes(&newly_discovered, libc::SIGTERM)?;
+            known_processes.extend(process_tree::identities_for_process_ids(
                 &processes,
                 &newly_discovered,
             ));
+            remaining.extend(newly_discovered);
         }
-        let remaining = crate::process_tree::matching_process_ids(&processes, &known_processes);
-        if remaining.is_empty() || tokio::time::Instant::now() >= deadline {
-            break remaining;
-        }
-        let remaining_time = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let delay = poll_delays
-            .get(poll_index)
-            .copied()
-            .unwrap_or(Duration::from_millis(800))
-            .min(remaining_time);
-        poll_index = poll_index.saturating_add(1);
-        tokio::time::sleep(delay).await;
-        processes = crate::process_tree::unix_process_snapshot().await?;
-    };
+    }
 
     if !remaining.is_empty() {
         let owned_process_group = process_group_id.filter(|process_group_id| {
@@ -1052,12 +989,12 @@ pub(super) async fn terminate_unix_codex_processes(
                     && remaining.contains(&process.process_id)
             })
         });
-        crate::process_tree::signal_process_group(owned_process_group, libc::SIGKILL)?;
-        crate::process_tree::signal_processes(&remaining, libc::SIGKILL)?;
+        process_tree::signal_process_group(owned_process_group, libc::SIGKILL)?;
+        process_tree::signal_processes(&remaining, libc::SIGKILL)?;
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let final_snapshot = crate::process_tree::unix_process_snapshot().await?;
+        let final_snapshot = process_tree::unix_process_snapshot().await?;
         let live_process_ids =
-            crate::process_tree::matching_process_ids(&final_snapshot, &known_processes);
+            process_tree::matching_process_ids(&final_snapshot, &known_processes);
         let stubborn_processes = remaining
             .intersection(&live_process_ids)
             .copied()
@@ -1066,7 +1003,7 @@ pub(super) async fn terminate_unix_codex_processes(
             anyhow::bail!("强制停止 Codex 进程超时：{stubborn_processes:?}");
         }
     }
-    Ok(known_processes.len())
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -1074,17 +1011,23 @@ pub(super) fn macos_main_executable_is_running(
     processes: &[crate::process_tree::UnixProcessInfo],
     executable: &std::path::Path,
 ) -> bool {
+    let matcher = crate::process_tree::CanonicalPathMatcher::new(executable);
     processes
         .iter()
-        .any(|process| crate::process_tree::command_uses_path(&process.command, executable))
+        .any(|process| matcher.matches_command(&process.command))
 }
 
 #[cfg(target_os = "macos")]
-pub(super) async fn macos_codex_is_running(app_dir: &std::path::Path) -> Result<bool> {
+pub(super) async fn stop_running_macos_codex(app_dir: &Path) -> Result<bool> {
     // 启动前只检查 App 的主可执行文件，忽略 app-server 和 Chromium helper。
     let executable = codey_runtime_core::app_paths::build_codex_executable(app_dir);
-    let processes = crate::process_tree::unix_process_snapshot().await?;
-    Ok(macos_main_executable_is_running(&processes, &executable))
+    let processes = process_tree::unix_process_snapshot().await?;
+    if !macos_main_executable_is_running(&processes, &executable) {
+        return Ok(false);
+    }
+    let owned = installed_codex_process_ids(&processes, app_dir);
+    terminate_unix_codex_processes(processes, owned, None).await?;
+    Ok(true)
 }
 
 #[cfg(any(windows, test))]
@@ -1309,12 +1252,11 @@ pub(crate) fn windows_process_in_session(
     }
 }
 
-/// Machine-level services and the elevated sandbox installer are outside
-/// desktop cleanup ownership, even when their session or image path cannot be
-/// read: retry snapshots also extend descendants without session filtering.
-/// Exact names avoid exempting ordinary app helpers with service-like names.
+/// Windows 快照无法可靠区分 Olem 的 MCP 和共享后台进程。管道关闭后由 MCP 自行退出，
+/// 后台进程及其检查任务与系统服务一样，不属于 Codey 的清理范围。
 #[cfg(any(windows, test))]
-const WINDOWS_CODEX_SERVICE_EXECUTABLE_NAMES: &[&str] = &[
+const WINDOWS_UNMANAGED_EXECUTABLE_NAMES: &[&str] = &[
+    "olem.exe",
     "codex-windows-sandbox-service.exe",
     "codex-windows-sandbox-setup.exe",
     "elevation_service.exe",
@@ -1322,17 +1264,17 @@ const WINDOWS_CODEX_SERVICE_EXECUTABLE_NAMES: &[&str] = &[
 ];
 
 #[cfg(any(windows, test))]
-fn windows_executable_name_is_codex_service(name: &str) -> bool {
-    WINDOWS_CODEX_SERVICE_EXECUTABLE_NAMES
+fn windows_executable_name_is_unmanaged(name: &str) -> bool {
+    WINDOWS_UNMANAGED_EXECUTABLE_NAMES
         .iter()
         .any(|service| name.eq_ignore_ascii_case(service))
 }
 
 #[cfg(any(windows, test))]
-fn windows_executable_is_codex_service(path: &Path) -> bool {
+fn windows_executable_is_unmanaged(path: &Path) -> bool {
     normalized_windows_path(path)
         .rsplit_once('\\')
-        .is_some_and(|(_, name)| windows_executable_name_is_codex_service(name))
+        .is_some_and(|(_, name)| windows_executable_name_is_unmanaged(name))
 }
 
 /// 托盘 GUID 在各安装目录间共享；只有当前会话没有潜在持有者时才能删除。
@@ -1362,7 +1304,7 @@ fn windows_codex_tray_cleanup_is_safe<'a>(
         if is_codex_name(name) || path_name.is_some_and(is_codex_name) {
             return true;
         }
-        if windows_executable_name_is_codex_service(name)
+        if windows_executable_name_is_unmanaged(name)
             && path_name.is_none_or(|path_name| path_name.eq_ignore_ascii_case(name))
         {
             return false;
@@ -1415,8 +1357,7 @@ pub(super) fn windows_owned_process_ids_from_snapshot<'a>(
         .filter(|(candidate_process_id, _, executable_path)| {
             Some(*candidate_process_id) == process_id
                 || executable_path.is_some_and(|path| {
-                    windows_path_is_within(path, app_dir)
-                        && !windows_executable_is_codex_service(path)
+                    windows_path_is_within(path, app_dir) && !windows_executable_is_unmanaged(path)
                 })
         })
         .map(|(candidate_process_id, _, _)| *candidate_process_id)
@@ -1435,7 +1376,7 @@ pub(super) fn windows_extend_tracked_descendants_from_snapshot<'a>(
         let previous_len = process_ids.len();
         for (candidate_process_id, parent_process_id, executable_path) in &processes {
             if process_ids.contains(parent_process_id)
-                && !executable_path.is_some_and(windows_executable_is_codex_service)
+                && !executable_path.is_some_and(windows_executable_is_unmanaged)
             {
                 process_ids.insert(*candidate_process_id);
             }
@@ -1479,7 +1420,7 @@ fn windows_discover_tracked_descendants_from_snapshot<'a>(
             };
             // Toolhelp 保留旧父 PID；早于当前父进程创建的孤儿不属于它。
             if creation_time.is_some_and(|created| created < parent_creation_time)
-                || executable_path.is_some_and(windows_executable_is_codex_service)
+                || executable_path.is_some_and(windows_executable_is_unmanaged)
             {
                 continue;
             }
@@ -1586,7 +1527,7 @@ async fn terminate_windows_codex_processes_with_snapshot(
         .context("检测待停止的 Windows Codex 进程失败")?
         .into_iter()
         .filter(|process| windows_process_in_session(process.session_id, current_session))
-        .filter(|process| !windows_executable_name_is_codex_service(&process.exe_file))
+        .filter(|process| !windows_executable_name_is_unmanaged(&process.exe_file))
         .collect::<Vec<_>>();
     let mut process_ids = windows_owned_process_ids_from_snapshot(
         app_dir,
@@ -1652,7 +1593,7 @@ async fn terminate_windows_codex_processes_with_snapshot(
         let current_processes = snapshot()
             .context("确认 Windows Codex 进程清理结果失败")?
             .into_iter()
-            .filter(|process| !windows_executable_name_is_codex_service(&process.exe_file))
+            .filter(|process| !windows_executable_name_is_unmanaged(&process.exe_file))
             .collect::<Vec<_>>();
         let previous_process_ids = process_ids.clone();
         let discovery_process_ids = windows_discover_tracked_descendants_from_snapshot(
@@ -1860,6 +1801,26 @@ mod compatibility_tests {
     }
 
     #[test]
+    fn windows_cleanup_does_not_follow_the_shared_olem_process_tree() {
+        let processes = [
+            (10, 0, Some(Path::new(r"C:\Codex\Codex.exe"))),
+            (11, 10, Some(Path::new(r"C:\Codex\helper.exe"))),
+            (12, 11, Some(Path::new(r"C:\Codey\Olem.exe"))),
+            (13, 12, Some(Path::new(r"C:\Codey\olem.exe"))),
+            (14, 13, Some(Path::new(r"C:\Rust\cargo.exe"))),
+        ];
+        let owned =
+            windows_owned_process_ids_from_snapshot(Path::new(r"C:\Codex"), None, processes);
+        assert_eq!(owned, HashSet::from([10, 11]));
+        let initial = HashMap::from([(10, Some(1)), (11, Some(1))]);
+        let observed = windows_discover_tracked_descendants_from_snapshot(
+            &initial,
+            processes.map(|(pid, parent, path)| (pid, parent, path, Some(1))),
+        );
+        assert_eq!(observed, owned);
+    }
+
+    #[test]
     fn tray_cleanup_blocks_codex_names_from_either_process_query() {
         let app_dir = Path::new(r"C:\Apps\Codex");
         for session in [Some(1), None] {
@@ -1945,7 +1906,7 @@ mod compatibility_tests {
     #[test]
     fn tray_cleanup_exempts_known_system_services() {
         let app_dir = Path::new(r"C:\Apps\Codex");
-        for name in WINDOWS_CODEX_SERVICE_EXECUTABLE_NAMES {
+        for name in WINDOWS_UNMANAGED_EXECUTABLE_NAMES {
             let path = app_dir.join("resources").join(name.to_ascii_uppercase());
             for session in [Some(1), None] {
                 for path in [Some(path.as_path()), None] {
@@ -2687,6 +2648,10 @@ mod compatibility_tests {
             "model = 'custom-model'\n"
         );
         assert!(environment.contains(&("CODEY_TEST_WRAPPER".into(), "enabled".into())));
+        assert!(environment.contains(&(
+            "CODEX_ELECTRON_ENABLE_WINDOWS_COMPUTER_USE".into(),
+            "1".into()
+        )));
     }
 
     #[test]

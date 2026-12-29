@@ -5,8 +5,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::sha2::{Digest, Sha256};
 use anyhow::Context;
-use sha2::{Digest, Sha256};
 
 pub(crate) fn timestamp_millis() -> u128 {
     SystemTime::now()
@@ -31,11 +31,25 @@ pub(crate) fn remove_file_if_exists(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// `try_lock_*` 失败是否表示锁被其他进程占用（Windows 的 LockFileEx 以
-/// ERROR_LOCK_VIOLATION 报告，fs2 已按平台封装）。
-pub(crate) fn file_lock_is_contended(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::WouldBlock
-        || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+pub(crate) trait LockContentionError {
+    fn is_contended(&self) -> bool;
+}
+
+impl LockContentionError for std::io::Error {
+    fn is_contended(&self) -> bool {
+        self.kind() == std::io::ErrorKind::WouldBlock
+    }
+}
+
+impl LockContentionError for std::fs::TryLockError {
+    fn is_contended(&self) -> bool {
+        matches!(self, std::fs::TryLockError::WouldBlock)
+    }
+}
+
+/// `try_lock` 失败是否表示锁被其他进程占用。
+pub(crate) fn file_lock_is_contended(error: &impl LockContentionError) -> bool {
+    error.is_contended()
 }
 
 /// 在超时范围内重试独占锁，最后一次等待不超过剩余时间。
@@ -49,16 +63,18 @@ pub(crate) fn acquire_exclusive_lock_with_timeout(
 ) -> anyhow::Result<()> {
     let started = Instant::now();
     loop {
-        match fs2::FileExt::try_lock_exclusive(file) {
+        match file.try_lock() {
             Ok(()) => return Ok(()),
-            Err(error) if file_lock_is_contended(&error) => {
+            Err(std::fs::TryLockError::WouldBlock) => {
                 let elapsed = started.elapsed();
                 if elapsed >= timeout {
                     anyhow::bail!(timeout_msg());
                 }
                 std::thread::sleep(retry.min(timeout.saturating_sub(elapsed)));
             }
-            Err(error) => return Err(error).with_context(&lock_err_msg),
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error).with_context(&lock_err_msg);
+            }
         }
     }
 }
@@ -142,7 +158,10 @@ pub(crate) fn unique_temp_path(path: &Path) -> PathBuf {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "codey".to_string());
-    parent.join(format!(".{file_name}.codey-{}.tmp", uuid::Uuid::new_v4()))
+    parent.join(format!(
+        ".{file_name}.codey-{}.tmp",
+        crate::uuid::Uuid::new_v4()
+    ))
 }
 
 /// 把写好的同目录临时文件替换到目标位置。Windows 文件占用导致替换失败时，
@@ -237,6 +256,155 @@ pub(crate) fn atomic_write_preserving_permissions(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileFingerprint {
+    pub len: u64,
+    pub modified_ns: Option<u128>,
+    #[cfg(unix)]
+    pub dev: u64,
+    #[cfg(unix)]
+    pub ino: u64,
+    #[cfg(windows)]
+    pub creation_time: u64,
+    #[cfg(windows)]
+    pub file_attributes: u32,
+}
+
+impl FileFingerprint {
+    pub(crate) fn from_metadata(metadata: &fs::Metadata) -> Self {
+        let modified_ns = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos());
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt;
+        Self {
+            len: metadata.len(),
+            modified_ns,
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
+            #[cfg(windows)]
+            creation_time: metadata.creation_time(),
+            #[cfg(windows)]
+            file_attributes: metadata.file_attributes(),
+        }
+    }
+
+    /// 只比较文件身份（设备与 inode / 创建时间），忽略大小与修改时间，用于持续写入的数据库文件。
+    pub(crate) fn same_identity(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        {
+            self.dev == other.dev && self.ino == other.ino
+        }
+        #[cfg(windows)]
+        {
+            self.creation_time == other.creation_time
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = other;
+            true
+        }
+    }
+}
+
+/// 检查元数据是否为符号链接或路径重定向类重解析点（含 Windows 目录 Junction 与卷挂载点）。
+/// Rust 标准库在 Windows 上仅将 Name Surrogate 重解析点（`reparse_tag & 0x2000_0000 != 0`，
+/// 覆盖符号链接、目录 Junction、卷挂载点与 WSL 链接）判为 `is_symlink()`，不会误伤
+/// OneDrive 云同步、WOF 透明压缩或数据去重等非链接重解析属性。
+pub(crate) fn is_symlink_or_reparse_point(metadata: &fs::Metadata) -> bool {
+    metadata.file_type().is_symlink()
+}
+
+/// 检查元数据是否为 Windows 目录符号链接或目录 Junction（不能由 `fs::remove_file` 移除）。
+pub(crate) fn is_directory_symlink(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        metadata.file_type().is_symlink_dir()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = metadata;
+        false
+    }
+}
+
+/// 判断两个受管目录路径是否指向同一目录（优先词法比较，必要时按规范路径比较）。
+pub(crate) fn same_managed_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    false
+}
+
+/// 判断两个受管目录是否存在相等或父子包含关系（同时覆盖链接/Junction 指向同一目标的情况）。
+pub(crate) fn managed_paths_overlap(a: &Path, b: &Path) -> bool {
+    if a.starts_with(b) || b.starts_with(a) {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        return ca.starts_with(&cb) || cb.starts_with(&ca);
+    }
+    false
+}
+
+/// 逐级校验 `target` 位于受管理根目录 `root` 内：允许 `root` 本身是用户重定向到有效目录的链接或
+/// Junction，但从 `root` 往下的每一级子路径组件均不得为符号链接或路径重定向类重解析点。
+pub(crate) fn ensure_managed_non_symlink_path(
+    root: &Path,
+    target: &Path,
+) -> std::io::Result<fs::Metadata> {
+    use std::path::Component;
+
+    let rel = target.strip_prefix(root).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("路径超出受管理根目录：{}", target.display()),
+        )
+    })?;
+    let root_meta = fs::metadata(root)?;
+    if !root_meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("受管理根目录不是有效目录：{}", root.display()),
+        ));
+    }
+    let mut current = root.to_path_buf();
+    let mut last_meta = root_meta;
+    for component in rel.components() {
+        match component {
+            Component::CurDir => continue,
+            Component::Normal(part) => {
+                current.push(part);
+                let meta = fs::symlink_metadata(&current)?;
+                if is_symlink_or_reparse_point(&meta) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("拒绝跟随受管理目录内的链接：{}", current.display()),
+                    ));
+                }
+                last_meta = meta;
+            }
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("路径包含不允许的相对跳转组件：{}", target.display()),
+                ));
+            }
+        }
+    }
+    Ok(last_meta)
+}
+
 pub(crate) fn read_bounded(path: &Path, max_bytes: u64) -> anyhow::Result<Vec<u8>> {
     let metadata = fs::symlink_metadata(path)?;
     anyhow::ensure!(
@@ -293,7 +461,7 @@ mod tests {
             .write(true)
             .open(&path)
             .unwrap();
-        fs2::FileExt::try_lock_exclusive(&first).unwrap();
+        first.try_lock().unwrap();
 
         let acquire = || {
             acquire_exclusive_lock_with_timeout(
@@ -306,9 +474,9 @@ mod tests {
             )
         };
         assert_eq!(acquire().unwrap_err().to_string(), "lock timeout");
-        fs2::FileExt::unlock(&first).unwrap();
+        first.unlock().unwrap();
         acquire().unwrap();
-        fs2::FileExt::unlock(&second).unwrap();
+        second.unlock().unwrap();
     }
 
     #[test]
@@ -431,5 +599,91 @@ mod tests {
 
         let mode = fs::metadata(destination).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o640);
+    }
+
+    #[cfg(any(unix, windows))]
+    fn create_test_dir_link(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .expect("spawn mklink /J");
+            assert!(status.success(), "mklink /J failed: {status}");
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn managed_path_allows_linked_root_but_rejects_inner_links_and_invalid_roots() {
+        let directory = tempfile::tempdir().unwrap();
+        let real_root = directory.path().join("real-root");
+        let outside_dir = directory.path().join("outside");
+        fs::create_dir_all(real_root.join("sub")).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(real_root.join("sub/data.sqlite"), b"ok").unwrap();
+        fs::write(outside_dir.join("secret.txt"), b"keep").unwrap();
+
+        let linked_root = directory.path().join("linked-root");
+        create_test_dir_link(&real_root, &linked_root);
+
+        // 根目录本身为符号链接或 Windows Junction 时允许访问根目录及其下普通文件
+        assert!(
+            ensure_managed_non_symlink_path(&linked_root, &linked_root)
+                .unwrap()
+                .is_dir()
+        );
+        assert!(
+            ensure_managed_non_symlink_path(&linked_root, &linked_root.join("sub/data.sqlite"))
+                .unwrap()
+                .is_file()
+        );
+        assert!(same_managed_dir(&linked_root, &real_root));
+        assert!(managed_paths_overlap(&linked_root, &real_root));
+
+        // 目录内部的目录链接/Junction 必须继续被拒绝
+        let inner_dir_link = real_root.join("escape-dir");
+        create_test_dir_link(&outside_dir, &inner_dir_link);
+        let err = ensure_managed_non_symlink_path(
+            &linked_root,
+            &linked_root.join("escape-dir/secret.txt"),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("拒绝跟随受管理目录内的链接"));
+
+        // 悬空根目录链接返回 NotFound
+        let broken_target = directory.path().join("vanished");
+        fs::create_dir_all(&broken_target).unwrap();
+        let broken_root = directory.path().join("broken-root");
+        create_test_dir_link(&broken_target, &broken_root);
+        fs::remove_dir(&broken_target).unwrap();
+        let err = ensure_managed_non_symlink_path(&broken_root, &broken_root).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+
+        // 指向普通文件的根目录链接或内部文件链接必须拒绝（Unix 无需管理员权限）
+        #[cfg(unix)]
+        {
+            let plain_file = directory.path().join("not-a-dir.txt");
+            fs::write(&plain_file, b"file").unwrap();
+            let file_root = directory.path().join("file-root");
+            std::os::unix::fs::symlink(&plain_file, &file_root).unwrap();
+            let err = ensure_managed_non_symlink_path(&file_root, &file_root).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("受管理根目录不是有效目录"));
+
+            let inner_file_link = real_root.join("sub/escape.txt");
+            std::os::unix::fs::symlink(outside_dir.join("secret.txt"), &inner_file_link).unwrap();
+            let err =
+                ensure_managed_non_symlink_path(&linked_root, &linked_root.join("sub/escape.txt"))
+                    .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
     }
 }

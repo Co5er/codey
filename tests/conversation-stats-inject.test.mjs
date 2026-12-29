@@ -57,10 +57,21 @@ class FakeElement extends FakeElementCore {
   }
 }
 
+const composerHost = (kind = "codex") => {
+  const host = new FakeElement(kind === "codex" ? "div" : "form");
+  if (kind === "codex") {
+    host.setAttribute("data-codex-composer-root", "");
+  } else {
+    host.setAttribute("data-thread-find-composer", "true");
+    if (kind === "chatgpt") host.setAttribute("data-chatgpt-composer", "");
+  }
+  return host;
+};
+
 const createEnvironment = (options = {}) => {
   const documentElement = new FakeElement("html");
   const body = new FakeElement("body");
-  const scope = new FakeElement("div");
+  const scope = composerHost(options.composer);
   const anchor = new FakeElement("div", { visible: options.anchorVisible !== false });
   anchor.setAttribute(
     "data-above-composer-conversation-id",
@@ -654,41 +665,130 @@ test("ignores streaming child churn and visibility flips inside conversation tur
   }
 });
 
-for (const attribute of ["data-conversation-id", "data-app-action-sidebar-thread-active"]) {
-  test(`refreshes fallback session context on ${attribute} changes`, async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    const env = createEnvironment({ anchor: false, statsBySession: {
-      "conversation-1": STATS, "conversation-2": { ...STATS, totalTokens: 42 },
-    } });
+test("refreshes fallback session context on data-app-action-sidebar-thread-active changes", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const env = createEnvironment({ anchor: false, statsBySession: {
+    "conversation-1": STATS, "conversation-2": { ...STATS, totalTokens: 42 },
+  } });
+  try {
+    const marker = env.document.createElement("div");
+    marker.setAttribute("data-app-action-sidebar-thread-id", "conversation-1");
+    marker.setAttribute("data-app-action-sidebar-thread-active", "true");
+    env.scope.appendChild(marker);
+    t.mock.timers.tick(30);
+    await flushMicrotasks();
+    assert.equal(env.snapshot().sessionId, "conversation-1");
+    marker.setAttribute("data-app-action-sidebar-thread-active", "false");
+    const active = env.document.createElement("div");
+    active.setAttribute("data-app-action-sidebar-thread-id", "conversation-2");
+    active.setAttribute("data-app-action-sidebar-thread-active", "true");
+    env.scope.appendChild(active);
+    env.emitMutation([{ type: "attributes", target: marker, attributeName: "data-app-action-sidebar-thread-active" }]);
+    // Let the rescan finish and the immediate stats poll settle.
+    t.mock.timers.tick(120);
+    t.mock.timers.tick(40);
+    await flushMicrotasks();
+    assert.equal(env.snapshot().sessionId, "conversation-2");
+    assert.equal(env.snapshot().stats.totalTokens, 42);
+  } finally {
+    env.dispose();
+  }
+});
+
+test("resolves /local/:id URL fallback and scopes composer bottom margin to [data-codex-composer-root]", async () => {
+  const env = createEnvironment({
+    anchor: false,
+    pathname: "/local/thread-local-9",
+    statsBySession: { "thread-local-9": STATS },
+  });
+  try {
+    await flushTimers(30);
+    assert.equal(env.snapshot().sessionId, "thread-local-9");
+    const style = env.document.getElementById("codey-conversation-stats-styles");
+    assert.match(
+      style.textContent,
+      /\[data-codex-composer-root\] > \[data-above-composer-conversation-id\] ~ :last-child \{ margin-bottom: var\(--codey-cs-space, 34px\) !important; \}/,
+    );
+  } finally {
+    env.dispose();
+  }
+});
+
+test("ChatGPT and Work composers never mount a stats bar or request local session data", async () => {
+  for (const composer of ["chatgpt", "work"]) {
+    const env = createEnvironment({ composer, pathname: "/local/previous", search: "?session_id=previous" });
     try {
-      const marker = env.document.createElement("div");
-      if (attribute === "data-app-action-sidebar-thread-active") {
-        marker.setAttribute("data-app-action-sidebar-thread-id", "conversation-1");
-        marker.setAttribute(attribute, "true");
-      } else marker.setAttribute(attribute, "conversation-1");
-      env.scope.appendChild(marker);
-      t.mock.timers.tick(30);
-      await flushMicrotasks();
-      assert.equal(env.snapshot().sessionId, "conversation-1");
-      if (attribute === "data-app-action-sidebar-thread-active") {
-        marker.setAttribute(attribute, "false");
-        const active = env.document.createElement("div");
-        active.setAttribute("data-app-action-sidebar-thread-id", "conversation-2");
-        active.setAttribute(attribute, "true");
-        env.scope.appendChild(active);
-      } else marker.setAttribute(attribute, "conversation-2");
-      env.emitMutation([{ type: "attributes", target: marker, attributeName: attribute }]);
-      // Let the rescan finish and the immediate stats poll settle.
-      t.mock.timers.tick(120);
-      t.mock.timers.tick(40);
-      await flushMicrotasks();
-      assert.equal(env.snapshot().sessionId, "conversation-2");
-      assert.equal(env.snapshot().stats.totalTokens, 42);
+      assert.ok(env.bar() === null, "bootstrap must leave the input clear");
+      await flushTimers(30);
+      assert.equal(env.snapshot().anchorFound, false);
+      assert.equal(env.snapshot().sessionId, "");
+      assert.equal(env.calls.length, 0);
+      assert.ok(env.bar() === null);
     } finally {
       env.dispose();
     }
+  }
+});
+
+test("switching between retained Codex and Work composers hides stats and ignores a late reply", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let resize, observed, finish;
+  const env = createEnvironment({
+    pathname: "/local/conversation-1",
+    ResizeObserver: class {
+      constructor(callback) { resize = callback; }
+      observe(target) { observed = target; }
+      unobserve() { observed = null; }
+    },
+    request: () => new Promise(resolve => { finish = resolve; }),
   });
-}
+  try {
+    const work = composerHost("work");
+    const marker = env.document.createElement("div");
+    marker.setAttribute("data-above-composer-conversation-id", "work-1");
+    const editor = env.document.createElement("div");
+    editor.setAttribute("contenteditable", "true");
+    editor.visible = false;
+    work.append(marker, editor);
+    env.document.body.appendChild(work);
+    t.mock.timers.tick(10);
+    const bar = env.bar();
+    click(summary(env));
+    assertExpanded(env, true);
+    assert.ok(observed === env.scope);
+
+    // 客户端仅通过父容器的 display 切换已挂载页面，没有增删输入框。
+    env.textarea.visible = false;
+    editor.visible = true;
+    resize([{ target: env.scope, contentRect: { width: 0, height: 0 } }]);
+    t.mock.timers.tick(150);
+    assert.equal(bar.hidden, true);
+    assertExpanded(env, false);
+    assert.ok(observed === work);
+    finish({ status: "ok", stats: STATS });
+    await flushMicrotasks();
+    t.mock.timers.tick(3000);
+    assert.equal(env.snapshot().sessionId, "");
+    assert.equal(env.snapshot().stats, null);
+    assert.equal(env.calls.length, 1);
+    assert.equal(bar.hidden, true);
+
+    editor.visible = false;
+    env.textarea.visible = true;
+    resize([{ target: work, contentRect: { width: 0, height: 0 } }]);
+    t.mock.timers.tick(150);
+    assert.ok(observed === env.scope);
+    assert.equal(env.calls.length, 2);
+    assert.equal(env.calls[1].payload.sessionId, "conversation-1");
+    finish({ status: "ok", stats: STATS });
+    await flushMicrotasks();
+    assert.equal(env.bar(), bar);
+    assert.equal(bar.hidden, false);
+    assert.equal(metric(bar, "total"), "总计 132k Tokens");
+  } finally {
+    env.dispose();
+  }
+});
 
 test("shows precise totals in the tooltip and avoids a rounded 1000k boundary", async () => {
   const env = createEnvironment({ statsBySession: { "conversation-1": { ...STATS, totalTokens: 999_999, cachedInputTokens: null } } });
@@ -736,7 +836,7 @@ test("keeps the bar persistently mounted across a replacement composer after an 
       return appendChild(child);
     };
     env.scope.remove();
-    const replacement = env.document.createElement("div");
+    const replacement = composerHost();
     replacement.getBoundingClientRect = () => ({ bottom: 780, height: 80, left: 240, right: 940, top: 700, width: 700 });
     const anchor = env.document.createElement("div");
     anchor.setAttribute("data-above-composer-conversation-id", "conversation-1");
@@ -775,7 +875,7 @@ test("discards a response after navigation without a mutation notification", asy
 });
 
 test("mounts cached stats when the composer appears after the initial response", async () => {
-  const env = createEnvironment({ anchor: false, pathname: "/c/conversation-1", statsBySession: { "conversation-1": STATS } });
+  const env = createEnvironment({ anchor: false, pathname: "/local/conversation-1", statsBySession: { "conversation-1": STATS } });
   try {
     await flushTimers(30);
     assert.equal(env.bar(), null);
@@ -979,7 +1079,7 @@ test("does not double-install on repeated injection", async () => {
 
 test("keeps a waiting bar without a session and does not request stats", async () => {
   const env = createEnvironment({
-    conversationId: "", pathname: "/c/previous-conversation",
+    conversationId: "", pathname: "/local/previous-conversation",
     statsBySession: { "previous-conversation": STATS },
   });
   await flushTimers(30);
@@ -989,6 +1089,19 @@ test("keeps a waiting bar without a session and does not request stats", async (
   assert.equal(env.calls.length, 0);
   click(summary(env));
   assertExpanded(env, true);
+});
+
+test("ignores legacy web conversation pathnames without a local anchor", async () => {
+  const env = createEnvironment({
+    anchor: false, pathname: "/c/legacy-web-conversation",
+    statsBySession: { "legacy-web-conversation": STATS },
+  });
+  try {
+    await flushTimers(30);
+    assert.equal(env.calls.length, 0);
+  } finally {
+    env.dispose();
+  }
 });
 
 test("preserves reported zero tokens and zero cache hit rate", async () => {
@@ -1442,6 +1555,26 @@ test("keeps current totals on failed refresh and recovers after retry", async ()
   assert.equal(metric(env.bar(), "status"), "运行期统计");
 });
 
+test("sidebar receives a new route for the same thread and resets when the visible thread changes", async () => {
+  const updates = [];
+  let provider = "first";
+  const env = createEnvironment({ request: async () => ({ status: "ok", stats: null, usageProvider: provider }) });
+  env.window.__codeySetUsageSession = (id, route) => updates.push([id, route]);
+  try {
+    await waitForStats(() => updates.at(-1)?.[1] === "first");
+    assert.deepEqual(updates.at(-1), ["conversation-1", "first"]);
+    provider = "second";
+    env.refresh();
+    await waitForStats(() => updates.at(-1)?.[1] === "second");
+    assert.deepEqual(updates.at(-1), ["conversation-1", "second"]);
+    provider = null;
+    env.setConversation("conversation-2");
+    env.emitAnchorMutation();
+    await waitForStats(() => updates.at(-1)?.[0] === "conversation-2");
+    assert.deepEqual(updates.at(-1), ["conversation-2", ""]);
+  } finally { env.dispose(); }
+});
+
 test("discards the original A response after switching A to B to A", async () => {
   const pending = [];
   const env = createEnvironment({ request: (sessionId) => new Promise((resolve) => {
@@ -1784,7 +1917,7 @@ test("renders merged timing of one turn without accumulating again or restoring 
 
     env.setConversation("conversation-2");
     env.emitAnchorMutation();
-    await flushTimers(160);
+    await waitForStats(() => env.snapshot().sessionId === "conversation-2" && env.snapshot().lastFetchOk);
     assert.equal(field(env.bar(), "modelDurationMs"), "0.5秒");
     assert.match(env.bar().__codeyCs.turnCoverage.title, /仅包含本次运行可统计的步骤/);
 
@@ -2001,7 +2134,7 @@ test("keeps a single-row pill and adapts summary density as the composer host na
     click(summary(env));
 
     // 打开右侧栏仅缩小 composer 容器，不触发 window.resize：由 ResizeObserver 合并到下一帧更新。
-    observers[0].callback([{ target: env.scope }]);
+    observers[0].callback([{ target: env.scope, contentRect: hostRect }]);
     assert.equal(env.bar().dataset.density, "full", "ResizeObserver 回调内不同步测量布局");
     assert.equal(env.animationFrames.size, 1);
     env.runAnimationFrames();
@@ -2018,7 +2151,7 @@ test("keeps a single-row pill and adapts summary density as the composer host na
 
     // 收起浮层时若存在待处理的容器尺寸更新，不得丢弃状态条重排帧。
     hostRect = { ...hostRect, right: 280, width: 280 };
-    observers[0].callback([{ target: env.scope }]);
+    observers[0].callback([{ target: env.scope, contentRect: hostRect }]);
     env.document.dispatchEvent({ type: "pointerdown", target: env.textarea });
     assertExpanded(env, false);
     assert.equal(env.animationFrames.size, 1, "收起浮层不能取消待执行的容器缩放测量");
@@ -2042,7 +2175,7 @@ test("keeps a single-row pill and adapts summary density as the composer host na
       assert.equal(field(env.bar(), "speed"), fullSpeed);
 
       hostRect = { ...hostRect, right: 380, width: 380 };
-      observers[0].callback([{ target: env.scope }]);
+      observers[0].callback([{ target: env.scope, contentRect: hostRect }]);
       env.runAnimationFrames();
       assert.equal(metric(env.bar(), "speed"), compactSpeed);
       assert.equal(field(env.bar(), "speed"), fullSpeed);
@@ -2050,7 +2183,7 @@ test("keeps a single-row pill and adapts summary density as the composer host na
 
     // 关闭右侧栏恢复宽屏时自动回到完整态。
     hostRect = { ...hostRect, right: 640, width: 640 };
-    observers[0].callback([{ target: env.scope }]);
+    observers[0].callback([{ target: env.scope, contentRect: hostRect }]);
     env.runAnimationFrames();
     assert.equal(env.bar().dataset.density, "full");
     assert.equal(metric(env.bar(), "activity"), "本轮 2 步");

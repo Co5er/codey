@@ -1795,7 +1795,7 @@ fn model_lists_trim_and_dedupe_case_insensitively() {
 }
 
 #[test]
-fn diagnostic_guards_can_be_disabled_explicitly() {
+fn legacy_diagnostic_guard_fields_are_ignored_on_load() {
     let config = serde_json::from_str::<CodeyConfig>(
         r#"{"activeProfileId":"","profiles":[],"disableTraceLogWrites":false,"protectCrashpadPending":false}"#,
     )
@@ -1803,26 +1803,8 @@ fn diagnostic_guards_can_be_disabled_explicitly() {
     .normalize();
     let serialized = serde_json::to_value(&config).unwrap();
 
-    assert!(!config.disable_trace_log_writes);
-    assert!(!config.protect_crashpad_pending);
-    assert_eq!(
-        serialized.get("disableTraceLogWrites"),
-        Some(&serde_json::json!(false))
-    );
-    assert_eq!(
-        serialized.get("protectCrashpadPending"),
-        Some(&serde_json::json!(false))
-    );
-}
-
-#[test]
-fn trace_log_guard_defaults_to_enabled_for_existing_configs() {
-    let config = serde_json::from_str::<CodeyConfig>(r#"{"activeProfileId":"","profiles":[]}"#)
-        .unwrap()
-        .normalize();
-
-    assert!(config.disable_trace_log_writes);
-    assert!(config.protect_crashpad_pending);
+    assert_eq!(serialized.get("disableTraceLogWrites"), None);
+    assert_eq!(serialized.get("protectCrashpadPending"), None);
 }
 
 #[test]
@@ -2050,12 +2032,28 @@ fn gpu_launch_modes_round_trip_as_mutually_exclusive_values() {
 }
 
 #[test]
-fn fast_context_tools_default_to_disabled_for_existing_configs() {
-    let config = serde_json::from_str::<CodeyConfig>(r#"{"activeProfileId":"","profiles":[]}"#)
-        .unwrap()
-        .normalize();
-
-    assert!(!config.fast_context_tools);
+fn olem_defaults_off_and_never_inherits_retired_file_tools() {
+    assert!(!CodeyConfig::default().olem_enabled);
+    for settings in [
+        r#"{}"#,
+        r#"{"fastContextTools":true}"#,
+        r#"{"fastContextTools":false}"#,
+    ] {
+        let mut config = serde_json::from_str::<CodeyConfig>(settings)
+            .unwrap()
+            .normalize();
+        assert!(!config.olem_enabled);
+        config.olem_enabled = true;
+        let saved = serde_json::to_value(&config).unwrap();
+        assert!(saved.get("fastContextTools").is_none());
+        assert_eq!(saved["olemEnabled"], true);
+        assert!(
+            serde_json::from_value::<CodeyConfig>(saved)
+                .unwrap()
+                .normalize()
+                .olem_enabled
+        );
+    }
 }
 
 #[test]

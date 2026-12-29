@@ -1,5 +1,5 @@
 import type React from "react";
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { Alert, Card, Chip, CloseButton, Pagination, Spinner, Table, Tabs } from "@heroui/react";
 import {
@@ -29,6 +29,7 @@ import {
 import type { Config, OfficialAccount, Profile } from "./App.types";
 import { invoke } from "./api";
 import { listOfficialAccounts } from "./officialAccountsRequests";
+import { FIRST_CONTENT_LIMITS_MS, TOTAL_DURATION_LIMITS_MS, latencyTone } from "./requestLogLatency";
 import { loadRequestLogModels, type ModelPage } from "./requestLogModels";
 import { errorText } from "./appUtils";
 import { formatBytes, formatTimestamp } from "./formatters";
@@ -62,6 +63,7 @@ import {
 const fallbackReasonLabels: Record<string, string> = {
   websocket_not_supported: "当前线路不支持上游 WebSocket，使用 HTTP/SSE",
   websocket_history_requires_http: "当前续接历史需通过 HTTP/SSE 恢复",
+  websocket_full_input_requested: "上游拒绝旧响应 ID，已通知 Codex 重发完整上下文",
   websocket_history_unavailable: "WebSocket 续接历史不可用，尝试通过 HTTP/SSE 恢复",
   websocket_backoff: "WebSocket 正在探测或等待重试，暂用 HTTP/SSE",
   websocket_endpoint_unsupported: "上游端点不支持 WebSocket，改用 HTTP/SSE",
@@ -185,7 +187,7 @@ const statusSegmentOptions = [
   { label: "全部", value: "all", tone: "" },
   { label: "成功", value: "succeeded", tone: "is-success" },
   { label: "失败", value: "failed", tone: "is-danger" },
-  { label: "未完成", value: "incomplete", tone: "is-warning" },
+  { label: "未完成", value: "incomplete", tone: "is-muted" },
   { label: "中断", value: "cancelled", tone: "is-muted" },
 ];
 
@@ -238,28 +240,6 @@ const officialGroupByOptions = [
   ...baseGroupByOptions.slice(2),
 ];
 
-type ChipColor = "accent" | "default" | "success" | "warning" | "danger";
-
-// 表格与详情里的标签统一用 HeroUI Chip（soft 变体），只通过语义色区分，不改写组件样式。
-function protocolChipColor(transport?: string | null): ChipColor {
-  const norm = (transport || "").toLowerCase();
-  if (norm === "http_sse" || norm === "sse") return "accent";
-  if (norm === "ws" || norm === "websocket") return "success";
-  if (norm === "grpc") return "warning";
-  return "default";
-}
-
-// 中性色的 soft 变体没有底色，统一换成 secondary，保证每种标签都有可见的胶囊底。
-function chipVariant(color: ChipColor): "soft" | "secondary" {
-  return color === "default" ? "secondary" : "soft";
-}
-
-function cacheChipColor(rate: number): ChipColor {
-  if (rate >= 50) return "success";
-  if (rate >= 10) return "warning";
-  return "default";
-}
-
 type PaginationEntry = number | "ellipsis";
 // 首页、末页与当前页前后各一页，其余以省略号折叠。
 function paginationItems(current: number, total: number): PaginationEntry[] {
@@ -271,6 +251,122 @@ function paginationItems(current: number, total: number): PaginationEntry[] {
     entries.push(page);
   });
   return entries;
+}
+
+type RequestLogPaginationInput = {
+  page: number;
+  pageSize: number;
+  loading: boolean;
+  cursors: Record<number, LogCursor>;
+  requestScopeKey: string;
+  result: Pick<RouteRequestLogQueryPage, "status" | "queryable" | "total" | "items" | "hasMore"> | null;
+  resultScopeKey: string | null;
+  resultHasExactTotal: boolean;
+  stats: Pick<LogAnalytics, "total"> | null;
+  statsScopeKey: string | null;
+  statsLoading: boolean;
+  pageJumpInput: string;
+};
+
+function resolveRequestLogPagination({
+  page,
+  pageSize,
+  loading,
+  cursors,
+  requestScopeKey,
+  result,
+  resultScopeKey,
+  resultHasExactTotal,
+  stats,
+  statsScopeKey,
+  statsLoading,
+  pageJumpInput,
+}: RequestLogPaginationInput) {
+  const statsMatchesCurrentFilters = stats != null && statsScopeKey === requestScopeKey;
+  const resultMatchesCurrentFilters = result != null && resultScopeKey === requestScopeKey;
+  const exactResultTotal = resultMatchesCurrentFilters && resultHasExactTotal ? result.total : null;
+  const knownTotal: number | null = (statsMatchesCurrentFilters ? stats.total : null) ?? exactResultTotal;
+  const visibleCount = result?.items.length ?? 0;
+  const firstVisible = visibleCount > 0 ? (page - 1) * pageSize + 1 : 0;
+  const lastVisible = visibleCount > 0 ? firstVisible + visibleCount - 1 : 0;
+  const genuinelyEmpty = !loading
+    && resultMatchesCurrentFilters
+    && result?.status === "ok"
+    && result.queryable
+    && visibleCount === 0
+    && page === 1;
+  const hasCursorNext = Boolean(resultMatchesCurrentFilters && result?.hasMore && cursors[page + 1]);
+
+  if (knownTotal !== null) {
+    const totalPages = Math.max(1, Math.ceil(knownTotal / pageSize));
+    const jumpPage = Number(pageJumpInput);
+    const validJumpPage = /^\d+$/.test(pageJumpInput)
+      && Number.isSafeInteger(jumpPage)
+      && jumpPage >= 1
+      && jumpPage <= totalPages;
+    return {
+      knownTotal,
+      genuinelyEmpty,
+      totalPages,
+      firstVisible,
+      lastVisible,
+      summaryText: `共 ${knownTotal.toLocaleString()} 条 · 当前显示 ${firstVisible.toLocaleString()}–${lastVisible.toLocaleString()} 条 · 第 ${page} / ${totalPages} 页`,
+      canGoPrevious: !loading && page > 1,
+      canGoNext: !loading && page < totalPages && Boolean(resultMatchesCurrentFilters && result?.hasMore),
+      pageEntries: paginationItems(page, totalPages),
+      canJumpToArbitraryPage: true,
+      jumpPage,
+      validJumpPage,
+      canNavigateToPage: (nextPage: number) =>
+        !loading && Number.isSafeInteger(nextPage) && nextPage >= 1 && nextPage <= totalPages,
+    };
+  }
+
+  // 总数尚未完成统计或统计失败时：保留已知游标页翻页，禁用需要精确总页数与 OFFSET 的任意页跳转。
+  const knownCursorPages = Object.keys(cursors)
+    .map(Number)
+    .filter((candidate) => Number.isSafeInteger(candidate) && candidate > 1 && Boolean(cursors[candidate]));
+  const maxCursorPage = hasCursorNext
+    ? Math.max(page + 1, ...knownCursorPages)
+    : page;
+  const reachablePages = paginationItems(page, maxCursorPage).filter(
+    (entry): entry is number => typeof entry === "number" && (entry === 1 || entry === page || Boolean(cursors[entry])),
+  );
+  const pageEntries: PaginationEntry[] = [];
+  reachablePages.forEach((entry, index) => {
+    if (index > 0 && entry - reachablePages[index - 1] > 1) pageEntries.push("ellipsis");
+    pageEntries.push(entry);
+  });
+  const totalStatusText = statsLoading ? "统计中…" : "总数暂不可用";
+  const summaryText = genuinelyEmpty
+    ? "共 0 条"
+    : visibleCount > 0
+      ? `当前显示 ${firstVisible.toLocaleString()}–${lastVisible.toLocaleString()} 条 · 第 ${page} 页 · ${totalStatusText}`
+      : loading
+        ? `第 ${page} 页 · ${statsLoading ? "统计中…" : "正在加载…"}`
+        : `当前页暂无记录 · 第 ${page} 页 · ${totalStatusText}`;
+
+  return {
+    knownTotal: null,
+    genuinelyEmpty,
+    totalPages: null,
+    firstVisible,
+    lastVisible,
+    summaryText,
+    canGoPrevious: !loading && page > 1,
+    canGoNext: !loading && hasCursorNext,
+    pageEntries,
+    canJumpToArbitraryPage: false,
+    jumpPage: Number.NaN,
+    validJumpPage: false,
+    canNavigateToPage: (nextPage: number) => {
+      if (loading || !Number.isSafeInteger(nextPage) || nextPage < 1) return false;
+      if (nextPage === page || nextPage === 1) return true;
+      if (nextPage === page - 1 && page > 1) return true;
+      if (nextPage === page + 1 && hasCursorNext) return true;
+      return nextPage <= maxCursorPage && Boolean(cursors[nextPage]);
+    },
+  };
 }
 
 // 列宽模板写在 .request-log-th-{id} 上（table-layout:fixed 取首行宽度）；
@@ -300,11 +396,11 @@ const groupByLabels: Record<string, string> = {
 
 const statusPresentation: Record<
   string,
-  { label: string; color: "success" | "danger" | "warning" | "default" }
+  { label: string; color: "success" | "danger" | "default" }
 > = {
   succeeded: { label: "成功", color: "success" },
   failed: { label: "失败", color: "danger" },
-  incomplete: { label: "未完成", color: "warning" },
+  incomplete: { label: "未完成", color: "default" },
   cancelled: { label: "已中断", color: "default" },
 };
 
@@ -357,13 +453,20 @@ function optionalFilter(value: string) {
 }
 
 function formatDuration(value?: number | null) {
-  if (value == null || !Number.isFinite(value)) return "—";
+  if (value == null || !Number.isFinite(value) || value < 0) return "—";
   if (value < 1_000) return `${Math.round(value).toLocaleString()} ms`;
   if (value < 60_000) return `${(value / 1_000).toFixed(value < 10_000 ? 2 : 1)} s`;
   // 超过一分钟换成 Xm Ys 免脑内换算；超过一小时进位为 Xh Ym。
   const totalSec = Math.round(value / 1_000);
   if (totalSec < 3_600) return `${Math.floor(totalSec / 60)}m ${totalSec % 60}s`;
   return `${Math.floor(totalSec / 3_600)}h ${Math.floor((totalSec % 3_600) / 60)}m`;
+}
+
+function DurationValue({ milliseconds, limits }: {
+  milliseconds: number | null | undefined;
+  limits?: typeof FIRST_CONTENT_LIMITS_MS;
+}) {
+  return <span className={`request-log-latency-${latencyTone(milliseconds, limits)}`}>{formatDuration(milliseconds)}</span>;
 }
 
 function formatTokens(value?: number | null) {
@@ -389,8 +492,8 @@ function LogCellDetail({
   total,
 }: {
   title: string;
-  rows: Array<[label: string, value: string]>;
-  total?: [label: string, value: string];
+  rows: Array<[label: string, value: React.ReactNode]>;
+  total?: [label: string, value: React.ReactNode];
 }) {
   return (
     <span className="request-log-cell-detail">
@@ -410,24 +513,6 @@ function LogCellDetail({
     </span>
   );
 }
-
-// 延迟按固定阈值分四档着色：首字 10s/30s/60s，总耗时 60s/180s/300s。
-function latencySeverity(ms: number | null | undefined, thresholds: readonly [number, number, number]) {
-  if (ms == null || !Number.isFinite(ms) || ms < 0) return "none";
-  if (ms >= thresholds[2]) return "critical";
-  if (ms >= thresholds[1]) return "slow";
-  if (ms >= thresholds[0]) return "warn";
-  return "good";
-}
-
-// 与读数分档同一份语义色，供耗时格的渐变健康竖条取色。
-const latencySeverityColor: Record<string, string> = {
-  none: "var(--codey-subtle, #8e8e93)",
-  good: "var(--codey-green, #047857)",
-  warn: "var(--codey-amber, #b45309)",
-  slow: "color-mix(in oklch, var(--codey-amber, #b45309) 55%, var(--codey-red, #b91c1c))",
-  critical: "var(--codey-red, #b91c1c)",
-};
 
 // 上游常回报带日期或快照后缀的同型变体（如 -20250929），与真正换了型号区分开。
 function normalizeModelVariant(model: string) {
@@ -490,9 +575,15 @@ function formatStatNumber(value?: number | null) {
   return Math.abs(value) < 100_000 ? value.toLocaleString() : formatCompactUsageNumber(value);
 }
 // 概览说明行保持单行：读数用短写法，完整数值与口径放在悬停提示里。
-function StatDetail({ parts, title }: { parts: string[]; title?: string }) {
-  const text = parts.join(" · ");
-  return <span className="request-log-stat-detail" title={title ?? text}>{text}</span>;
+function StatDetail({ parts, title }: { parts: React.ReactNode[]; title?: string }) {
+  const plainText = parts.every((part) => typeof part === "string") ? parts.join(" · ") : undefined;
+  return (
+    <span className="request-log-stat-detail" title={title ?? plainText}>
+      {parts.map((part, index) => (
+        <Fragment key={index}>{index > 0 ? " · " : null}{part}</Fragment>
+      ))}
+    </span>
+  );
 }
 function formatTokensPerSecondValue(value?: number | null) {
   if (value == null || !Number.isFinite(value) || value <= 0) return null;
@@ -554,9 +645,9 @@ const usageUnavailablePresentations: Record<string, { label: string; message: st
     label: "观测丢弃",
     message: "日志观测队列繁忙。为避免影响请求转发，本次 Token 数据已放弃。",
   },
-  response_observer_queue_full: {
-    label: "观测丢弃",
-    message: "日志观测队列繁忙。为避免影响请求转发，本次 Token 数据已放弃。",
+  invalid_token_usage: {
+    label: "用量无效",
+    message: "上游提供的 Token 数量不完整、格式错误或超出可记录范围，本次用量未计入统计。",
   },
   usage_projection_failed: {
     label: "解析失败",
@@ -573,8 +664,9 @@ const usageUnavailablePresentations: Record<string, { label: string; message: st
 };
 
 function usageUnavailablePresentation(reason?: string | null) {
-  if (reason && usageUnavailablePresentations[reason]) {
-    return usageUnavailablePresentations[reason];
+  const key = reason === "response_observer_queue_full" ? "observer_queue_full" : reason;
+  if (key && Object.prototype.hasOwnProperty.call(usageUnavailablePresentations, key)) {
+    return usageUnavailablePresentations[key];
   }
   return {
     label: "不可用",
@@ -590,15 +682,6 @@ function reasoningLabel(item: RouteRequestLogItem) {
     return `${item.thinkingBudgetTokens.toLocaleString()} tokens`;
   }
   return "—";
-}
-
-// 思考强度按档位着色：低档位克制、高档位醒目，与协议徽章的用色体系一致。
-function reasoningChipColor(label: string): ChipColor {
-  const normalized = label.trim().toLowerCase();
-  if (normalized === "low" || normalized === "minimal" || normalized === "none") return "default";
-  if (normalized === "high") return "warning";
-  if (normalized === "max" || normalized === "xhigh") return "danger";
-  return "accent";
 }
 
 function unavailableMessage(reason?: string) {
@@ -769,11 +852,13 @@ const RequestLogRow = memo(function RequestLogRow({
   onOpen: (item: RouteRequestLogItem) => void;
   onCopyId: CopyIdHandler;
 }) {
-  const presentation = statusPresentation[item.status] ?? { label: item.status || "未知", color: "default" as const };
+  const presentation = statusPresentation[item.status] ?? { label: item.status || "未知", color: "accent" as const };
   const cacheRate = cacheRateValue(item.inputTokens, item.cachedInputTokens);
   const cancellation = cancellationPresentation(item);
   const reasoning = reasoningLabel(item);
   const displayedTtft = item.downstreamFirstContentMs ?? item.ttftMs;
+  const firstContentTone = latencyTone(displayedTtft);
+  const totalDurationTone = latencyTone(item.totalDurationMs, TOTAL_DURATION_LIMITS_MS);
   // 模型链分三级：客户端的请求模型是主读数，网关映射后的发送模型与上游
   // 响应回报的模型在与上一级不同时各挂一行路由标记；仅请求选择器恢复上游名称。
   const requestedModelText = item.requestedModel.trim();
@@ -874,7 +959,7 @@ const RequestLogRow = memo(function RequestLogRow({
         <div className="request-log-cell request-log-cell-status">
           <Chip
             size="sm"
-            variant={chipVariant(presentation.color)}
+            variant={presentation.color === "default" ? "secondary" : "soft"}
             color={presentation.color}
             data-detail-kind={hasStatusDetail ? "status" : undefined}
             data-detail-row={hasStatusDetail ? rowIndex : undefined}
@@ -930,7 +1015,7 @@ const RequestLogRow = memo(function RequestLogRow({
       {/* 上游协议 */}
       <td className="request-log-td">
         <div className="request-log-cell request-log-cell-protocol">
-          <Chip size="sm" variant={chipVariant(protocolChipColor(item.upstreamTransport))} color={protocolChipColor(item.upstreamTransport)}>
+          <Chip size="sm" variant="soft" color="accent">
             {item.upstreamTransport === "http_sse" ? "SSE" : (item.upstreamTransport || "—").toUpperCase()}
           </Chip>
         </div>
@@ -981,8 +1066,7 @@ const RequestLogRow = memo(function RequestLogRow({
           {reasoning !== "—" ? (
             <Chip
               size="sm"
-              variant={chipVariant(reasoningChipColor(reasoning))}
-              color={reasoningChipColor(reasoning)}
+              variant="soft" color="accent"
               title={`思考强度：${reasoning}`}
             >
               <span className="request-log-chip-label">
@@ -1004,21 +1088,19 @@ const RequestLogRow = memo(function RequestLogRow({
             <i
               className="request-log-latency-bar"
               style={{
-                "--bar-top": latencySeverityColor[latencySeverity(
-                  displayedTtft ?? item.totalDurationMs, [10_000, 30_000, 60_000],
-                )],
-                "--bar-bottom": latencySeverityColor[latencySeverity(item.totalDurationMs, [60_000, 180_000, 300_000])],
+                "--bar-top": `var(--request-log-latency-${firstContentTone === "subtle" ? totalDurationTone : firstContentTone})`,
+                "--bar-bottom": `var(--request-log-latency-${totalDurationTone})`,
               } as React.CSSProperties}
               aria-hidden="true"
             />
             <span className="request-log-latency-grid">
               <span className="request-log-latency-label">首字</span>
-              <span className={`request-log-latency-value request-log-sev-${latencySeverity(displayedTtft, [10_000, 30_000, 60_000])}`}>
-                {formatDuration(displayedTtft)}
+              <span className="request-log-latency-value">
+                <DurationValue milliseconds={displayedTtft} />
               </span>
               <span className="request-log-latency-label">总耗时</span>
-              <span className={`request-log-latency-value request-log-sev-${latencySeverity(item.totalDurationMs, [60_000, 180_000, 300_000])}`}>
-                {formatDuration(item.totalDurationMs)}
+              <span className="request-log-latency-value">
+                <DurationValue milliseconds={item.totalDurationMs} limits={TOTAL_DURATION_LIMITS_MS} />
               </span>
               <span
                 className="request-log-latency-label"
@@ -1095,7 +1177,7 @@ const RequestLogRow = memo(function RequestLogRow({
                 {formatTokens(item.cachedInputTokens)}
               </span>
               {cacheRate != null ? (
-                <Chip size="sm" variant={chipVariant(cacheChipColor(cacheRate))} color={cacheChipColor(cacheRate)}>
+                <Chip size="sm" variant="soft" color="accent">
                   {cacheRate.toFixed(1)}%
                 </Chip>
               ) : null}
@@ -1135,8 +1217,8 @@ function cellDetailContent(item: RouteRequestLogItem, kind: DetailKind) {
             [item.downstreamFirstContentMs != null ? "端到端首字" : "首字", displayedTtft],
           ] as Array<[string, number | null | undefined]>)
             .filter(([, ms]) => ms != null && Number.isFinite(ms))
-            .map(([label, ms]) => [label, formatDuration(ms)] as [string, string])}
-          total={["总耗时", formatDuration(item.totalDurationMs)]}
+            .map(([label, ms]) => [label, <DurationValue milliseconds={ms} />])}
+          total={["总耗时", <DurationValue milliseconds={item.totalDurationMs} limits={TOTAL_DURATION_LIMITS_MS} />]}
         />
       );
     }
@@ -1505,10 +1587,15 @@ export function RequestLogDialog({
   const [officialAccounts, setOfficialAccounts] = useState<OfficialAccount[]>([]);
   const [groupBy, setGroupBy] = useState("model");
   const [stats, setStats] = useState<LogAnalytics | null>(null);
+  const [statsScopeKey, setStatsScopeKey] = useState<string | null>(null);
   const [statsLoading, setStatsLoading] = useState(false);
   const [statsError, setStatsError] = useState("");
   const [refreshRevision, setRefreshRevision] = useState(0);
   const [result, setResult] = useState<RouteRequestLogQueryPage | null>(null);
+  const [resultMeta, setResultMeta] = useState<{ scopeKey: string | null; exactTotal: boolean }>({
+    scopeKey: null,
+    exactTotal: false,
+  });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [clearConfirmationOpened, setClearConfirmationOpened] = useState(false);
@@ -1570,6 +1657,7 @@ export function RequestLogDialog({
     ...(optionalFilter(protocol) ? { protocol } : {}),
     ...(optionalFilter(requestKind) ? { requestKind } : {}),
   }), [fromUnixMs, toUnixMs, search, searchMode, provider, officialAccount, model, status, protocol, requestKind]);
+  const requestScopeKey = useMemo(() => `${JSON.stringify(filters)}:${refreshRevision}`, [filters, refreshRevision]);
   const cursor = page === 1 ? null : cursors[page] ?? null;
 
   const providerOptions = useMemo(() => {
@@ -1640,9 +1728,10 @@ export function RequestLogDialog({
     ];
   }, [usedModels, result?.items, model, modelLabels]);
 
+  const shouldLoadModels = modelsCatalogNeeded || model !== "all";
+
   useEffect(() => {
-    if (!opened || !validRange) return;
-    if (!modelsCatalogNeeded && model === "all") return;
+    if (!opened || !validRange || !shouldLoadModels) return;
     let active = true;
     setUsedModels([]);
     modelsTask.current = modelsTask.current.then(async () => {
@@ -1663,7 +1752,7 @@ export function RequestLogDialog({
     return () => {
       active = false;
     };
-  }, [opened, fromUnixMs, toUnixMs, provider, officialAccount, validRange, refreshRevision, modelsCatalogNeeded, model]);
+  }, [opened, fromUnixMs, toUnixMs, provider, officialAccount, validRange, refreshRevision, shouldLoadModels]);
 
   // 搜索内容未变时保留分页，避免挂载时清空首页查询刚写入的下一页游标。
   useEffect(() => {
@@ -1683,6 +1772,7 @@ export function RequestLogDialog({
     if (!validRange) {
       setError("请选择有效的开始与结束时间，范围不能超过 366 天。");
       setResult(null);
+      setResultMeta({ scopeKey: null, exactTotal: false });
       setLoading(false);
       return;
     }
@@ -1692,17 +1782,24 @@ export function RequestLogDialog({
     listTask.current = listTask.current.then(async () => {
       if (!active || revision !== requestRevision.current) return;
       try {
+        const useCursorMode = page === 1 || cursor !== null;
         const nextResult = await invoke<RouteRequestLogQueryPage>("query_route_request_logs", {
           ...filters, page, pageSize, cursor,
           // 已知游标时继续使用游标分页，其余页直接按页码查询。
-          cursorMode: page === 1 || cursor !== null,
+          cursorMode: useCursorMode,
         });
         if (active && revision === requestRevision.current) {
           setResult(nextResult);
+          setResultMeta({ scopeKey: requestScopeKey, exactTotal: !useCursorMode });
           setCursors((prev) => {
             const next = { ...prev };
-            if (nextResult.nextCursor) next[page + 1] = nextResult.nextCursor;
-            else delete next[page + 1];
+            if (nextResult.nextCursor) {
+              next[page + 1] = nextResult.nextCursor;
+            } else {
+              for (const key of Object.keys(next)) {
+                if (Number(key) > page) delete next[Number(key)];
+              }
+            }
             return next;
           });
         }
@@ -1713,7 +1810,7 @@ export function RequestLogDialog({
       }
     });
     return () => { active = false; };
-  }, [opened, filters, page, pageSize, cursor, validRange, refreshRevision]);
+  }, [opened, filters, requestScopeKey, page, pageSize, cursor, validRange, refreshRevision]);
 
   useEffect(() => {
     if (!opened) return;
@@ -1723,16 +1820,26 @@ export function RequestLogDialog({
     setStatsLoading(validRange);
     if (!validRange) {
       setStats(null);
+      setStatsScopeKey(null);
       return;
     }
     statsTask.current = statsTask.current.then(async () => {
       if (!active) return;
       try {
         const nextStats = await invoke<LogAnalytics>("query_route_request_log_stats", { ...filters, groupBy });
-        if (active) setStats(nextStats.queryable ? nextStats : null);
+        if (active) {
+          if (nextStats.queryable) {
+            setStats(nextStats);
+            setStatsScopeKey(requestScopeKey);
+          } else {
+            setStats(null);
+            setStatsScopeKey(null);
+          }
+        }
       } catch (nextError) {
         if (active) {
           setStats(null);
+          setStatsScopeKey(null);
           setStatsError(errorText(nextError));
         }
       } finally {
@@ -1740,7 +1847,7 @@ export function RequestLogDialog({
       }
     });
     return () => { active = false; };
-  }, [opened, filters, groupBy, validRange, refreshRevision]);
+  }, [opened, filters, requestScopeKey, groupBy, validRange, refreshRevision]);
 
   const clearRequestLogs = useCallback(async () => {
     if (clearInFlight.current) return;
@@ -1758,7 +1865,10 @@ export function RequestLogDialog({
       requestRevision.current += 1;
       setLoading(false);
       resetPagination();
+      setStats(null);
+      setStatsScopeKey(null);
       setRefreshRevision((value) => value + 1);
+      setResultMeta({ scopeKey: null, exactTotal: false });
       setResult((current) => current
         ? {
             ...current,
@@ -1766,6 +1876,8 @@ export function RequestLogDialog({
             total: 0,
             totalPages: 0,
             items: [],
+            nextCursor: null,
+            hasMore: false,
           }
         : current);
       setClearConfirmationOpened(false);
@@ -1807,7 +1919,13 @@ export function RequestLogDialog({
     () => (result?.items ?? []).map((item, index) => ({ id: `${item.timestampUnixMs}:${item.requestId}`, index, item })),
     [result?.items],
   );
-  const totalCount = stats?.total ?? result?.total ?? 0;
+  const paginationScope = {
+    page, pageSize, loading, cursors, requestScopeKey, result,
+    resultScopeKey: resultMeta.scopeKey, resultHasExactTotal: resultMeta.exactTotal,
+    stats, statsScopeKey, statsLoading,
+  };
+  const pagination = resolveRequestLogPagination({ ...paginationScope, pageJumpInput: "" });
+  const statsStale = Boolean(stats && (statsLoading || statsScopeKey !== requestScopeKey));
   const streamScrollRef = useRef<HTMLDivElement>(null);
   const renderStreamRow = useCallback(({ id, index, item }: StreamItem, onOpen: (item: RouteRequestLogItem) => void) => (
     <RequestLogRow
@@ -1883,7 +2001,7 @@ export function RequestLogDialog({
         </div>
       ) : (
         <div
-          className={`request-log-stream grid [&_.request-log-td]:py-0! ${loading && result ? "is-refreshing" : ""}`}
+          className="request-log-stream grid [&_.request-log-td]:py-0!"
           aria-busy={loading}
         >
           <div ref={streamScrollRef} className="request-log-stream-scroll">
@@ -1915,9 +2033,9 @@ export function RequestLogDialog({
           loading={loading} clearing={clearing} actionNotice={actionNotice} statsError={statsError}
           onRefresh={onRefresh} onOpenClear={onOpenClear} onDismissNotice={onDismissNotice}
         />
-        <RequestLogSummary stats={stats} statsLoading={statsLoading} />
+        <RequestLogSummary stats={stats} statsLoading={statsStale || statsLoading} />
         <RequestLogStatsCard
-          stats={stats} statsLoading={statsLoading} groupBy={groupBy} setGroupBy={setGroupBy}
+          stats={stats} statsLoading={statsStale || statsLoading} groupBy={groupBy} setGroupBy={setGroupBy}
           groupByOptions={groupByOptions} providerOptions={providerOptions} officialAccountLabels={officialAccountLabels}
         />
 
@@ -1927,9 +2045,17 @@ export function RequestLogDialog({
               <Card.Title>请求明细</Card.Title>
               <Card.Description>点击任意一行查看耗时分解、Token 用量、请求头与路由诊断。</Card.Description>
             </Card.Header>
-            {stats || result ? (
+            {pagination.knownTotal !== null ? (
               <span className="request-log-total" title="当前筛选范围内的请求记录数">
-                共 <strong>{totalCount.toLocaleString()}</strong> 条
+                共 <strong>{pagination.knownTotal.toLocaleString()}</strong> 条
+              </span>
+            ) : pagination.genuinelyEmpty ? (
+              <span className="request-log-total" title="当前筛选范围内的请求记录数">
+                共 <strong>0</strong> 条
+              </span>
+            ) : statsLoading || result ? (
+              <span className="request-log-total" title="当前筛选范围内的请求记录数">
+                {statsLoading ? "统计中…" : "总数暂不可用"}
               </span>
             ) : null}
           </div>
@@ -1969,8 +2095,7 @@ export function RequestLogDialog({
               {results}
               {result?.queryable && result.status === "ok" ? (
                 <RequestLogPagination
-                  page={page} pageSize={pageSize} totalCount={totalCount} itemCount={result.items.length}
-                  hasMore={result.hasMore} loading={loading} filters={filters} setPage={setPage}
+                  {...paginationScope} filters={filters} setPage={setPage}
                 >
                   {pageSizeControl}
                 </RequestLogPagination>
@@ -2117,7 +2242,7 @@ const RequestLogHeader = memo(function RequestLogHeader({
 });
 
 function successRateTone(rate: number | null | undefined) {
-  return rate != null && rate >= 95 ? "is-good" : rate != null && rate >= 80 ? "is-warn" : "is-bad";
+  return rate == null ? "" : rate >= 95 ? "is-good" : rate >= 80 ? "is-warn" : "is-bad";
 }
 
 const RequestLogSummary = memo(function RequestLogSummary({ stats, statsLoading }: {
@@ -2129,7 +2254,7 @@ const RequestLogSummary = memo(function RequestLogSummary({ stats, statsLoading 
     <section className={`request-log-summary${statsLoading && stats ? " is-stale" : ""}`} aria-label="范围概览" aria-busy={statsLoading}>
       <Card>
         <div className="request-log-stat">
-          <span className="request-log-stat-icon is-blue"><IconActivity aria-hidden="true" /></span>
+          <span className="request-log-stat-icon"><IconActivity aria-hidden="true" /></span>
           <div className="request-log-stat-body">
             <span className="request-log-stat-label">总请求数</span>
             <strong className="request-log-stat-value" title={stats ? `${stats.total.toLocaleString()} 条` : undefined}>
@@ -2142,7 +2267,7 @@ const RequestLogSummary = memo(function RequestLogSummary({ stats, statsLoading 
       </Card>
       <Card>
         <div className="request-log-stat">
-          <span className="request-log-stat-icon is-green"><IconCircleCheck aria-hidden="true" /></span>
+          <span className="request-log-stat-icon"><IconCircleCheck aria-hidden="true" /></span>
           <div className="request-log-stat-body">
             <span className="request-log-stat-label">请求成功率</span>
             <strong className={`request-log-stat-value ${stats ? successRateTone(stats.successRate) : ""}`}>
@@ -2163,16 +2288,16 @@ const RequestLogSummary = memo(function RequestLogSummary({ stats, statsLoading 
       </Card>
       <Card>
         <div className="request-log-stat">
-          <span className="request-log-stat-icon is-purple"><IconBolt aria-hidden="true" /></span>
+          <span className="request-log-stat-icon"><IconBolt aria-hidden="true" /></span>
           <div className="request-log-stat-body">
             <span className="request-log-stat-label">平均首字耗时 (TTFT)</span>
-            <strong className="request-log-stat-value">{stats ? formatDuration(stats.avgTtft) : "—"}</strong>
+            <strong className="request-log-stat-value"><DurationValue milliseconds={stats?.avgTtft} /></strong>
             <StatDetail
               title={stats
                 ? `平均总耗时 ${formatDuration(stats.avgDuration)} · 平均输出 ${formatTokensPerSecond(stats.avgOutputTokensPerSecond)}（合格请求的全部输出 Token（含思考）除以上游首包后的总响应时间）`
                 : undefined}
               parts={stats
-                ? [`总耗时 ${formatDuration(stats.avgDuration)}`, `输出 ${formatTokensPerSecond(stats.avgOutputTokensPerSecond)}`]
+                ? [<>总耗时 <DurationValue milliseconds={stats.avgDuration} limits={TOTAL_DURATION_LIMITS_MS} /></>, `输出 ${formatTokensPerSecond(stats.avgOutputTokensPerSecond)}`]
                 : [statPending]}
             />
           </div>
@@ -2180,7 +2305,7 @@ const RequestLogSummary = memo(function RequestLogSummary({ stats, statsLoading 
       </Card>
       <Card>
         <div className="request-log-stat">
-          <span className="request-log-stat-icon is-orange"><IconCoins aria-hidden="true" /></span>
+          <span className="request-log-stat-icon"><IconCoins aria-hidden="true" /></span>
           <div className="request-log-stat-body">
             <span className="request-log-stat-label">Token 消耗</span>
             <strong className="request-log-stat-value" title={stats ? `${formatTokens(stats.totalTokensSum)} tokens` : undefined}>
@@ -2201,13 +2326,13 @@ const RequestLogSummary = memo(function RequestLogSummary({ stats, statsLoading 
       </Card>
       <Card>
         <div className="request-log-stat">
-          <span className="request-log-stat-icon is-cyan"><IconServerBolt aria-hidden="true" /></span>
+          <span className="request-log-stat-icon"><IconServerBolt aria-hidden="true" /></span>
           <div className="request-log-stat-body">
             <span className="request-log-stat-label">上游首字节</span>
-            <strong className="request-log-stat-value">{stats ? formatDuration(stats.avgUpstreamFirstByte) : "—"}</strong>
+            <strong className="request-log-stat-value"><DurationValue milliseconds={stats?.avgUpstreamFirstByte} /></strong>
             <StatDetail
               parts={stats
-                ? [`路由准备 ${formatDuration(stats.avgRouterPreUpstream)}`, `响应头 ${formatDuration(stats.avgUpstreamHeader)}`]
+                ? [<>路由准备 <DurationValue milliseconds={stats.avgRouterPreUpstream} /></>, <>响应头 <DurationValue milliseconds={stats.avgUpstreamHeader} /></>]
                 : [statPending]}
             />
           </div>
@@ -2323,10 +2448,10 @@ const RequestLogStatsCard = memo(function RequestLogStatsCard({
                               {formatTokens(bucket.totalTokensSum)}
                             </Table.Cell>
                             <Table.Cell className="text-right tabular-nums">
-                              {formatDuration(bucket.avgDuration)}
+                              <DurationValue milliseconds={bucket.avgDuration} limits={TOTAL_DURATION_LIMITS_MS} />
                             </Table.Cell>
                             <Table.Cell className="text-right tabular-nums">
-                              {formatDuration(bucket.avgDownstreamFirstContent)}
+                              <DurationValue milliseconds={bucket.avgDownstreamFirstContent} />
                             </Table.Cell>
                           </Table.Row>
                         )}
@@ -2484,104 +2609,105 @@ const RequestLogFacets = memo(function RequestLogFacets({
 });
 
 const RequestLogPagination = memo(function RequestLogPagination({
-  page, pageSize, itemCount, totalCount, hasMore, loading, filters, setPage, children,
-}: {
-  page: number;
-  pageSize: number;
-  itemCount: number;
-  totalCount: number;
-  hasMore: boolean;
-  loading: boolean;
+  filters, setPage, children, ...scope
+}: Omit<RequestLogPaginationInput, "pageJumpInput"> & {
   filters: object;
   setPage: (page: number) => void;
   children: React.ReactNode;
 }) {
+  const { page, pageSize, loading, statsLoading } = scope;
   const [pageJumpInput, setPageJumpInput] = useState(String(page));
   useEffect(() => setPageJumpInput(String(page)), [page, pageSize, filters]);
-  const firstVisible = itemCount ? (page - 1) * pageSize + 1 : 0;
-  const lastVisible = itemCount ? firstVisible + itemCount - 1 : 0;
-  const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
-  const jumpPage = Number(pageJumpInput);
-  const validJumpPage = /^\d+$/.test(pageJumpInput) && Number.isSafeInteger(jumpPage)
-    && jumpPage >= 1 && jumpPage <= totalPages;
+  const pagination = resolveRequestLogPagination({ ...scope, pageJumpInput });
   const goToPage = (nextPage: number) => {
-    if (loading || !Number.isSafeInteger(nextPage) || nextPage < 1 || nextPage > totalPages) return;
+    if (!pagination.canNavigateToPage(nextPage)) return;
     setPageJumpInput(String(nextPage));
     setPage(nextPage);
   };
   return (
     <div className="request-log-pagination">
       <span className="request-log-pagination-summary">
-        共 {totalCount.toLocaleString()} 条 · 当前显示 {firstVisible.toLocaleString()}–{lastVisible.toLocaleString()} 条 · 第 {page} / {totalPages} 页
+        {pagination.summaryText}
       </span>
       <div className="request-log-pagination-controls">
         {children}
         <Pagination size="sm" aria-label="请求日志分页" className="w-auto">
-          <Pagination.Content>
-            <Pagination.Item>
-              <Pagination.Previous
-                isDisabled={loading || page <= 1}
-                aria-label="上一页"
-                onPress={() => goToPage(page - 1)}
-              >
-                <Pagination.PreviousIcon />
-              </Pagination.Previous>
-            </Pagination.Item>
-            {paginationItems(page, totalPages).map((entry, index) =>
-              entry === "ellipsis" ? (
-                <Pagination.Item key={`ellipsis-${index}`}>
-                  <Pagination.Ellipsis />
-                </Pagination.Item>
-              ) : (
-                <Pagination.Item key={entry}>
-                  <Pagination.Link
-                    isActive={entry === page}
-                    isDisabled={loading}
-                    aria-label={`第 ${entry} 页`}
-                    onPress={() => goToPage(entry)}
-                  >
-                    {entry}
-                  </Pagination.Link>
-                </Pagination.Item>
-              ),
-            )}
-            <Pagination.Item>
-              <Pagination.Next
-                isDisabled={loading || page >= totalPages || !hasMore}
-                aria-label="下一页"
-                onPress={() => goToPage(page + 1)}
-              >
-                <Pagination.NextIcon />
-              </Pagination.Next>
-            </Pagination.Item>
-          </Pagination.Content>
-        </Pagination>
-        <form
-          className="request-log-page-jump"
-          aria-label="跳转页码"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (validJumpPage) goToPage(jumpPage);
-          }}
-        >
-          <span>前往</span>
-          <Input
-            aria-label="跳转到指定页"
-            className="w-16"
-            type="text"
-            inputMode="numeric"
-            pattern="[0-9]+"
-            title={`请输入 1 到 ${totalPages} 之间的整数页码`}
-            value={pageJumpInput}
-            disabled={loading}
-            aria-invalid={pageJumpInput !== "" && !validJumpPage}
-            onChange={(event) => setPageJumpInput(event.target.value)}
-          />
-          <span>页</span>
-          <Button type="submit" variant="outline" size="sm" disabled={loading || !validJumpPage}>
-            跳转
-          </Button>
-        </form>
+            <Pagination.Content>
+              <Pagination.Item>
+                <Pagination.Previous
+                  isDisabled={!pagination.canGoPrevious}
+                  aria-label="上一页"
+                  onPress={() => goToPage(page - 1)}
+                >
+                  <Pagination.PreviousIcon />
+                </Pagination.Previous>
+              </Pagination.Item>
+              {pagination.pageEntries.map((entry, index) =>
+                entry === "ellipsis" ? (
+                  <Pagination.Item key={`ellipsis-${index}`}>
+                    <Pagination.Ellipsis />
+                  </Pagination.Item>
+                ) : (
+                  <Pagination.Item key={entry}>
+                    <Pagination.Link
+                      isActive={entry === page}
+                      isDisabled={loading}
+                      aria-label={`第 ${entry} 页`}
+                      onPress={() => goToPage(entry)}
+                    >
+                      {entry}
+                    </Pagination.Link>
+                  </Pagination.Item>
+                ),
+              )}
+              <Pagination.Item>
+                <Pagination.Next
+                  isDisabled={!pagination.canGoNext}
+                  aria-label="下一页"
+                  onPress={() => goToPage(page + 1)}
+                >
+                  <Pagination.NextIcon />
+                </Pagination.Next>
+              </Pagination.Item>
+            </Pagination.Content>
+          </Pagination>
+          <form
+            className="request-log-page-jump"
+            aria-label="跳转页码"
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (pagination.validJumpPage) goToPage(pagination.jumpPage);
+            }}
+          >
+            <span>前往</span>
+            <Input
+              aria-label="跳转到指定页"
+              className="w-16"
+              type="text"
+              inputMode="numeric"
+              pattern="[0-9]+"
+              title={
+                pagination.totalPages !== null
+                  ? `请输入 1 到 ${pagination.totalPages} 之间的整数页码`
+                  : statsLoading
+                    ? "正在统计总页数，暂不可跳转指定页"
+                    : "总数暂不可用，请使用上一页或下一页翻页"
+              }
+              value={pageJumpInput}
+              disabled={loading || !pagination.canJumpToArbitraryPage}
+              aria-invalid={pagination.canJumpToArbitraryPage && pageJumpInput !== "" && !pagination.validJumpPage}
+              onChange={(event) => setPageJumpInput(event.target.value)}
+            />
+            <span>页</span>
+            <Button
+              type="submit"
+              variant="outline"
+              size="sm"
+              disabled={loading || !pagination.canJumpToArbitraryPage || !pagination.validJumpPage}
+            >
+              跳转
+            </Button>
+          </form>
       </div>
     </div>
   );
@@ -2668,7 +2794,7 @@ const RequestLogDetailDrawer = memo(function RequestLogDetailDrawer({
   return (
     <Drawer open={selectedItem != null} onOpenChange={(open) => { if (!open) setSelectedItem(null); }}>
       {selectedItem ? (
-        <DrawerContent className="w-[640px]" container={standalone ? null : container}>
+        <DrawerContent className="request-log-drawer w-[640px]" container={standalone ? null : container}>
           <DrawerHeader>
             <div className="request-log-detail-title">
               <DrawerTitle>请求详情</DrawerTitle>
@@ -2678,7 +2804,7 @@ const RequestLogDetailDrawer = memo(function RequestLogDetailDrawer({
                   color: "default" as const,
                 };
                 return (
-                  <Chip size="sm" variant={chipVariant(pres.color)} color={pres.color}>
+                  <Chip size="sm" variant={pres.color === "default" ? "secondary" : "soft"} color={pres.color}>
                     {pres.label}
                   </Chip>
                 );
@@ -2697,35 +2823,35 @@ const RequestLogDetailDrawer = memo(function RequestLogDetailDrawer({
               <section className="request-log-panel" aria-label="耗时">
                 <div className="request-log-panel-head">
                   <h4 className="request-log-panel-title">端到端耗时分解</h4>
-                  <strong className="request-log-panel-figure">{formatDuration(selectedItem.totalDurationMs)}</strong>
+                  <strong className="request-log-panel-figure"><DurationValue milliseconds={selectedItem.totalDurationMs} limits={TOTAL_DURATION_LIMITS_MS} /></strong>
                 </div>
                 <div className="request-log-rows">
                   <div className="request-log-kv">
                     <span>端到端首内容 (TTFT)</span>
-                    <strong className="is-accent">{formatDuration(selectedItem.downstreamFirstContentMs ?? selectedItem.ttftMs)}</strong>
+                    <strong className="is-accent"><DurationValue milliseconds={selectedItem.downstreamFirstContentMs ?? selectedItem.ttftMs} /></strong>
                   </div>
                   {selectedItem.routerPreUpstreamMs != null ? (
                     <div className="request-log-kv">
                       <span>路由前置耗时</span>
-                      <strong>{formatDuration(selectedItem.routerPreUpstreamMs)}</strong>
+                      <strong><DurationValue milliseconds={selectedItem.routerPreUpstreamMs} /></strong>
                     </div>
                   ) : null}
                   {selectedItem.upstreamFirstByteMs != null ? (
                     <div className="request-log-kv">
                       <span>上游首包耗时</span>
-                      <strong>{formatDuration(selectedItem.upstreamFirstByteMs)}</strong>
+                      <strong><DurationValue milliseconds={selectedItem.upstreamFirstByteMs} /></strong>
                     </div>
                   ) : null}
                   {selectedItem.upstreamHeaderMs != null ? (
                     <div className="request-log-kv">
                       <span>上游响应头耗时</span>
-                      <strong>{formatDuration(selectedItem.upstreamHeaderMs)}</strong>
+                      <strong><DurationValue milliseconds={selectedItem.upstreamHeaderMs} /></strong>
                     </div>
                   ) : null}
                   {selectedItem.queueDelayMs > 0 ? (
                     <div className="request-log-kv">
                       <span>排队延迟</span>
-                      <strong className="is-warning">{formatDuration(selectedItem.queueDelayMs)}</strong>
+                      <strong className="is-warning"><DurationValue milliseconds={selectedItem.queueDelayMs} /></strong>
                     </div>
                   ) : null}
                   <div className="request-log-kv" title="全部输出 Token（含思考）除以上游首包后的响应时间；计时不完整或输出样本不足时未知">
@@ -2821,8 +2947,7 @@ const RequestLogDetailDrawer = memo(function RequestLogDetailDrawer({
                     <dd>
                       <Chip
                         size="sm"
-                        variant={chipVariant(protocolChipColor(selectedItem.upstreamTransport))}
-                        color={protocolChipColor(selectedItem.upstreamTransport)}
+                        variant="soft" color="accent"
                       >
                         {selectedItem.upstreamTransport === "http_sse" ? "SSE" : (selectedItem.upstreamTransport || "—").toUpperCase()}
                       </Chip>

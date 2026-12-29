@@ -44,13 +44,7 @@ class FakeElement extends FakeElementCore {
     return selectors.some((candidate) => (
       candidate === "[data-turn-key]" && this.hasAttribute("data-turn-key")
     ) || (
-      candidate === "[data-message-author-role]" && this.hasAttribute("data-message-author-role")
-    ) || (
-      candidate === "[data-testid=conversation-turn]" && this.getAttribute("data-testid") === "conversation-turn"
-    ) || (
-      candidate === "[data-testid=\"conversation-turn\"]" && this.getAttribute("data-testid") === "conversation-turn"
-    ) || (
-      candidate === "[data-message-id]" && this.hasAttribute("data-message-id")
+      candidate === '[data-message-author-role="user"]' && this.getAttribute("data-message-author-role") === "user"
     ));
   }
 
@@ -199,8 +193,8 @@ function loadInjection({
     },
     querySelector(selector) {
       if (selector in sessionElements) return sessionElements[selector][0] || null;
-      if (selector === "[data-conversation-id]" && sessionId) {
-        return new FakeElement({ "data-conversation-id": sessionId });
+      if (selector === "[data-above-composer-conversation-id]" && sessionId) {
+        return new FakeElement({ "data-above-composer-conversation-id": sessionId });
       }
       return null;
     },
@@ -209,18 +203,8 @@ function loadInjection({
       if (selector === "[data-turn-key]") {
         return rows.filter((row) => !row.removed && row.hasAttribute("data-turn-key"));
       }
-      if (selector === "[data-turn-key], [data-message-author-role], [data-testid=conversation-turn], [data-message-id]") {
-        return rows.filter((row) => !row.removed && row.matches(selector));
-      }
       if (selector === "[data-codey-message-id]") {
         return rows.filter((row) => !row.removed && row.dataset.codeyMessageId);
-      }
-      if (
-        selector === "[data-message-id]"
-        || selector === "[data-testid=conversation-turn]"
-        || selector === "[data-testid=\"conversation-turn\"]"
-      ) {
-        return rows.filter((row) => !row.removed && row.matches(selector));
       }
       if (selector === ".codey-message-selected[data-codey-message-id]") {
         return rows.filter((row) => (
@@ -310,7 +294,7 @@ function loadInjection({
       return now;
     }
   }
-  vm.runInNewContext(source, {
+  const context = vm.createContext({
     __codeyAppServerManagers: appServerManagers,
     Map,
     atob: (value) => Buffer.from(value, "base64").toString("binary"),
@@ -339,6 +323,8 @@ function loadInjection({
     URLSearchParams,
     window,
   });
+  const disposeSymbol = vm.runInContext("Symbol.dispose", context);
+  vm.runInContext(source, context);
   rows.forEach((row) => {
     row.dataset.codeyMessageId = window.__codeyGetMessageId(row);
   });
@@ -358,6 +344,7 @@ function loadInjection({
     alerts,
     bridgeCalls,
     confirmations,
+    disposeSymbol,
     document,
     emitMutations: (mutations) => mutationHandler?.(mutations),
     flushTimers: () => {
@@ -432,16 +419,13 @@ test("reconciles the current session through AppServerManager without a completi
 test("uses the visible retained session for initial reconciliation", async () => {
   const events = [];
   const hidden = new FakeElement({
-    "data-conversation-id": "session-hidden",
+    "data-above-composer-conversation-id": "session-hidden",
   });
   hidden.layoutHidden = true;
   const visible = new FakeElement({
-    "data-conversation-id": "session-visible",
+    "data-above-composer-conversation-id": "session-visible",
   });
-  const selector = [
-    "[data-above-composer-conversation-id]",
-    "[data-conversation-id]",
-  ].join(", ");
+  const selector = "[data-above-composer-conversation-id]";
   loadInjection({
     codexSessionController: createRecoveryController(events),
     sessionElements: {
@@ -559,6 +543,23 @@ test("MCP reload prefers the patched AppServerRequestClient over fiber discovery
   assert.equal((await runtime.window.__codeyReloadMcpServers()).ok, true);
   assert.equal(JSON.stringify(requests), JSON.stringify([["config/mcpServer/reload", {}]]));
   assert.equal(runtime.window.__codeyCodexSessionController, null);
+});
+
+test("local usage and MCP reload never borrow a remote client or replay a failed request", async () => {
+  const runtime = loadInjection({ initialSessionId: "" });
+  const calls = [];
+  const clients = runtime.window.__codeyAppServerRequestClients = new Map([
+    ["remote", fakeRpcStub({ sendRequest: (method) => calls.push(method) })],
+  ]);
+  assert.equal((await runtime.window.__codeyReadAccountRateLimits()).status, "unavailable");
+  await assert.rejects(runtime.window.__codeyReloadMcpServers(), { code: "codey_capability_unavailable" });
+  assert.deepEqual(calls, []);
+  clients.set("local", fakeRpcStub({
+    sendRequest: async (method) => { calls.push(method); throw new Error("host rejected request"); },
+  }));
+  await assert.rejects(runtime.window.__codeyReloadMcpServers(), /host rejected request/);
+  await assert.rejects(runtime.window.__codeyReadAccountRateLimits(), /host rejected request/);
+  assert.deepEqual(calls, ["config/mcpServer/reload", "account/rateLimits/read"]);
 });
 
 test("MCP reload awaits the native request without restarting or resuming a task", async () => {
@@ -809,13 +810,7 @@ test("deletion uses the visible composer and excludes selected rows in cached co
     hiddenTurnIds: ["old-turn"],
     selectedTurnIds: ["old-turn", "current-turn"],
     sessionElements: {
-      "[data-above-composer-conversation-id], [data-conversation-id]": [
-        hiddenComposer,
-        visibleComposer,
-        hiddenConversation,
-      ],
       "[data-above-composer-conversation-id]": [hiddenComposer, visibleComposer],
-      "[data-conversation-id]": [hiddenConversation],
     },
     codexSessionController: createRecoveryController([], {
       async prepareMessageDeletion(sessionId) { discarded.push(sessionId); },
@@ -982,14 +977,13 @@ test("removes a hard-deleted turn remounted during the in-place update", async (
   assert.deepEqual(runtime.getVisibleTurnIds(), ["turn-2"]);
 });
 
-test("removes a hard-deleted fallback row before showing success", async () => {
+test("removes a hard-deleted remounted turn row before showing success", async () => {
   let runtime;
   let remountedRow;
   const controller = createRecoveryController([], {
     async finishMessageDeletion() {
       remountedRow = new FakeElement({
-        "data-message-id": "turn-1",
-        "data-testid": "conversation-turn",
+        "data-turn-key": "turn-1",
       });
       runtime.appendExistingRow(remountedRow);
     },
@@ -1140,14 +1134,14 @@ test("deletes an interrupted turn and its userless continuation as one logical r
   const wrapper = new TreeElement({ "data-message-author-role": "assistant" });
   wrapper.isConnected = true;
   const interrupted = wrapper.appendChild(attachReactTurn(new TreeElement({
-    "data-turn-key": "history-content:tail:1:local:temporary-interrupted",
+    "data-turn-key": "history-content:turn:stable-interrupted-turn",
   }), {
     items: [{ type: "userMessage" }, { type: "commandExecution" }],
     status: "interrupted",
     turnId: "stable-interrupted-turn",
   }));
   const continued = wrapper.appendChild(attachReactTurn(new TreeElement({
-    "data-turn-key": "history-content:tail:0:local:temporary-continued",
+    "data-turn-key": "history-content:turn:stable-continued-turn",
   }), {
     items: [{ type: "commandExecution" }, { type: "final_answer" }],
     status: "completed",
@@ -1200,123 +1194,6 @@ test("does not mistake a response id for a stable tail turn id", () => {
   };
 
   assert.equal(runtime.window.__codeyGetMessageId(row), tailKey);
-});
-
-test("upgrades an installed tail selector when React hydrates its stable turn id", () => {
-  const runtime = loadInjection({ turnIds: [] });
-  const tailKey = "history-content:tail:0:local:temporary-tail";
-  const row = new TreeElement({ "data-turn-key": tailKey });
-  row.isConnected = true;
-
-  runtime.window.__codeyInstallMessageSelection(row);
-  assert.equal(row.dataset.codeyMessageId, tailKey);
-
-  row.__reactProps$test = {
-    children: { props: { entry: { turnId: "hydrated-stable-turn" } } },
-  };
-  runtime.window.__codeyInstallMessageSelection(row);
-
-  assert.equal(row.dataset.codeyMessageId, "hydrated-stable-turn");
-});
-
-test("regroups a selected interrupted request when its tail continuation hydrates", () => {
-  const runtime = loadInjection({ turnIds: [] });
-  const wrapper = new TreeElement();
-  wrapper.isConnected = true;
-  const interrupted = wrapper.appendChild(attachReactTurn(new TreeElement({
-    "data-turn-key": "turn-before-tail",
-  }), {
-    items: [{ type: "userMessage" }],
-    status: "interrupted",
-  }));
-  const tailKey = "history-content:tail:0:local:temporary-continuation";
-  const continued = wrapper.appendChild(new TreeElement({ "data-turn-key": tailKey }));
-
-  runtime.window.__codeyInstallMessageSelection(wrapper);
-  messageSelectButton(interrupted).dispatchEvent({
-    type: "click",
-    preventDefault() {},
-    stopPropagation() {},
-  });
-  assert.equal(continued.dataset.codeyLogicalTurn, "anchor");
-
-  attachReactTurn(continued, {
-    items: [{ type: "commandExecution" }],
-    status: "completed",
-    turnId: "hydrated-continuation",
-  });
-  runtime.window.__codeyInstallMessageSelection(wrapper);
-
-  assert.equal(continued.dataset.codeyMessageId, "hydrated-continuation");
-  assert.equal(continued.dataset.codeyLogicalTurn, "continuation");
-  assert.equal(messageSelectButton(continued).hidden, true);
-  assert.equal(interrupted.classList.contains("codey-message-selected"), true);
-  assert.equal(continued.classList.contains("codey-message-selected"), true);
-});
-
-test("replaces a grouped tail placeholder with its hydrated stable turn id", async () => {
-  const runtime = loadInjection({
-    turnIds: [],
-    codexSessionController: createRecoveryController([]),
-    bridgeHandler: async (path) => (
-      path === "/session/delete-messages"
-        ? {
-          status: "ok",
-          deleted: 2,
-          resolvedMessageIds: ["turn-tail-origin", "turn-tail-stable"],
-        }
-        : { status: "ok" }
-    ),
-  });
-  const wrapper = new TreeElement();
-  wrapper.isConnected = true;
-  const interrupted = wrapper.appendChild(attachReactTurn(new TreeElement({
-    "data-turn-key": "turn-tail-origin",
-  }), {
-    items: [{ type: "userMessage" }],
-    status: "interrupted",
-  }));
-  const tailKey = "history-content:tail:0:local:temporary-grouped-tail";
-  const continued = wrapper.appendChild(attachReactTurn(new TreeElement({
-    "data-turn-key": tailKey,
-  }), {
-    items: [{ type: "commandExecution" }],
-    status: "completed",
-    turnId: tailKey,
-  }));
-  runtime.appendExistingRow(interrupted);
-  runtime.appendExistingRow(continued);
-  runtime.window.__codeyInstallMessageSelection(wrapper);
-  assert.deepEqual(JSON.parse(interrupted.dataset.codeyMessageIds), [
-    "turn-tail-origin",
-    tailKey,
-  ]);
-  messageSelectButton(interrupted).dispatchEvent({
-    type: "click",
-    preventDefault() {},
-    stopPropagation() {},
-  });
-
-  attachReactTurn(continued, {
-    items: [{ type: "commandExecution" }, { type: "final_answer" }],
-    status: "completed",
-    turnId: "turn-tail-stable",
-  });
-  runtime.window.__codeyInstallMessageSelection();
-
-  assert.deepEqual(JSON.parse(interrupted.dataset.codeyMessageIds), [
-    "turn-tail-origin",
-    "turn-tail-stable",
-  ]);
-  assert.equal(continued.classList.contains("codey-message-selected"), true);
-  await runtime.window.__codeyDeleteSelectedMessages();
-  const deletion = runtime.bridgeCalls.find(
-    (call) => call.path === "/session/delete-messages",
-  );
-  assert.deepEqual(JSON.parse(JSON.stringify(deletion?.payload)), {
-    sessionId: "session-1",
-    messageIds: ["turn-tail-origin", "turn-tail-stable"],
-  });
 });
 
 test("waits for non-user continuation content before grouping an empty hydrated tail", () => {
@@ -1805,64 +1682,6 @@ test("keeps the origin selected when a continuation row is reused for a new user
   assert.deepEqual(runtime.getVisibleTurnIds(), ["turn-reuse-new-user"]);
 });
 
-test("keeps an explicitly mismatched continuation reference in a separate group", async () => {
-  const runtime = loadInjection({
-    turnIds: [],
-    codexSessionController: createRecoveryController([]),
-    bridgeHandler: async (path) => (
-      path === "/session/delete-messages"
-        ? {
-          status: "ok",
-          deleted: 1,
-          resolvedMessageIds: ["turn-explicit-continuation"],
-        }
-        : { status: "ok" }
-    ),
-  });
-  const wrapper = new TreeElement();
-  wrapper.isConnected = true;
-  const interrupted = wrapper.appendChild(attachReactTurn(new TreeElement({
-    "data-turn-key": "turn-explicit-origin",
-  }), {
-    items: [{ type: "userMessage" }],
-    status: "interrupted",
-  }));
-  const continued = wrapper.appendChild(attachReactTurn(new TreeElement({
-    "data-turn-key": "turn-explicit-continuation",
-  }), {
-    items: [{ type: "commandExecution" }],
-    status: "completed",
-  }));
-  runtime.appendExistingRow(interrupted);
-  runtime.appendExistingRow(continued);
-  runtime.window.__codeyInstallMessageSelection(wrapper);
-  assert.equal(continued.dataset.codeyLogicalTurn, "continuation");
-
-  continued.__reactProps$test.children.props.entry.turn.resumedFromTurnId = "turn-other-origin";
-  runtime.window.__codeyInstallMessageSelection();
-
-  assert.equal(interrupted.dataset.codeyLogicalTurn, "anchor");
-  assert.equal(continued.dataset.codeyLogicalTurn, "anchor");
-  assert.equal(messageSelectButton(continued).hidden, false);
-  assert.deepEqual(JSON.parse(continued.dataset.codeyMessageIds), [
-    "turn-explicit-continuation",
-  ]);
-
-  messageSelectButton(continued).dispatchEvent({
-    type: "click",
-    preventDefault() {},
-    stopPropagation() {},
-  });
-  await runtime.window.__codeyDeleteSelectedMessages();
-  const deletion = runtime.bridgeCalls.find(
-    (call) => call.path === "/session/delete-messages",
-  );
-  assert.deepEqual(JSON.parse(JSON.stringify(deletion?.payload)), {
-    sessionId: "session-1",
-    messageIds: ["turn-explicit-continuation"],
-  });
-});
-
 test("invalidates a cached group when a non-member turn appears between its rows", () => {
   const runtime = loadInjection({ turnIds: [] });
   const wrapper = new TreeElement();
@@ -2188,24 +2007,30 @@ test("rescans every canonical sibling inside one newly added subtree", () => {
   assert.equal(second.dataset.codeyMessageId, "turn-new-second");
 });
 
-test("installs selection on mixed Codex turn row shapes", () => {
+test("installs selection only on canonical data-turn-key turn rows and ignores legacy non-turn-key wrappers", () => {
   const runtime = loadInjection({
     turnIds: ["turn-keyed"],
   });
-  const reactOnlyRow = new FakeElement({
+  const canonicalRow = new FakeElement({
+    "data-turn-key": "history-content:turn:react-turn",
     "data-testid": "conversation-turn",
   });
-  reactOnlyRow.__reactFiber$test = {
+  const legacyNonTurnKeyRow = new FakeElement({
+    "data-testid": "conversation-turn",
+  });
+  legacyNonTurnKeyRow.__reactFiber$test = {
     memoizedProps: {
-      turn: { id: "history-content:turn:react-turn" },
+      turn: { id: "history-content:turn:legacy-row" },
     },
     return: null,
   };
-  runtime.appendExistingRow(reactOnlyRow);
+  runtime.appendExistingRow(canonicalRow);
+  runtime.appendExistingRow(legacyNonTurnKeyRow);
 
   runtime.window.__codeyInstallMessageSelection();
 
-  assert.equal(reactOnlyRow.dataset.codeyMessageId, "react-turn");
+  assert.equal(canonicalRow.dataset.codeyMessageId, "react-turn");
+  assert.equal(legacyNonTurnKeyRow.dataset.codeyMessageId, undefined);
 });
 
 test("extracts message ids from React turn state when DOM attributes omit ids", () => {
@@ -2387,6 +2212,68 @@ test("exports a session through ordered chunks and finalizes the transfer", asyn
   assert.equal(button.disabled, false);
 });
 
+test("session export rejects empty or inconsistent chunks before writing", async () => {
+  for (const data of ["", "eA=="]) {
+    const written = [];
+    let aborted = false;
+    let reads = 0;
+    const runtime = loadInjection({
+      bridgeHandler: async (path) => {
+        if (path === "/session/export/start") {
+          return { status: "ready", transferId: "export", filename: "session.json", size: 2 };
+        }
+        if (path === "/session/export/chunk" && ++reads === 1) {
+          return { status: "ok", offset: 0, nextOffset: 0, data, done: false };
+        }
+        return { status: "failed" };
+      },
+    });
+    runtime.window.showSaveFilePicker = async () => ({
+      createWritable: async () => ({
+        abort: async () => { aborted = true; },
+        write: async bytes => written.push(bytes),
+      }),
+    });
+    const row = new FakeElement({ "data-app-action-sidebar-thread-id": "019f8339-ddc1-7652-8922-13e2b52d0d00" });
+    await runtime.window.__codeyExportSession(row, new FakeElement());
+    assert.equal(reads, 1);
+    assert.deepEqual(written, []);
+    assert.equal(aborted, true);
+    assert.ok(runtime.bridgeCalls.some(call => call.path === "/session/export/abort"));
+  }
+});
+
+test("session import reads the exact byte ranges and aborts a truncated slice", async () => {
+  for (const truncate of [false, true]) {
+    const chunks = [];
+    const source = Buffer.from("abc中文");
+    const runtime = loadInjection({
+      bridgeHandler: async (path, payload) => {
+        if (path === "/session/import/start") return { status: "ready", transferId: "t", chunkSize: 4, maxBytes: 120 };
+        if (path === "/session/import/chunk") {
+          const bytes = Buffer.from(payload.data, "base64");
+          chunks.push(bytes);
+          if (!bytes.length) return { status: "failed" };
+          return { status: "ok", nextOffset: payload.offset + bytes.length };
+        }
+        return { status: "imported", sessionId: "saved" };
+      },
+      codexSignalDispatcher: async () => {},
+    });
+    await runtime.window.__codeyImportSessionFile("", {
+      size: source.length,
+      slice: (start, end) => ({
+        arrayBuffer: async () => Uint8Array.from(truncate && start ? [] : source.subarray(start, end)).buffer,
+      }),
+    }, new FakeElement());
+    const paths = runtime.bridgeCalls.map(call => call.path);
+    assert.equal(paths.includes("/session/import/abort"), truncate);
+    assert.equal(paths.includes("/session/import/finish"), !truncate);
+    assert.deepEqual(chunks.map(chunk => chunk.length), truncate ? [4] : [4, 4, 1]);
+    if (!truncate) assert.deepEqual(Buffer.concat(chunks), source);
+  }
+});
+
 test("refreshes Codex recent sessions after importing instead of reloading", async () => {
   let refreshCount = 0;
   const runtime = loadInjection({
@@ -2509,7 +2396,6 @@ function loadHostedManagerInjection(handlers, options = {}) {
     return Promise.resolve().then(() => handler(...args));
   }]));
   let current = { status: "ready", client: { hostId: "local", rpc: fakeRpcStub(rpcHandlers) } };
-  let connectionReads = 0;
   const scope = {
     query: null,
     node: { familyBindings: new Map([[account, new Map([["local", {}]])], [connection, new Map([["local", {}]])]]) },
@@ -2518,7 +2404,6 @@ function loadHostedManagerInjection(handlers, options = {}) {
       assert.equal(hostId, "local");
       if (family === account) return { hostId, rpc: fakeRpcStub({}) };
       assert.equal(family, connection);
-      connectionReads += 1;
       return current;
     },
     set() { throw Error("discovery must not change signals"); },
@@ -2535,7 +2420,6 @@ function loadHostedManagerInjection(handlers, options = {}) {
   return {
     ...runtime,
     calls,
-    connectionReads: () => connectionReads,
     imports: () => imports,
     setConnection: (value) => { current = value; },
   };
@@ -2565,19 +2449,6 @@ test("hosted AppServerManager serves MCP reload, usage, and refresh through its 
   assert.deepEqual(replaced, ["config/mcpServer/reload"]);
   runtime.setConnection({ status: "disconnected", client: null });
   await assert.rejects(runtime.window.__codeyReloadMcpServers(), /宿主会话接口未连接/);
-});
-
-test("hosted AppServerManager rejects page-only capabilities once without rescanning", async () => {
-  const runtime = loadHostedManagerInjection({ sendRequest: () => assert.fail("must not send") });
-  for (const feature of ["modelRouting", "modelRouting"]) {
-    await assert.rejects(
-      runtime.window.__codeyLoadCodexSessionController({ feature }),
-      (error) => error.code === "codey_capability_unavailable" && /桌面宿主进程/.test(error.message),
-    );
-  }
-  assert.equal(runtime.window.__codeyLoadCodexRequestClient, undefined);
-  assert.equal(runtime.connectionReads(), 1, "only the first discovery scans React");
-  assert.equal(runtime.imports(), 0);
 });
 
 function hostedReconcileHandlers(overrides = {}) {
@@ -2795,4 +2666,77 @@ test("hosted deletion hides the deleted turns at once and reloads the conversati
   assert.equal(runtime.getTurnRow(1).dataset.codeyHardDeleted, undefined);
   assert.deepEqual(runtime.alerts, []);
   assert.equal(runtime.getReloadCount(), 0);
+});
+
+test("hosted RPC stub registered on __codeyAppServerRequestClients bypasses React fiber discovery and follows reconnects", async () => {
+  const firstCalls = [];
+  const secondCalls = [];
+  const runtime = loadInjection({ initialSessionId: "" });
+  const firstStub = fakeRpcStub({
+    getThreadExecutionState: (id) => {
+      firstCalls.push(["getThreadExecutionState", id]);
+      return { inProgress: false, activeTurnId: null };
+    },
+    unsubscribeInactiveConversation: (id) => { firstCalls.push(["unsubscribeInactiveConversation", id]); },
+    sendRequest: (method, params) => {
+      firstCalls.push(["sendRequest", method, params]);
+      return { status: "unsubscribed" };
+    },
+    refreshRecentConversations: () => { firstCalls.push(["refreshRecentConversations"]); },
+  });
+  const secondStub = fakeRpcStub({
+    refreshRecentConversations: () => { secondCalls.push(["refreshRecentConversations"]); },
+  });
+  runtime.window.__codeyAppServerRequestClients = new Map([["local", firstStub]]);
+
+  const deletionController = await runtime.window.__codeyLoadCodexSessionController({ feature: "deleteMessages" });
+  const reconcileController = await runtime.window.__codeyLoadCodexSessionController({ feature: "reconcile" });
+  const refreshController = await runtime.window.__codeyLoadCodexSessionController({ feature: "refresh" });
+  assert.equal(deletionController.manager, reconcileController.manager);
+  assert.equal(deletionController.manager, refreshController.manager);
+  assert.equal(deletionController.reloadsConversationAfterDeletion, true);
+
+  await deletionController.prepareMessageDeletion("thread-fast");
+  await refreshController.refreshRecentConversations();
+  assert.deepEqual(
+    firstCalls.map(([name, arg]) => [name, arg]),
+    [
+      ["getThreadExecutionState", "thread-fast"],
+      ["unsubscribeInactiveConversation", "thread-fast"],
+      ["sendRequest", "thread/unsubscribe"],
+      ["refreshRecentConversations", undefined],
+    ],
+  );
+
+  runtime.window.__codeyAppServerRequestClients.set("local", secondStub);
+  await refreshController.refreshRecentConversations();
+  assert.deepEqual(secondCalls, [["refreshRecentConversations"]]);
+
+  runtime.window.__codeyAppServerRequestClients.delete("local");
+  await assert.rejects(refreshController.refreshRecentConversations(), /宿主会话接口未连接/);
+  // Deleting "local" invalidates the cached request-clients hosted proxy so discovery does not keep reusing a dead handle.
+  await assert.rejects(
+    runtime.window.__codeyLoadCodexSessionController({ feature: "refresh" }),
+    { code: "codey_capability_unavailable" },
+  );
+});
+
+test("hosted account/rateLimits/read rejection propagates after one RPC without falling back to controller discovery", async () => {
+  const runtime = loadInjection({ initialSessionId: "" });
+  runtime.window.__codeyAppServerManagerHosted = true;
+  let calls = 0;
+  let disposed = 0;
+  runtime.window.__codeyAppServerRequestClients = new Map([
+    ["local", {
+      sendRequest(method) {
+        if (method === "account/rateLimits/read") calls += 1;
+        const pending = Promise.reject(new Error("401 unauthorized"));
+        pending[runtime.disposeSymbol] = () => { disposed += 1; };
+        return pending;
+      },
+    }],
+  ]);
+  await assert.rejects(runtime.window.__codeyReadAccountRateLimits(), /401 unauthorized/);
+  assert.equal(calls, 1, "hosted rate limit rejection must not resend via controller fallback");
+  assert.equal(disposed, 1, "rejected RpcPromise handle must be disposed");
 });

@@ -1,10 +1,14 @@
 import { memo, type CSSProperties } from "react";
 import {
   IconAdjustments,
+  IconBellOff,
+  IconCpu2,
   IconHelpCircle,
   IconInfoCircle,
   IconNetwork,
+  IconPaw,
   IconPhotoSearch,
+  IconShieldCode,
   IconTerminal2,
   IconUsersGroup,
   IconWorldSearch,
@@ -13,7 +17,7 @@ import {
 
 import type {
   Config,
-  FastContextToolsStatus,
+  OlemStatus,
   SubagentRoleId,
 } from "./App.types";
 import {
@@ -25,6 +29,7 @@ import {
   Tooltip,
 } from "./components/ui";
 import { ModelCombobox } from "./components/ModelCombobox";
+import { OlemFileTools } from "./OlemFileTools";
 import { routeProviderId } from "./modelRoutes";
 import {
   resolveSubagentModelOption,
@@ -32,7 +37,6 @@ import {
 } from "./subagentModels";
 import { SettingsPageHeader } from "./SettingsPageHeader";
 import { validateCodexLaunchProxy } from "./urlValidation";
-import type { DiagnosticStorageTarget } from "./diagnosticStorage";
 import { NotificationChannelsCard } from "./notifications/NotificationChannelsCard";
 import type { NotificationChannel } from "./notifications/types";
 
@@ -51,6 +55,7 @@ const REASONING_EFFORT_LABELS: Record<string, string> = {
   xhigh: "极高",
   max: "最大",
   ultra: "超高",
+  persistent: "持续",
 };
 const DEFAULT_SUBAGENT_TASK = {
   id: "default",
@@ -421,15 +426,18 @@ export const SubagentPolicyCard = memo(SubagentPolicyCardComponent, (prev, next)
 type FeaturePolicyCardProps = {
   active?: boolean;
   config: Config;
-  fastContextToolsStatus: FastContextToolsStatus;
-  isMacClient: boolean;
+  olemStatus: OlemStatus;
+  olemActive: boolean;
+  olemLocalActive?: Config["olemLocal"];
+  savedOlemLocal?: Config["olemLocal"];
   isWindowsClient: boolean;
-  cleanupBusy: boolean;
-  onAnalyzeDiagnosticStorage: (target: DiagnosticStorageTarget) => void;
   popupContainer: HTMLElement | null;
   isBusy: boolean;
   configEditingDisabled: boolean;
   onConfigChange: (config: Config) => void;
+  onToggleOlem: (checked: boolean, source?: { localPath: string | null }) => Promise<boolean>;
+  onCheckOlemUpdate: () => void;
+  onUpdateOlem: () => void;
   onAddChannel?: (channel: NotificationChannel) => Promise<boolean>;
   onChannelChange?: (
     channelId: string,
@@ -463,15 +471,19 @@ const LAUNCH_PROXY_TOOLTIP_CONTENT = (
 
 function FeaturePolicyCardComponent({
   config,
-  fastContextToolsStatus,
-  isMacClient,
+  olemStatus,
+  olemActive,
+  olemLocalActive,
+  savedOlemLocal,
+  active = true,
   isWindowsClient,
-  cleanupBusy,
-  onAnalyzeDiagnosticStorage,
   popupContainer,
   isBusy,
   configEditingDisabled,
   onConfigChange,
+  onToggleOlem,
+  onCheckOlemUpdate,
+  onUpdateOlem,
   onAddChannel,
   onChannelChange,
   onRequestRemoveChannel,
@@ -486,30 +498,6 @@ function FeaturePolicyCardComponent({
   const gpuLaunchModeStyle = {
     "--gpu-mode-offset": `${gpuLaunchModeIndex * 100}%`,
   } as CSSProperties;
-  const fastctxStatusBlocksEmbedded =
-    fastContextToolsStatus.userConfigured ||
-    fastContextToolsStatus.detectionFailed;
-  const fastContextToolsEnabled =
-    config.fastContextTools && !fastctxStatusBlocksEmbedded;
-  const fastctxBlockedReason = fastContextToolsStatus.detectionFailed
-    ? "暂时无法确认 Codex 配置中的 FastCtx 状态，为避免重复加载，Codey 内置 FastCtx 不可开启"
-    : fastContextToolsStatus.userConfigured
-      ? `已检测到 Codex 配置中的 FastCtx${
-          fastContextToolsStatus.serverId
-            ? `（${fastContextToolsStatus.serverId}）`
-            : ""
-        }，为避免重复加载，Codey 内置 FastCtx 不可开启`
-      : "";
-  const fastContextToolsSwitch = (
-    <Switch
-      checked={fastContextToolsEnabled}
-      disabled={configEditingDisabled || fastctxStatusBlocksEmbedded}
-      onCheckedChange={(checked) =>
-        onConfigChange({ ...config, fastContextTools: checked })
-      }
-      aria-label="启用 FastCtx 上下文工具"
-    />
-  );
 
   return (
     <>
@@ -611,6 +599,9 @@ function FeaturePolicyCardComponent({
             {/* GPU 渲染模式：仅 Windows 客户端展示 */}
             {isWindowsClient && (
               <div className={`feature-card gpu-mode-card full-width-card ${gpuLaunchMode.value !== "off" ? "active" : ""}`}>
+                <span className="feature-card-icon" aria-hidden="true">
+                  <IconCpu2 size={15} />
+                </span>
                 <div className="feature-card-header">
                   <div className="feature-card-title">
                     <strong>GPU 渲染模式</strong>
@@ -662,6 +653,9 @@ function FeaturePolicyCardComponent({
             <div
               className={`feature-card ${config.slimCodexPet ? "active" : ""}`}
             >
+              <span className="feature-card-icon" aria-hidden="true">
+                <IconPaw size={15} />
+              </span>
               <div className="feature-card-header">
                 <strong>精简 Codex 宠物模块</strong>
                 <Switch
@@ -682,47 +676,28 @@ function FeaturePolicyCardComponent({
               </div>
             </div>
 
-            <div
-              className={`feature-card ${fastContextToolsEnabled ? "active" : ""}`}
-            >
-              <div className="feature-card-header">
-                <div className="feature-card-title">
-                  <strong>FastCtx 上下文工具</strong>
-                  <Badge variant="secondary" className="font-mono">v0.2.6</Badge>
-                </div>
-                {fastctxStatusBlocksEmbedded ? (
-                  <Tooltip
-                    content={fastctxBlockedReason}
-                    position="top"
-                  >
-                    <span
-                      className="fastctx-disabled-switch-tooltip"
-                      tabIndex={0}
-                      aria-label={fastctxBlockedReason}
-                    >
-                      {fastContextToolsSwitch}
-                    </span>
-                  </Tooltip>
-                ) : (
-                  fastContextToolsSwitch
-                )}
-              </div>
-              <div className="feature-card-body">
-                <small>
-                  {fastctxStatusBlocksEmbedded
-                    ? fastContextToolsStatus.detectionFailed
-                      ? "暂时无法确认 FastCtx 状态，内置工具保持关闭"
-                      : "已检测到已配置的 FastCtx，Codey 不会重复加载内置工具"
-                    : config.fastContextTools
-                      ? "下次启动加载 Codey 内置 FastCtx 文件工具"
-                      : "保持 Codex 默认文件工具，不加载额外 MCP"}
-                </small>
-              </div>
-            </div>
+            <OlemFileTools
+              active={active}
+              status={olemStatus}
+              enabled={config.olemEnabled}
+              local={config.olemLocal ?? null}
+              savedLocal={savedOlemLocal ?? null}
+              running={olemActive}
+              runningLocal={olemLocalActive ?? null}
+              container={popupContainer}
+              busy={isBusy}
+              editingDisabled={configEditingDisabled}
+              onToggle={onToggleOlem}
+              onCheck={onCheckOlemUpdate}
+              onUpdate={onUpdateOlem}
+            />
 
             <div
               className={`feature-card ${config.scopeGuard ? "active" : ""}`}
             >
+              <span className="feature-card-icon" aria-hidden="true">
+                <IconShieldCode size={15} />
+              </span>
               <div className="feature-card-header">
                 <strong>防御性编程控制</strong>
                 <Switch
@@ -744,81 +719,11 @@ function FeaturePolicyCardComponent({
             </div>
 
             <div
-              className={`feature-card ${config.disableTraceLogWrites ? "active" : ""}`}
-            >
-              <div className="feature-card-header">
-                <strong>Trace 日志写盘保护</strong>
-                <div className="feature-card-actions">
-                  <Button
-                    className="feature-action-btn"
-                    size="xs"
-                    disabled={isBusy}
-                    loading={cleanupBusy}
-                    onClick={() => onAnalyzeDiagnosticStorage("trace")}
-                    aria-label="分析并清理 Trace 日志"
-                  >
-                    分析并清理
-                  </Button>
-                  <Switch
-                    checked={config.disableTraceLogWrites}
-                    disabled={configEditingDisabled}
-                    onCheckedChange={(checked) =>
-                      onConfigChange({
-                        ...config,
-                        disableTraceLogWrites: checked,
-                      })
-                    }
-                    aria-label="启用 Codex Trace 日志写盘保护"
-                  />
-                </div>
-              </div>
-              <div className="feature-card-body">
-                <small>阻止 Trace 日志持续写入数据库影响硬盘寿命</small>
-              </div>
-            </div>
-
-            {isMacClient && (
-              <div
-                className={`feature-card ${config.protectCrashpadPending ? "active" : ""}`}
-              >
-                <div className="feature-card-header">
-                  <strong>Crashpad 磁盘保护</strong>
-                  <div className="feature-card-actions">
-                    <Button
-                      className="feature-action-btn"
-                      size="xs"
-                      disabled={isBusy}
-                      loading={cleanupBusy}
-                      onClick={() => onAnalyzeDiagnosticStorage("crashpad")}
-                      aria-label="分析并清理 Crashpad 报告"
-                    >
-                      分析并清理
-                    </Button>
-                    <Switch
-                      checked={config.protectCrashpadPending}
-                      disabled={configEditingDisabled}
-                      onCheckedChange={(checked) =>
-                        onConfigChange({
-                          ...config,
-                          protectCrashpadPending: checked,
-                        })}
-                      aria-label="启用 Codex Crashpad 磁盘保护"
-                    />
-                  </div>
-                </div>
-                <div className="feature-card-body">
-                  <small>
-                    {config.protectCrashpadPending
-                      ? "待处理崩溃报告超过安全上限时自动收敛，并保留最近写入"
-                      : "仅显示占用和提供手动清理，不执行自动容量保护"}
-                  </small>
-                </div>
-              </div>
-            )}
-
-            <div
               className={`feature-card ${config.hideFullAccessWarning ? "active" : ""}`}
             >
+              <span className="feature-card-icon" aria-hidden="true">
+                <IconBellOff size={15} />
+              </span>
               <div className="feature-card-header">
                 <strong>屏蔽完全访问安全提示</strong>
                 <Switch
@@ -864,11 +769,14 @@ export const FeaturePolicyCard = memo(FeaturePolicyCardComponent, (prev, next) =
   if (prev.active !== next.active) return false;
   return (
     prev.config === next.config &&
-    prev.fastContextToolsStatus === next.fastContextToolsStatus &&
-    prev.isMacClient === next.isMacClient &&
+    prev.olemStatus === next.olemStatus &&
+    prev.olemActive === next.olemActive &&
+    prev.olemLocalActive === next.olemLocalActive &&
+    prev.savedOlemLocal === next.savedOlemLocal &&
+    prev.onToggleOlem === next.onToggleOlem &&
+    prev.onCheckOlemUpdate === next.onCheckOlemUpdate &&
+    prev.onUpdateOlem === next.onUpdateOlem &&
     prev.isWindowsClient === next.isWindowsClient &&
-    prev.cleanupBusy === next.cleanupBusy &&
-    prev.onAnalyzeDiagnosticStorage === next.onAnalyzeDiagnosticStorage &&
     prev.popupContainer === next.popupContainer &&
     prev.isBusy === next.isBusy &&
     prev.configEditingDisabled === next.configEditingDisabled &&

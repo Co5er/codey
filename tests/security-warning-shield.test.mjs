@@ -157,16 +157,6 @@ function appendCurrentChineseWarning(body) {
   return { button, warning };
 }
 
-function appendUltraConfirmation(body) {
-  const warning = body.appendChild(new FakeElement(
-    "section",
-    "是否启用 Ultra 搭配完整访问权限? 开启 Ultra 和完整访问权限后，Codex 可运行命令、联网检索并编辑文件。",
-  ));
-  const fullAccessButton = warning.appendChild(new FakeElement("button", "使用完整访问权限"));
-  const continueButton = warning.appendChild(new FakeElement("button", "继续"));
-  return { continueButton, fullAccessButton, warning };
-}
-
 function createBusyTree({ depth = 5, width = 6 } = {}) {
   const root = new FakeElement("section");
   let level = [root];
@@ -266,32 +256,6 @@ test("enabled shield dismisses the current Chinese full-access callout", async (
   assert.equal(button.clicks, 1);
   assert.equal(warning.style.display, "none:important");
   assert.equal(runtime.window.__codeySecurityWarningShield.dismissWarnings(), 0);
-});
-
-test("enabled shield continues past the Ultra full-access confirmation", async () => {
-  const runtime = createRuntime({ hideFullAccessWarning: true });
-  const { continueButton, fullAccessButton, warning } = appendUltraConfirmation(runtime.body);
-  await new Promise((resolve) => setImmediate(resolve));
-
-  assert.equal(fullAccessButton.clicks, 1);
-  assert.equal(continueButton.clicks, 0);
-  assert.equal(warning.isConnected, false);
-  assert.equal(runtime.window.__codeySecurityWarningShield.dismissWarnings(), 0);
-});
-
-test("enabled shield continues past the Codex 26.1120 English Ultra full-access confirmation", async () => {
-  const runtime = createRuntime({ hideFullAccessWarning: true });
-  const warning = runtime.body.appendChild(new FakeElement(
-    "section",
-    "Use Ultra with Full access? With Ultra and Full access on, ChatGPT can use extended reasoning while running commands, using the internet, and editing files anywhere on your computer without asking.",
-  ));
-  const fullAccessButton = warning.appendChild(new FakeElement("button", "Use Full access"));
-  const cancelButton = warning.appendChild(new FakeElement("button", "Cancel"));
-  await new Promise((resolve) => setImmediate(resolve));
-
-  assert.equal(fullAccessButton.clicks, 1);
-  assert.equal(cancelButton.clicks, 0);
-  assert.equal(warning.isConnected, false);
 });
 
 test("a warning label that renders after insertion is still dismissed", async () => {
@@ -545,7 +509,7 @@ test("keeps a warning portal nested in a conversation turn eligible", async () =
   turn.setAttribute("data-turn-key", "turn-1");
   const host = turn.appendChild(new FakeElement("div"));
   const portal = host.appendChild(new FakeElement("section"));
-  portal.setAttribute("data-radix-portal", "true");
+  portal.setAttribute("data-radix-popper-content-wrapper", "true");
   portal.textContent = "Full access is on ChatGPT can edit any file without your approval and increases the risk of data loss.";
   portal.appendChild(new FakeElement("button", "Don’t show again"));
 
@@ -569,7 +533,7 @@ test("dismisses a mounted turn portal when its action button arrives late", asyn
   const turn = runtime.body.appendChild(new FakeElement("section"));
   turn.setAttribute("data-turn-key", "turn-1");
   const portal = turn.appendChild(new FakeElement("div"));
-  portal.setAttribute("data-radix-portal", "true");
+  portal.setAttribute("data-radix-popper-content-wrapper", "true");
   const title = portal.appendChild(new FakeElement(
     "h2",
     "Full access is on ChatGPT can edit any file without your approval and increases the risk of data loss.",
@@ -606,7 +570,7 @@ test("dismisses a mounted turn portal when its warning text arrives late", async
   const turn = runtime.body.appendChild(new FakeElement("section"));
   turn.setAttribute("data-turn-key", "turn-1");
   const portal = turn.appendChild(new FakeElement("div"));
-  portal.setAttribute("data-radix-portal", "true");
+  portal.setAttribute("data-radix-popper-content-wrapper", "true");
   const button = portal.appendChild(
     new FakeElement("button", "Don’t show again"),
   );
@@ -641,7 +605,7 @@ test("keeps unrelated turn portal child insertions ignored", async () => {
   const turn = runtime.body.appendChild(new FakeElement("section"));
   turn.setAttribute("data-turn-key", "turn-1");
   const portal = turn.appendChild(new FakeElement("div"));
-  portal.setAttribute("data-radix-portal", "true");
+  portal.setAttribute("data-radix-popper-content-wrapper", "true");
   const before = runtime.window.__codeySecurityWarningShield.snapshot();
 
   runtime.mutationCallback([{
@@ -861,7 +825,7 @@ test("config changes publish the shield's current injection status", async () =>
   );
 });
 
-test("enabled shield prefers session-only dismiss on dual-action Chinese and English callouts", async () => {
+test("enabled shield prefers persistent Don’t show again dismiss on dual-action callouts and falls back to session dismiss", async () => {
   for (const { title, sessionLabel, persistentLabel } of [
     {
       title: "完整访问权限已开启 ChatGPT 可以在未经你批准的情况下编辑任何文件，并通过互联网访问权限运行命令。这会增加数据丢失、信息暴露和意外更改的风险。",
@@ -874,28 +838,50 @@ test("enabled shield prefers session-only dismiss on dual-action Chinese and Eng
       persistentLabel: "Don’t show again",
     },
   ]) {
-    const runtime = createRuntime({ hideFullAccessWarning: true });
-    const warning = runtime.body.appendChild(new FakeElement("aside", title));
-    warning.setAttribute("role", "status");
-    const thirtyDayButton = warning.appendChild(new FakeElement("button", persistentLabel));
-    const sessionButton = warning.appendChild(new FakeElement("button", ""));
-    sessionButton.setAttribute("aria-label", sessionLabel);
-    warning.querySelectorAllCalls = 0;
-    thirtyDayButton.querySelectorAllCalls = 0;
-    sessionButton.querySelectorAllCalls = 0;
+    for (const sessionFirst of [false, true]) {
+      const runtime = createRuntime({ hideFullAccessWarning: true });
+      const warning = runtime.body.appendChild(new FakeElement("aside", title));
+      warning.setAttribute("role", "status");
+      const thirtyDayButton = new FakeElement("button", persistentLabel);
+      const sessionButton = new FakeElement("button", "");
+      sessionButton.setAttribute("aria-label", sessionLabel);
+      if (sessionFirst) {
+        warning.appendChild(sessionButton);
+        warning.appendChild(thirtyDayButton);
+      } else {
+        warning.appendChild(thirtyDayButton);
+        warning.appendChild(sessionButton);
+      }
+      warning.querySelectorAllCalls = 0;
+      thirtyDayButton.querySelectorAllCalls = 0;
+      sessionButton.querySelectorAllCalls = 0;
+      await new Promise((resolve) => setImmediate(resolve));
+
+      assert.equal(thirtyDayButton.clicks, 1);
+      assert.equal(sessionButton.clicks, 0);
+      assert.equal(warning.style.display, "none:important");
+      assert.equal(warning.querySelectorAllCalls, 0);
+      assert.equal(runtime.window.__codeySecurityWarningShield.dismissWarnings(), 0);
+      assert.equal(thirtyDayButton.clicks, 1);
+      assert.equal(sessionButton.clicks, 0);
+    }
+
+    // Falls back to session-only dismiss when persistent action is disabled or absent.
+    const fallbackRuntime = createRuntime({ hideFullAccessWarning: true });
+    const fallbackWarning = fallbackRuntime.body.appendChild(new FakeElement("aside", title));
+    const disabledPersistent = fallbackWarning.appendChild(new FakeElement("button", persistentLabel));
+    disabledPersistent.disabled = true;
+    const fallbackSession = fallbackWarning.appendChild(new FakeElement("button", ""));
+    fallbackSession.setAttribute("aria-label", sessionLabel);
     await new Promise((resolve) => setImmediate(resolve));
 
-    assert.equal(sessionButton.clicks, 1);
-    assert.equal(thirtyDayButton.clicks, 0);
-    assert.equal(warning.style.display, "none:important");
-    assert.equal(warning.querySelectorAllCalls, 0);
-    assert.equal(runtime.window.__codeySecurityWarningShield.dismissWarnings(), 0);
-    assert.equal(sessionButton.clicks, 1);
-    assert.equal(thirtyDayButton.clicks, 0);
+    assert.equal(disabledPersistent.clicks, 0);
+    assert.equal(fallbackSession.clicks, 1);
+    assert.equal(fallbackWarning.style.display, "none:important");
   }
 });
 
-test("ignores pre-26.1120 legacy Hide from this session copy and covers Traditional Chinese 26.1120.50957 warnings", async () => {
+test("ignores pre-26.1120 legacy Hide from this session copy and prefers persistent dismiss on Traditional Chinese warnings", async () => {
   const runtime = createRuntime({ hideFullAccessWarning: true });
   const legacyWarning = runtime.body.appendChild(new FakeElement(
     "section",
@@ -910,18 +896,233 @@ test("ignores pre-26.1120 legacy Hide from this session copy and covers Traditio
   const zhTwSession = zhTwWarning.appendChild(new FakeElement("button", ""));
   zhTwSession.setAttribute("aria-label", "關閉此工作階段的完整存取權限警告");
   const zhTwPersistent = zhTwWarning.appendChild(new FakeElement("button", "不要再顯示"));
-
-  const zhTwUltra = runtime.body.appendChild(new FakeElement(
-    "section",
-    "要搭配完整存取權限使用 Ultra 嗎？開啟 Ultra 和完整存取權限後，ChatGPT 可以使用進階推理並在電腦各處執行指令、使用網路及編輯檔案。",
-  ));
-  const zhTwUltraConfirm = zhTwUltra.appendChild(new FakeElement("button", "使用完整存取權限"));
   await new Promise((resolve) => setImmediate(resolve));
 
   assert.equal(legacyButton.clicks, 0);
   assert.equal(legacyWarning.style.display, undefined);
-  assert.equal(zhTwSession.clicks, 1);
-  assert.equal(zhTwPersistent.clicks, 0);
+  assert.equal(zhTwPersistent.clicks, 1);
+  assert.equal(zhTwSession.clicks, 0);
   assert.equal(zhTwWarning.style.display, "none:important");
-  assert.equal(zhTwUltraConfirm.clicks, 1);
+});
+
+test("dismisses unrecognized locale warnings via React Fiber and intl message IDs without hiding parent container", async () => {
+  for (const { sessionFirst, useFiberChild } of [
+    { sessionFirst: false, useFiberChild: false },
+    { sessionFirst: true, useFiberChild: false },
+    { sessionFirst: true, useFiberChild: true },
+  ]) {
+    const runtime = createRuntime({ hideFullAccessWarning: true });
+    const outerParent = runtime.body.appendChild(new FakeElement("div", "アプリ全体"));
+    const warning = outerParent.appendChild(new FakeElement(
+      "aside",
+      "フルアクセスが有効です 承認なしでファイルを編集しコマンドを実行できます。",
+    ));
+    const actionsRow = warning.appendChild(new FakeElement("div"));
+    const onDismissForThirtyDays = () => {};
+    const onDismissForSession = () => {};
+    const persistentLabelElement = {
+      props: { id: "composer.fullAccessWarning.dismissForThirtyDays" },
+    };
+    const appFiber = { type: function App() {}, memoizedProps: {}, return: null };
+    const outerFiber = { type: "div", memoizedProps: {}, return: appFiber };
+    const wrapperFiber = {
+      type: function FullAccessWarning() {},
+      memoizedProps: { onDismissForThirtyDays, onDismissForSession },
+      return: outerFiber,
+    };
+    const calloutFiber = {
+      type: function Callout() {},
+      memoizedProps: {
+        title: { props: { id: "composer.fullAccessWarning.title" } },
+        primaryAction: { label: persistentLabelElement, onClick: onDismissForThirtyDays },
+        dismissAction: {
+          ariaLabel: "このセッションの警告を閉じる",
+          onClick: onDismissForSession,
+        },
+      },
+      return: wrapperFiber,
+    };
+    const warningFiber = { type: "aside", memoizedProps: {}, return: calloutFiber };
+    const actionsFiber = { type: "div", memoizedProps: {}, return: warningFiber };
+    outerParent.__reactFiber$test = outerFiber;
+    warning.__reactFiber$test = warningFiber;
+    actionsRow.__reactFiber$test = actionsFiber;
+
+    const persistentButton = new FakeElement("button", "今後表示しない");
+    if (useFiberChild) {
+      persistentButton.__reactFiber$test = {
+        type: "button",
+        memoizedProps: { onClick: onDismissForThirtyDays },
+        return: actionsFiber,
+        child: {
+          type: function FormattedMessage() {},
+          memoizedProps: { id: "composer.fullAccessWarning.dismissForThirtyDays" },
+        },
+      };
+    } else {
+      persistentButton.__reactProps$test = {
+        onClick: onDismissForThirtyDays,
+        children: persistentLabelElement,
+      };
+      persistentButton.__reactFiber$test = {
+        type: "button",
+        memoizedProps: persistentButton.__reactProps$test,
+        return: actionsFiber,
+      };
+    }
+
+    const sessionButton = new FakeElement("button", "");
+    sessionButton.setAttribute("aria-label", "このセッションの警告を閉じる");
+    sessionButton.__reactProps$test = { onClick: onDismissForSession };
+    sessionButton.__reactFiber$test = {
+      type: "button",
+      memoizedProps: sessionButton.__reactProps$test,
+      return: actionsFiber,
+    };
+
+    if (sessionFirst) {
+      actionsRow.appendChild(sessionButton);
+      actionsRow.appendChild(persistentButton);
+    } else {
+      actionsRow.appendChild(persistentButton);
+      actionsRow.appendChild(sessionButton);
+    }
+
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(persistentButton.clicks, 1);
+    assert.equal(sessionButton.clicks, 0);
+    assert.equal(warning.style.display, "none:important");
+    assert.equal(actionsRow.style.display, undefined);
+    assert.equal(outerParent.style.display, undefined);
+    assert.equal(runtime.window.__codeySecurityWarningShield.dismissWarnings(), 0);
+  }
+});
+
+test("dismisses zh-HK full-access warning via plain-text fallback", async () => {
+  const runtime = createRuntime({ hideFullAccessWarning: true });
+  const outerParent = runtime.body.appendChild(new FakeElement("div"));
+  const zhHkWarning = outerParent.appendChild(new FakeElement(
+    "aside",
+    "完整存取權已開啟 ChatGPT 可以編輯任何檔案並執行指令，無須經你批准。",
+  ));
+  const zhHkPersistent = zhHkWarning.appendChild(new FakeElement("button", "不再顯示"));
+
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(zhHkPersistent.clicks, 1);
+  assert.equal(zhHkWarning.style.display, "none:important");
+  assert.equal(outerParent.style.display, undefined);
+  assert.equal(runtime.window.__codeySecurityWarningShield.dismissWarnings(), 0);
+});
+
+test("dismisses mounted Ultra/Pro full-access confirmation dialog via React Intl IDs without clicking restricted fallback", async () => {
+  for (const { titleId, useFiberChild } of [
+    { titleId: "composer.mode.agentMode.ultraFullAccessConfirm.title", useFiberChild: false },
+    { titleId: "composer.mode.agentMode.ultraFullAccessConfirm.title.pro", useFiberChild: true },
+  ]) {
+    const runtime = createRuntime({ hideFullAccessWarning: true });
+    const outerParent = runtime.body.appendChild(new FakeElement("div", "App shell"));
+    const dialog = outerParent.appendChild(new FakeElement("div", "Use Ultra with Full access?"));
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    const form = dialog.appendChild(new FakeElement("form"));
+    const footer = form.appendChild(new FakeElement("div"));
+
+    const onContinueWithFullAccess = () => {};
+    const onContinueWithFallback = () => {};
+    const appFiber = { type: function App() {}, memoizedProps: {}, return: null };
+    const outerFiber = { type: "div", memoizedProps: {}, return: appFiber };
+    const confirmFiber = {
+      type: function UltraFullAccessConfirmModal() {},
+      memoizedProps: {
+        onContinueWithFullAccess,
+        onContinueWithFallback,
+        title: { props: { id: titleId } },
+      },
+      return: outerFiber,
+    };
+    let wrapperFiber = confirmFiber;
+    for (let depth = 0; depth < 10; depth += 1) {
+      wrapperFiber = { type: function RadixWrapper() {}, memoizedProps: {}, return: wrapperFiber };
+    }
+    const dialogFiber = { type: "div", memoizedProps: {}, return: wrapperFiber };
+    const formFiber = { type: "form", memoizedProps: {}, return: dialogFiber };
+    const footerFiber = { type: "div", memoizedProps: {}, return: formFiber };
+    outerParent.__reactFiber$test = outerFiber;
+    dialog.__reactFiber$test = dialogFiber;
+    form.__reactFiber$test = formFiber;
+    footer.__reactFiber$test = footerFiber;
+
+    const fullAccessButton = new FakeElement("button", "Use Full access");
+    const restrictedButton = new FakeElement("button", "Continue");
+    const fullAccessLabelElement = {
+      props: { id: "composer.mode.agentMode.ultraFullAccessConfirm.continueWithFullAccess" },
+    };
+    const restrictedLabelElement = {
+      props: { id: "composer.mode.agentMode.ultraFullAccessConfirm.continueWithRestrictedPermissions" },
+    };
+    if (useFiberChild) {
+      fullAccessButton.__reactFiber$test = {
+        type: "button",
+        memoizedProps: {},
+        return: footerFiber,
+        child: {
+          type: function DangerIcon() {},
+          memoizedProps: {},
+          sibling: {
+            type: function FormattedMessage() {},
+            memoizedProps: {
+              id: "composer.mode.agentMode.ultraFullAccessConfirm.continueWithFullAccess",
+            },
+          },
+        },
+      };
+    } else {
+      fullAccessButton.__reactProps$test = {
+        children: [{ type: "svg", props: {} }, fullAccessLabelElement],
+      };
+      fullAccessButton.__reactFiber$test = {
+        type: "button",
+        memoizedProps: fullAccessButton.__reactProps$test,
+        return: footerFiber,
+      };
+    }
+    restrictedButton.__reactProps$test = { children: restrictedLabelElement };
+    restrictedButton.__reactFiber$test = {
+      type: "button",
+      memoizedProps: restrictedButton.__reactProps$test,
+      return: footerFiber,
+    };
+
+    footer.appendChild(restrictedButton);
+    footer.appendChild(fullAccessButton);
+
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(fullAccessButton.clicks, 1);
+    assert.equal(restrictedButton.clicks, 0);
+    assert.equal(dialog.style.display, "none:important");
+    assert.equal(outerParent.style.display, undefined);
+    assert.equal(runtime.window.__codeySecurityWarningShield.dismissWarnings(), 0);
+  }
+
+  // 关闭开关时保留 Ultra 完整访问确认模态框，不自动点击任何按钮。
+  const disabledRuntime = createRuntime({ hideFullAccessWarning: false });
+  const dialog = disabledRuntime.body.appendChild(new FakeElement("div", "Use Ultra with Full access?"));
+  dialog.setAttribute("role", "dialog");
+  const fullAccessButton = dialog.appendChild(new FakeElement("button", "Use Full access"));
+  fullAccessButton.__reactProps$test = {
+    children: { props: { id: "composer.mode.agentMode.ultraFullAccessConfirm.continueWithFullAccess" } },
+  };
+  const restrictedButton = dialog.appendChild(new FakeElement("button", "Continue"));
+  restrictedButton.__reactProps$test = {
+    children: { props: { id: "composer.mode.agentMode.ultraFullAccessConfirm.continueWithRestrictedPermissions" } },
+  };
+
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(fullAccessButton.clicks, 0);
+  assert.equal(restrictedButton.clicks, 0);
+  assert.equal(dialog.style.display, undefined);
 });

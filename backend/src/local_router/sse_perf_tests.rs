@@ -24,7 +24,7 @@ fn sse_rewrite_microbenchmark() {
             }
             elapsed_us.push(start.elapsed().as_secs_f64() * 1_000_000.0);
             assert_eq!(bytes, input.len() * iterations);
-            assert!(rewriter.finish().is_empty());
+            assert!(rewriter.finish_tail().unwrap().is_empty());
         }
         elapsed_us.sort_by(f64::total_cmp);
         println!(
@@ -47,24 +47,33 @@ fn native_sse_terminal_microbenchmark() {
             "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"{}\"}}\n\n",
             "x".repeat(payload_bytes)
         );
-        let input = frame.repeat(frames_per_chunk).into_bytes();
+        let input = Bytes::from(frame.repeat(frames_per_chunk).into_bytes());
         let mut elapsed_us = Vec::new();
         for _ in 0..7 {
-            let mut terminal = NativeSseTerminal::default();
-            assert!(!terminal.observe(&input).unwrap());
+            let mut rewriter =
+                ResponsesSseRewriter::new(None, false, None).with_terminal_validation();
+            assert_eq!(rewriter.push_bytes(input.clone()).unwrap().unwrap(), input);
+            assert!(!rewriter.terminal());
             let start = Instant::now();
+            let mut bytes = 0;
             for _ in 0..iterations {
-                assert!(!std::hint::black_box(
-                    terminal.observe(std::hint::black_box(&input)).unwrap()
-                ));
+                let forwarded = rewriter
+                    .push_bytes(std::hint::black_box(input.clone()))
+                    .unwrap()
+                    .unwrap();
+                bytes += std::hint::black_box(forwarded).len();
+                assert!(!rewriter.terminal());
             }
             elapsed_us.push(start.elapsed().as_secs_f64() * 1_000_000.0);
-            assert!(
-                terminal
-                    .observe(b"data: {\"type\":\"response.completed\"}\n\n")
-                    .unwrap()
+            assert_eq!(bytes, input.len() * iterations);
+            let completed = Bytes::from_static(b"data: {\"type\":\"response.completed\"}\n\n");
+            assert_eq!(
+                rewriter.push_bytes(completed.clone()).unwrap().unwrap(),
+                completed
             );
-            terminal.finish().unwrap();
+            assert!(rewriter.finish_tail().unwrap().is_empty());
+            rewriter.ensure_terminal().unwrap();
+            assert!(rewriter.terminal());
         }
         elapsed_us.sort_by(f64::total_cmp);
         println!(
@@ -135,4 +144,73 @@ async fn native_sse_forwards_first_delta_before_completion_and_keeps_log_usage()
     .await
     .expect("共享输出缓冲区应完整交给异步日志消费");
     assert_eq!(probe.token_usage_for_test().input_tokens, Some(7));
+}
+
+/// 计时从工具已发送、正文已开始后算起，排除 UUID 生成和网络写入。
+#[test]
+#[ignore = "opt-in tool stream microbenchmark"]
+fn sse_tool_stream_microbenchmark() {
+    let bridge = ResponsesToolBridge::default();
+    for count in [0, 8, 128, 1024] {
+        let mut state = ResponsesSseState::new("test", &bridge);
+        for index in 0..count {
+            let events = state
+                .tool_delta(
+                    index,
+                    Some(&format!("call-{index}")),
+                    Some("lookup"),
+                    Some("{}"),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(events.len(), 2);
+        }
+        assert_eq!(state.ensure_message().unwrap().len(), 1);
+        let mut samples = Vec::new();
+        for _ in 0..7 {
+            let start = Instant::now();
+            for _ in 0..2000 {
+                assert!(
+                    std::hint::black_box(&mut state)
+                        .ensure_message()
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            samples.push(start.elapsed().as_nanos());
+        }
+        samples.sort_unstable();
+        println!(
+            "tools={count} iterations=2000 median_ns={} samples={samples:?}",
+            samples[3]
+        );
+    }
+}
+
+/// 文本和推理不断切换时，每次新增输出都应只结束前一项。
+#[test]
+#[ignore = "opt-in interleaved SSE microbenchmark"]
+fn sse_interleaved_output_microbenchmark() {
+    let bridge = ResponsesToolBridge::default();
+    for pairs in [512, 2048, 8192] {
+        let mut samples = Vec::new();
+        for _ in 0..7 {
+            let mut state = ResponsesSseState::new("test", &bridge);
+            let start = Instant::now();
+            for i in 0..pairs {
+                let message = state.ensure_message().unwrap();
+                assert_eq!(message.len(), if i == 0 { 1 } else { 2 });
+                let reasoning = state.reasoning_delta("x").unwrap();
+                assert_eq!(reasoning.len(), 3);
+                std::hint::black_box((message, reasoning));
+            }
+            samples.push(start.elapsed().as_nanos());
+            assert_eq!(state.output_order.len(), pairs * 2);
+        }
+        samples.sort_unstable();
+        println!(
+            "interleaved pairs={pairs} median_ns={} samples={samples:?}",
+            samples[3]
+        );
+    }
 }

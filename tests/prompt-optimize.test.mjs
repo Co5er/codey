@@ -188,6 +188,7 @@ const createEnvironment = (options = {}) => {
     },
   });
   accessButton.textContent = "完全访问";
+  accessButton.setAttribute("data-composer-navigation-target", "permissions");
   const modelButton = new FakeElement("button", {
     rect: {
       bottom: 290,
@@ -789,6 +790,7 @@ test("relocates a hidden mounted button for composer replacements and geometry c
     },
   });
   replacementAccess.textContent = "完全访问";
+  replacementAccess.setAttribute("data-composer-navigation-target", "permissions");
   replacementActions.appendChild(replacementAccess);
   env.composerContainer.appendChild(replacementActions);
   env.accessButton.remove();
@@ -2067,4 +2069,212 @@ test("resolves ProseMirror view on a child .ProseMirror inside a textbox wrapper
 
   assert.deepEqual(dispatched, [{ text: "子级回写成功", from: 0, to: 12 }]);
 });
+
+test("refreshButton reads composer text at most once without pending optimizations and skips edited drafts", async () => {
+  let resolveOptimization;
+  const optimizeResult = new Promise((resolve) => {
+    resolveOptimization = resolve;
+  });
+  const env = createEnvironment({
+    enabled: false,
+    apiKeyConfigured: true,
+    initialText: "原始草稿",
+    optimizeResult,
+  });
+  await flush();
+
+  let currentText = "原始草稿";
+  let reads = 0;
+  let writes = 0;
+  Object.defineProperty(env.textarea, "textContent", {
+    configurable: true,
+    get() {
+      reads += 1;
+      return currentText;
+    },
+    set(value) {
+      writes += 1;
+      currentText = value;
+    },
+  });
+
+  env.setConfig({
+    promptOptimization: { enabled: true, apiKeyConfigured: true },
+  });
+  env.emitConfigChanged();
+  await flush();
+  assert.equal(
+    reads,
+    1,
+    "首次绑定输入框时无待恢复结果，refreshButton 仅在 updateButtonState 读取一次文本",
+  );
+
+  // 同一输入框的重新扫描在无 pending 结果时不得触发额外的草稿读取。
+  reads = 0;
+  const extraControl = new FakeElement("button");
+  env.toolbar.appendChild(extraControl);
+  env.emitMutation([
+    {
+      type: "childList",
+      target: env.toolbar,
+      addedNodes: [extraControl],
+      removedNodes: [],
+    },
+  ]);
+  await flush(280);
+  assert.equal(reads, 0, "无 pending 优化时重扫同一输入框不得重复读取文本");
+
+  const button = env.getElementById("codey-prompt-optimize-button");
+  button.dispatchEvent({
+    type: "click",
+    preventDefault() {},
+    stopPropagation() {},
+  });
+
+  env.anchor.setAttribute(
+    "data-above-composer-conversation-id",
+    "conversation-2",
+  );
+  resolveOptimization({ optimized: "优化后的草稿" });
+  await flush();
+  assert.equal(writes, 0, "切到其他会话时不得覆盖当前输入框");
+
+  // 返回原会话前草稿已被修改：命中 pending 时只读取一次校验文本，且不得覆盖新草稿。
+  currentText = "用户已编辑的新草稿";
+  reads = 0;
+  env.anchor.setAttribute(
+    "data-above-composer-conversation-id",
+    "conversation-1",
+  );
+  env.emitMutation([
+    {
+      type: "attributes",
+      target: env.anchor,
+      attributeName: "data-above-composer-conversation-id",
+    },
+  ]);
+  await flush(280);
+  assert.equal(reads, 1, "命中 pending 优化时只读取一次草稿做一致性校验");
+  assert.equal(writes, 0);
+  assert.equal(currentText, "用户已编辑的新草稿");
+});
+
+test("mounts via data-composer-navigation-target='permissions' without aria-label or title across arbitrary locales", async () => {
+  for (const label of ["请求批准", "帮我批准", "自定义", "要求核准", "権限を変更"]) {
+    const env = createEnvironment({
+      enabled: true,
+      apiKeyConfigured: true,
+      anchors: false,
+      newChatComposer: true,
+    });
+    env.accessButton.setAttribute("data-composer-navigation-target", "permissions");
+    env.accessButton.removeAttribute("aria-label");
+    env.accessButton.removeAttribute("title");
+    env.accessButton.textContent = label;
+    env.modelButton.removeAttribute("aria-label");
+    env.modelButton.removeAttribute("title");
+    env.modelButton.textContent = "Sol 极高";
+    await flush();
+
+    const button = env.getElementById("codey-prompt-optimize-button");
+    assert.ok(button, `button should mount for permissions target label "${label}"`);
+    assert.equal(button.style.display, "inline-flex");
+    assert.equal(button.parentElement, env.toolbar);
+    assert.equal(env.accessButton.nextElementSibling, button);
+    assert.equal(env.snapshot().hasInput, true);
+  }
+});
+
+test("prefers data-composer-navigation-target='permissions' over text-matched controls and never hijacks other navigation targets", async () => {
+  const env = createEnvironment({ enabled: true, apiKeyConfigured: true });
+  env.accessButton.setAttribute("data-composer-navigation-target", "permissions");
+  env.accessButton.removeAttribute("aria-label");
+  env.accessButton.removeAttribute("title");
+  env.accessButton.textContent = "権限を変更";
+
+  const competingButton = new FakeElement("button", {
+    rect: {
+      bottom: 290,
+      height: 36,
+      left: 260,
+      right: 380,
+      top: 254,
+      width: 120,
+    },
+  });
+  competingButton.textContent = "Full access";
+  competingButton.setAttribute("aria-haspopup", "menu");
+  env.toolbar.insertBefore(competingButton, env.modelButton);
+
+  const envPicker = new FakeElement("button", {
+    rect: {
+      bottom: 290,
+      height: 36,
+      left: 390,
+      right: 490,
+      top: 254,
+      width: 100,
+    },
+  });
+  envPicker.setAttribute("data-composer-navigation-target", "environment");
+  envPicker.setAttribute("aria-haspopup", "menu");
+  envPicker.textContent = "Default";
+  env.toolbar.insertBefore(envPicker, env.modelButton);
+
+  env.modelButton.setAttribute("data-model-picker-view-toggle", "true");
+  env.modelButton.textContent = "Custom";
+
+  const originalQuery = env.scope.querySelectorAll;
+  env.scope.querySelectorAll = (selector) => {
+    const items = originalQuery(selector);
+    if (selector === "button, [role='button']") {
+      return [env.accessButton, competingButton, envPicker, env.modelButton, env.microphoneButton, env.sendButton];
+    }
+    return items;
+  };
+
+  await flush();
+  const button = env.getElementById("codey-prompt-optimize-button");
+  assert.ok(button);
+  assert.equal(button.style.display, "inline-flex");
+  assert.equal(env.accessButton.nextElementSibling, button, "permissions navigation target outranks text hints");
+
+  // When the permissions picker is hidden, other navigation targets labeled Default/Custom must not hijack it.
+  env.accessButton.visible = false;
+  competingButton.visible = false;
+  env.emitMutation([{ type: "attributes", target: env.accessButton, attributeName: "hidden" }]);
+  await flush(280);
+  assert.equal(button.style.display, "none");
+});
+
+test("does not mount beside arbitrary text-labeled controls without data-composer-navigation-target='permissions'", async () => {
+  const env = createEnvironment({ enabled: true, apiKeyConfigured: true });
+  await flush();
+  const button = env.getElementById("codey-prompt-optimize-button");
+  assert.equal(button.style.display, "inline-flex");
+
+  env.accessButton.removeAttribute("data-composer-navigation-target");
+  for (const label of ["请求批准", "Approve for me", "Custom", "自定义"]) {
+    env.accessButton.textContent = label;
+    env.emitMutation([{ type: "childList", target: env.toolbar }]);
+    await flush(280);
+    assert.equal(button.style.display, "none", `control without permissions target ("${label}") must not hijack mount`);
+  }
+
+  // A standalone settings panel with a Custom/自定义 button never mounts the optimize button.
+  const settingsOnly = createEnvironment({
+    enabled: true,
+    apiKeyConfigured: true,
+    anchors: false,
+    composerDom: false,
+    settingsPanel: true,
+    onlySettingsPanel: true,
+  });
+  settingsOnly.settingsToneControl.textContent = "自定义";
+  await flush();
+  assert.equal(settingsOnly.getElementById("codey-prompt-optimize-button"), null);
+  assert.equal(settingsOnly.snapshot().hasInput, false);
+});
+
+
 

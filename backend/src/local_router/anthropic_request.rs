@@ -15,7 +15,10 @@ pub(crate) fn responses_to_anthropic_messages_request(
         body: chat,
         tool_bridge,
         chat_reasoning_summaries: _,
-    } = responses_to_chat_completions_request(body)?;
+    } = responses_to_chat_completions_request_with_tool_image_mode(
+        body,
+        ToolOutputImageMode::InlineContentBlocks,
+    )?;
     let mut chat = match chat {
         Value::Object(chat) => chat,
         _ => anyhow::bail!("Responses 请求无法归一化为消息对象"),
@@ -106,7 +109,12 @@ pub(crate) fn responses_to_anthropic_messages_request(
     if let Some(thinking) = explicit_thinking {
         anthropic.insert("thinking".to_string(), thinking.clone());
     }
-    if let Some(raw_effort) = chat.get("reasoning_effort").and_then(Value::as_str) {
+    let raw_effort = chat
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .or_else(|| body.get("reasoning_effort").and_then(Value::as_str))
+        .or_else(|| body.pointer("/reasoning/effort").and_then(Value::as_str));
+    if let Some(raw_effort) = raw_effort {
         let trimmed = raw_effort.trim();
         if trimmed.eq_ignore_ascii_case("none") {
             if requires_adaptive_thinking {
@@ -114,6 +122,10 @@ pub(crate) fn responses_to_anthropic_messages_request(
                     anthropic.insert("thinking".to_string(), json!({"type":"adaptive"}));
                 }
                 anthropic.insert("output_config".to_string(), json!({"effort":"low"}));
+            }
+        } else if trimmed.eq_ignore_ascii_case("disabled") {
+            if requires_adaptive_thinking && explicit_thinking.is_none() {
+                anthropic.insert("thinking".to_string(), json!({"type":"adaptive"}));
             }
         } else if let Some(effort) = normalize_anthropic_effort(trimmed) {
             if explicit_thinking.is_none() {
@@ -223,20 +235,27 @@ fn append_anthropic_message_from_chat(
     let role = message.remove("role").unwrap_or_default();
     let role = role.as_str().context("归一化消息缺少 role")?;
     let content = message.remove("content").unwrap_or_default();
-    if role == "system" {
+    let (role, blocks) = if role == "system" {
         let text = match content {
             Value::String(text) => text,
             other => chat_message_content_text(&other),
         };
-        if system.is_empty() {
-            *system = text;
-        } else if !text.is_empty() {
-            system.push_str("\n\n");
-            system.push_str(&text);
+        if text.is_empty() {
+            return Ok(());
         }
-        return Ok(());
-    }
-    let (role, blocks) = if role == "tool" {
+        if messages.is_empty() {
+            if system.is_empty() {
+                *system = text;
+            } else {
+                system.push_str("\n\n");
+                system.push_str(&text);
+            }
+            return Ok(());
+        }
+        // 对话中途插入的 developer/system 通知必须留在原时序位置，
+        // 避免提升到顶层 system[0] 导致整个历史 Prompt Cache 失效并篡改上下文时序。
+        ("user", vec![anthropic_text_block(Value::String(text))])
+    } else if role == "tool" {
         let call_id = message
             .get("tool_call_id")
             .and_then(Value::as_str)
@@ -245,6 +264,7 @@ fn append_anthropic_message_from_chat(
         let mut block = json!({"type":"tool_result","tool_use_id":call_id,"content":null});
         block["content"] = match content {
             Value::String(_) => content,
+            Value::Array(_) => Value::Array(chat_content_to_anthropic_blocks(content, true)?),
             other => json_value_as_chat_string(Some(&other))
                 .unwrap_or_default()
                 .into(),
@@ -478,6 +498,7 @@ pub(crate) fn normalize_anthropic_effort(effort: &str) -> Option<&'static str> {
     } else if effort.eq_ignore_ascii_case("max")
         || effort.eq_ignore_ascii_case("xhigh")
         || effort.eq_ignore_ascii_case("ultra")
+        || effort.eq_ignore_ascii_case("persistent")
     {
         Some("max")
     } else {
@@ -597,7 +618,7 @@ mod tests {
         let converted = responses_to_anthropic_messages_body(&body).unwrap();
         assert_eq!(
             converted["system"][0],
-            json!({"type":"text","text":"system\n\nkeep going","cache_control":{"type":"ephemeral"}})
+            json!({"type":"text","text":"system","cache_control":{"type":"ephemeral"}})
         );
         assert_eq!(
             converted["messages"][0]["content"][0]["source"],
@@ -609,7 +630,11 @@ mod tests {
         assert_eq!(results[0]["content"], long);
         assert_eq!(
             results[1],
-            json!({"type":"tool_result","tool_use_id":"b","content":"ok","cache_control":{"type":"ephemeral"}})
+            json!({"type":"tool_result","tool_use_id":"b","content":"ok"})
+        );
+        assert_eq!(
+            results[2],
+            json!({"type":"text","text":"keep going","cache_control":{"type":"ephemeral"}})
         );
         assert_eq!(
             converted["tool_choice"],
@@ -699,6 +724,7 @@ mod tests {
             ("xhigh", "max"),
             ("ultra", "max"),
             ("max", "max"),
+            ("persistent", "max"),
         ] {
             let anthropic = responses_to_anthropic_messages_body(&json!({
                 "model": "claude-sonnet-4-5",
@@ -798,5 +824,24 @@ mod tests {
                 "{optional_model}: {anthropic}"
             );
         }
+
+        // persistent 模式在 Responses 线上传 effort="disabled"；强制自适应思考模型只开 adaptive，不写非法 effort。
+        let adaptive_disabled = responses_to_anthropic_messages_body(&json!({
+            "model": "claude-opus-4-6",
+            "input": "hello",
+            "reasoning": {"effort": "disabled"},
+        }))
+        .unwrap();
+        assert_eq!(adaptive_disabled["thinking"], json!({"type": "adaptive"}));
+        assert!(adaptive_disabled.get("output_config").is_none());
+
+        let optional_disabled = responses_to_anthropic_messages_body(&json!({
+            "model": "claude-sonnet-4-5",
+            "input": "hello",
+            "reasoning": {"effort": "disabled"},
+        }))
+        .unwrap();
+        assert!(optional_disabled.get("thinking").is_none());
+        assert!(optional_disabled.get("output_config").is_none());
     }
 }

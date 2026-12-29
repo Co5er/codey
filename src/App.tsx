@@ -1,5 +1,4 @@
 import { memo, startTransition, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { toast } from "@heroui/react";
 import {
   IconBrandGithub,
   IconCheck,
@@ -10,35 +9,37 @@ import {
   IconLoader2 as LoaderCircle,
   IconMessageCircleQuestion,
   IconRefresh as RefreshCw,
-  IconSettings,
   IconX,
 } from "@tabler/icons-react";
 import { invoke } from "./api";
 import { rememberOfficialAccounts } from "./officialAccountsRequests";
 import { useDraftConfig } from "./useDraftConfig";
 import { ModelPickerDialog } from "./AppDialogs";
-import { SystemSettingsDialog } from "./SystemSettingsDialog";
+import { SystemSettingsPage } from "./SystemSettingsDialog";
+import { useAppearance } from "./AppearanceProvider";
+import { CONSOLE_ACCENTS } from "./appearance";
 import { FeaturePolicyCard, SubagentPolicyCard } from "./FeaturePolicyCard";
 import { ModelSection } from "./ModelSection";
 import { UsageAnalysisHeader, UsageAnalysisPanel } from "./UsageAnalysisPanel";
 import { OperationsPanel } from "./OperationsPanel";
 import { CodeyPluginsSection } from "./CodeyPluginsSection";
 import { CodexExtensionsPage, type ExtensionTransport } from "./features/codex-extensions";
+import { StorageCleanupPage } from "./features/storage-cleanup";
 import {
   getNotificationChannelDefinition,
 } from "./notifications";
 import type { NotificationChannel } from "./notifications";
 import { errorText, withTimeout } from "./appUtils";
-import type { DiagnosticStorageCleanup, DiagnosticStorageTarget } from "./diagnosticStorage";
-import { DiagnosticCleanupNotice } from "./DiagnosticCleanupNotice";
-import { modelIdsEqual, uniqueModelIds } from "./modelIds";
-import { globalDefaultForRoute, routeProviderId } from "./modelRoutes";
+import { includesModelId, modelSetting, uniqueModelIds } from "./modelIds";
+import { enabledModelsForRoute, globalDefaultForRoute, routeProviderId, savedOfficialModelState } from "./modelRoutes";
 import { prefixedRouteName } from "./routeShortNames";
 import { customContextRestoredNote, subagentUpdateNote, type ModelRuntimeUpdate } from "./modelSelectionNotice";
 import { PromptOptimizationCard } from "./PromptOptimizationCard";
+import { PinnedAnnouncementBanner } from "./PinnedAnnouncementBanner";
+import { pinnedAnnouncementFor } from "./pinnedAnnouncement";
 import { CodeyBrandMark, SettingsModalShell, ToastContainerReadyContext } from "./SettingsModalShell";
 import { SettingsPageHeader } from "./SettingsPageHeader";
-import { SettingsLayout } from "./SettingsLayout";
+import { SettingsLayout, type SettingsPageId } from "./SettingsLayout";
 import { useModelSelection } from "./useModelSelection";
 import { useRuntimeStatus } from "./useRuntimeStatus";
 import { configApplyNotice } from "./configApply";
@@ -59,7 +60,8 @@ import type {
   AppProps,
   ProviderStatus,
   Config,
-  FastContextToolsStatus,
+  LocalOlem,
+  OlemStatus,
   ModelState,
   PluginMarketplaceStatus,
   Notice,
@@ -68,14 +70,15 @@ import type {
 import { Button, Tooltip } from "./components/ui";
 import type { StyleSection } from "./shadowStyles";
 
-const Check = IconCheck;
 const extensionRequest: ExtensionTransport = request => invoke("codex_extensions", { request });
 const X = IconX;
 const FEEDBACK_GROUP_QR_BASE_URL =
   "https://pub-2d17a6a8bc22426a92e297a59f55ccc3.r2.dev/qr.png";
-const UNKNOWN_FAST_CONTEXT_TOOLS_STATUS: FastContextToolsStatus = {
+const UNKNOWN_OLEM_STATUS: OlemStatus = {
   userConfigured: false,
+  externalServerEnabled: false,
   detectionFailed: true,
+  available: false,
 };
 const CONFIG_LOAD_TIMEOUT_MS = 30_000;
 const PLUGIN_MARKETPLACE_STATUS_TIMEOUT_MS = 15_000;
@@ -123,19 +126,16 @@ function thirdPartyRouteModelState(
   catalog: ModelState,
 ): ModelState {
   const providerId = routeProviderId(route);
-  const selectedModels = uniqueModelIds([
-    ...(config.selectedModelsByProvider[providerId] || []),
-    ...(config.declaredOfficialModelsByProvider[providerId] || []),
-  ]);
+  const selectedModels = enabledModelsForRoute(config, route, []);
   return {
     officialModels: [],
     officialModelIds: [],
     thirdPartyModels: selectedModels,
     thirdPartyModelMetadata: catalog.thirdPartyModelMetadata,
     manualThirdPartyModels:
-      config.manualThirdPartyModelsByProvider[providerId] || [],
+      modelSetting(config.manualThirdPartyModelsByProvider, providerId) ?? [],
     upstreamModels: uniqueModelIds([
-      ...(config.upstreamModelsByProvider[providerId] || []),
+      ...(modelSetting(config.upstreamModelsByProvider, providerId) ?? []),
       ...selectedModels,
     ]),
     defaultModel:
@@ -200,12 +200,16 @@ export function App({
     });
   const [pluginMarketplaceStatus, setPluginMarketplaceStatus] =
     useState<PluginMarketplaceStatus | null>(null);
-  const [computerUseNotice, setComputerUseNotice] = useState<Notice | null>(null);
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(
     null,
   );
-  const [fastContextToolsStatus, setFastContextToolsStatus] =
-    useState<FastContextToolsStatus>(UNKNOWN_FAST_CONTEXT_TOOLS_STATUS);
+  const [olemStatus, setOlemStatus] =
+    useState<OlemStatus>(UNKNOWN_OLEM_STATUS);
+  const olemOperationRef = useRef(false);
+  const olemDraftGeneration = useRef(0);
+  useEffect(() => {
+    if (!overlayActive) olemDraftGeneration.current += 1;
+  }, [overlayActive]);
   const [usageAnalysisOpen, setUsageAnalysisOpen] = useState(false);
   const loadGenerationRef = useRef(0);
   const settingsScroll = useRef<HTMLDivElement>(null);
@@ -228,11 +232,16 @@ export function App({
   const saveInFlightRef = useRef(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [configRepairNotice, setConfigRepairNotice] = useState<{ tone: "info" | "success" | "error"; text: string } | null>(null);
-  const [systemSettingsOpen, setSystemSettingsOpen] = useState(false);
+  const [navRequest, setNavRequest] = useState<{ page: SettingsPageId; seq: number } | null>(null);
+  const [systemUpdateFocusSeq, setSystemUpdateFocusSeq] = useState(0);
+  const { accent, setAccent } = useAppearance();
+  const handleOpenSystemUpdates = useCallback(() => {
+    setUsageAnalysisOpen(false);
+    setNavRequest((prev) => ({ page: "system", seq: (prev?.seq ?? 0) + 1 }));
+    setSystemUpdateFocusSeq((seq) => seq + 1);
+  }, []);
   const popupContainer = modalContainer ?? null;
   const noticeController = useAppNoticeController();
-  // 诊断清理结果用 HeroUI Toast 展示；同一次清理的“进行中 / 结果”共用一条提示，后者替换前者。
-  const cleanupToastKey = useRef<string | null>(null);
   const confirmationController = useConfirmationController();
   const setNotice = noticeController.set;
   const setConfirmation = confirmationController.set;
@@ -291,6 +300,26 @@ export function App({
   }, [canShowPanel, panelReady]);
   const isBusy = busy !== null;
   const configLoaded = config !== null;
+  // 后台检查或旧版升级补装可能先于控制台开始。仅有进行中的任务才继续查询。
+  useEffect(() => {
+    if (!overlayActive || !configLoaded || olemOperationRef.current) return;
+    let cancelled = false;
+    let timer: number | undefined;
+    async function readStatus() {
+      try {
+        const next = await invoke<OlemStatus>("get_olem_status");
+        if (cancelled || olemOperationRef.current) return;
+        setOlemStatus(next);
+        if (next.installing || next.checking) timer = window.setTimeout(readStatus, 500);
+      } catch (reason) {
+        if (!cancelled && !olemOperationRef.current) {
+          setOlemStatus((old) => ({ ...old, installing: false, checking: false, installError: errorText(reason) }));
+        }
+      }
+    }
+    void readStatus();
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [overlayActive, configLoaded]);
   const setSubagentOptimization = useCallback((enabled: boolean) => {
     updateDraft((current) => ({ ...current, subagentOptimization: enabled }));
   }, [updateDraft]);
@@ -317,12 +346,11 @@ export function App({
       restartInProgress: status.restartInProgress,
       maintenance: status.maintenance,
       injectionScripts: status.injectionScripts,
-      fastContextToolsActive: status.fastContextToolsActive,
+      olemActive: status.olemActive,
+      olemLocalActive: status.olemLocalActive,
       subagentOptimizationActive: status.subagentOptimizationActive,
       notificationChannelsActive: status.notificationChannelsActive,
       activeNotificationChannelCount: status.activeNotificationChannelCount,
-      traceLogWriteProtectionActive: status.traceLogWriteProtectionActive,
-      crashpadDiskProtectionActive: status.crashpadDiskProtectionActive,
     }),
     [
       status.running,
@@ -332,12 +360,11 @@ export function App({
       status.restartInProgress,
       status.maintenance,
       status.injectionScripts,
-      status.fastContextToolsActive,
+      status.olemActive,
+      status.olemLocalActive,
       status.subagentOptimizationActive,
       status.notificationChannelsActive,
       status.activeNotificationChannelCount,
-      status.traceLogWriteProtectionActive,
-      status.crashpadDiskProtectionActive,
     ],
   );
   const {
@@ -382,7 +409,6 @@ export function App({
     setNotice: handleModelSelectionNotice,
   });
   const mountModelPicker = useRetainedDialog(modelPickerVisible);
-  const mountSystemSettings = useRetainedDialog(systemSettingsOpen);
   const {
     automaticallyChecking,
     updateResult,
@@ -452,7 +478,7 @@ export function App({
         configLoadError?: string;
         officialAccountAvailable?: boolean;
         providerStatus?: ProviderStatus;
-        fastContextToolsStatus?: FastContextToolsStatus;
+        olemStatus?: OlemStatus;
       }>("load_codey_config");
       window.clearTimeout(timer);
       if (!current()) return;
@@ -466,8 +492,8 @@ export function App({
           officialAccountAvailable: result.officialAccountAvailable,
         }));
       }
-      setFastContextToolsStatus(
-        result.fastContextToolsStatus ?? UNKNOWN_FAST_CONTEXT_TOOLS_STATUS,
+      setOlemStatus(
+        result.olemStatus ?? UNKNOWN_OLEM_STATUS,
       );
       if (result.modelState) setModelState(result.modelState);
       if (!activeRef.current) {
@@ -568,11 +594,11 @@ export function App({
       subagentConfigHealth?: string;
       subagentConfigRepairReasons?: string[];
       subagentConfigHotReloadError?: string;
-      fastContextToolsStatus?: FastContextToolsStatus;
+      olemStatus?: OlemStatus;
     }>("save_codey_config", { config: next });
     if (!applyCommandResult(result, (incoming) => adoptSavedConfig(incoming, submittedDraft))) return result;
-    setFastContextToolsStatus(
-      result.fastContextToolsStatus ?? UNKNOWN_FAST_CONTEXT_TOOLS_STATUS,
+    setOlemStatus(
+      result.olemStatus ?? UNKNOWN_OLEM_STATUS,
     );
     window.dispatchEvent(
       new CustomEvent("codey:config-changed", {
@@ -699,7 +725,9 @@ export function App({
         if (nativeMode) {
           completeModelPickerLoad(
             session,
-            provider?.official ? modelState : { ...modelState, officialModels: [], officialModelIds: [] },
+            provider?.official
+              ? savedOfficialModelState(config, provider.id, modelState)
+              : { ...modelState, officialModels: [], officialModelIds: [] },
             `自动同步失败：${errorText(error)}。请重试以读取当前账号可用模型。`,
             provider?.official ? null : provider?.id ?? null,
           );
@@ -954,7 +982,7 @@ export function App({
           ? `自动同步失败：${errorText(error)}。请重试以读取当前账号可用模型。`
           : `自动同步失败：${errorText(error)}。仍可手动录入当前线路支持的模型 ID。`;
         const providerId = routeProviderId(savedRoute);
-        const savedTiers = savedConfig.upstreamSpeedTiersByProvider?.[providerId];
+        const savedTiers = modelSetting(savedConfig.upstreamSpeedTiersByProvider, providerId);
         const syncedUltrafastModels = savedRoute.officialSiwc
           ? []
           : savedTiers
@@ -964,7 +992,7 @@ export function App({
               tiers.default_service_tier === "ultrafast").map(([model]) => model)
             : savedRoute.id === savedConfig.activeProfileId ? modelState.syncedUltrafastModels : undefined;
         const fallback = savedRoute.authMode === "officialAccount"
-          ? modelState
+          ? savedOfficialModelState(savedConfig, providerId, modelState)
           : thirdPartyRouteModelState(savedConfig, savedRoute, modelState);
         completeModelPickerLoad(
           session,
@@ -975,7 +1003,7 @@ export function App({
         );
         setNotice({
           tone: "error",
-          text: "模型同步失败，已打开手动配置",
+          text: savedRoute.authMode === "officialAccount" ? "官方模型同步失败" : "模型同步失败，已打开手动配置",
         });
       }
     });
@@ -1057,17 +1085,8 @@ export function App({
     if (!config) return;
     const profile = config.profiles.find((candidate) => candidate.id === routeId);
     if (!profile) return;
-    const providerId = profile.sourceProviderId || profile.id;
-    const configuredOfficialModels = config.selectedModelsByProvider[providerId] || [];
-    const enabledModels = profile.authMode === "officialAccount"
-      ? configuredOfficialModels.length > 0
-        ? configuredOfficialModels
-        : modelState.officialModelIds
-      : [
-          ...(config.selectedModelsByProvider[providerId] || []),
-          ...(config.declaredOfficialModelsByProvider[providerId] || []),
-        ];
-    if (!enabledModels.some((candidate) => modelIdsEqual(candidate, model))) {
+    const enabledModels = enabledModelsForRoute(config, profile, modelState.officialModelIds);
+    if (!includesModelId(enabledModels, model)) {
       setNotice({ tone: "error", text: `模型 ${model} 不属于该线路` });
       return;
     }
@@ -1151,9 +1170,14 @@ export function App({
     }
   }
 
+  function discardSettings() {
+    olemDraftGeneration.current += 1;
+    discardDraft();
+  }
+
   function closeSettings() {
     if (isBusy) return;
-    discardDraft();
+    discardSettings();
     setModelPickerVisible(false);
     setUsageAnalysisOpen(false);
     usageReturn.current = null;
@@ -1257,25 +1281,6 @@ export function App({
     });
   }
 
-  async function prepareComputerUse() {
-    await runOperation("prepare-computer-use", async () => {
-      setComputerUseNotice(null);
-      try {
-        const result = await withTimeout(
-          invoke<PluginMarketplaceStatus>("prepare_computer_use"),
-          30_000,
-          "桌面插件准备超时，请重新打开设置检查状态",
-        );
-        setPluginMarketplaceStatus(result);
-        setComputerUseNotice(result.computerUse?.ready
-          ? { tone: "success", text: "桌面插件已准备，请在 Codex 插件页面安装或更新 Codey Computer Use。" }
-          : { tone: "error", text: "桌面插件尚未准备完整，请重新准备。" });
-      } catch (error) {
-        setComputerUseNotice({ tone: "error", text: errorText(error) });
-      }
-    });
-  }
-
   function askRepairCodexConfig() {
     if (isBusy) return;
     setConfirmation({
@@ -1314,50 +1319,25 @@ export function App({
     });
   }
 
-  async function analyzeDiagnosticStorage(target: DiagnosticStorageTarget) {
-    await runOperation("clear-diagnostic-storage", async () => {
-      const title = target === "trace" ? "Trace 日志" : "Crashpad";
-      const replaceCleanupToast = (next: () => string) => {
-        if (cleanupToastKey.current) toast.close(cleanupToastKey.current);
-        cleanupToastKey.current = next();
-      };
-      replaceCleanupToast(() => toast(`${title}：正在分析并清理`, {
-        description: "正在统计占用并清理，请稍候…",
-        isLoading: true,
-        timeout: 0,
-      }));
-      try {
-        const result = await invoke<DiagnosticStorageCleanup>("clear_diagnostic_storage", { target });
-        setStatus((current) => ({
-          ...current,
-          traceLogWriteProtectionActive: result.traceLogWriteProtectionActive,
-        }));
-        const incomplete = result.status === "partial" || result.errors.length > 0;
-        onEnsureStyleSection?.("diagnostics");
-        replaceCleanupToast(() => toast(`${title}：${incomplete ? "部分项目未完成" : "分析并清理完成"}`, {
-          description: <DiagnosticCleanupNotice result={result} target={target} />,
-          variant: incomplete ? "warning" : "success",
-          timeout: 8_000,
-        }));
-      } catch (error) {
-        replaceCleanupToast(() => toast.danger(`${title}：清理结果未能确认`, {
-          description: `无法确认清理前后占用及清理情况：${errorText(error)}`,
-          timeout: 8_000,
-        }));
-      }
-    });
-  }
-
   const handleCloseSettings = useStableEvent(requestCloseSettings);
   const handleSaveCurrent = useStableEvent(() => void saveCurrent());
+  const handleDiscardChanges = useStableEvent(discardSettings);
+  // 仅响应设置页内的快捷键；弹窗各自管理保存动作。
+  const handleSaveShortcut = useStableEvent((event: React.KeyboardEvent<HTMLElement>) => {
+    if (event.key.toLowerCase() !== "s" || !(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey) return;
+    if (!dirty || !(event.target as Element).closest?.(".settings-layout")) return;
+    event.preventDefault();
+    if (!isBusy) void saveCurrent();
+  });
   const handleRepairPluginMarketplace = useStableEvent(
     () => void repairPluginMarketplace(),
   );
-  const handlePrepareComputerUse = useStableEvent(
-    () => void prepareComputerUse(),
-  );
   const handleRestartCodex = useStableEvent(askRestartCodex);
-  const handleFooterUpdateClick = useStableEvent(() => void checkForUpdates());
+  const handleFooterUpdateClick = useStableEvent(() => {
+    handleOpenSystemUpdates();
+    void checkForUpdates();
+  });
+  const handleCheckForUpdates = useStableEvent(() => void checkForUpdates());
   const handleConfigChange = useStableEvent(editConfig);
   const handleAddNotificationChannel = useStableEvent(addNotificationChannel);
   const handleNotificationChannelChange = useStableEvent(
@@ -1377,6 +1357,78 @@ export function App({
   const handleFetchRouteModels = useStableEvent((route: Profile) => {
     void fetchRouteModels(route);
   });
+  async function runOlemOperation(
+    command: "check_olem_update" | "install_olem",
+    args: Record<string, unknown> = {},
+  ) {
+    if (olemOperationRef.current) return false;
+    olemOperationRef.current = true;
+    setOlemStatus((current) => ({
+      ...current,
+      checking: command === "check_olem_update",
+      installing: command === "install_olem",
+      installError: undefined,
+    }));
+    try {
+      let next = await invoke<OlemStatus>(command, args);
+      setOlemStatus(next);
+      while (next.installing || next.checking) {
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 500));
+        next = await invoke<OlemStatus>("get_olem_status");
+        setOlemStatus(next);
+      }
+      if (next.installError) throw new Error(next.installError);
+      if (command === "install_olem") {
+        if (!next.available) throw new Error("Olem 安装完成后仍不可用，请重试安装");
+        if (next.userConfigured || next.detectionFailed) throw new Error("Codex 配置已变化，未启用 Olem");
+        void refreshStatus().catch(() => undefined);
+      }
+      if (command === "check_olem_update") {
+        setNotice({
+          tone: "success",
+          text: next.latestVersion ? `发现 Olem 更新 v${next.latestVersion}` : "Olem 已是最新版本",
+        });
+      }
+      return true;
+    } catch (error) {
+      const message = errorText(error);
+      setOlemStatus((current) => ({
+        ...current,
+        checking: false,
+        installing: false,
+        installError: message,
+      }));
+      setNotice({ tone: "error", text: `Olem 操作失败：${message}` });
+      return false;
+    } finally {
+      olemOperationRef.current = false;
+    }
+  }
+
+  const handleToggleOlem = useStableEvent(async (checked: boolean, source?: { localPath: string | null }) => {
+    const generation = olemDraftGeneration.current;
+    let local = config?.olemLocal ?? null;
+    if (source) {
+      local = source.localPath
+        ? await invoke<LocalOlem>("verify_local_olem", { path: source.localPath })
+        : null;
+    }
+    if (checked && !local && !olemStatus.available) {
+      const installed = await runOlemOperation("install_olem");
+      if (!installed) return false;
+    }
+    // 下载可以继续完成，但不能重新启用用户已经放弃的设置。
+    if (generation !== olemDraftGeneration.current || !activeRef.current) return false;
+    updateDraft((current) => ({ ...current, olemEnabled: checked, olemLocal: local }));
+    return true;
+  });
+  const handleCheckOlemUpdate = useStableEvent(async () =>
+    runOlemOperation("check_olem_update"));
+  const handleUpdateOlem = useStableEvent(async () => {
+    if (!olemStatus.latestVersion) return;
+    await runOlemOperation("install_olem", { version: olemStatus.latestVersion });
+  });
+
   const handleToggleLocalRouter = useStableEvent((checked: boolean) => {
     if (!config) return;
     editConfig({
@@ -1436,9 +1488,6 @@ export function App({
     (routeId: string, model: string) => {
       void setRouteDefaultModel(routeId, model);
     },
-  );
-  const handleAnalyzeDiagnosticStorage = useStableEvent(
-    (target: DiagnosticStorageTarget) => void analyzeDiagnosticStorage(target),
   );
   const handleRepairCodexConfig = useStableEvent(askRepairCodexConfig);
   const handleChangeUpdatePolicy = useStableEvent(changeUpdatePolicy);
@@ -1533,6 +1582,8 @@ export function App({
   const isCheckingUpdate = busy === "check-update" || automaticallyChecking;
   const isDownloadingUpdate = busy === "download-update";
   const isInstallingUpdate = busy === "install-update";
+  const autoUpdateDisabled =
+    (persistedConfigRef.current?.codeyUpdatePolicy ?? config.codeyUpdatePolicy) === "off";
   const updateTooltipText = downloadedUpdate
     ? `新版本 v${downloadedUpdate.latestVersion} 已下载，点击检查更新并安装`
     : hasUpdate
@@ -1541,7 +1592,9 @@ export function App({
         ? "正在检查更新…"
         : updateResult?.text
           ? `${updateResult.text}（点击再次检查）`
-          : "检查 Codey 在线更新";
+          : autoUpdateDisabled
+            ? "自动检查已关闭，点击手动检查稳定版更新"
+            : "检查 Codey 在线更新";
 
   const codexStatusText = restartStatusError
     ? "状态未知"
@@ -1558,24 +1611,32 @@ export function App({
         ? "running"
         : "stopped";
 
+  const pinnedAnnouncement = pinnedAnnouncementFor(status.codexAppVersion);
+
   const saving = busy === "save";
-  const saveButtonText = saving ? "保存中" : dirty ? "保存更改" : "已保存";
-  const saveButton = (
-    <Button
-      aria-label={saving ? "正在保存设置" : saveButtonText}
-      className="sidebar-save-button"
-      disabled={!dirty || isBusy}
-      loading={saving}
-      onClick={handleSaveCurrent}
-      variant={dirty ? "default" : "secondary"}
-    >
-      {!saving && (dirty ? (
-        <Save size={14} aria-hidden="true" />
-      ) : (
-        <Check size={14} aria-hidden="true" />
-      ))}
-      <span>{saveButtonText}</span>
-    </Button>
+  const saveShortcut = status.clientPlatform === "macos" ? "⌘S" : "Ctrl+S";
+  const saveBar = (dirty || saving) && (
+    <div className="settings-save-bar" role="region" aria-label="未保存的更改">
+      <span className="settings-save-bar-text" role="status">
+        <span aria-hidden="true" />
+        有未保存的更改
+      </span>
+      <Button disabled={isBusy} onClick={handleDiscardChanges} size="sm" variant="ghost">
+        放弃
+      </Button>
+      <Button
+        aria-keyshortcuts={status.clientPlatform === "macos" ? "Meta+S" : "Control+S"}
+        aria-label={saving ? "正在保存设置" : "保存更改"}
+        disabled={isBusy}
+        loading={saving}
+        onClick={handleSaveCurrent}
+        size="sm"
+      >
+        {!saving && <Save size={14} aria-hidden="true" />}
+        <span>{saving ? "保存中" : "保存更改"}</span>
+        {!saving && <kbd className="settings-save-bar-kbd" aria-hidden="true">{saveShortcut}</kbd>}
+      </Button>
+    </div>
   );
 
   const restarting = busy === "restart" || (status.restartInProgress && !restartStatusError);
@@ -1620,19 +1681,16 @@ export function App({
           {restartButton}
         </div>
       )}
-      <div className="sidebar-save">
-        {dirty && (
-          <span className="sidebar-dirty-hint" role="status">
-            <span aria-hidden="true" />
-            有未保存的更改
-          </span>
-        )}
-        {saveButton}
-      </div>
       <div className="sidebar-footer-bar">
         <div className="sidebar-footer-left">
-          <span className="sidebar-footer-version font-mono">
-            v{status.appVersion || "0.0.1"}
+          <button
+            type="button"
+            className="sidebar-footer-version-btn font-mono"
+            aria-label={`Codey v${status.appVersion || "0.0.1"}，查看版本与更新`}
+            title="前往系统设置查看版本与更新"
+            onClick={handleOpenSystemUpdates}
+          >
+            <span>v{status.appVersion || "0.0.1"}</span>
             {(updateCheck?.updateAvailable === true || Boolean(downloadedUpdate)) && (
               <span
                 className="ml-1.5 inline-flex shrink-0"
@@ -1643,7 +1701,7 @@ export function App({
                 <span className="size-1.5 rounded-full bg-[var(--codey-red)]" aria-hidden="true" />
               </span>
             )}
-          </span>
+          </button>
           <Tooltip content={updateTooltipText} position="top">
             <Button
               size="icon-sm"
@@ -1670,6 +1728,20 @@ export function App({
         </div>
 
         <div className="sidebar-footer-right">
+          <div className="sidebar-accent-palette" role="group" aria-label="强调色">
+            {CONSOLE_ACCENTS.map((item) => (
+              <button
+                key={item.value}
+                type="button"
+                className="sidebar-accent-dot"
+                aria-label={`切换强调色为${item.label}`}
+                title={item.label}
+                aria-pressed={accent === item.value}
+                style={{ ["--swatch" as string]: item.swatch }}
+                onClick={() => setAccent(item.value)}
+              />
+            ))}
+          </div>
           {embedded && (
             <>
               <FeedbackQrButton />
@@ -1686,17 +1758,6 @@ export function App({
               </Tooltip>
             </>
           )}
-          <Tooltip content="系统设置与偏好" position="top">
-            <Button
-              size="icon-sm"
-              variant="ghost"
-              className="sidebar-footer-icon-btn"
-              aria-label="系统设置与偏好"
-              onClick={() => setSystemSettingsOpen(true)}
-            >
-              <IconSettings size={15} aria-hidden="true" />
-            </Button>
-          </Tooltip>
         </div>
       </div>
     </>
@@ -1711,7 +1772,7 @@ export function App({
   if (mountModelPicker) onEnsureStyleSection?.("models");
 
   const appContent = (
-    <main className={`app-shell${embedded ? " embedded" : ""}`}>
+    <main className={`app-shell${embedded ? " embedded" : ""}`} onKeyDown={handleSaveShortcut}>
       <a
         className="skip-link"
         href={usageAnalysisOpen ? "#usage-analysis-title" : "#codey-settings-content"}
@@ -1743,7 +1804,12 @@ export function App({
         hidden={usageAnalysisOpen}
         brand={brand}
         contentRef={settingsScroll}
+        contentHeader={
+          <PinnedAnnouncementBanner announcement={pinnedAnnouncement} launchId={status.codeyLaunchId} />
+        }
+        contentFooter={saveBar}
         sidebarFooter={sidebarFooter}
+        navigationRequest={navRequest}
         sections={{
           overview: (active) => (
             <>
@@ -1755,29 +1821,30 @@ export function App({
               />
               <OperationsPanel
                 active={active}
-                fastContextToolsStatus={fastContextToolsStatus}
+                olemStatus={olemStatus}
                 status={operationsStatus}
                 busy={busy}
                 isBusy={isBusy}
                 pluginMarketplaceStatus={pluginMarketplaceStatus}
                 onRepairPluginMarketplace={handleRepairPluginMarketplace}
-                onPrepareComputerUse={handlePrepareComputerUse}
-                computerUseNotice={computerUseNotice}
                 configRepairNotice={configRepairNotice}
               />
               <div className="overview-config">
               <FeaturePolicyCard
                 config={config}
-                fastContextToolsStatus={fastContextToolsStatus}
-                isMacClient={status.clientPlatform === "macos"}
+                olemStatus={olemStatus}
+                olemActive={status.running && status.olemActive === true}
+                olemLocalActive={status.olemLocalActive}
+                savedOlemLocal={persistedConfigRef.current?.olemLocal}
                 isWindowsClient={status.clientPlatform === "windows"}
-                active={active}
-                cleanupBusy={busy === "clear-diagnostic-storage"}
-                onAnalyzeDiagnosticStorage={handleAnalyzeDiagnosticStorage}
+                active={active && overlayActive}
                 popupContainer={popupContainer}
                 isBusy={isBusy}
                 configEditingDisabled={isBusy && busy !== "save"}
                 onConfigChange={handleConfigChange}
+                onToggleOlem={handleToggleOlem}
+                onCheckOlemUpdate={handleCheckOlemUpdate}
+                onUpdateOlem={handleUpdateOlem}
                 onAddChannel={handleAddNotificationChannel}
                 onChannelChange={handleNotificationChannelChange}
                 onRequestRemoveChannel={handleRequestRemoveNotificationChannel}
@@ -1846,6 +1913,32 @@ export function App({
           skills: (active) => styled("features",
             <CodexExtensionsPage kind="skill" active={active} request={extensionRequest} container={popupContainer} />
           ),
+          storageCleanup: (active) => (
+            <StorageCleanupPage active={active} container={popupContainer} />
+          ),
+          system: (active) => (
+            <SystemSettingsPage
+              active={active}
+              appVersion={status.appVersion}
+              codexAppVersion={status.codexAppVersion}
+              codexAppPath={status.codexAppPath || config.codexAppPath}
+              isBusy={isBusy}
+              busy={busy}
+              onRepairCodexConfig={handleRepairCodexConfig}
+              configRepairNotice={configRepairNotice}
+              codeyUpdatePolicy={config.codeyUpdatePolicy}
+              onCodeyUpdatePolicyChange={handleChangeUpdatePolicy}
+              hasUpdate={hasUpdate}
+              downloadedUpdate={Boolean(downloadedUpdate)}
+              latestVersion={downloadedUpdate?.latestVersion || updateCheck?.latestVersion}
+              updateStatusText={updateResult?.text}
+              isCheckingUpdate={isCheckingUpdate}
+              isDownloadingUpdate={isDownloadingUpdate}
+              isInstallingUpdate={isInstallingUpdate}
+              onCheckForUpdates={handleCheckForUpdates}
+              highlightUpdatesSeq={systemUpdateFocusSeq}
+            />
+          ),
         }}
       />
 
@@ -1895,21 +1988,6 @@ export function App({
         container={popupContainer}
         controller={confirmationController}
       />
-
-      {mountSystemSettings && <SystemSettingsDialog
-        open={systemSettingsOpen}
-        onOpenChange={setSystemSettingsOpen}
-        container={popupContainer}
-        appVersion={status.appVersion}
-        codexAppVersion={status.codexAppVersion}
-        codexAppPath={config.codexAppPath || status.codexAppPath}
-        isBusy={isBusy}
-        busy={busy}
-        onRepairCodexConfig={handleRepairCodexConfig}
-        configRepairNotice={configRepairNotice}
-        codeyUpdatePolicy={config.codeyUpdatePolicy}
-        onCodeyUpdatePolicyChange={handleChangeUpdatePolicy}
-      />}
     </main>
   );
   return embedded ? (

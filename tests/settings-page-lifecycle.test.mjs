@@ -10,7 +10,7 @@ const source = await readFile(new URL("../src/SettingsLayout.tsx", import.meta.u
 const compiled = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
 }).outputText;
-const pages = ["overview", "models", "prompt", "subagents", "plugins", "mcp", "skills"];
+const pages = ["overview", "models", "prompt", "subagents", "plugins", "mcp", "skills", "storageCleanup", "system"];
 
 // 与现有组件测试一样，用轻量 hook/组件身份模型验证生命周期，无需 DOM 或新增依赖。
 function layoutHarness() {
@@ -56,7 +56,7 @@ function layoutHarness() {
     }, []);
     return jsx("page-probe", { id, active, instance, draft, edit, expanded, expand, result, complete });
   }
-  function render(hidden = false, active = true) {
+  function render(hidden = false, active = true, extra = {}) {
     const seen = new Set();
     const cleanup = fiber => { fiber.mounted = false; fiber.hooks.forEach(hook => hook?.cleanup?.()); };
     function visit(node, path) {
@@ -74,10 +74,10 @@ function layoutHarness() {
       return { ...node, props: { ...node.props, children: visit(node.props.children, `${address}.children`) } };
     }
     // 每次父级更新都生成新的内容元素和 render callback，模拟 App 的实际调用。
-    const sections = Object.fromEntries(pages.map(id => [id, ["models", "mcp", "skills"].includes(id)
+    const sections = Object.fromEntries(pages.map(id => [id, ["models", "mcp", "skills", "storageCleanup", "system"].includes(id)
       ? active => { callbacks.push({ id, active }); return jsx(Page, { id, active }); }
       : jsx(Page, { id })]));
-    tree = visit(jsx(exports.SettingsLayout, { sections, hidden, active }), "root");
+    tree = visit(jsx(exports.SettingsLayout, { sections, hidden, active, ...extra }), "root");
     for (const [address, fiber] of fibers) if (!seen.has(address)) { cleanup(fiber); fibers.delete(address); }
     for (const fiber of fibers.values()) for (const effect of fiber.effects.splice(0)) effect();
   }
@@ -207,18 +207,46 @@ test("sidebar keyboard navigation follows grouped menu order", () => {
   assert.ok(harness.page("plugins"));
 
   press(0, "ArrowUp");
-  assert.equal(focused, "settings-menu-skills");
-  assert.equal(isActive("skills"), true);
-  assert.equal(harness.page("skills").active, true);
+  assert.equal(focused, "settings-menu-system");
+  assert.equal(isActive("system"), true);
+  assert.equal(harness.page("system").active, true);
 
-  press(6, "Home");
+  press(8, "Home");
   assert.equal(focused, "settings-menu-overview");
   assert.equal(isActive("overview"), true);
 
   press(0, "End");
-  assert.equal(focused, "settings-menu-skills");
-  assert.equal(isActive("skills"), true);
-  assert.equal(harness.page("skills").active, true);
+  assert.equal(focused, "settings-menu-system");
+  assert.equal(isActive("system"), true);
+  assert.equal(harness.page("system").active, true);
+});
+
+test("external navigationRequest activates system and mounts it on demand", () => {
+  const harness = layoutHarness();
+  assert.equal(harness.page("system"), undefined);
+  harness.render(false, true, { navigationRequest: { page: "system", seq: 1 } });
+  harness.render(false, true, { navigationRequest: { page: "system", seq: 1 } });
+  assert.ok(harness.page("system"));
+  assert.equal(harness.page("system").active, true);
+});
+
+test("content footer floats inside the content region and survives page switches", () => {
+  const harness = layoutHarness();
+  const contains = (node, type) => Array.isArray(node) ? node.some(child => contains(child, type))
+    : Boolean(node && typeof node === "object" && (node.type === type || contains(node.props.children, type)));
+  const region = className => harness.find("div").find(node => node.props.className === className);
+  const footer = { type: "save-bar", props: {} };
+
+  assert.equal(harness.find("save-bar").length, 0);
+  harness.render(false, true, { contentFooter: footer });
+  assert.equal(harness.find("save-bar").length, 1);
+  assert.equal(contains(region("settings-content"), "save-bar"), true);
+  assert.equal(contains(harness.find("nav")[0], "save-bar"), false);
+
+  harness.find("button").find(node => node.props.id.endsWith("-menu-models")).props.onClick();
+  harness.render(false, true, { contentFooter: footer });
+  assert.equal(contains(region("settings-content"), "save-bar"), true);
+  assert.deepEqual(harness.unmounts, []);
 });
 
 test("passive settings preload, open, close and final hide own the theme connection", (t) => {
@@ -383,4 +411,22 @@ test("the memoized feedback button mounts its dated QR image only for hover or f
   render(true).onBlur(event(":hover"));
   render(true).onBlur(event(""));
   render(false);
+});
+
+test("content header stays pinned above every page and survives page switches", () => {
+  const harness = layoutHarness();
+  const header = { type: "pinned-announcement", props: {} };
+  const content = () => harness.find("div").find(node => node.props.className === "settings-content");
+  const headerOutsidePages = () =>
+    harness.find("section").every(section => !JSON.stringify(section).includes("pinned-announcement"));
+
+  harness.render(false, true, { contentHeader: header });
+  assert.equal(content().props.children[0]?.type, "pinned-announcement");
+  assert.equal(headerOutsidePages(), true);
+
+  harness.find("button").find(node => node.props.id.endsWith("-menu-plugins")).props.onClick();
+  harness.render(false, true, { contentHeader: header });
+  assert.equal(content().props.children[0]?.type, "pinned-announcement");
+  assert.equal(harness.find("pinned-announcement").length, 1);
+  assert.deepEqual(harness.unmounts, []);
 });

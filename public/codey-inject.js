@@ -20,6 +20,7 @@
   const selectedClass = "codey-message-selected";
   const sessionExportAttribute = "data-codey-session-export";
   const tasksImportAttribute = "data-codey-tasks-import";
+  const batchExportAttribute = "data-codey-batch-export";
   const projectImportAttribute = "data-codey-project-import";
   const sessionDeleteAttribute = "data-codey-session-delete";
   const sidebarActionTooltipId = "codey-sidebar-action-tooltip";
@@ -106,20 +107,12 @@
   };
   const messageLogicalGroupIdsByKey = new Map();
   const selectedLogicalMessageIdsByKey = new Map();
-  const conversationTurnSelector = [
-    "[data-turn-key]",
-    "[data-message-author-role]",
-    "[data-testid=conversation-turn]",
-    "[data-message-id]",
-  ].join(", ");
-  const canonicalConversationTurnSelector = "[data-turn-key]";
+  const conversationTurnSelector = "[data-turn-key]";
   const sessionIdentityAttributes = [
     "data-above-composer-conversation-id",
-    "data-conversation-id",
   ];
   const turnIdentityAttributes = new Set([
-    "data-turn-key", "data-message-id", "data-messageid", "data-item-id", "data-id",
-    "data-message-author-role", ...sessionIdentityAttributes,
+    "data-turn-key", "data-id", ...sessionIdentityAttributes,
   ]);
   const sessionIdentitySelector = sessionIdentityAttributes
     .map((attribute) => `[${attribute}]`)
@@ -133,9 +126,22 @@
     "[data-app-action-sidebar-project-list-id]",
   ].join(", ");
   const sidebarThreadRowSelector = "[data-app-action-sidebar-thread-row]";
+  const sidebarArchiveThreadIdAttribute = "data-sidebar-archive-thread-id";
   const sidebarProjectListSelector = "[data-app-action-sidebar-project-list-id]";
   const sidebarProjectShowAllAttribute = "data-app-action-sidebar-project-show-all";
-  const taskListSectionHeadings = new Set(["task", "tasks", "recent", "recents", "任务", "最近"]);
+  const taskListSectionHeadings = new Set([
+    "task",
+    "tasks",
+    "recent",
+    "recents",
+    "chat",
+    "chats",
+    "任务",
+    "任務",
+    "最近",
+    "聊天",
+    "對話",
+  ]);
   const threadRunningLossGraceMs = 2_000;
   const threadTimestampRefreshIntervalMs = 60_000;
   // 桥接应答丢失（如注入重试期间桥接被重装）时不能永久占住 inFlight，
@@ -240,7 +246,7 @@
     const activeThread = visibleSessionElement('[data-app-action-sidebar-thread-active="true"]')
       ?.getAttribute("data-app-action-sidebar-thread-id");
     if (activeThread) return activeThread.replace(/^local:/, "");
-    const match = location.pathname.match(/(?:\/c\/|\/conversation\/|\/session\/)([A-Za-z0-9_-]+)/);
+    const match = location.pathname.match(/\/local\/([A-Za-z0-9_-]+)/);
     if (match) return match[1];
     return new URLSearchParams(location.search).get("conversation_id") || new URLSearchParams(location.search).get("session_id") || "";
   };
@@ -309,9 +315,9 @@
     focusRefreshTimers.clear();
   };
 
-  // #11026 / #20767: CJK 输入法组合态及 compositionend 后 60ms 保护窗内，阻止候选确认
-  // Enter 穿透提交回答、阻止取消拼音/假名 Escape 冒泡触发全局打断生成。
-  // #59463: 语音听写控制条激活时，阻止焦点误落取消按钮或全局未组合 Enter 误触丢弃录音。
+  // Codex 已在提问卡和中断快捷键中识别 isComposing 和 229（#11026、#20767）。
+  // 仅补充缺少组合标记的按键，以及组合结束后紧随的第一次确认或取消。
+  // #59463：听写时回车转录并发送，保留停止听写按钮和弹窗的原生行为。
   const imePostCompositionGuardMs = 60;
   const editableKeyTargetSelector = [
     "input",
@@ -321,9 +327,10 @@
     "[contenteditable='plaintext-only']",
     "[role='textbox']",
   ].join(", ");
+  const dictationRecordingControlsSelector = "[data-dictation-recording-controls]";
   const dictationSubmitLabels = [
-    "Transcribe and send", "Send dictated message", "End voice input and submit",
-    "转录并发送", "结束语音输入并提交", "发送语音输入的消息", "轉錄並傳送", "結束語音輸入並提交", "傳送語音輸入的訊息",
+    "Transcribe and send", "Send dictated message", "Finish dictation and submit", "End voice input and submit",
+    "转录并发送", "结束语音输入并提交", "发送语音输入的消息", "轉錄並傳送", "結束語音輸入並提交", "傳送語音輸入的訊息", "結束聽寫並提交", "傳送聽寫內容",
   ];
   const dictationSubmitLabelPattern = new RegExp(`^(?:${dictationSubmitLabels.join("|")})$`, "i");
   const supportsLabelCaseFlag = window.CSS?.supports?.('selector([aria-label="a" i])');
@@ -334,10 +341,24 @@
     return label === lowercase ? exact : `${exact}, [aria-label="${lowercase}"]`;
   }).join(", ");
   let dictationSubmitRef = null;
-  const dictationStopInsertLabelPattern = /^(?:stop dictation|停止听写|停止聽寫)$/i;
+  const dictationStopInsertLabelPattern = /^(?:stop dictation|停止听写|停止聽寫|停止口述)$/i;
+  const dictationSubmitReactIds = new Set([
+    "composer.dictation.submit.aria",
+    "composer.dictation.submitInput",
+    "whisperModeControls.sendDictationTooltip",
+  ]);
+  const dictationStopReactIds = new Set([
+    "composer.dictation.cancel.aria",
+    "composer.dictation.cancel.tooltip",
+  ]);
+  const dictationAbortReactIds = new Set([
+    "composer.dictation.abort",
+    "composer.dictation.abortTranscription",
+    "composer.dictation.cancelComment",
+  ]);
   let imeComposingTarget = null;
   let imeCompositionEndedTarget = null;
-  let imeCompositionEndedAt = -Infinity;
+  let imeCompositionEndedAt = 0;
 
   const resolveEditableKeyTarget = (target) => {
     const candidate = target instanceof HTMLElement
@@ -357,7 +378,6 @@
   const handleWindowCompositionStart = (event) => {
     imeComposingTarget = resolveEditableKeyTarget(event?.target);
     imeCompositionEndedTarget = null;
-    imeCompositionEndedAt = -Infinity;
   };
 
   const handleWindowCompositionEnd = (event) => {
@@ -367,97 +387,165 @@
     imeCompositionEndedAt = Date.now();
   };
 
-  const collectMatchingElements = (selector) => {
-    const seen = new Set();
-    const result = [];
-    const addAll = (list) => {
-      for (const item of list || []) {
-        if (item && !seen.has(item)) {
-          seen.add(item);
-          result.push(item);
-        }
+  const collectMatchingElements = (selector) => Array.from(document.querySelectorAll(selector));
+
+  const isVisibleDictationElement = (element) => (
+    element instanceof HTMLElement
+    && element.isConnected !== false
+    && !element.closest?.("[hidden], [inert], [aria-hidden='true']")
+  );
+
+  const normalizedAriaLabel = (element) => String(
+    element?.getAttribute?.("aria-label") || "",
+  ).replace(/\s+/g, " ").trim();
+
+  const dictationActionRoleFromFiber = (button) => {
+    const label = normalizedAriaLabel(button);
+    if (!label) return "";
+    let fiber = reactFiberFromElement(button);
+    for (let depth = 0; fiber && depth < 5; depth += 1, fiber = fiber.return) {
+      const props = fiber.memoizedProps;
+      if (!props || typeof props !== "object") continue;
+      if (props.primaryAction && props.stopAction) {
+        const primaryLabel = String(props.primaryAction.ariaLabel || "").replace(/\s+/g, " ").trim();
+        const stopLabel = String(props.stopAction.ariaLabel || "").replace(/\s+/g, " ").trim();
+        if (primaryLabel && label === primaryLabel && label !== stopLabel) return "submit";
+        if (stopLabel && label === stopLabel && label !== primaryLabel) return "stop";
       }
-    };
-    addAll(document.querySelectorAll?.(selector));
-    if (!result.length) {
-      addAll(document.body?.querySelectorAll?.(selector));
-      addAll(document.documentElement?.querySelectorAll?.(selector));
     }
-    return result;
+    return "";
   };
 
-  const isActiveDictationSubmit = (candidate) => {
-    if (!candidate?.isConnected || !candidate.matches("button, [role=button]")) return false;
-    const label = (candidate.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim();
-    return dictationSubmitLabelPattern.test(label)
-      && !candidate.closest("[hidden], [aria-hidden='true']")
-      && (candidate.checkVisibility?.({ visibilityProperty: true }) ?? isRenderedSessionElement(candidate));
+  const isDictationStopInsertButton = (button) => {
+    if (!(button instanceof HTMLElement)) return false;
+    if (button.getAttribute?.("data-dictation-button") === "dictating") return true;
+    if (
+      reactInternalGraphIncludes(
+        button,
+        (value) => dictationStopReactIds.has(value),
+        { ancestorDepth: 4, maxDepth: 6 },
+      )
+    ) {
+      return true;
+    }
+    if (dictationActionRoleFromFiber(button) === "stop") return true;
+    const label = normalizedAriaLabel(button);
+    return Boolean(label && dictationStopInsertLabelPattern.test(label));
+  };
+
+  const isDictationSubmitButton = (button) => {
+    if (!isVisibleDictationElement(button)) return false;
+    if (isDictationStopInsertButton(button)) return false;
+    if (
+      reactInternalGraphIncludes(
+        button,
+        (value) => dictationSubmitReactIds.has(value),
+        { ancestorDepth: 4, maxDepth: 6 },
+      )
+    ) {
+      return true;
+    }
+    if (dictationActionRoleFromFiber(button) === "submit") return true;
+    const label = normalizedAriaLabel(button);
+    return Boolean(label && dictationSubmitLabelPattern.test(label));
+  };
+
+  const isNonSubmitDictationControl = (button) => (
+    isDictationStopInsertButton(button)
+    || Boolean(button.hasAttribute?.("aria-pressed"))
+    || Boolean(button.querySelector?.("canvas"))
+    || reactInternalGraphIncludes(
+      button,
+      (value) => dictationAbortReactIds.has(value),
+      { ancestorDepth: 3, maxDepth: 6 },
+    )
+  );
+
+  const recordingBarProps = (bar) => {
+    let fiber = reactFiberFromElement(bar);
+    for (let depth = 0; fiber && depth < 4; depth += 1, fiber = fiber.return) {
+      const props = fiber.memoizedProps;
+      if (props && typeof props === "object" && "sendButton" in props) {
+        return props;
+      }
+    }
+    return null;
+  };
+
+  const recordingBarSubmit = (bar) => {
+    if (!isVisibleDictationElement(bar)) return null;
+    const props = recordingBarProps(bar);
+    if (typeof props?.onSubmitRecording === "function" || (props && !props.sendButton)) return null;
+    const buttons = queryWithin(bar, "button, [role=button]")
+      .filter((candidate) => isVisibleDictationElement(candidate));
+    const directMatch = buttons.find((candidate) => isDictationSubmitButton(candidate));
+    if (directMatch) return directMatch;
+
+    const hasSendProp = Boolean(props?.sendButton);
+    const stopIndex = buttons.findIndex((candidate) => isDictationStopInsertButton(candidate));
+    if (stopIndex >= 0) {
+      for (let index = buttons.length - 1; index > stopIndex; index -= 1) {
+        if (!isNonSubmitDictationControl(buttons[index])) return buttons[index];
+      }
+    } else if (hasSendProp === true && buttons.length >= 2) {
+      const trailing = buttons[buttons.length - 1];
+      if (!isNonSubmitDictationControl(trailing)) return trailing;
+    }
+    return null;
   };
 
   const findActiveDictationSubmitButton = (focusTarget) => {
     const modal = focusTarget?.closest?.("dialog, [role='dialog'], [role='alertdialog'], [aria-modal='true']");
+    const isRendered = (element) => element && (element.checkVisibility?.({ visibilityProperty: true }) ?? isRenderedSessionElement(element));
+    const remember = (element) => {
+      if (typeof WeakRef === "function") dictationSubmitRef = new WeakRef(element);
+      return element;
+    };
+    const focusedBar = focusTarget?.closest?.(dictationRecordingControlsSelector);
+    if (focusedBar) {
+      const button = recordingBarSubmit(focusedBar);
+      return isRendered(button) ? remember(button) : null;
+    }
     const cached = dictationSubmitRef?.deref();
-    if (cached && (!modal || modal.contains(cached)) && isActiveDictationSubmit(cached)) return cached;
+    if (cached && (!modal || modal.contains(cached)) && isDictationSubmitButton(cached) && isRendered(cached)) {
+      const owner = cached.closest?.(dictationRecordingControlsSelector);
+      if (!owner || recordingBarSubmit(owner) === cached) return cached;
+    }
     const findIn = (root, selector) => {
       for (const candidate of root.querySelectorAll?.(selector) || []) {
-        if (!isActiveDictationSubmit(candidate)) continue;
-        if (typeof WeakRef === "function") dictationSubmitRef = new WeakRef(candidate);
-        return candidate;
+        const button = candidate.matches?.(dictationRecordingControlsSelector)
+          ? recordingBarSubmit(candidate)
+          : !candidate.closest?.(dictationRecordingControlsSelector) && isDictationSubmitButton(candidate) ? candidate : null;
+        if (isRendered(button)) return remember(button);
       }
       return null;
     };
-    let scope = focusTarget?.closest?.(canonicalConversationTurnSelector) ? null : focusTarget;
+    let scope = focusTarget?.closest?.(conversationTurnSelector) ? null : focusTarget;
     for (let depth = 0; scope && depth <= 4; depth++, scope = scope.parentElement) {
       if (scope === modal || scope === document.body || scope === document.documentElement || scope.tagName === "MAIN") break;
       const button = findIn(scope, "button[aria-label], [role=button][aria-label]");
       if (button) return button;
     }
-    return findIn(modal || document, dictationSubmitSelector);
+    return findIn(modal || document, dictationRecordingControlsSelector + ", " + dictationSubmitSelector);
   };
 
   const handleWindowCaptureKeyDown = (event) => {
-    if (!event || disposed) return;
-    const key = String(event.key || "");
-    const code = String(event.code || "");
-    const keyCode = Number(event.keyCode ?? event.which ?? 0);
-    const isModifierOnly = key === "Shift" || key === "Control" || key === "Alt" || key === "Meta";
-    const isEnter = key === "Enter" || (
-      (key === "Process" || key === "Unidentified")
-      && (code === "Enter" || code === "NumpadEnter")
-    );
-    const isEscape = key === "Escape" || key === "Esc" || (
-      (key === "Process" || key === "Unidentified")
-      && code === "Escape"
-    );
-    const editable = resolveEditableKeyTarget(event.target);
-    const inActiveComposition = (
-      event.isComposing === true
-      || keyCode === 229
-      || (imeComposingTarget !== null && editable === imeComposingTarget)
-    );
-    let inPostCompositionWindow = false;
-    if (!inActiveComposition && imeCompositionEndedAt !== -Infinity) {
+    if (disposed || event.isComposing || event.keyCode === 229) return;
+    const { key, code } = event;
+    if (key === "Shift" || key === "Control" || key === "Alt" || key === "Meta") return;
+    const ended = imeCompositionEndedTarget;
+    imeCompositionEndedTarget = null;
+    if (imeComposingTarget || ended) {
+      const action = key === "Process" || key === "Unidentified" ? code : key;
+      if (action !== "Enter" && action !== "NumpadEnter" && action !== "Escape" && action !== "Esc") return;
+      const target = resolveEditableKeyTarget(event.target);
       const elapsed = Date.now() - imeCompositionEndedAt;
-      if (
-        editable !== null
-        && editable === imeCompositionEndedTarget
-        && elapsed >= 0
-        && elapsed <= imePostCompositionGuardMs
-      ) {
-        inPostCompositionWindow = true;
+      if (target && (target === imeComposingTarget
+        || (target === ended && elapsed >= 0 && elapsed <= imePostCompositionGuardMs))) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
       }
-      if (!isModifierOnly) {
-        imeCompositionEndedAt = -Infinity;
-        imeCompositionEndedTarget = null;
-      }
-    }
-    if ((inActiveComposition || inPostCompositionWindow) && editable !== null) {
-      if (isEnter || isEscape) {
-        event.preventDefault?.();
-        event.stopPropagation?.();
-        event.stopImmediatePropagation?.();
-      }
-      return;
     }
 
     if (
@@ -479,10 +567,9 @@
     if (focusTarget) {
       if (focusTarget === submitButton || submitButton.contains?.(focusTarget)) return;
       const focusedButton = focusTarget.closest?.("button, [role=button]");
-      if (focusedButton) {
-        const focusedLabel = String(focusedButton.getAttribute?.("aria-label") || "").replace(/\s+/g, " ").trim();
-        if (focusedLabel && dictationStopInsertLabelPattern.test(focusedLabel)) return;
-      }
+      if (focusedButton && isDictationStopInsertButton(focusedButton)) return;
+      const modal = focusTarget.closest?.("dialog, [role='dialog'], [role='alertdialog'], [aria-modal='true']");
+      if (modal && !modal.contains?.(submitButton)) return;
     }
     event.preventDefault?.();
     event.stopPropagation?.();
@@ -511,10 +598,6 @@
     return normalized;
   };
 
-  const isHistoryTailMessageId = (value) => (
-    /(?:^|:)tail(?::|$)/i.test(String(value || ""))
-  );
-
   const reactStateKeys = (element) => Object.keys(element).filter((key) => (
     key.startsWith("__reactFiber")
     || key.startsWith("__reactProps")
@@ -529,6 +612,78 @@
     return key ? element[key] : null;
   };
 
+  const reactInternalGraphIncludes = (element, predicate, options = {}) => {
+    if (!element || typeof predicate !== "function") return false;
+    if (typeof window.__codeySharedRuntime?.reactInternalGraphIncludes === "function") {
+      try {
+        return Boolean(
+          window.__codeySharedRuntime.reactInternalGraphIncludes(element, predicate, options),
+        );
+      } catch {
+        return false;
+      }
+    }
+    const defaultIgnored = ["return", "child", "sibling", "stateNode", "_owner", "alternate", "_store", "ref"];
+    const ignoredKeys = options.ignoredKeys instanceof Set
+      ? options.ignoredKeys
+      : new Set(options.ignoredKeys || defaultIgnored);
+    const ancestorIgnoredKeys = options.ancestorIgnoredKeys instanceof Set
+      ? options.ancestorIgnoredKeys
+      : options.ancestorIgnoredKeys
+        ? new Set(options.ancestorIgnoredKeys)
+        : ignoredKeys;
+    const maxDepth = Number.isFinite(options.maxDepth) ? options.maxDepth : 7;
+    const ancestorDepth = Number.isFinite(options.ancestorDepth)
+      ? Math.max(0, options.ancestorDepth)
+      : 0;
+    const graphMatches = (rootValue, keysToIgnore) => {
+      const seen = new WeakSet();
+      const visit = (current, depth) => {
+        if (typeof current === "string") return Boolean(predicate(current));
+        if (
+          !current
+          || typeof current !== "object"
+          || depth > maxDepth
+          || seen.has(current)
+        ) return false;
+        if (current instanceof HTMLElement || current === window || current === document) return false;
+        seen.add(current);
+        let entries;
+        try {
+          entries = Object.entries(current);
+        } catch {
+          return false;
+        }
+        for (const [key, child] of entries) {
+          if (keysToIgnore.has(key)) continue;
+          if (visit(child, depth + 1)) return true;
+        }
+        return false;
+      };
+      return visit(rootValue, 0);
+    };
+    return reactStateKeys(element).some((key) => {
+      let internal;
+      try {
+        internal = element[key];
+      } catch {
+        return false;
+      }
+      if (!internal || typeof internal !== "object") return false;
+      try {
+        if (graphMatches(internal.memoizedProps ?? internal, ignoredKeys)) return true;
+        let ancestor = ancestorDepth > 0 ? internal.return : null;
+        for (let depth = 0; ancestor && depth < ancestorDepth; depth += 1) {
+          if (graphMatches(ancestor.memoizedProps, ancestorIgnoredKeys)) return true;
+          ancestor = ancestor.return;
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    });
+  };
+
   const ignoredReactFiberTraversalKeys = new Set([
     "child",
     "sibling",
@@ -539,7 +694,7 @@
     "ref",
   ]);
 
-  const messageIdFromReactState = (element, stableTurnOnly = false) => {
+  const messageIdFromReactState = (element) => {
     const visited = new WeakSet();
     const stack = reactStateKeys(element).map((key) => ({
       value: element[key],
@@ -547,12 +702,8 @@
       path: key.toLowerCase(),
     }));
     const candidates = [];
-    const addCandidate = (value, score, turnCandidate = false) => {
+    const addCandidate = (value, score) => {
       const messageId = usableMessageId(value);
-      if (
-        stableTurnOnly
-        && (!turnCandidate || isHistoryTailMessageId(messageId))
-      ) return;
       if (messageId) candidates.push({ messageId, score });
     };
     let scanned = 0;
@@ -605,31 +756,6 @@
     .replace(/[_\s-]+/g, "")
     .toLowerCase();
 
-  const continuationReferenceFromReactTurn = (entry, turn) => {
-    const fields = [
-      "resumedFromTurnId",
-      "resumed_from_turn_id",
-      "continuedFromTurnId",
-      "continued_from_turn_id",
-      "continuationOfTurnId",
-      "continuation_of_turn_id",
-    ];
-    for (const source of [turn, entry]) {
-      if (!source || typeof source !== "object") continue;
-      for (const field of fields) {
-        if (!Object.prototype.hasOwnProperty.call(source, field)) continue;
-        return {
-          continuationFromMessageId: usableMessageId(source[field]),
-          hasContinuationReference: true,
-        };
-      }
-    }
-    return {
-      continuationFromMessageId: "",
-      hasContinuationReference: false,
-    };
-  };
-
   const metadataFromReactTurnEntry = (entry, expectedMessageId) => {
     if (!entry || typeof entry !== "object") return null;
     const turn = entry.turn;
@@ -646,9 +772,7 @@
     const items = Array.isArray(turn.items) ? turn.items : null;
     const status = normalizedTurnStatus(turn.status || entry.status);
     if (!items && !status) return null;
-    const continuation = continuationReferenceFromReactTurn(entry, turn);
     return {
-      ...continuation,
       hasUserMessage: items?.length
         ? items.some((item) => item?.type === "userMessage")
         : null,
@@ -660,8 +784,6 @@
     const expectedMessageId = usableMessageId(messageId);
     if (!expectedMessageId) {
       return {
-        continuationFromMessageId: "",
-        hasContinuationReference: false,
         hasUserMessage: null,
         status: "",
       };
@@ -730,42 +852,24 @@
     }
     candidates.sort((left, right) => right.score - left.score);
     return candidates[0] || {
-      continuationFromMessageId: "",
-      hasContinuationReference: false,
       hasUserMessage: null,
       status: "",
     };
   };
 
-  const messageTurnMetadata = (row, messageId) => {
-    const metadata = messageTurnMetadataFromReactState(row, messageId);
-    if (metadata.hasUserMessage !== null) return metadata;
-    const hasUserMessage = row.matches?.('[data-message-author-role="user"]')
-      || Boolean(row.querySelector?.('[data-message-author-role="user"]'));
-    return hasUserMessage ? { ...metadata, hasUserMessage: true } : metadata;
-  };
-
-  const preferStableReactTurnId = (row, messageId) => (
-    isHistoryTailMessageId(messageId)
-      ? messageIdFromReactState(row, true) || messageId
-      : messageId
-  );
+  const messageTurnMetadata = (row, messageId) => messageTurnMetadataFromReactState(row, messageId);
 
   const getMessageId = (row) => {
-    const direct = ["data-turn-key", "data-message-id", "data-messageid", "data-item-id", "data-id"]
+    const direct = ["data-turn-key", "data-id"]
       .map((key) => row.getAttribute(key)).find(Boolean);
-    if (direct) return preferStableReactTurnId(row, usableMessageId(direct));
-    const child = row.querySelector("[data-turn-key], [data-message-id], [data-item-id], [data-id]");
+    if (direct) return usableMessageId(direct);
+    const child = row.querySelector("[data-turn-key], [data-id]");
     const childMessageId = usableMessageId(
       child?.getAttribute("data-turn-key")
-      || child?.getAttribute("data-message-id")
-      || child?.getAttribute("data-item-id")
       || child?.getAttribute("data-id")
       || "",
     );
-    return childMessageId
-      ? preferStableReactTurnId(row, childMessageId)
-      : messageIdFromReactState(row);
+    return childMessageId || messageIdFromReactState(row);
   };
 
   const hardDeletedMessageKey = (sessionId, messageId) => {
@@ -901,31 +1005,6 @@
     }
   };
 
-  const replaceLogicalMessageId = (sessionId, previousMessageId, messageId) => {
-    const previousId = normalizeMessageId(previousMessageId);
-    const nextId = normalizeMessageId(messageId);
-    if (!previousId || !nextId || previousId === nextId) return;
-    const cachedIds = cachedLogicalMessageIds(sessionId, previousId);
-    if (cachedIds.length > 1) {
-      const replacedIds = [...new Set(cachedIds.map((candidate) => (
-        candidate === previousId ? nextId : candidate
-      )))];
-      forgetLogicalMessageIds(sessionId, cachedIds);
-      rememberLogicalMessageIds(sessionId, replacedIds);
-    }
-    const normalizedSessionId = String(sessionId || "").replace(/^local:/, "").trim();
-    const prefix = normalizedSessionId ? `${normalizedSessionId}\u0000` : "";
-    if (!prefix) return;
-    for (const [key, selectedIds] of [...selectedLogicalMessageIdsByKey.entries()]) {
-      if (!key.startsWith(prefix) || !selectedIds.includes(previousId)) continue;
-      selectedLogicalMessageIdsByKey.delete(key);
-      const replacedIds = [...new Set(selectedIds.map((candidate) => (
-        candidate === previousId ? nextId : candidate
-      )))];
-      rememberLogicalMessageSelection(sessionId, replacedIds, true);
-    }
-  };
-
   const invalidateLogicalMessageGroup = (sessionId, messageIds) => {
     const normalizedMessageIds = [...new Set(messageIds.map(normalizeMessageId).filter(Boolean))];
     if (logicalMessageGroupIsSelected(sessionId, normalizedMessageIds)) {
@@ -981,13 +1060,32 @@
       [data-app-action-sidebar-thread-row]:has(:focus-visible) [${threadUpdatedAtAttribute}] { opacity: 0; }
       [role="list"] > [${threadRunningAttribute}="true"],
       [data-app-action-sidebar-project-list-id] > [${threadRunningAttribute}="true"] { order: -1 !important; }
-      [${sessionExportAttribute}], [${tasksImportAttribute}], [${sessionDeleteAttribute}] { -webkit-app-region: no-drag !important; flex: 0 0 auto; pointer-events: auto !important; }
+      [${sessionExportAttribute}], [${tasksImportAttribute}], [${batchExportAttribute}], [${sessionDeleteAttribute}] { -webkit-app-region: no-drag !important; flex: 0 0 auto; pointer-events: auto !important; }
       [${projectImportAttribute}] { -webkit-app-region: no-drag !important; position: absolute; top: 50%; right: 62px; z-index: 35; flex: 0 0 auto; transform: translateY(-50%); opacity: 0; pointer-events: auto !important; transition: opacity .15s ease; }
       [data-app-action-sidebar-project-row][data-app-action-sidebar-project-id]:hover > [${projectImportAttribute}],
       [${projectImportAttribute}]:focus-visible,
       [${projectImportAttribute}][data-busy="true"] { opacity: .9; }
       [${projectImportAttribute}]:hover { opacity: 1 !important; }
       [data-codey-session-action-row] { display: inline-flex !important; align-items: center !important; flex: 0 0 auto !important; flex-flow: row nowrap !important; gap: 1px !important; width: auto !important; min-width: max-content !important; white-space: nowrap !important; }
+      #codey-batch-export { -webkit-app-region: no-drag; box-sizing: border-box; width: min(480px, 94vw); max-height: 85vh; margin: auto; border: 1px solid #8884; border-radius: 16px; padding: 20px; color: CanvasText; background: Canvas; box-shadow: 0 18px 72px #0003; font: 14px/1.5 system-ui, sans-serif; }
+      #codey-batch-export::backdrop { background: #10141d66; }
+      #codey-batch-export h2 { margin: 0; font-size: 18px; font-weight: 650; }
+      #codey-batch-export p { margin: 5px 0 16px; opacity: .72; font-size: 13px; }
+      #codey-batch-export .codey-batch-export-controls, #codey-batch-export footer { display: flex; align-items: center; gap: 10px; }
+      #codey-batch-export input[type=search] { flex: 1; min-width: 0; border: 1px solid #8886; border-radius: 9px; padding: 7px 10px; color: inherit; background: color-mix(in srgb, CanvasText 5%, Canvas); }
+      #codey-batch-export input[type=checkbox] { width: 16px; height: 16px; accent-color: #5968de; }
+      #codey-batch-export section { overflow: auto; max-height: 42vh; margin: 12px 0; }
+      #codey-batch-export [hidden] { display: none !important; }
+      #codey-batch-export label { display: flex; align-items: center; gap: 10px; padding: 8px 6px; border-radius: 6px; cursor: pointer; }
+      #codey-batch-export label:hover { background: #8882; }
+      #codey-batch-export label span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      #codey-batch-export small { margin-left: auto; max-width: 52%; flex-shrink: 0; overflow-wrap: anywhere; }
+      #codey-batch-export small[data-warning] { color: light-dark(#a04100, #ffb377); }
+      #codey-batch-export footer { padding-top: 12px; border-top: 1px solid #8884; }
+      #codey-batch-export footer span { margin-right: auto; font-size: 13px; overflow-wrap: anywhere; }
+      #codey-batch-export button { padding: 6px 12px; cursor: pointer; border: 1px solid #8885; border-radius: 9px; white-space: nowrap; color: inherit; background: #8882; }
+      #codey-batch-export footer button:last-child { border-color: CanvasText; color: Canvas; background: CanvasText; font-weight: 600; }
+      #codey-batch-export button:disabled { opacity: .45; cursor: default; }
       #${sidebarActionTooltipId} { position: fixed; z-index: 2147483647; max-width: min(20rem, calc(100vw - 16px)); pointer-events: none; }
       [data-codey-pet-control-blocked="true"] { display: none !important; pointer-events: none !important; }
     `;
@@ -1000,7 +1098,7 @@
   // 副本保留样式依赖的 id、类名和 data-thread-* 等属性，只去掉让扫描器把它当成
   // 真实轮次或输入框的标记；副本排在原节点之后，按 id 查找仍先命中原节点。
   const reloadMaskStrippedAttribute = (name, value) => (
-    name === "data-turn-key" || name === "data-message-author-role" || name === "data-message-id"
+    name === "data-turn-key"
     || name === "data-testid" || name === "contenteditable" || name.startsWith("data-app-action-")
     || (name === "role" && value === "textbox")
   );
@@ -1013,7 +1111,7 @@
   };
   const firstVisibleTurnAnchor = (scroller) => {
     const top = scroller.getBoundingClientRect().top;
-    for (const row of scroller.querySelectorAll(canonicalConversationTurnSelector)) {
+    for (const row of scroller.querySelectorAll(conversationTurnSelector)) {
       const rect = row.getBoundingClientRect();
       if (rect.height > 0 && rect.bottom > top + 1) {
         return { key: row.getAttribute("data-turn-key"), offset: rect.top - top };
@@ -1069,14 +1167,14 @@
         while (performance.now() - startedAt < 2500) {
           await new Promise((resolve) => window.setTimeout(resolve, 50));
           const live = document.querySelector(`.thread-scroll-container:not([${reloadMaskAttribute}])`);
-          if (!live?.querySelector(canonicalConversationTurnSelector)) {
+          if (!live?.querySelector(conversationTurnSelector)) {
             stableReads = 0;
             continue;
           }
           stableReads = live.scrollHeight === lastHeight ? stableReads + 1 : 0;
           lastHeight = live.scrollHeight;
           if (stableReads < 3 || performance.now() - startedAt < 150) continue;
-          const row = anchor && [...live.querySelectorAll(canonicalConversationTurnSelector)]
+          const row = anchor && [...live.querySelectorAll(conversationTurnSelector)]
             .find((candidate) => candidate.getAttribute("data-turn-key") === anchor.key);
           if (row) {
             live.scrollTop += row.getBoundingClientRect().top - live.getBoundingClientRect().top - anchor.offset;
@@ -1303,35 +1401,33 @@
     return handle.createWritable();
   };
 
-  const exportSession = async (thread, button) => {
-    const sessionId = threadSessionIdFromRow(thread);
+  const releaseSessionExport = async (transferId, action) => {
+    const result = await callBridge(`/session/export/${action}`, { transferId });
+    if (result?.status !== "ok") throw new Error(result?.message || "清理导出临时文件失败");
+  };
+
+  const transferSession = async (sessionId, openWriter) => {
     if (!sessionId || sessionId.startsWith("client-new-thread:")) {
-      showRuntimeToast("导出失败：无法识别会话 ID", "error");
-      return;
+      throw new Error("无法识别会话 ID");
     }
-    button.disabled = true;
-    button.dataset.busy = "true";
     let transferId = "";
     let writable = null;
+    let filename;
     try {
       const start = await callBridge("/session/export/start", { sessionId });
       if (start?.status === "failed") {
         throw new Error(start.message || "未知错误");
       }
-      if (start?.status !== "ready" || !start.transferId || !start.filename) {
-        throw new Error("导出准备结果不完整");
-      }
+      if (start?.status !== "ready" || !start.transferId) throw new Error("导出准备结果不完整");
       transferId = start.transferId;
-      try {
-        writable = await openSessionExportWriter(start.filename);
-      } catch (error) {
-        if (error?.name === "AbortError") return;
-        throw error;
-      }
+      filename = start.filename;
+      if (!filename) throw new Error("导出文件名缺失");
       const exportSize = Number(start.size);
       if (!Number.isSafeInteger(exportSize) || exportSize < 0) {
         throw new Error("导出文件大小无效");
       }
+      if (disposed) throw new Error("已停止导出");
+      writable = await openWriter(filename);
       if (!writable && exportSize > fallbackSessionExportMaxBytes) {
         throw new Error("当前环境不支持大文件流式保存，请升级 Codex 后重试");
       }
@@ -1339,10 +1435,12 @@
       const fallbackChunks = [];
       let offset = 0;
       while (true) {
+        if (disposed) throw new Error("已停止导出");
         const chunk = await callBridge("/session/export/chunk", {
           transferId,
           offset,
         });
+        if (disposed) throw new Error("已停止导出");
         if (chunk?.status === "failed") {
           throw new Error(chunk.message || "读取导出分块失败");
         }
@@ -1350,44 +1448,262 @@
           throw new Error("导出分块结果不完整");
         }
         const bytes = decodeBase64Bytes(chunk.data);
-        if (writable) await writable.write(bytes);
-        else fallbackChunks.push(bytes);
-        const nextOffset = Number(chunk.nextOffset);
+        const nextOffset = chunk.nextOffset;
         if (
           !Number.isSafeInteger(nextOffset)
           || nextOffset !== offset + bytes.length
           || nextOffset > exportSize
-          || Boolean(chunk.done) !== (nextOffset === exportSize)
+          || chunk.done !== (nextOffset === exportSize)
+          || (!bytes.length && !chunk.done)
         ) {
           throw new Error("导出分块偏移无效");
         }
+        if (writable) await writable.write(bytes);
+        else fallbackChunks.push(bytes);
         offset = nextOffset;
         if (chunk.done) break;
       }
-      if (writable) {
-        await writable.close();
-        writable = null;
-      } else {
-        downloadSessionFallback(start.filename, fallbackChunks);
-      }
-      const finish = await callBridge("/session/export/finish", { transferId });
-      if (finish?.status !== "ok") {
-        throw new Error(finish?.message || "清理导出临时文件失败");
-      }
-      transferId = "";
-      showRuntimeToast(`已导出会话：${start.filename}`);
+      if (disposed) throw new Error("已停止导出");
+      if (writable) await writable.close();
+      else downloadSessionFallback(filename, fallbackChunks);
     } catch (error) {
-      try {
-        await writable?.abort?.();
-      } catch {}
-      showRuntimeToast(`导出失败：${error instanceof Error ? error.message : String(error)}`, "error");
-    } finally {
-      if (transferId) {
-        void callBridge("/session/export/abort", { transferId }).catch(() => {});
+      const cleanup = await Promise.allSettled([
+        writable?.abort(),
+        transferId && releaseSessionExport(transferId, "abort"),
+      ]);
+      const failed = cleanup.filter((result) => result.status === "rejected");
+      if (failed.length) {
+        const details = failed.map(({ reason }) => reason.message || String(reason)).join("、");
+        throw new Error(`${error.message || error}，清理失败：${details}`);
       }
+      throw error;
+    }
+
+    // 文件已写完。后端清理失败时保留成品，避免重试时重复导出。
+    try {
+      await releaseSessionExport(transferId, "finish");
+    } catch {
+      try {
+        await releaseSessionExport(transferId, "abort");
+      } catch (error) {
+        return { filename, warning: `临时文件清理失败：${error.message}` };
+      }
+    }
+    return { filename };
+  };
+
+  const exportSession = async (thread, button) => {
+    const sessionId = threadSessionIdFromRow(thread);
+    button.disabled = true;
+    button.dataset.busy = "true";
+    try {
+      const { filename, warning } = await transferSession(sessionId, openSessionExportWriter);
+      if (warning) showRuntimeToast(`已导出会话：${filename}，${warning}`, "error");
+      else showRuntimeToast(`已导出会话：${filename}`);
+    } catch (error) {
+      if (error?.name !== "AbortError") {
+        showRuntimeToast(`导出失败：${error instanceof Error ? error.message : String(error)}`, "error");
+      }
+    } finally {
       button.disabled = false;
       delete button.dataset.busy;
     }
+  };
+
+  let batchExportStop = null;
+  const openBatchExport = (origin = null) => {
+    if (disposed || document.getElementById("codey-batch-export")) return;
+    if (typeof window.showDirectoryPicker !== "function") {
+      showRuntimeToast("当前客户端不支持选择文件夹，请单击会话旁的导出按钮逐份保存", "error");
+      return;
+    }
+    const sessions = new Map();
+    for (const row of document.querySelectorAll(
+      "[data-app-action-sidebar-thread-id][data-app-action-sidebar-thread-title]",
+    )) {
+      const id = threadSessionIdFromRow(row);
+      if (!id || /^(client-new-thread|remote):/.test(id) || threadHostIdFromRow(row) !== "local") continue;
+      if (!sessions.has(id)) {
+        sessions.set(id, String(row.getAttribute("data-app-action-sidebar-thread-title") || id));
+      }
+    }
+    if (!sessions.size) {
+      showRuntimeToast("侧栏中没有已加载的本机会话", "error");
+      return;
+    }
+
+    const dialog = document.createElement("dialog");
+    dialog.id = "codey-batch-export";
+    dialog.setAttribute("aria-label", "批量导出会话");
+    const add = (parent, tag, content = "") => {
+      const element = document.createElement(tag);
+      element.textContent = content;
+      parent.appendChild(element);
+      return element;
+    };
+    add(dialog, "h2", "批量导出");
+    add(dialog, "p", "选择侧栏已加载的本机会话。导出按顺序进行，每份文件都可单独导入。");
+    const controls = add(dialog, "div");
+    controls.className = "codey-batch-export-controls";
+    const search = add(controls, "input");
+    search.type = "search";
+    search.value = "";
+    search.placeholder = "筛选会话";
+    search.setAttribute("aria-label", "筛选会话");
+    const selectVisible = add(controls, "button", "全选");
+    selectVisible.type = "button";
+    const list = add(dialog, "section");
+    const items = [];
+    const initialId = origin && threadHostIdFromRow(origin) === "local"
+      ? threadSessionIdFromRow(origin)
+      : "";
+    for (const [id, title] of sessions) {
+      const label = add(list, "label");
+      const checkbox = add(label, "input");
+      checkbox.type = "checkbox";
+      checkbox.checked = id === initialId;
+      const name = add(label, "span", title);
+      name.title = title;
+      const result = add(label, "small");
+      items.push({ checkbox, id, label, result, saved: false, title });
+    }
+    const empty = add(list, "p", "没有匹配的会话");
+    empty.hidden = true;
+    const footer = add(dialog, "footer");
+    const status = add(footer, "span");
+    status.setAttribute("role", "status");
+    const stop = add(footer, "button", "取消");
+    stop.type = "button";
+    const save = add(footer, "button", "导出");
+    save.type = "button";
+    let busy = false;
+    let stopping = false;
+    const selected = () => items.filter((item) => item.checkbox.checked && !item.saved);
+    const update = () => {
+      const query = search.value.trim().toLocaleLowerCase();
+      for (const item of items) {
+        item.label.hidden = !item.title.toLocaleLowerCase().includes(query);
+        item.checkbox.disabled = busy || item.saved;
+      }
+      const visible = items.filter((item) => !item.label.hidden && !item.saved);
+      empty.hidden = items.some((item) => !item.label.hidden);
+      selectVisible.disabled = busy || visible.length === 0;
+      selectVisible.textContent = visible.length && visible.every((item) => item.checkbox.checked)
+        ? "取消全选"
+        : "全选";
+      const pending = selected().length;
+      search.disabled = busy;
+      save.disabled = busy || pending === 0;
+      save.textContent = busy ? "正在导出…" : `导出 ${pending} 份`;
+      stop.textContent = busy ? "停止" : items.some((item) => item.saved) ? "完成" : "取消";
+      if (!busy) {
+        const saved = items.filter((item) => item.saved).length;
+        status.textContent = saved ? `已保存 ${saved} / ${items.length} 份` : `侧栏已加载 ${items.length} 份`;
+      }
+    };
+    const close = () => {
+      if (busy && !disposed) {
+        stopping = true;
+        status.textContent = "当前文件完成后停止";
+        stop.disabled = true;
+        return;
+      }
+      dialog.close();
+      dialog.remove();
+      if (batchExportStop === close) batchExportStop = null;
+    };
+    batchExportStop = close;
+    search.addEventListener("input", update);
+    list.addEventListener("change", update);
+    selectVisible.addEventListener("click", () => {
+      const visible = items.filter((item) => !item.label.hidden && !item.saved);
+      const checked = visible.some((item) => !item.checkbox.checked);
+      visible.forEach((item) => { item.checkbox.checked = checked; });
+      update();
+    });
+    stop.addEventListener("click", close);
+    dialog.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      close();
+    });
+    save.addEventListener("click", async () => {
+      if (busy) return;
+      const queue = selected();
+      if (!queue.length) return;
+      busy = true;
+      stopping = false;
+      status.textContent = "请选择保存文件夹";
+      update();
+      let failureCount = 0;
+      let parent = null;
+      let folder = null;
+      let folderName = "";
+      let savedCount = 0;
+      let folderCleanupFailed = false;
+      let fatalErrorMessage = "";
+      try {
+        parent = await window.showDirectoryPicker({ mode: "readwrite" });
+        if (disposed || stopping) return;
+        folderName = `Codey-${new Date().toISOString().slice(0, 10)}-${crypto.randomUUID()}`;
+        folder = await parent.getDirectoryHandle(folderName, { create: true });
+        for (const [index, item] of queue.entries()) {
+          if (disposed || stopping) break;
+          status.textContent = `正在保存 ${index + 1} / ${queue.length}`;
+          item.result.removeAttribute("data-warning");
+          item.result.textContent = "保存中";
+          let createdName = "";
+          try {
+            const { warning } = await transferSession(item.id, async (filename) => {
+              const file = await folder.getFileHandle(`${index + 1}-${filename}`, { create: true });
+              createdName = file.name;
+              return file.createWritable();
+            });
+            item.saved = true;
+            savedCount += 1;
+            item.checkbox.checked = false;
+            item.result.textContent = warning ? `已保存，${warning}` : "已保存";
+            if (warning) item.result.setAttribute("data-warning", "");
+          } catch (error) {
+            failureCount += 1;
+            item.result.setAttribute("data-warning", "");
+            item.result.textContent = error instanceof Error ? error.message : String(error);
+            if (createdName) {
+              try {
+                await folder.removeEntry(createdName);
+              } catch {
+                item.result.textContent += "；未完成文件需手动清理";
+              }
+            }
+          }
+        }
+      } catch (error) {
+        if (parent || error?.name !== "AbortError") {
+          fatalErrorMessage = error instanceof Error ? error.message : String(error);
+        }
+      } finally {
+        if (folder && savedCount === 0) {
+          try {
+            await parent.removeEntry(folderName);
+          } catch {
+            folderCleanupFailed = true;
+          }
+        }
+        busy = false;
+        update();
+        if (folderCleanupFailed) {
+          status.textContent = "导出全部失败，导出文件夹未能自动清理";
+        } else if (fatalErrorMessage) {
+          status.textContent = fatalErrorMessage;
+        } else if (failureCount) {
+          status.textContent = `${failureCount} 份失败，可重新选择后重试`;
+        }
+        if (stopping && !disposed) close();
+      }
+    });
+    update();
+    document.body.appendChild(dialog);
+    dialog.showModal();
+    search.focus();
   };
 
   const installSessionExportButtons = (root = document) => {
@@ -1420,16 +1736,67 @@
       inheritNativeButtonClass(button, archiveControl);
       button.innerHTML = sessionExportIcon;
       wrapNativeButtonIcon(button, archiveControl);
-      attachSidebarActionTooltip(button, "导出会话数据");
+      attachSidebarActionTooltip(button, typeof window.showDirectoryPicker === "function"
+        ? "导出会话数据 · Shift + 单击批量选择" : "导出会话数据");
       ["pointerdown", "mousedown", "mouseup", "touchstart"].forEach((eventName) => {
         button.addEventListener(eventName, stopSidebarActionEvent, true);
       });
       button.addEventListener("click", (event) => {
         stopSidebarActionEvent(event);
-        void exportSession(thread, button);
+        if (event.shiftKey && typeof window.showDirectoryPicker === "function") {
+          window.__codeySessionToolsInstall?.openBatchExport(thread);
+        } else {
+          void window.__codeySessionToolsInstall?.exportSession(thread, button);
+        }
       }, true);
       archiveControl.insertAdjacentElement("beforebegin", button);
     });
+  };
+
+  const tasksOptionsControlReactIds = new Set([
+    "sidebarElectron.flatProjectSidebar.chatOptionsLabel",
+    "organize-sidebar",
+    "sort-sidebar",
+  ]);
+  const tasksOptionsControlLabelPattern = /任务侧边栏选项|聊天侧边栏选项|對話側邊欄選項|task sidebar options|chat sidebar options/i;
+  const tasksNewControlReactIds = new Set([
+    "sidebarElectron.newThread",
+    "sidebar-new-chat",
+  ]);
+  const tasksNewControlLabelPattern = /新建任务|新对话|新聊天|新對話|new task|new chat/i;
+
+  const findTasksOptionsControl = (headerControls) => (
+    headerControls.find((control) => control.getAttribute("aria-haspopup") === "menu")
+    || headerControls.find((control) => reactInternalGraphIncludes(
+      control,
+      (value) => tasksOptionsControlReactIds.has(value),
+      { ancestorDepth: 5, maxDepth: 6 },
+    ))
+    || headerControls.find((control) => tasksOptionsControlLabelPattern.test(
+      String(control.getAttribute("aria-label") || "").trim(),
+    ))
+    || null
+  );
+
+  const findTasksNewControl = (headerControls, optionsControl) => {
+    const candidates = headerControls.filter((control) => (
+      control !== optionsControl
+      && !control.hasAttribute(tasksImportAttribute)
+    ));
+    return candidates.find((control) => tasksNewControlLabelPattern.test(
+      String(control.getAttribute("aria-label") || "").trim(),
+    ))
+      || candidates.find((control) => reactInternalGraphIncludes(
+        control,
+        (value) => tasksNewControlReactIds.has(value),
+        { ancestorDepth: 4, maxDepth: 6 },
+      ))
+      || candidates.find((control) => (
+        optionsControl instanceof HTMLElement
+        && control.parentElement === optionsControl.parentElement
+        && control.getAttribute("aria-haspopup") !== "menu"
+      ))
+      || null;
   };
 
   const installTasksImportButton = (root = document) => {
@@ -1444,15 +1811,13 @@
       const titleRow = sectionToggle?.parentElement?.parentElement?.parentElement;
       if (!(titleRow instanceof HTMLElement)) return;
       const headerControls = [...titleRow.querySelectorAll("button, [role=button]")]
-        .filter((control) => control instanceof HTMLElement && control !== sectionToggle);
-      const optionsControl = headerControls.find((control) => {
-        const label = String(control.getAttribute("aria-label") || "").trim();
-        return /任务侧边栏选项|聊天侧边栏选项|task sidebar options|chat sidebar options/i.test(label);
-      });
-      const newTaskControl = headerControls.find((control) => {
-        const label = String(control.getAttribute("aria-label") || "").trim();
-        return /新建任务|新对话|new task|new chat/i.test(label);
-      });
+        .filter((control) => (
+          control instanceof HTMLElement
+          && control !== sectionToggle
+          && !control.hasAttribute(tasksImportAttribute)
+        ));
+      const optionsControl = findTasksOptionsControl(headerControls);
+      const newTaskControl = findTasksNewControl(headerControls, optionsControl);
       if (!(optionsControl instanceof HTMLElement) || !(optionsControl.parentElement instanceof HTMLElement)) return;
       const button = document.createElement("button");
       button.type = "button";
@@ -1470,6 +1835,24 @@
         chooseSessionImportFile("", button);
       }, true);
       optionsControl.insertAdjacentElement("beforebegin", button);
+      if (typeof window.showDirectoryPicker === "function") {
+        const batch = document.createElement("button");
+        batch.type = "button";
+        batch.setAttribute(batchExportAttribute, "true");
+        batch.setAttribute("aria-label", "批量导出会话");
+        inheritNativeButtonClass(batch, newTaskControl || optionsControl);
+        batch.innerHTML = sessionExportIcon;
+        wrapNativeButtonIcon(batch, newTaskControl || optionsControl);
+        attachSidebarActionTooltip(batch, "批量导出会话");
+        ["pointerdown", "mousedown", "mouseup", "touchstart"].forEach((eventName) => {
+          batch.addEventListener(eventName, stopSidebarActionEvent, true);
+        });
+        batch.addEventListener("click", (event) => {
+          stopSidebarActionEvent(event);
+          window.__codeySessionToolsInstall?.openBatchExport();
+        }, true);
+        button.insertAdjacentElement("beforebegin", batch);
+      }
     });
   };
 
@@ -1558,6 +1941,9 @@
       row.getAttribute("data-app-action-sidebar-thread-id"),
     );
     if (!rowSessionId.startsWith("client-new-thread:")) return rowSessionId;
+    // 新对话的侧栏行可能一直沿用临时 ID，归档操作已使用正式会话 ID。
+    const archiveId = normalizeThreadSessionId(row.getAttribute(sidebarArchiveThreadIdAttribute));
+    if (isCanonicalThreadSessionId(archiveId)) return archiveId;
     let fiber = reactFiberFromElement(row);
     for (let depth = 0; fiber && depth < 18; depth += 1, fiber = fiber.return) {
       const sessionId = canonicalThreadSessionIdFromReactValue(fiber.memoizedProps)
@@ -1628,15 +2014,30 @@
       String(child.className || "").includes("h-full w-full items-center")
     ));
     if (contentRoot) {
-      const children = [...(contentRoot.children || [])].filter((child) => child !== label);
-      const mainContentIndex = children.findIndex((child) => {
+      let mount = contentRoot;
+      let children = [...(mount.children || [])].filter((child) => child !== label);
+      let mainContentIndex = children.findIndex((child) => {
         const className = String(child.className || "");
         return className.includes("min-w-0") && className.includes("flex-1");
       });
-      const trailing = mainContentIndex >= 0 ? children.slice(mainContentIndex + 1) : [];
+      let trailing = mainContentIndex >= 0 ? children.slice(mainContentIndex + 1) : [];
+      if (mainContentIndex >= 0 && trailing.length === 0) {
+        const indentWrapper = children[mainContentIndex];
+        const innerChildren = [...(indentWrapper?.children || [])].filter((child) => child !== label);
+        const innerMainIndex = innerChildren.findIndex((child) => {
+          const className = String(child.className || "");
+          return className.includes("min-w-0") && className.includes("flex-1");
+        });
+        if (innerMainIndex >= 0) {
+          mount = indentWrapper;
+          children = innerChildren;
+          mainContentIndex = innerMainIndex;
+          trailing = innerChildren.slice(innerMainIndex + 1);
+        }
+      }
       return {
         before: mainContentIndex >= 0 ? children[mainContentIndex + 1] || null : null,
-        mount: contentRoot,
+        mount,
         statusRail: trailing[0] || null,
         trailing,
       };
@@ -2057,16 +2458,33 @@
     || "",
   ).replace(/\s+/g, " ").trim();
 
-  const projectShowAllButton = (projectList) => queryWithin(
-    projectList,
-    "button, [role=button]",
-  ).find((button) => (
-    !button.disabled
+  const projectShowAllLabelPattern = /^(?:展开显示|继续展开|显示更多|查看更多|加载更多|全部显示|显示全部|顯示更多|展開顯示|繼續展開|載入更多|全部顯示|顯示全部|Show more|Load more|Show all)$/i;
+
+  const isUsableProjectShowAllCandidate = (button) => (
+    button instanceof HTMLElement
+    && !button.disabled
     && button.getAttribute?.("aria-disabled") !== "true"
+    && button.getAttribute?.("aria-expanded") !== "true"
     && !button.closest?.(sidebarThreadRowSelector)
-    && /^(?:展开显示|继续展开|显示更多|查看更多|加载更多|全部显示|显示全部|Show more|Load more|Show all)$/i
-      .test(projectShowAllButtonText(button))
-  )) || null;
+  );
+
+  const projectShowAllButton = (projectList) => {
+    const candidates = queryWithin(
+      projectList,
+      "button, [role=button]",
+    ).filter(isUsableProjectShowAllCandidate);
+
+    const fiberMatch = candidates.find((button) => reactInternalGraphIncludes(
+      button,
+      (value) => value === "sidebarElectron.showMore",
+      { ancestorDepth: 3, maxDepth: 6 },
+    ));
+    if (fiberMatch) return fiberMatch;
+
+    return candidates.find((button) => (
+      projectShowAllLabelPattern.test(projectShowAllButtonText(button))
+    )) || null;
+  };
 
   const projectListsForRunningRecovery = (root) => {
     const directLists = queryWithin(root, sidebarProjectListSelector);
@@ -2524,14 +2942,7 @@
   const hostedAppServerManagers = new WeakMap();
   // 重新注入时旧脚本缓存的适配器可能缺少新方法，只信任本次脚本创建的实例。
   const ownHostedAppServerManagers = new WeakSet();
-  const hostedAppServerManager = (scope, family, hostId) => {
-    const cached = hostedAppServerManagers.get(family);
-    if (cached) return cached;
-    const rpc = () => {
-      const state = scope.get(family, hostId);
-      if (!hostedAppServerConnection(state, hostId)) throw new Error("Codex 宿主会话接口未连接");
-      return state.client.rpc;
-    };
+  const buildHostedAppServerManager = (rpc) => {
     const manager = {
       codeyHostedAppServerManager: true,
       sendRequest: (method, params) => callHostedAppServer(() => (
@@ -2542,8 +2953,35 @@
       codeyPrepareMessageDeletion: (conversationId) => prepareHostedMessageDeletion(rpc, conversationId),
       codeyFinishMessageDeletion: (conversationId, messageIds) => finishHostedMessageDeletion(rpc, conversationId, messageIds),
     };
-    hostedAppServerManagers.set(family, manager);
     ownHostedAppServerManagers.add(manager);
+    return manager;
+  };
+  const localHostedRpcStub = () => {
+    const client = window.__codeyAppServerRequestClients?.get?.("local");
+    return isAppServerRpcStub(client) ? client : null;
+  };
+  let requestClientsHostedManager = null;
+  const hostedAppServerManagerFromRequestClients = () => {
+    if (!localHostedRpcStub()) return null;
+    if (!requestClientsHostedManager) {
+      requestClientsHostedManager = buildHostedAppServerManager(() => {
+        const stub = localHostedRpcStub();
+        if (!stub) throw new Error("Codex 宿主会话接口未连接");
+        return stub;
+      });
+    }
+    return requestClientsHostedManager;
+  };
+  const hostedAppServerManager = (scope, family, hostId) => {
+    const cached = hostedAppServerManagers.get(family);
+    if (cached) return cached;
+    const rpc = () => {
+      const state = scope.get(family, hostId);
+      if (!hostedAppServerConnection(state, hostId)) throw new Error("Codex 宿主会话接口未连接");
+      return state.client.rpc;
+    };
+    const manager = buildHostedAppServerManager(rpc);
+    hostedAppServerManagers.set(family, manager);
     return manager;
   };
 
@@ -2594,11 +3032,7 @@
 
   const sessionControllerLooksUsable = (controller, feature = "session") => {
     if (!controller) return false;
-    if (feature === "modelRouting") {
-      const client = controller.manager?.requestClient;
-      return client?.hostId === "local"
-        && ["enqueueRequest", "createRequest", "onResult"].every((method) => declaredMethod(client, method));
-    }
+    if (controller.manager === requestClientsHostedManager && !localHostedRpcStub()) return false;
     if (feature === "usage" || feature === "mcpReload") return typeof controller.manager?.sendRequest === "function";
     if (feature === "reconcile") return sessionControllerCanReconcileCompletedConversation(controller);
     const methods = feature === "deleteMessages"
@@ -2609,7 +3043,7 @@
   };
 
   const capabilityProbes = new Map();
-  const capabilityLabels = { usage: "官方额度读取", mcpReload: "MCP 配置刷新", reconcile: "完成状态同步", deleteMessages: "消息删除", modelRouting: "模型请求校验", refresh: "会话列表刷新", session: "会话管理" };
+  const capabilityLabels = { usage: "官方额度读取", mcpReload: "MCP 配置刷新", reconcile: "完成状态同步", deleteMessages: "消息删除", refresh: "会话列表刷新", session: "会话管理" };
   const capabilityMessage = (feature) => `当前 Codex 暂不支持${capabilityLabels[feature] || "此功能"}，请稍后重试`;
   const pageCapabilities = Object.create(null);
   window.__codeyPageCapabilities = pageCapabilities;
@@ -2641,21 +3075,12 @@
     if (sessionControllerLooksUsable(window.__codeyCodexSessionController, feature)) {
       return window.__codeyCodexSessionController;
     }
-    const hostedUnsupported = () => new Error("Codex 的会话管理运行在桌面宿主进程，页面无法接管该接口");
-    // 宿主进程里的管理器只开放 RPC 方法；请求客户端与本地会话状态都不在页面里，
-    // 已确认后不再重扫 React。
-    if (ownHostedAppServerManagers.has(window.__codeyCodexSessionController?.manager)) {
-      throw hostedUnsupported();
-    }
-    const cachedManager = appServerManagerFromReact(cachedAppServerManagerFromScope);
+    const cachedManager = hostedAppServerManagerFromRequestClients()
+      || appServerManagerFromReact(cachedAppServerManagerFromScope);
     const cachedController = cachedManager && managerSessionController(cachedManager);
     if (sessionControllerLooksUsable(cachedController, feature)) {
       window.__codeyCodexSessionController = cachedController;
       return cachedController;
-    }
-    if (cachedManager?.codeyHostedAppServerManager === true) {
-      window.__codeyCodexSessionController = cachedController;
-      throw hostedUnsupported();
     }
     throw unavailableCapability(feature);
   };
@@ -2673,9 +3098,7 @@
     const state = capabilityProbes.get(feature) || { failures: 0, retryAt: 0, pending: null };
     capabilityProbes.set(feature, state);
     if (state.pending) return state.pending;
-    // modelRouting 的调用方只有请求入口校验，重试节奏由宿主注入流程控制；
-    // 这里套用指数退避会让一次早期探测失败冻结后续所有注入尝试。
-    if (feature !== "modelRouting" && Date.now() < state.retryAt) throw unavailableCapability(feature);
+    if (Date.now() < state.retryAt) throw unavailableCapability(feature);
     const discover = () => discoverCodexSessionController(feature);
     // MCP 刷新由宿主 CDP 预算约束；5 秒发现上限会让慢机或尚未 hydrate 的
     // 页面在导入/启停后误报失败，只能重启 Codex。
@@ -2709,7 +3132,17 @@
 
   const getCodexSessionController = (feature) => loadCodexSessionController({ feature });
 
+  const appServerRequestClient = () => {
+    if (typeof window.__codeySharedRuntime?.appServerRequestClient === "function") {
+      return window.__codeySharedRuntime.appServerRequestClient();
+    }
+    const local = window.__codeyAppServerRequestClients?.get("local");
+    return typeof local?.sendRequest === "function" ? local : null;
+  };
+
   const readAccountRateLimits = async () => {
+    const client = appServerRequestClient();
+    if (client) return callHostedAppServer(() => client.sendRequest("account/rateLimits/read"));
     let controller;
     try {
       controller = await getCodexSessionController("usage");
@@ -2719,39 +3152,31 @@
     }
     // Managed ChatGPT authentication, token refresh, credential-store access,
     // and request serialization stay inside Codex's own AppServerManager.
-    return controller.manager.sendRequest("account/rateLimits/read");
+    const pending = controller.manager.sendRequest("account/rateLimits/read");
+    try {
+      return await pending;
+    } finally {
+      try { pending?.[Symbol.dispose]?.(); } catch {}
+    }
   };
   window.__codeyReadAccountRateLimits = readAccountRateLimits;
-
-  const appServerRequestClient = () => {
-    if (typeof window.__codeySharedRuntime?.appServerRequestClient === "function") {
-      return window.__codeySharedRuntime.appServerRequestClient();
-    }
-    const clients = window.__codeyAppServerRequestClients;
-    if (!clients || typeof clients.get !== "function") return null;
-    const local = clients.get("local");
-    if (local && typeof local.sendRequest === "function") return local;
-    if (typeof clients.values !== "function") return null;
-    const all = [...clients.values()].filter((client) => typeof client?.sendRequest === "function");
-    return all.length === 1 ? all[0] : null;
-  };
 
   const reloadMcpServers = async () => {
     capabilityProbes.delete("mcpReload");
     const sendReload = async (target) => {
       // Codex 协议要求 params 为对象；原生实现会把配置应用到已加载会话的下一轮。
-      await target.sendRequest("config/mcpServer/reload", {});
+      const pending = target.sendRequest("config/mcpServer/reload", {});
+      try {
+        await pending;
+      } finally {
+        try { pending?.[Symbol.dispose]?.(); } catch {}
+      }
       publishCapability("mcpReload", true);
       return { ok: true };
     };
     const client = appServerRequestClient();
-    if (client) {
-      try {
-        return await sendReload(client);
-      } catch (error) {
-        if (/unknown method/i.test(String(error?.message || error))) throw error;
-      }
-    }
+    // 请求已交给宿主后直接返回结果，避免再经同一连接重复刷新。
+    if (client) return sendReload(client);
     const controller = await loadCodexSessionController({ feature: "mcpReload" });
     if (disposed) throw unavailableCapability("mcpReload");
     try {
@@ -2873,48 +3298,33 @@
         throw new Error(`导入文件超过 ${Math.floor(Number(start.maxBytes) / 1024 / 1024)} MB`);
       }
 
+      const sliced = typeof file?.slice === "function" && Number.isSafeInteger(fileSize) && fileSize >= 0;
+      const buffer = sliced ? null : typeof file?.arrayBuffer === "function"
+        ? new Uint8Array(await file.arrayBuffer())
+        : new TextEncoder().encode(await file.text());
+      const size = buffer ? buffer.byteLength : fileSize;
+      if (!size) throw new Error("导入文件为空");
       let offset = 0;
-      if (
-        typeof file?.slice === "function"
-        && Number.isSafeInteger(fileSize)
-        && fileSize >= 0
-      ) {
-        while (offset < fileSize) {
-          const bytes = new Uint8Array(
-            await file.slice(offset, Math.min(offset + chunkSize, fileSize)).arrayBuffer(),
-          );
-          const progress = await callBridge("/session/import/chunk", {
-            transferId,
-            offset,
-            data: encodeBase64Bytes(bytes),
-          });
-          if (progress?.status === "failed") {
-            throw new Error(progress.message || "写入导入分块失败");
-          }
-          if (progress?.status !== "ok" || progress.nextOffset !== offset + bytes.length) {
-            throw new Error("导入分块进度不一致");
-          }
-          offset = progress.nextOffset;
+      while (offset < size) {
+        const end = Math.min(offset + chunkSize, size);
+        const bytes = buffer
+          ? buffer.subarray(offset, end)
+          : new Uint8Array(await file.slice(offset, end).arrayBuffer());
+        if (bytes.length !== end - offset) {
+          throw new Error("导入文件读取不完整，请重新选择文件");
         }
-      } else {
-        const bytes = typeof file?.arrayBuffer === "function"
-          ? new Uint8Array(await file.arrayBuffer())
-          : new TextEncoder().encode(await file.text());
-        while (offset < bytes.length) {
-          const chunk = bytes.subarray(offset, Math.min(offset + chunkSize, bytes.length));
-          const progress = await callBridge("/session/import/chunk", {
-            transferId,
-            offset,
-            data: encodeBase64Bytes(chunk),
-          });
-          if (progress?.status === "failed") {
-            throw new Error(progress.message || "写入导入分块失败");
-          }
-          if (progress?.status !== "ok" || progress.nextOffset !== offset + chunk.length) {
-            throw new Error("导入分块进度不一致");
-          }
-          offset = progress.nextOffset;
+        const progress = await callBridge("/session/import/chunk", {
+          transferId,
+          offset,
+          data: encodeBase64Bytes(bytes),
+        });
+        if (progress?.status === "failed") {
+          throw new Error(progress.message || "写入导入分块失败");
         }
+        if (progress?.status !== "ok" || progress.nextOffset !== end) {
+          throw new Error("导入分块进度不一致");
+        }
+        offset = end;
       }
 
       const result = await callBridge("/session/import/finish", {
@@ -3067,8 +3477,7 @@
   };
 
   // #60607 / #61121: 单条/批量硬删除会话时，同步移除关联的内置浏览器侧栏容器与内嵌 <webview>，
-  // 释放后台进程内存与播放中的音频。
-  const browserSidebarWebviewContainerSelector = "[data-browser-sidebar-webview]";
+  // 并调用渲染层浏览器侧栏会话清理钩子，释放后台进程内存、标签页状态与播放中的音频。
   const browserSidebarConversationAttribute = "data-browser-sidebar-conversation-id";
   const normalizeConversationIdValue = (value) => (
     String(value || "").trim().replace(/^local:/, "").trim()
@@ -3096,45 +3505,39 @@
     if (!targetIds.size) return 0;
     const matchesTargetConversation = (element) => {
       if (!element || typeof element.getAttribute !== "function") return false;
-      for (const attr of [browserSidebarConversationAttribute, "data-conversation-id"]) {
-        const candidateId = normalizeConversationIdValue(element.getAttribute(attr));
-        if (candidateId && targetIds.has(candidateId)) return true;
-      }
-      return false;
+      const candidateId = normalizeConversationIdValue(element.getAttribute(browserSidebarConversationAttribute));
+      return Boolean(candidateId && targetIds.has(candidateId));
     };
+    const isWebviewElement = (element) => String(element?.tagName || "").toUpperCase() === "WEBVIEW";
     const matchedContainers = new Set();
     const matchedWebviews = new Set();
-    for (const container of collectMatchingElements(browserSidebarWebviewContainerSelector)) {
-      const innerWebviews = queryWithin(container, "webview");
-      if (matchesTargetConversation(container)) {
-        matchedContainers.add(container);
-        innerWebviews.forEach((webview) => matchedWebviews.add(webview));
+    for (const element of collectMatchingElements(`[${browserSidebarConversationAttribute}]`)) {
+      if (!matchesTargetConversation(element)) continue;
+      if (isWebviewElement(element)) {
+        matchedWebviews.add(element);
         continue;
       }
-      const matchingInner = innerWebviews.filter(matchesTargetConversation);
-      if (matchingInner.length) {
-        matchingInner.forEach((webview) => matchedWebviews.add(webview));
-        if (matchingInner.length === innerWebviews.length) {
-          matchedContainers.add(container);
-        }
+      const innerWebviews = queryWithin(element, "webview");
+      const remaining = innerWebviews.filter((webview) => {
+        const id = normalizeConversationIdValue(webview.getAttribute?.(browserSidebarConversationAttribute));
+        return Boolean(id && !targetIds.has(id));
+      });
+      for (const webview of innerWebviews) {
+        if (!remaining.includes(webview)) matchedWebviews.add(webview);
       }
+      if (!remaining.length) matchedContainers.add(element);
     }
     for (const webview of collectMatchingElements("webview")) {
-      if (!matchesTargetConversation(webview)) continue;
-      matchedWebviews.add(webview);
-      const container = webview.closest?.(browserSidebarWebviewContainerSelector);
-      if (container) {
-        const remaining = queryWithin(container, "webview").filter(
-          (item) => !matchedWebviews.has(item) && !matchesTargetConversation(item),
-        );
-        if (!remaining.length) matchedContainers.add(container);
-      }
+      if (matchesTargetConversation(webview)) matchedWebviews.add(webview);
     }
     for (const webview of matchedWebviews) {
       destroyBrowserWebviewElement(webview);
     }
     for (const container of matchedContainers) {
       try { container.remove?.(); } catch {}
+    }
+    for (const id of targetIds) {
+      try { globalThis.__codeyDisposeBrowserSidebarConversation?.(id); } catch {}
     }
     return matchedContainers.size || matchedWebviews.size;
   };
@@ -3286,27 +3689,279 @@
     return false;
   };
 
-  const findArchiveControl = (thread) => [...thread.querySelectorAll("button, [role=button]")]
-    .find((control) => {
+  const archiveSemanticTokenPattern = /(?:^|[^A-Za-z])(?:[Uu][Nn])?[Aa]rchive(?=$|[^a-z])/;
+  const archiveControlLabelPattern = /归档|取消归档|封存|取消封存|\barchive\b|\bunarchive\b/i;
+  const archiveControlReactIds = new Set([
+    "sidebarElectron.archiveThread",
+    "sidebarElectron.archiveThreadShort",
+    "sidebarElectron.archivedTasks.unarchiveLabel",
+    "thread-unarchive-action",
+    "archive-task",
+    "archive-thread",
+    "archive-chatgpt-conversation",
+  ]);
+  const pinOrNonArchiveSemanticTokenPattern = /(?:^|[^A-Za-z])(?:[Uu][Nn])?[Pp]in(?=$|[^a-z])/;
+  const pinOrNonArchiveLabelPattern = /^(?:(?:取消)?(?:置顶|釘選|固定)|(?:un)?pin(?:\s|$))/i;
+  const pinOrNonArchiveReactIds = new Set([
+    "sidebarElectron.pinThread",
+    "sidebarElectron.unpinThread",
+    "sidebarElectron.pinThreadShort",
+    "sidebarElectron.unpinThreadShort",
+    "pin-thread",
+    "unpin-thread",
+    "pin-chatgpt-conversation",
+    "unpin-chatgpt-conversation",
+    "codex.taskRowLayout.confirm",
+  ]);
+
+  const isThreadRowLevelFiberProps = (props) => Boolean(
+    props
+    && typeof props === "object"
+    && (
+      "statusState" in props
+      || "dataAttributes" in props
+      || "indicatorHoverNode" in props
+      || "indicatorRestNode" in props
+      || "onContextMenu" in props
+      || "renderActions" in props
+      || "isGrouped" in props
+      || "threadKey" in props
+      || "conversationId" in props
+      || "sidebarThreadKey" in props
+    ),
+  );
+
+  const isPinOrConfirmFiberProps = (props) => Boolean(
+    props
+    && typeof props === "object"
+    && (
+      typeof props.onPin === "function"
+      || typeof props.onUnpin === "function"
+      || typeof props.isPinned === "boolean"
+      || typeof props.onConfirm === "function"
+    ),
+  );
+
+  const isMultiActionArchiveWrapperProps = (props) => Boolean(
+    props
+    && typeof props === "object"
+    && (
+      "pinAction" in props
+      || "getMenuItems" in props
+      || "retainArchiveAction" in props
+      || "primaryAction" in props
+    ),
+  );
+
+  const isRowActionMenuButtonProps = (props) => Boolean(
+    props
+    && typeof props === "object"
+    && typeof props.getItems === "function"
+    && (
+      "onBeforeOpen" in props
+      || "awaitBeforeOpen" in props
+      || "ariaLabel" in props
+      || "openOnPointerDown" in props
+    ),
+  );
+
+  const matchActionItemInList = (actions, seenKeys, controlLabel, hasSiblingSlots) => {
+    const validActions = actions.filter((action) => action && typeof action === "object");
+    if (!validActions.length) return null;
+    const keyMatch = validActions.find((action) => (
+      typeof action.id === "string" && seenKeys.has(action.id)
+    ));
+    if (keyMatch) return keyMatch;
+    if (controlLabel) {
+      const labelMatches = validActions.filter((action) => (
+        typeof action.ariaLabel === "string"
+        && action.ariaLabel.replace(/\s+/g, " ").trim() === controlLabel
+      ));
+      if (labelMatches.length === 1) return labelMatches[0];
+    }
+    if (validActions.length === 1 && !hasSiblingSlots) {
+      return validActions[0];
+    }
+    return null;
+  };
+
+  const inspectArchiveControlFiber = (control, thread) => {
+    if (control.getAttribute("aria-haspopup") != null) return false;
+    const controlLabel = normalizedAriaLabel(control);
+    const seenKeys = new Set();
+    let matchedPrimaryAction = false;
+    let sawActionsContainer = false;
+    let fiber = reactFiberFromElement(control);
+    for (let depth = 0; fiber && depth <= 12; depth += 1, fiber = fiber.return) {
+      if (depth > 0 && fiber.stateNode === thread) break;
+      if (typeof fiber.key === "string" && fiber.key) {
+        seenKeys.add(fiber.key);
+        if (pinOrNonArchiveSemanticTokenPattern.test(fiber.key)) return false;
+      }
+      const props = fiber.memoizedProps;
+      if (!props || typeof props !== "object") continue;
+      if (isThreadRowLevelFiberProps(props)) break;
+      if (isPinOrConfirmFiberProps(props) || isRowActionMenuButtonProps(props)) return false;
+
+      if (Array.isArray(props.actions)) {
+        sawActionsContainer = true;
+        const hasSiblingSlots = props.leadingAction != null || props.trailingAction != null;
+        const matchedAction = matchActionItemInList(
+          props.actions,
+          seenKeys,
+          controlLabel,
+          hasSiblingSlots,
+        );
+        if (!matchedAction) {
+          if (hasSiblingSlots || props.actions.length > 0) return false;
+          continue;
+        }
+        const actionId = typeof matchedAction.id === "string" ? matchedAction.id : "";
+        if (actionId && pinOrNonArchiveSemanticTokenPattern.test(actionId)) return false;
+        if (actionId && archiveSemanticTokenPattern.test(actionId)) return true;
+        if (actionId === "thread-primary-action") {
+          matchedPrimaryAction = true;
+          continue;
+        }
+        return false;
+      }
+
+      if (isMultiActionArchiveWrapperProps(props)) {
+        if (!matchedPrimaryAction) return false;
+        return Boolean(
+          typeof props.archive === "function"
+          || typeof props.onArchive === "function"
+          || (typeof props.archiveAriaLabel === "string" && props.archiveAriaLabel.trim().length > 0),
+        );
+      }
+
+      if (matchedPrimaryAction) {
+        if (
+          typeof props.archive === "function"
+          || typeof props.onArchive === "function"
+          || (typeof props.archiveAriaLabel === "string" && props.archiveAriaLabel.trim().length > 0)
+        ) {
+          return true;
+        }
+        continue;
+      }
+
       if (
-        !(control instanceof HTMLElement)
-        || control.hasAttribute(sessionExportAttribute)
-        || control.hasAttribute(sessionDeleteAttribute)
-      ) return false;
+        !sawActionsContainer
+        && (
+          typeof props.onArchive === "function"
+          || (typeof props.archiveAriaLabel === "string" && props.archiveAriaLabel.trim().length > 0)
+        )
+      ) {
+        return true;
+      }
+    }
+    return null;
+  };
+
+  const isDefinitelyNonArchiveControl = (control, thread) => {
+    if (control.getAttribute("aria-haspopup") != null) return true;
+    const semanticAttr = [
+      control.getAttribute("data-testid"),
+      control.getAttribute("data-app-action"),
+    ].filter(Boolean).join(" ");
+    if (semanticAttr && pinOrNonArchiveSemanticTokenPattern.test(semanticAttr)) return true;
+    const label = [
+      control.getAttribute("aria-label"),
+      control.getAttribute("title"),
+      control.textContent,
+    ].filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
+    if (label && pinOrNonArchiveLabelPattern.test(label)) return true;
+    if (inspectArchiveControlFiber(control, thread) === false) return true;
+    if (
+      reactInternalGraphIncludes(
+        control,
+        (value) => pinOrNonArchiveReactIds.has(value),
+        { ancestorDepth: 2, maxDepth: 6 },
+      )
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const isTrailingArchiveSlotControl = (control, thread) => {
+    if (control.getAttribute("aria-haspopup") != null) return false;
+    const ariaLabel = normalizedAriaLabel(control);
+    const visibleText = String(control.textContent || "").trim();
+    if (!ariaLabel || visibleText) return false;
+    let slot = control.parentElement;
+    for (let depth = 0; slot && slot !== thread && depth < 3; depth += 1, slot = slot.parentElement) {
+      const className = String(slot.getAttribute?.("class") || slot.className || "");
+      const hasTrailingHoverClasses = (
+        /\bend-0\b/.test(className)
+        && /\bjustify-end\b/.test(className)
+        && /group-hover:opacity-100/.test(className)
+      );
+      if (!hasTrailingHoverClasses) continue;
+      const slotButtons = [...slot.querySelectorAll("button, [role=button]")]
+        .filter((candidate) => (
+          candidate instanceof HTMLElement
+          && !candidate.hasAttribute(sessionExportAttribute)
+          && !candidate.hasAttribute(sessionDeleteAttribute)
+        ));
+      return slotButtons.length === 1 && slotButtons[0] === control;
+    }
+    return false;
+  };
+
+  const findArchiveControl = (thread) => {
+    const candidates = [...thread.querySelectorAll("button, [role=button]")]
+      .filter((control) => (
+        control instanceof HTMLElement
+        && !control.hasAttribute(sessionExportAttribute)
+        && !control.hasAttribute(sessionDeleteAttribute)
+        && !control.hasAttribute("data-app-action-sidebar-thread-row")
+      ));
+    if (!candidates.length) return undefined;
+
+    const attrMatch = candidates.find((control) => {
+      const semanticAttr = [
+        control.getAttribute("data-testid"),
+        control.getAttribute("data-app-action"),
+      ].filter(Boolean).join(" ");
+      return Boolean(semanticAttr && archiveSemanticTokenPattern.test(semanticAttr));
+    });
+    if (attrMatch) return attrMatch;
+
+    const fiberMatch = candidates.find((control) => {
+      const verdict = inspectArchiveControlFiber(control, thread);
+      if (verdict === true) return true;
+      if (verdict === false) return false;
+      if (isDefinitelyNonArchiveControl(control, thread)) return false;
+      return reactInternalGraphIncludes(
+        control,
+        (value) => archiveControlReactIds.has(value),
+        { ancestorDepth: 2, maxDepth: 6 },
+      );
+    });
+    if (fiberMatch) return fiberMatch;
+
+    const labelMatch = candidates.find((control) => {
+      if (isDefinitelyNonArchiveControl(control, thread)) return false;
       const descriptor = [
         control.getAttribute("aria-label"),
         control.getAttribute("title"),
-        control.getAttribute("data-testid"),
-        control.getAttribute("data-app-action"),
         control.textContent,
       ].filter(Boolean).join(" ");
-      return /归档|取消归档|\barchive\b|\bunarchive\b/i.test(descriptor);
+      return archiveControlLabelPattern.test(descriptor);
     });
+    if (labelMatch) return labelMatch;
+
+    return candidates.find((control) => (
+      !isDefinitelyNonArchiveControl(control, thread)
+      && isTrailingArchiveSlotControl(control, thread)
+    ));
+  };
 
   const projectActionControls = (project) => [...project.querySelectorAll("button, [role=button]")]
     .filter((control) => {
       if (!(control instanceof HTMLElement) || control.hasAttribute(projectImportAttribute)) return false;
-      if (control.hasAttribute("data-app-action-sidebar-select-project")) return false;
       const className = String(control.getAttribute("class") || "").trim();
       const classes = className.split(/\s+/);
       return Boolean(className) && !classes.includes("sr-only") && control.getClientRects().length > 0;
@@ -3618,47 +4273,27 @@
   const hasCanonicalTurnAncestor = (row) => {
     let parent = row.parentElement;
     while (parent) {
-      if (parent.matches?.(canonicalConversationTurnSelector)) return true;
+      if (parent.matches?.(conversationTurnSelector)) return true;
       parent = parent.parentElement;
     }
     return false;
   };
 
+  const isTopLevelConversationTurn = (row) => (
+    row instanceof HTMLElement
+    && row.matches?.(conversationTurnSelector)
+    && !hasCanonicalTurnAncestor(row)
+    && isRenderedSessionElement(row)
+  );
+
   const messageSelectionRowsWithin = (root) => {
     // A direct canonical boundary is the common streaming path. Keep this fast
-    // path, but never let a generic message wrapper stand in for multiple
-    // sibling turns contained inside it.
-    if (
-      root instanceof HTMLElement
-      && root.matches?.(canonicalConversationTurnSelector)
-    ) {
-      return hasCanonicalTurnAncestor(root) || !isRenderedSessionElement(root) ? [] : [root];
+    // path, and only select top-level canonical [data-turn-key] turn rows.
+    if (root instanceof HTMLElement && root.matches?.(conversationTurnSelector)) {
+      return isTopLevelConversationTurn(root) ? [root] : [];
     }
-    const candidates = queryWithin(root, conversationTurnSelector);
-    const canonicalRows = new Set(candidates.filter((row) => (
-      row.matches?.(canonicalConversationTurnSelector)
-      && !hasCanonicalTurnAncestor(row)
-    )));
-    // Older Codex renderers can expose only message/test-id wrappers. Keep
-    // those independent fallbacks, but never allow one to absorb a canonical
-    // turn above or below it.
-    const eligibleFallbackRows = candidates.filter((row) => (
-      !row.matches?.(canonicalConversationTurnSelector)
-      && !hasCanonicalTurnAncestor(row)
-      && !row.querySelector?.(canonicalConversationTurnSelector)
-    ));
-    const eligibleFallbackSet = new Set(eligibleFallbackRows);
-    const fallbackRows = new Set(eligibleFallbackRows.filter((row) => {
-      let parent = row.parentElement;
-      while (parent) {
-        if (eligibleFallbackSet.has(parent)) return false;
-        parent = parent.parentElement;
-      }
-      return true;
-    }));
-    return candidates.filter((row) => (
-      isRenderedSessionElement(row) && (canonicalRows.has(row) || fallbackRows.has(row))
-    ));
+    if (typeof root?.querySelectorAll !== "function") return [];
+    return [...root.querySelectorAll(conversationTurnSelector)].filter(isTopLevelConversationTurn);
   };
 
   const messageSelectionRecord = (row) => {
@@ -3674,8 +4309,6 @@
         messageId,
         metadata.status,
         metadata.hasUserMessage,
-        metadata.hasContinuationReference,
-        metadata.continuationFromMessageId,
       ]),
     };
   };
@@ -3715,17 +4348,7 @@
       const cachedIds = knownLogicalMessageIds(sessionId, record.messageId);
       const cachedIndex = cachedIds.indexOf(record.messageId);
       if (cachedIndex < 0) return;
-      const expectedPredecessorId = cachedIndex > 0 ? cachedIds[cachedIndex - 1] : "";
-      const continuationReferenceContradictsCache = (
-        record.metadata.hasContinuationReference
-        && record.metadata.continuationFromMessageId !== expectedPredecessorId
-      );
-      const newlyConfirmedUserTurn = (
-        !record.metadata.hasContinuationReference
-        && record.metadata.hasUserMessage === true
-        && cachedIndex > 0
-      );
-      if (continuationReferenceContradictsCache || newlyConfirmedUserTurn) {
+      if (record.metadata.hasUserMessage === true && cachedIndex > 0) {
         invalidateLogicalMessageGroup(sessionId, cachedIds);
       }
     });
@@ -3744,12 +4367,6 @@
         previousGroup?.messageIds[previousGroup.messageIds.length - 1]
         === previousRecord?.messageId
       );
-      const explicitlyContinuesPrevious = (
-        previousRecordClosesGroup
-        && record.metadata.hasContinuationReference
-        && Boolean(record.metadata.continuationFromMessageId)
-        && record.metadata.continuationFromMessageId === previousRecord?.messageId
-      );
       const cachedWithPrevious = (
         cachedIds.length > 1
         && Boolean(previousRecord)
@@ -3757,22 +4374,18 @@
       );
       const heuristicallyContinuesInterruptedRequest = (
         previousRecordClosesGroup
-        && !record.metadata.hasContinuationReference
         && record.metadata.hasUserMessage === false
         && previousRecord?.metadata.status === "interrupted"
         && previousGroup?.originHasUserMessage === true
       );
       if (
         previousGroup
-        && (explicitlyContinuesPrevious
-          || cachedWithPrevious
-          || heuristicallyContinuesInterruptedRequest)
+        && (cachedWithPrevious || heuristicallyContinuesInterruptedRequest)
       ) {
         previousGroup.records.push(record);
         previousGroup.messageIds = mergeMessageIds(
           previousGroup.messageIds,
           cachedIds,
-          explicitlyContinuesPrevious ? record.metadata.continuationFromMessageId : [],
           record.messageId,
         );
       } else {
@@ -3877,17 +4490,12 @@
     return [root];
   };
 
-  const directMessageSelectionRoot = (root) => (
-    root instanceof HTMLElement
-    && root.matches?.(canonicalConversationTurnSelector)
-    && !hasCanonicalTurnAncestor(root)
-  );
-
   const installMessageSelection = (root = document) => {
     if (disposed) return;
     mountToolbar();
     if (lastSelectedRow?.isConnected === false) lastSelectedRow = null;
-    const directCanonicalRow = directMessageSelectionRoot(root);
+    const directCanonicalRow = root instanceof HTMLElement
+      && root.matches?.(conversationTurnSelector) && !hasCanonicalTurnAncestor(root);
     let rows = directCanonicalRow ? [root] : messageSelectionRowsWithin(root);
     if (!rows.length) {
       if (root === document) scheduleSelectionSync(rows);
@@ -3944,14 +4552,8 @@
       const previousMessageId = row.dataset.codeyMessageId || "";
       if (previousMessageId !== record.messageId) {
         const previousNormalizedMessageId = normalizeMessageId(previousMessageId);
-        const tailHydrated = isHistoryTailMessageId(previousMessageId)
-          && !isHistoryTailMessageId(record.messageId);
-        if (tailHydrated) {
-          replaceLogicalMessageId(sessionId, previousMessageId, record.messageId);
-        }
         if (
-          !tailHydrated
-          && previousNormalizedMessageId
+          previousNormalizedMessageId
           && previousNormalizedMessageId !== record.messageId
         ) {
           const previousAnchor = logicalAnchorForMessageRow(row);
@@ -4013,10 +4615,10 @@
     // root. Sidebar controls can never live inside a turn, so running their
     // installers there is a guaranteed-miss walk of the whole turn subtree.
     if (root instanceof HTMLElement) {
-      const directConversationRoot = root.matches?.(conversationTurnSelector)
-        && !root.matches?.(sidebarScanRootSelector);
+      const sidebarRoot = root.matches(sidebarScanRootSelector);
+      const directConversationRoot = !sidebarRoot && root.matches(conversationTurnSelector);
       const conversationOnlyWrapper = (
-        !root.matches?.(sidebarScanRootSelector)
+        !sidebarRoot && !directConversationRoot
         && !root.querySelector?.(sidebarScanRootSelector)
         && Boolean(root.querySelector?.(conversationTurnSelector))
       );
@@ -4065,6 +4667,8 @@
     `#${sidebarActionTooltipId}`,
     `[${sessionExportAttribute}]`,
     `[${tasksImportAttribute}]`,
+    `[${batchExportAttribute}]`,
+    "#codey-batch-export",
     `[${projectImportAttribute}]`,
     `[${sessionDeleteAttribute}]`,
     `[${threadUpdatedAtAttribute}]`,
@@ -4113,50 +4717,26 @@
       ? globalThis.performance.now()
       : Date.now()
   );
-  const sessionMutationTelemetryKey = "codey-inject.sessionToolMutations";
-  const sessionMutationTelemetry = () => (
-    (window.__codeyObserverStats ||= {})[sessionMutationTelemetryKey]
-    || ((window.__codeyObserverStats[sessionMutationTelemetryKey] = {}))
-  );
-  const nextSessionMutationStats = () => {
-    const existing = sessionMutationTelemetry();
-    const codeyTiming = existing.__codeyTiming || {};
-    return {
-      ...existing,
-      calls: Number(codeyTiming.calls) || 0,
-      items: Number(codeyTiming.items) || 0,
-      totalMs: Number(codeyTiming.totalMs) || 0,
-      maxMs: Number(codeyTiming.maxMs) || 0,
-      mutations: Number(existing.mutations) || 0,
-      nodes: Number(existing.nodes) || 0,
-      processedNodes: Number(existing.processedNodes) || 0,
-      pending: deferredMutationTaskCount + deferredMutationInputRecordCount + pendingScanCount(),
-      pendingNodes: deferredMutationNodeCount + deferredMutationInputNodeCount,
-      skipped: Number(existing.skipped) || 0,
-      timing: {
-        handleMs: Number(existing.timing?.handleMs) || 0,
-        flushMs: Number(existing.timing?.flushMs) || 0,
-        scanMs: Number(existing.timing?.scanMs) || 0,
-      },
-    };
-  };
-  const recordSessionMutationStats = (changes = {}) => {
-    const stats = nextSessionMutationStats();
-    const timing = changes.timing || {};
-    Object.assign(stats, changes);
-    stats.timing = {
-      handleMs: (stats.timing.handleMs || 0) + (Number(timing.handleMs) || 0),
-      flushMs: (stats.timing.flushMs || 0) + (Number(timing.flushMs) || 0),
-      scanMs: (stats.timing.scanMs || 0) + (Number(timing.scanMs) || 0),
-    };
-    if (changes.timing) stats.__codeyTiming = { ...stats.timing };
-    stats.pending = deferredMutationTaskCount + deferredMutationInputRecordCount + pendingScanCount();
-    stats.pendingNodes = deferredMutationNodeCount + deferredMutationInputNodeCount;
-    (window.__codeyObserverStats ||= {})["codey-inject.sessionToolMutations"] = stats;
-    return stats;
+  // 每个回调只更新一份计数。分批处理时，原始变更和节点不重复计入。
+  const sessionStats = (window.__codeyObserverStats ||= {})["codey-inject.sessionToolMutations"] ??= {
+    calls: 0, items: 0, totalMs: 0, maxMs: 0,
+    mutations: 0, nodes: 0, processedNodes: 0, scannedRoots: 0,
+    pending: 0, pendingNodes: 0, skipped: 0,
+    timing: { handleMs: 0, flushMs: 0, scanMs: 0 },
   };
   const updateSessionMutationPending = () => {
-    recordSessionMutationStats();
+    sessionStats.pending = deferredMutationTaskCount + deferredMutationInputRecordCount + pendingScanCount();
+    sessionStats.pendingNodes = deferredMutationNodeCount + deferredMutationInputNodeCount;
+  };
+  const finishMutationBatch = (startedAt, count, deferred) => {
+    const elapsed = nowMs() - startedAt;
+    sessionStats.calls += 1;
+    sessionStats.items += count;
+    sessionStats.totalMs += elapsed;
+    sessionStats.maxMs = Math.max(sessionStats.maxMs, elapsed);
+    sessionStats.timing[deferred ? "flushMs" : "handleMs"] += elapsed;
+    updateSessionMutationPending();
+    if (!deferred) scheduleDeferredMutationFlush();
   };
 
   const isCodeyOwned = (element) => (
@@ -4220,7 +4800,7 @@
     if (root === document.documentElement || root === document.body) return 4;
     if (root.matches?.("header, nav, [data-app-action-sidebar-section]")) return 3;
     if (root.matches?.(sidebarThreadRowSelector)) return 2;
-    if (root.matches?.(canonicalConversationTurnSelector)) return 0;
+    if (root.matches?.(conversationTurnSelector)) return 0;
     return 1;
   };
   const scanRootIdentity = (root) => {
@@ -4263,7 +4843,10 @@
     if (!(root instanceof HTMLElement) || root.isConnected === false) return false;
     // Header mounts must stay fresh even while the root budget is saturated,
     // otherwise the settings button can go stale for a whole mutation storm.
-    if (root.matches?.("header, nav")) {
+    if (
+      root.matches?.("header, nav, [data-sidebar-navigation-root]")
+      || root.querySelector?.("nav, [data-sidebar-navigation-root]")
+    ) {
       window.__codeyRendererInvalidateHeaderMount?.(root);
     }
     // Unknown/new Codex DOM shapes must degrade by skipping optional controls,
@@ -4338,11 +4921,8 @@
       scan(root, true);
       scannedRoots += 1;
     }
-    const stats = nextSessionMutationStats();
-    recordSessionMutationStats({
-      scannedRoots: (Number(stats.scannedRoots) || 0) + scannedRoots,
-      timing: { scanMs: nowMs() - startedAt },
-    });
+    sessionStats.scannedRoots += scannedRoots;
+    sessionStats.timing.scanMs += nowMs() - startedAt;
     if (pendingScanCount()) scheduleIncrementalScan(null);
   };
   const scheduleIncrementalScan = (root) => {
@@ -4387,47 +4967,6 @@
     }
   };
 
-  // Lightweight observer telemetry: per-handler call count, mutation count and
-  // wall time, exposed on window.__codeyObserverStats for performance triage.
-  // No behavior change; timing falls back to Date.now() where performance is
-  // unavailable (test sandboxes).
-  const codeyTimed = (name, count, run) => {
-    const observerStats = (window.__codeyObserverStats ||= {});
-    const entry = (observerStats[name] ||= { calls: 0, items: 0, totalMs: 0, maxMs: 0 });
-    const startedAt = nowMs();
-    try {
-      return run();
-    } finally {
-      const elapsed = nowMs() - startedAt;
-      const isSessionTelemetry = name === sessionMutationTelemetryKey;
-      const current = isSessionTelemetry ? sessionMutationTelemetry() : entry;
-      const previous = isSessionTelemetry ? current.__codeyTiming || {} : current;
-      const next = {
-        calls: (Number(previous.calls) || 0) + 1,
-        items: (Number(previous.items) || 0) + count,
-        totalMs: (Number(previous.totalMs) || 0) + elapsed,
-        maxMs: Math.max(Number(previous.maxMs) || 0, elapsed),
-      };
-      if (isSessionTelemetry) {
-        observerStats[name] = {
-          ...next,
-          mutations: Number(current.mutations) || 0,
-          nodes: Number(current.nodes) || 0,
-          processedNodes: Number(current.processedNodes) || 0,
-          pending: deferredMutationTaskCount + deferredMutationInputRecordCount + pendingScanCount(),
-          pendingNodes: deferredMutationNodeCount + deferredMutationInputNodeCount,
-          skipped: Number(current.skipped) || 0,
-          timing: {
-            ...(current.timing || {}),
-            handleMs: (Number(current.timing?.handleMs) || 0) + elapsed,
-          },
-          __codeyTiming: next,
-        };
-      } else {
-        Object.assign(entry, next);
-      }
-    }
-  };
   const mutationNodeCount = (mutation) => (
     (mutation.addedNodes?.length || 0) + (mutation.removedNodes?.length || 0)
   );
@@ -4539,11 +5078,11 @@
     const removedEnd = Math.min(task.removedNodes?.length || 0, removedStart + 16);
     for (let index = addedStart; index < addedEnd && !nodeIdentity; index += 1) {
       const node = task.addedNodes[index];
-      nodeIdentity = scanRootIdentity(node instanceof HTMLElement ? node : null);
+      if (node instanceof HTMLElement) nodeIdentity = scanRootIdentity(node);
     }
     for (let index = removedStart; index < removedEnd && !nodeIdentity; index += 1) {
       const node = task.removedNodes[index];
-      nodeIdentity = scanRootIdentity(node instanceof HTMLElement ? node : null);
+      if (node instanceof HTMLElement) nodeIdentity = scanRootIdentity(node);
     }
     task.deferredIdentity = nodeIdentity || "";
     return task.deferredIdentity;
@@ -4622,21 +5161,90 @@
     return true;
   };
   const trimDeferredMutationQueue = () => {
-    while (
+    const needsTrim = () => (
       deferredMutationBatches.length > maxDeferredMutationBatches
       || deferredMutationTaskCount > maxDeferredMutationTasks
       || deferredMutationNodeCount > maxDeferredMutationNodes
-    ) {
-      // Recomputable optional UI work goes first. For keyed work, retain the
-      // newest task of each identity and evict one older task at a time so a
-      // crowded batch cannot take unrelated identities with it.
-      const task = oldestDeferredMutationTask((pending) => !pending.critical)
-        || oldestDeferredMutationTask((pending) => (
-          deferredMutationIdentityIndex.get(deferredMutationEntryIdentity(pending)) !== pending
-        ))
-        || oldestDeferredMutationTask();
-      if (!task) break;
-      removeDeferredMutationTask(task);
+    );
+    if (!needsTrim()) {
+      updateSessionMutationPending();
+      return;
+    }
+    // O(Q log Q) 单次排序 + 线性批压缩，替代原先 while 循环内反复全量遍历 O(Q^2) 与逐条 splice。
+    const nonCritical = [];
+    const supersededCritical = [];
+    const newestCritical = [];
+    forEachDeferredMutationTask((task) => {
+      if (!task.critical) {
+        nonCritical.push(task);
+      } else if (
+        deferredMutationIdentityIndex.get(deferredMutationEntryIdentity(task)) !== task
+      ) {
+        supersededCritical.push(task);
+      } else {
+        newestCritical.push(task);
+      }
+    });
+    const byOldest = (a, b) => Number(a.sequence) - Number(b.sequence);
+    nonCritical.sort(byOldest);
+    supersededCritical.sort(byOldest);
+    newestCritical.sort(byOldest);
+    const evicted = new Set();
+    const batchRemaining = new Map();
+    for (const batch of deferredMutationBatches) {
+      batchRemaining.set(batch, batch.length);
+    }
+    let liveBatches = deferredMutationBatches.length;
+    const evictList = (list) => {
+      for (const task of list) {
+        if (!needsTrim() && liveBatches <= maxDeferredMutationBatches) break;
+        if (
+          liveBatches <= maxDeferredMutationBatches
+          && deferredMutationTaskCount <= maxDeferredMutationTasks
+          && deferredMutationNodeCount <= maxDeferredMutationNodes
+        ) {
+          break;
+        }
+        evicted.add(task);
+        deferredMutationTaskCount = Math.max(0, deferredMutationTaskCount - 1);
+        deferredMutationNodeCount = Math.max(
+          0,
+          deferredMutationNodeCount - mutationTaskNodeCount(task),
+        );
+        const batch = task.deferredBatch;
+        if (batch && batchRemaining.has(batch)) {
+          const left = batchRemaining.get(batch) - 1;
+          batchRemaining.set(batch, left);
+          if (left <= 0) liveBatches -= 1;
+        }
+        task.deferredBatch = null;
+      }
+    };
+    evictList(nonCritical);
+    evictList(supersededCritical);
+    evictList(newestCritical);
+    if (evicted.size > 0) {
+      const compactArray = (arr) => {
+        let write = 0;
+        for (let read = 0; read < arr.length; read += 1) {
+          if (!evicted.has(arr[read])) {
+            arr[write] = arr[read];
+            write += 1;
+          }
+        }
+        arr.length = write;
+      };
+      compactArray(deferredMutationSourceQueue);
+      let writeBatch = 0;
+      for (let i = 0; i < deferredMutationBatches.length; i += 1) {
+        const batch = deferredMutationBatches[i];
+        compactArray(batch);
+        if (batch.length > 0) {
+          deferredMutationBatches[writeBatch] = batch;
+          writeBatch += 1;
+        }
+      }
+      deferredMutationBatches.length = writeBatch;
     }
     rebuildDeferredMutationIdentityIndex();
     updateSessionMutationPending();
@@ -4684,8 +5292,7 @@
     }
     if (split.tail) enqueueMutationSourceTask(split.tail, sourceIdentity);
     trimDeferredMutationQueue();
-    const stats = nextSessionMutationStats();
-    recordSessionMutationStats({ skipped: stats.skipped + 1 });
+    sessionStats.skipped += 1;
   };
   const queueDeferredMutationInputs = (mutations, start) => {
     // Own only the newest suffix that fits. Keeping the original array would
@@ -4772,11 +5379,7 @@
     }
     rebuildDeferredMutationIdentityIndex();
     updateSessionMutationPending();
-    const startedAt = nowMs();
-    handleSessionToolMutations(mutations, {
-      deferred: true,
-      countTotals: false,
-    });
+    handleSessionToolMutations(mutations, { deferred: true });
     if (
       deferredMutationBatches.length
       || deferredMutationSourceQueue.length
@@ -4808,7 +5411,7 @@
       ? mutation.target
       : mutation.target?.parentElement;
     if (!(target instanceof HTMLElement)) return false;
-    if (!cache.has(target)) cache.set(target, target.closest?.(canonicalConversationTurnSelector) || null);
+    if (!cache.has(target)) cache.set(target, target.closest?.(conversationTurnSelector) || null);
     const turn = cache.get(target);
     return Boolean(turn) && !(mutation.type === "attributes" && target === turn
       && turnIdentityAttributes.has(mutation.attributeName));
@@ -4819,14 +5422,7 @@
   ) => {
     if (disposed) return;
     if (!mutations?.length) {
-      if (
-        !deferred
-        && (
-          deferredMutationBatches.length
-          || deferredMutationSourceQueue.length
-          || deferredMutationInputQueue.length
-        )
-      ) scheduleDeferredMutationFlush();
+      if (!deferred) scheduleDeferredMutationFlush();
       return;
     }
     const startedAt = nowMs();
@@ -4848,30 +5444,11 @@
     }
     if (sawRemoval) pruneDetachedSessionElements();
     if (countTotals) {
-      const initialStats = nextSessionMutationStats();
-      recordSessionMutationStats({
-        mutations: initialStats.mutations + inputCount,
-        nodes: initialStats.nodes + totalNodes,
-      });
+      sessionStats.mutations += inputCount;
+      sessionStats.nodes += totalNodes;
     }
     if (!relevantMutations.length) {
-      try {
-        codeyTimed("codey-inject.sessionToolMutations", inputCount, () => 0);
-      } finally {
-        recordSessionMutationStats({
-          timing: countTotals
-            ? { handleMs: nowMs() - startedAt }
-            : { flushMs: nowMs() - startedAt },
-        });
-        if (
-          !deferred
-          && (
-            deferredMutationBatches.length
-            || deferredMutationSourceQueue.length
-            || deferredMutationInputQueue.length
-          )
-        ) scheduleDeferredMutationFlush();
-      }
+      finishMutationBatch(startedAt, inputCount, deferred);
       return;
     }
     const relevantCount = relevantMutations.length;
@@ -4940,32 +5517,12 @@
         }
       }
       for (const task of deferredTasks) enqueueMutationTask(task);
-      const processedNodes = codeyTimed(
-        "codey-inject.sessionToolMutations",
-        taskCount,
-        () => handleSessionToolMutationsImpl(
-          accepted.map((task) => task.mutation),
-          turnTargetCache,
-        ),
+      sessionStats.processedNodes += handleSessionToolMutationsImpl(
+        accepted.map((task) => task.mutation),
+        turnTargetCache,
       );
-      const stats = nextSessionMutationStats();
-      recordSessionMutationStats({
-        processedNodes: stats.processedNodes + processedNodes,
-      });
     } finally {
-      recordSessionMutationStats({
-        timing: countTotals
-          ? { handleMs: nowMs() - startedAt }
-          : { flushMs: nowMs() - startedAt },
-      });
-      if (
-        !deferred
-        && (
-          deferredMutationBatches.length
-          || deferredMutationSourceQueue.length
-          || deferredMutationInputQueue.length
-        )
-      ) scheduleDeferredMutationFlush();
+      finishMutationBatch(startedAt, taskCount, deferred);
     }
   };
   const handleSessionToolMutationsImpl = (mutations, turnTargetCache = null) => {
@@ -4984,7 +5541,7 @@
       if (cached) return cached;
       const conversationTurn = turnTargetCache?.has(target)
         ? turnTargetCache.get(target)
-        : (target.closest?.(canonicalConversationTurnSelector) || null);
+        : (target.closest?.(conversationTurnSelector) || null);
       const context = {
         conversationTurn,
         threadRow: target.closest?.(sidebarThreadRowSelector) || null,
@@ -5108,6 +5665,7 @@
       "data-app-action-sidebar-thread-active",
       "data-app-action-sidebar-thread-host-id",
       "data-app-action-sidebar-thread-id",
+      sidebarArchiveThreadIdAttribute,
       "data-app-action-sidebar-thread-kind",
       "data-app-action-sidebar-thread-title",
       "data-app-action-sidebar-project-id",
@@ -5145,20 +5703,17 @@
   let observedSidebarRoots = new WeakSet();
   const resolveSidebarClassTarget = (node) => {
     if (!(node instanceof HTMLElement)) return null;
-    const shell = node.closest?.("aside, nav");
-    if (shell && !shell.closest?.("[data-turn-key]") && !shell.querySelector?.("[data-turn-key]")) {
+    const shell = node.closest("aside, nav");
+    // 项目组展开后数百行共用一个导航栏。已经订阅的容器无需为每一行重查整棵子树。
+    if (shell && observedSidebarRoots.has(shell)) return shell;
+    if (shell && !shell.closest(conversationTurnSelector) && !shell.querySelector(conversationTurnSelector)) {
       return shell;
     }
     return node.closest?.(`${sidebarProjectListSelector}, [data-app-action-sidebar-section]`) || node;
   };
   function syncSidebarClassObserver(root = document) {
     if (!usingMutationDispatcher || disposed || typeof MutationObserver !== "function") return;
-    const matches = queryWithin(root, sidebarClassContainerSelector);
-    if (root instanceof HTMLElement && root.matches?.(sidebarClassContainerSelector)) {
-      matches.unshift(root);
-    }
-    if (!matches.length) return;
-    for (const node of matches) {
+    for (const node of queryWithin(root, sidebarClassContainerSelector)) {
       const target = resolveSidebarClassTarget(node);
       if (!target || target.isConnected === false || observedSidebarRoots.has(target)) continue;
       observedSidebarRoots.add(target);
@@ -5172,6 +5727,7 @@
   disposeInstall = () => {
     if (disposed) return;
     disposed = true;
+    batchExportStop?.();
     try { sessionToolObserver?.disconnect?.(); } catch {}
     sessionToolObserver = null;
     try { sidebarClassObserver?.disconnect?.(); } catch {}
@@ -5228,7 +5784,7 @@
     lastSelectedRow = null;
     imeComposingTarget = null;
     imeCompositionEndedTarget = null;
-    imeCompositionEndedAt = -Infinity;
+    imeCompositionEndedAt = 0;
     pendingSessionDeleteDialog = null;
     confirmedSessionDeletes = null;
     // Native-operation timeout promises must still settle after disposal.
@@ -5246,6 +5802,8 @@
     clearMessageSelection,
     cleanupDeletedSessionWebviews,
     dispose: disposeInstall,
+    exportSession,
+    openBatchExport,
     openOfficialSessionDelete,
     selectRow,
     tooltip: {

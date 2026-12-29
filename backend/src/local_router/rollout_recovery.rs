@@ -1055,7 +1055,7 @@ fn open_rollout_file(path: PathBuf, thread: &str) -> Result<(File, FileSignature
     ensure!(
         name.starts_with("rollout-")
             && name.ends_with(".jsonl")
-            && crate::message_delete::rollout_thread_id_from_filename(name)
+            && crate::session_sources::rollout_thread_id_from_filename(name)
                 .is_none_or(|id| id.eq_ignore_ascii_case(thread)),
         RecoveryUnavailableReason::Ownership
     );

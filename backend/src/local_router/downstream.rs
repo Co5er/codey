@@ -64,8 +64,13 @@ pub(crate) trait ResponsesDownstream: Send {
         Ok(false)
     }
 
-    fn prepare_adapted_response_context(&mut self, _body: &mut Value) -> Result<bool> {
-        Ok(false)
+    fn adapted_history(&mut self) -> Option<&mut AdaptedResponsesHistory> {
+        None
+    }
+
+    fn prepare_adapted_response_context(&mut self, body: &mut Value) -> Result<bool> {
+        self.adapted_history()
+            .map_or(Ok(false), |history| history.prepare(body))
     }
 
     fn restore_native_account_switch_context(
@@ -76,9 +81,9 @@ pub(crate) trait ResponsesDownstream: Send {
         Ok(false)
     }
 
-    fn remember_adapted_response(&mut self, _response_id: &str, _output: &[Value]) -> Result<()> {
-        Ok(())
-    }
+    /// Keeps the connection's native history before a same-turn automatic switch moves it to
+    /// the target account; only a downstream WebSocket keeps such history.
+    fn save_native_account_switch_history(&mut self) {}
 
     async fn write_error(
         &mut self,
@@ -342,8 +347,8 @@ where
             .prepare_native_http_fallback(route, headers, body)
     }
 
-    fn prepare_adapted_response_context(&mut self, body: &mut Value) -> Result<bool> {
-        self.inner.prepare_adapted_response_context(body)
+    fn adapted_history(&mut self) -> Option<&mut AdaptedResponsesHistory> {
+        self.inner.adapted_history()
     }
 
     fn restore_native_account_switch_context(
@@ -355,8 +360,8 @@ where
             .restore_native_account_switch_context(source, body)
     }
 
-    fn remember_adapted_response(&mut self, response_id: &str, output: &[Value]) -> Result<()> {
-        self.inner.remember_adapted_response(response_id, output)
+    fn save_native_account_switch_history(&mut self) {
+        self.inner.save_native_account_switch_history();
     }
 
     async fn write_error(
@@ -826,6 +831,8 @@ pub(crate) struct WebSocketResponsesDownstream {
     pub(crate) stream_id: Option<String>,
     pub(crate) adapted_history: AdaptedResponsesHistory,
     pub(crate) native_history: NativeResponsesHistory,
+    // Only remember the most recent reset on this downstream socket (history owner, response id).
+    pub(crate) requested_full_input: Option<([u8; 32], [u8; 32])>,
     pub(crate) steering: SteeringState,
     pub(crate) pending_interrupt: Option<BudgetedWebSocketMessage>,
     pub(crate) interrupt_forwarding: bool,
@@ -959,6 +966,14 @@ impl AdaptedResponsesHistory {
             .expect("releasing retained history budget cannot fail");
     }
 
+    pub(crate) fn clear_all(&mut self) {
+        self.last = None;
+        self.last_id_hash = None;
+        self.last_requires_native_http = false;
+        self.last_bytes = 0;
+        self.clear_pending();
+    }
+
     pub(crate) fn reset_pending_input_for_compaction(&mut self) {
         self.pending_input = Some(Vec::new());
         self.pending_input_bytes = 2;
@@ -1065,10 +1080,7 @@ impl AdaptedResponsesHistory {
         !self.pending_output.is_empty()
     }
 
-    /// Merge the streamed items into the terminal array. Streamed items fill
-    /// positions the terminal event dropped; items the terminal event already
-    /// carries win. Items still missing their arguments are skipped, because a
-    /// replayed call without arguments is worse than a missing call.
+    /// 流式输出补齐终态缺失的条目和空推理，跳过缺少参数的工具调用。
     fn take_streamed_output(&mut self, terminal: &[Value]) -> Vec<Value> {
         let mut streamed = std::mem::take(&mut self.pending_output);
         if streamed.is_empty() {
@@ -1082,11 +1094,21 @@ impl AdaptedResponsesHistory {
             }
             // 匿名输出也可能同时出现在流式事件和终态中；仅按位置去重，
             // 保留不同位置上内容相同的合法消息。
-            if merged.get(index) == Some(&item)
-                || merged
-                    .iter()
-                    .any(|existing| same_history_item(existing, &item))
+            if merged.get(index) == Some(&item) {
+                continue;
+            }
+            if let Some(existing) = merged
+                .iter_mut()
+                .find(|existing| same_history_item(existing, &item))
             {
+                // 终态有时只带推理 ID，保留同一条流式输出中可恢复的内容。
+                if existing["type"] == "reasoning"
+                    && item["type"] == "reasoning"
+                    && !replayable_reasoning_item(existing)
+                    && replayable_reasoning_item(&item)
+                {
+                    *existing = item;
+                }
                 continue;
             }
             if index < merged.len() {
@@ -1183,10 +1205,10 @@ impl AdaptedResponsesHistory {
         if expanded_bytes > MAX_REQUEST_BYTES {
             anyhow::bail!("展开后的会话历史超过上限，请先压缩上下文");
         }
-        self.budget.resize(
-            self.last_bytes
-                .saturating_add(expanded_bytes.saturating_mul(2)),
-        )?;
+        // RetainedMemoryBudget::resize 内部已乘以 REQUEST_MEMORY_BUDGET_MULTIPLIER (4x)，
+        // 这里不能再对 expanded_bytes 额外乘 2（否则 8x 会误杀合法的 40~64 MiB 续接请求）。
+        self.budget
+            .resize(self.last_bytes.saturating_add(expanded_bytes))?;
         let Some(input_bytes) = input_bytes else {
             return Ok(false);
         };
@@ -1243,6 +1265,14 @@ impl AdaptedResponsesHistory {
     }
 
     pub(crate) fn remember(&mut self, response_id: &str, output: &[Value]) -> Result<()> {
+        self.stage_output(output)?;
+        self.commit_response(response_id);
+        Ok(())
+    }
+
+    // 先校验并预留本轮所需的空间。发送失败或取消时，clear_pending 会丢弃
+    // 本轮输入和输出，上一轮已交付的历史仍可用于续接。
+    pub(crate) fn stage_output(&mut self, output: &[Value]) -> Result<()> {
         if self.pending_input.is_none() {
             self.clear_pending();
             return Ok(());
@@ -1269,19 +1299,26 @@ impl AdaptedResponsesHistory {
         }
         self.budget
             .resize(self.last_bytes.saturating_add(bytes.saturating_mul(2)))?;
-        let mut context = self
-            .pending_input
-            .take()
-            .expect("pending input was checked");
-        self.pending_input_bytes = 0;
-        context.extend(output.into_iter().map(Arc::new));
+        self.pending_input
+            .as_mut()
+            .expect("pending input was checked")
+            .extend(output.into_iter().map(Arc::new));
+        self.pending_input_bytes = bytes;
+        Ok(())
+    }
+
+    pub(crate) fn commit_response(&mut self, response_id: &str) {
+        let Some(context) = self.pending_input.take() else {
+            return;
+        };
         // ponytail: Codex continuations are linear; retain branches only if a client needs them.
         self.last_id_hash = Some(Sha256::digest(response_id.as_bytes()).into());
         self.last = Some((response_id.to_string(), context));
         self.last_requires_native_http = self.requires_native_http;
-        self.last_bytes = bytes;
-        self.budget.resize(bytes)?;
-        Ok(())
+        self.last_bytes = std::mem::take(&mut self.pending_input_bytes);
+        self.budget
+            .resize(self.last_bytes)
+            .expect("releasing retained history budget cannot fail");
     }
 }
 

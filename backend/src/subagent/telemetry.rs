@@ -6,11 +6,10 @@ use std::time::Duration;
 #[cfg(test)]
 use std::time::Instant;
 
+use crate::uuid::Uuid;
 use anyhow::{Context, Result};
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use uuid::Uuid;
 
 use super::api::{TokenUsage, TraceContext};
 
@@ -163,7 +162,7 @@ impl<'a> TraceRecorder<'a> {
             file.flush().context("刷新子代理 trace 失败")?;
             Ok(())
         })();
-        let _ = FileExt::unlock(&lock);
+        let _ = lock.unlock();
         write_result
     }
 
@@ -245,6 +244,79 @@ fn remove_if_present(path: &Path, context: &str) -> Result<()> {
 
 pub(crate) fn trace_file(state_root: &Path) -> PathBuf {
     state_root.join(TRACE_FILE)
+}
+
+pub(crate) fn clear_trace_log_at(state_root: &Path) -> std::result::Result<u64, String> {
+    let check_state_root = || -> std::result::Result<bool, String> {
+        let root_meta = match fs::symlink_metadata(state_root) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(format!("路径核验未通过：{error}")),
+        };
+        if crate::fs_util::is_symlink_or_reparse_point(&root_meta) || !root_meta.is_dir() {
+            return Err("路径核验未通过：子代理状态目录不是普通目录".to_string());
+        }
+        Ok(true)
+    };
+    if !check_state_root()? {
+        return Ok(0);
+    }
+    let trace_path = state_root.join(TRACE_FILE);
+    let initial = match crate::fs_util::ensure_managed_non_symlink_path(state_root, &trace_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(format!("路径核验未通过：{error}")),
+    };
+    if !initial.is_file() {
+        return Err("子代理追踪日志不是普通文件".to_string());
+    }
+    let lock_path = state_root.join(TRACE_LOCK_FILE);
+    if let Ok(lock_meta) = fs::symlink_metadata(&lock_path)
+        && crate::fs_util::is_symlink_or_reparse_point(&lock_meta)
+    {
+        return Err("子代理追踪锁文件为符号链接，已拒绝跟随".to_string());
+    }
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|error| format!("无法打开子代理追踪锁：{error}"))?;
+    crate::fs_util::acquire_exclusive_lock_with_timeout(
+        &lock_file,
+        &lock_path,
+        Duration::from_secs(2),
+        Duration::from_millis(25),
+        || "子代理追踪日志正在写入，已跳过".to_string(),
+        || "无法锁定子代理追踪锁".to_string(),
+    )
+    .map_err(|error| error.to_string())?;
+    let result = (|| -> std::result::Result<u64, String> {
+        if !check_state_root()? {
+            return Ok(0);
+        }
+        let meta = match crate::fs_util::ensure_managed_non_symlink_path(state_root, &trace_path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(format!("路径核验未通过：{error}")),
+        };
+        if !meta.is_file() {
+            return Err("子代理追踪日志已不再是普通文件".to_string());
+        }
+        let prev_len = meta.len();
+        if prev_len == 0 {
+            return Ok(0);
+        }
+        OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&trace_path)
+            .map_err(|error| format!("清空子代理追踪日志失败：{error}"))?;
+        Ok(prev_len)
+    })();
+    let _ = lock_file.unlock();
+    result
 }
 
 fn hash_identifier(value: &str) -> String {
@@ -335,7 +407,7 @@ mod tests {
             .write(true)
             .open(&lock_path)
             .unwrap();
-        held_lock.lock_exclusive().unwrap();
+        held_lock.lock().unwrap();
 
         let trace = TraceContext::new(None);
         let event = SubagentTraceEvent::new(
@@ -355,7 +427,7 @@ mod tests {
         assert!(format!("{error:#}").contains("遥测已丢弃"));
         assert!(!trace_file(temp.path()).exists());
 
-        FileExt::unlock(&held_lock).unwrap();
+        held_lock.unlock().unwrap();
         TraceRecorder::new(temp.path()).record(&event).unwrap();
         assert_eq!(
             fs::read_to_string(trace_file(temp.path()))

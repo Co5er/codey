@@ -1,13 +1,12 @@
 import type {
-  FastContextToolsStatus,
+  OlemStatus,
   InjectionScriptStatus,
   RuntimeStatus,
 } from "./App.types";
 
 type OptimizationFeatureIcon =
   | "code"
-  | "database"
-  | "fastctx"
+  | "olem"
   | "notifications"
   | "subagent";
 
@@ -23,12 +22,11 @@ type OptimizationRuntimeStatus = Pick<
   RuntimeStatus,
   | "running"
   | "injectionScripts"
-  | "fastContextToolsActive"
+  | "olemActive"
+  | "olemLocalActive"
   | "subagentOptimizationActive"
   | "notificationChannelsActive"
   | "activeNotificationChannelCount"
-  | "traceLogWriteProtectionActive"
-  | "crashpadDiskProtectionActive"
 >;
 
 type InjectionStatusSummary = {
@@ -38,9 +36,35 @@ type InjectionStatusSummary = {
   unverifiedInjectionScriptCount: number;
 };
 
+export function olemSettingDetails(status: OlemStatus, enabled: boolean, active: boolean) {
+  let blockedReason = "";
+  const scope = status.projectName ? `项目 ${status.projectName} ` : "Codex ";
+  if (status.detectionFailed) {
+    blockedReason = `无法读取 ${scope}配置，Olem 暂不可用`;
+  } else if (status.userConfigured) {
+    blockedReason = status.serverId
+      ? `${scope}已配置服务 ${status.serverId}，Codey 不会重复加载 Olem`
+      : `${scope}已配置 Olem 会话钩子，Codey 不会重复加载 Olem`;
+  } else if (status.unsupported) {
+    blockedReason = "当前系统或架构暂不支持 Olem 文件工具";
+  }
+
+  let description = blockedReason;
+  if (active && !enabled) {
+    description = "当前仍在使用 Olem，下次启动 Codex 时关闭";
+  } else if (active) {
+    description = blockedReason ? `本次已加载。下次启动时，${blockedReason}` : "本次已加载，可检索和编辑代码、分析影响并运行检查";
+  } else if (!blockedReason) {
+    description = !enabled
+      ? "已关闭。开启后可检索和编辑代码，保存并重启 Codex 生效"
+      : status.available ? "下次启动 Codex 时加载 Olem" : "Olem 尚未安装，安装后重启 Codex 生效";
+  }
+  return { blockedReason, description };
+}
+
 export function buildEnabledOptimizationFeatures(
   status: OptimizationRuntimeStatus,
-  fastContextToolsStatus: FastContextToolsStatus,
+  olemStatus: OlemStatus,
 ): EnabledOptimizationFeature[] {
   const injectedFeatures = (status.injectionScripts ?? [])
     .filter(
@@ -81,45 +105,23 @@ export function buildEnabledOptimizationFeatures(
     });
   }
 
-  const traceWriteProtectionActive =
-    status.traceLogWriteProtectionActive === true;
-  const crashpadDiskProtectionActive =
-    status.crashpadDiskProtectionActive === true;
-  if (traceWriteProtectionActive || crashpadDiskProtectionActive) {
-    const protectionDetail =
-      traceWriteProtectionActive && crashpadDiskProtectionActive
-        ? "Codex Trace 日志与 Crashpad 磁盘保护均已生效"
-        : traceWriteProtectionActive
-          ? "Codex Trace 日志写盘保护已生效"
-          : "Codex Crashpad 磁盘保护已生效";
-    appliedFeatures.push({
-      id: "disk-write-protection",
-      icon: "database",
-      name: "写盘保护",
-      detail: protectionDetail,
-      sourceLabel: "Codey",
-    });
-  }
+  const externalOlem = !status.olemActive && !olemStatus.projectName && olemStatus.userConfigured &&
+    olemStatus.externalServerEnabled && !olemStatus.detectionFailed;
+  if (!status.running || (!status.olemActive && !externalOlem)) return appliedFeatures;
 
-  const fastContextToolsActive =
-    status.fastContextToolsActive === true ||
-    (status.running && fastContextToolsStatus.userConfigured);
-  if (!fastContextToolsActive) return appliedFeatures;
-
-  const externalFastContextTools = fastContextToolsStatus.userConfigured;
   return [
     {
-      id: "fastctx-context-tools",
-      icon: "fastctx",
-      name: "FastCtx 上下文加速",
-      detail: externalFastContextTools
-        ? `Codex 已配置 FastCtx${
-            fastContextToolsStatus.serverId
-              ? `（${fastContextToolsStatus.serverId}）`
+      id: "olem-file-tools",
+      icon: "olem",
+      name: "Olem 文件工具",
+      detail: externalOlem
+        ? `Codex 已配置 Olem${
+            olemStatus.serverId
+              ? `（${olemStatus.serverId}）`
               : ""
           }`
-        : "Codey 内置 FastCtx 已随当前运行实例加载",
-      sourceLabel: externalFastContextTools ? "外部配置" : "Codey",
+        : status.olemLocalActive ? `本次已加载本地 Olem v${status.olemLocalActive.version}` : "Codey 已加载独立安装的 Olem",
+      sourceLabel: externalOlem ? "外部配置" : status.olemLocalActive ? "本地" : "Codey",
     },
     ...appliedFeatures,
   ];

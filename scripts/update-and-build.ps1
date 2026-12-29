@@ -127,9 +127,26 @@ function New-UpdateSnapshot {
     if (Test-Path -LiteralPath $index) { throw '快照目录已使用，请重新运行' }
     $snapshotEnv = @{ GIT_INDEX_FILE = $index }
     Invoke-UpdateGit $Source @('read-tree', 'HEAD') $snapshotEnv | Out-Null
+    $sourceBase = Get-UpdateSourceBase $Source
+    if ($sourceBase -and (Invoke-UpdateGit $Source @('config','--bool','--get','core.filemode') -AllowFailure).Output -eq 'false') {
+        # 在 Windows 上，新同步的上游脚本尚未进入原分支，git add 无法从磁盘恢复其可执行位。
+        $newFiles = (Invoke-UpdateGit $Source @('diff','--raw','--no-abbrev','--no-renames','--diff-filter=A','-z',$head,$sourceBase.commit)).Output.Split([char]0)
+        for ($i = 0; $i + 1 -lt $newFiles.Count; $i += 2) {
+            if ($newFiles[$i] -notmatch '^:000000 100755 [0-9a-f]+ ([0-9a-f]+) A$') { continue }
+            $mode = '100755'
+            $blob = $Matches[1]
+            $path = $newFiles[$i + 1]
+            if ($sourceBase.paths -cnotcontains $path) { continue }
+            $staged = (Invoke-UpdateGit $Source @('--literal-pathspecs','ls-files','--stage','--',$path)).Output
+            if ($staged -match '^(\d{6}) ([0-9a-f]+) 0\t') {
+                $mode = $Matches[1]
+                $blob = $Matches[2]
+            }
+            Invoke-UpdateGit $Source @('update-index','--add','--cacheinfo',"$mode,$blob,$path") $snapshotEnv | Out-Null
+        }
+    }
     Invoke-UpdateGit $Source @('add', '-A', '--', '.') $snapshotEnv | Out-Null
     $baseTree = $BaseCommit
-    $sourceBase = Get-UpdateSourceBase $Source
     if ($sourceBase) {
         # 只为已经同步过新版源码的文件指定其真实基线，不改用户 HEAD 或 index。
         $baseEnv = @{ GIT_INDEX_FILE = (Join-Path $RunDirectory 'base.index') }
@@ -229,13 +246,12 @@ public static class CodeyUpdateLoader {
         [void][CodeyUpdateLoader]::SetErrorMode($previousMode)
         $process.Dispose()
     }
-    Invoke-UpdateCommand (Join-Path $Checkout 'target\release\codey-fastctx.exe') @('--help')
 }
 
 function Publish-UpdateResult {
     param([string]$Cache, [string]$OutputDirectory, [hashtable]$Metadata)
     $output = Assert-UpdateChildPath $OutputDirectory $Cache
-    foreach ($name in @('codey.exe', 'codey-fastctx.exe', $Metadata.Installer)) {
+    foreach ($name in @('codey.exe', $Metadata.Installer)) {
         $file = Get-Item -LiteralPath (Join-Path $output $name)
         if ($file.Length -le 0) { throw "产物为空: $name" }
     }
@@ -306,10 +322,9 @@ function Invoke-CodeyUpdate {
         $env:CODEY_SKIP_OVERLAY_BUILD = $null
         $env:CARGO_BUILD_TARGET = $null
         $pnpm = (Get-Command pnpm.cmd -ErrorAction Stop).Source
-        foreach ($command in @('node', 'go', 'git', 'cargo')) { Get-Command $command -ErrorAction Stop | Out-Null }
+        foreach ($command in @('node', 'git', 'cargo')) { Get-Command $command -ErrorAction Stop | Out-Null }
         Invoke-UpdateCommand 'cargo' @('--version')
         Invoke-UpdateCommand 'node' @('--version')
-        Invoke-UpdateCommand 'go' @('version')
         Invoke-UpdateCommand $pnpm @('--version')
 
         $step = '获取官方最新源码'
@@ -362,15 +377,13 @@ function Invoke-CodeyUpdate {
         $step = '交付并记录成功版本'
         $output = Assert-UpdateChildPath (Join-Path $cache "releases\Codey-$version-$runId") $cache
         New-Item -ItemType Directory -Path $output | Out-Null
-        foreach ($file in @('codey.exe', 'codey-fastctx.exe')) {
-            Copy-Item -LiteralPath (Join-Path $checkout "target\release\$file") -Destination (Join-Path $output $file)
-        }
+        Copy-Item -LiteralPath (Join-Path $checkout 'target\release\codey.exe') -Destination $output
         foreach ($file in @('README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md')) {
             Copy-Item -LiteralPath (Join-Path $checkout $file) -Destination (Join-Path $output $file)
         }
-        Copy-Item -LiteralPath (Join-Path $checkout 'licenses') -Destination (Join-Path $output 'licenses') -Recurse
-        New-Item -ItemType Directory -Path (Join-Path $output 'licenses\ComputerUse') -Force | Out-Null
-        Copy-Item -LiteralPath (Join-Path $checkout 'vendor\ComputerUse\LICENSE') -Destination (Join-Path $output 'licenses\ComputerUse\LICENSE')
+        if (Test-Path -LiteralPath (Join-Path $checkout 'licenses') -PathType Container) {
+            Copy-Item -LiteralPath (Join-Path $checkout 'licenses') -Destination (Join-Path $output 'licenses') -Recurse
+        }
         Copy-Item -LiteralPath (Join-Path $checkout "dist\windows\$installerName") -Destination (Join-Path $output $installerName)
         Publish-UpdateResult $cache $output @{
             Version = $version; Channel = $SelectedChannel; UpstreamRef = $ref; UpstreamCommit = $commit

@@ -1,7 +1,49 @@
 export const APPEARANCE_STORAGE_KEY = "codey-console-appearance-v1";
+export const ACCENT_STORAGE_KEY = "codey-console-accent-v1";
 export const DEFAULT_FONT_SIZE = 14;
 export const MIN_FONT_SIZE = 12;
 export const MAX_FONT_SIZE = 20;
+
+export const CONSOLE_ACCENTS = [
+  { value: "jade", label: "青玉", swatch: "#087f72" },
+  { value: "sea", label: "海蓝", swatch: "#2561c3" },
+  { value: "iris", label: "鸢尾", swatch: "#5757c6" },
+  { value: "clay", label: "陶红", swatch: "#ae4f32" },
+] as const;
+
+export type ConsoleAccent = (typeof CONSOLE_ACCENTS)[number]["value"];
+export const DEFAULT_ACCENT: ConsoleAccent = "jade";
+
+export function normalizeAccent(value: unknown): ConsoleAccent {
+  return typeof value === "string" && CONSOLE_ACCENTS.some((item) => item.value === value)
+    ? value as ConsoleAccent
+    : DEFAULT_ACCENT;
+}
+
+export function loadAccent(): ConsoleAccent {
+  try {
+    return normalizeAccent(window.localStorage.getItem(ACCENT_STORAGE_KEY));
+  } catch {
+    return DEFAULT_ACCENT;
+  }
+}
+
+export function saveAccent(value: ConsoleAccent): boolean {
+  try {
+    window.localStorage.setItem(ACCENT_STORAGE_KEY, value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function applyAccent(scope: HTMLElement, accent: ConsoleAccent) {
+  if (accent === DEFAULT_ACCENT) {
+    delete scope.dataset.codeyAccent;
+  } else {
+    scope.dataset.codeyAccent = accent;
+  }
+}
 
 export const CONSOLE_FONTS = [
   { value: "system", label: "系统默认", family: "" },

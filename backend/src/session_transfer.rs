@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime};
 
+use crate::uuid::Uuid;
 use anyhow::{Context, Result};
 use base64::Engine;
 use codey_runtime_core::codex_sqlite::codex_session_db_paths_from_home;
@@ -14,7 +15,6 @@ use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use uuid::Uuid;
 
 use crate::codex_config::current_model_provider;
 use crate::fs_util::timestamp_millis;
@@ -34,6 +34,72 @@ pub const SESSION_TRANSFER_CHUNK_BYTES: usize = 256 * 1024;
 static IMPORT_TRANSFER_LOCKS: OnceLock<Mutex<HashMap<Uuid, Weak<Mutex<()>>>>> = OnceLock::new();
 static TRANSFER_DIRECTORY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static IMPORT_COMMIT_LOCK: Mutex<()> = Mutex::new(());
+static ACTIVE_TRANSFERS: OnceLock<Mutex<HashMap<PathBuf, ActiveTransferState>>> = OnceLock::new();
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveTransferState {
+    last_activity: SystemTime,
+    in_flight_ops: usize,
+}
+
+fn active_transfers() -> &'static Mutex<HashMap<PathBuf, ActiveTransferState>> {
+    ACTIVE_TRANSFERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_active_transfer(path: &Path) {
+    let mut guard = active_transfers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.insert(
+        path.to_path_buf(),
+        ActiveTransferState {
+            last_activity: SystemTime::now(),
+            in_flight_ops: 0,
+        },
+    );
+}
+
+fn unregister_active_transfer(path: &Path) {
+    let mut guard = active_transfers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.remove(path);
+}
+
+struct ActiveTransferOpGuard {
+    path: PathBuf,
+}
+
+impl ActiveTransferOpGuard {
+    fn enter(path: &Path) -> Self {
+        let mut guard = active_transfers()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard
+            .entry(path.to_path_buf())
+            .or_insert(ActiveTransferState {
+                last_activity: SystemTime::now(),
+                in_flight_ops: 0,
+            });
+        entry.last_activity = SystemTime::now();
+        entry.in_flight_ops = entry.in_flight_ops.saturating_add(1);
+        Self {
+            path: path.to_path_buf(),
+        }
+    }
+}
+
+impl Drop for ActiveTransferOpGuard {
+    fn drop(&mut self) {
+        let mut guard = active_transfers()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = guard.get_mut(&self.path) {
+            entry.in_flight_ops = entry.in_flight_ops.saturating_sub(1);
+            entry.last_activity = SystemTime::now();
+        }
+    }
+}
 
 struct LimitedWriter<W> {
     inner: W,
@@ -158,7 +224,7 @@ pub fn start_export_transfer(home: &Path, session_id: &str) -> Result<SessionExp
                 SESSION_TRANSFER_MAX_BYTES
                     .min(SESSION_TRANSFER_TOTAL_MAX_BYTES.saturating_sub(usage.bytes)),
             );
-            write_session_bundle(&mut writer, &source.thread, &source.rollout_path)?;
+            write_session_bundle(&mut writer, &source)?;
             writer
                 .flush()
                 .with_context(|| format!("刷新会话导出临时文件失败：{}", path.display()))?;
@@ -174,6 +240,7 @@ pub fn start_export_transfer(home: &Path, session_id: &str) -> Result<SessionExp
         }
     };
 
+    register_active_transfer(&path);
     Ok(SessionExportStartResult {
         status: "ready",
         transfer_id,
@@ -190,6 +257,7 @@ pub fn read_export_transfer_chunk(
     offset: u64,
 ) -> Result<SessionTransferChunkResult> {
     let path = transfer_path(home, TransferKind::Export, transfer_id)?;
+    let _op_guard = ActiveTransferOpGuard::enter(&path);
     let mut file =
         File::open(&path).with_context(|| format!("找不到会话导出传输：{}", path.display()))?;
     let size = file.metadata()?.len();
@@ -213,6 +281,8 @@ pub fn read_export_transfer_chunk(
 }
 
 pub fn finish_export_transfer(home: &Path, transfer_id: &str) -> Result<()> {
+    let path = transfer_path(home, TransferKind::Export, transfer_id)?;
+    unregister_active_transfer(&path);
     remove_transfer_file(home, TransferKind::Export, transfer_id)
 }
 
@@ -225,6 +295,7 @@ pub fn start_import_transfer(home: &Path) -> Result<SessionImportStartResult> {
     let path = transfer_path(home, TransferKind::Import, &transfer_id)?;
     create_transfer_file(&path)
         .with_context(|| format!("创建会话导入临时文件失败：{}", path.display()))?;
+    register_active_transfer(&path);
     Ok(SessionImportStartResult {
         status: "ready",
         transfer_id,
@@ -268,6 +339,7 @@ pub fn append_import_transfer_chunk(
     let directory = prepare_transfer_directory(home)?;
     ensure_transfer_capacity(transfer_directory_usage(&directory)?, 0, bytes.len() as u64)?;
     let path = transfer_path(home, TransferKind::Import, transfer_id)?;
+    let _op_guard = ActiveTransferOpGuard::enter(&path);
     let mut file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -296,26 +368,30 @@ pub fn finish_import_transfer(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = transfer_path(home, TransferKind::Import, transfer_id)?;
-    let result = (|| -> Result<SessionImportResult> {
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .with_context(|| format!("找不到会话导入传输：{}", path.display()))?;
-        let size = file.metadata()?.len();
-        if size == 0 {
-            anyhow::bail!("会话导入文件为空");
-        }
-        if size > SESSION_TRANSFER_MAX_BYTES {
-            anyhow::bail!("会话导入文件超过大小限制");
-        }
-        file.sync_all()
-            .with_context(|| format!("保存会话导入临时文件失败：{}", path.display()))?;
-        let mut reader = BufReader::with_capacity(64 * 1024, file);
-        let bundle = read_session_bundle_metadata(&mut reader)
-            .context("数据文件不是有效的 Codey 会话 JSON")?;
-        import_session_bundle(home, project_path, bundle, JsonStringReader::new(reader))
-    })();
+    let result = {
+        let _op_guard = ActiveTransferOpGuard::enter(&path);
+        (|| -> Result<SessionImportResult> {
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .with_context(|| format!("找不到会话导入传输：{}", path.display()))?;
+            let size = file.metadata()?.len();
+            if size == 0 {
+                anyhow::bail!("会话导入文件为空");
+            }
+            if size > SESSION_TRANSFER_MAX_BYTES {
+                anyhow::bail!("会话导入文件超过大小限制");
+            }
+            file.sync_all()
+                .with_context(|| format!("保存会话导入临时文件失败：{}", path.display()))?;
+            let mut reader = BufReader::with_capacity(64 * 1024, file);
+            let bundle = read_session_bundle_metadata(&mut reader)
+                .context("数据文件不是有效的 Codey 会话 JSON")?;
+            import_session_bundle(home, project_path, bundle, JsonStringReader::new(reader))
+        })()
+    };
+    unregister_active_transfer(&path);
     let _ = fs::remove_file(&path);
     result
 }
@@ -325,6 +401,8 @@ pub fn abort_import_transfer(home: &Path, transfer_id: &str) -> Result<()> {
     let _transfer_guard = transfer_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = transfer_path(home, TransferKind::Import, transfer_id)?;
+    unregister_active_transfer(&path);
     remove_transfer_file(home, TransferKind::Import, transfer_id)
 }
 
@@ -345,6 +423,19 @@ fn session_export_source(home: &Path, session_id: &str) -> Result<SessionExportS
         rollout_path
     } else {
         home.join(rollout_path)
+    };
+    // 压缩或恢复明文时，文件可能先于 SQLite 路径更新。只在原文件缺失时换后缀。
+    let rollout_path = if rollout_path.try_exists()? {
+        rollout_path
+    } else if rollout_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+    {
+        rollout_path.with_added_extension("zst")
+    } else if is_compressed_rollout(&rollout_path) {
+        rollout_path.with_extension("")
+    } else {
+        rollout_path
     };
     let rollout_path = checked_rollout_path(home, &rollout_path)?;
     let title = thread
@@ -722,11 +813,96 @@ fn insert_thread(
     Ok(())
 }
 
+fn is_compressed_rollout(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zst"))
+        && path
+            .file_stem()
+            .and_then(|stem| Path::new(stem).extension())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+}
+
+fn read_rollout_record(reader: &mut impl BufRead, line: &mut String) -> Result<bool> {
+    let limit = SESSION_ROLLOUT_RECORD_MAX_BYTES;
+    line.clear();
+    let read = reader
+        .take(limit + 1)
+        .read_line(line)
+        .context("读取会话 rollout 记录失败")?;
+    if read as u64 > limit {
+        anyhow::bail!(
+            "会话 rollout 单条记录超过安全上限（{} MB）",
+            limit / 1024 / 1024
+        );
+    }
+    Ok(read != 0)
+}
+
+#[derive(Default)]
+struct RolloutSummary {
+    identity: crate::session_model::RolloutIdentity,
+    last_metadata_id: Option<String>,
+    records: usize,
+}
+
+impl RolloutSummary {
+    // 分支历史可能含已声明的祖先。导入时只改写当前线程的项目和线路。
+    fn observe(&mut self, value: &Value, owner: &str) -> Result<bool> {
+        self.records += 1;
+        if value.get("type").and_then(Value::as_str) != Some("session_meta") {
+            return Ok(false);
+        }
+        let payload = value
+            .get("payload")
+            .and_then(Value::as_object)
+            .context("会话 session_meta 缺少有效 payload")?;
+        let id = payload
+            .get("id")
+            .and_then(Value::as_str)
+            .context("会话元数据缺少 ID")?;
+        self.identity
+            .observe(value, owner)
+            .context("会话元数据 ID 与索引不一致")?;
+        anyhow::ensure!(
+            self.last_metadata_id.as_deref() != Some(id),
+            "会话数据包含重复的 session_meta 记录"
+        );
+        if let Some(thread) = payload.get("thread_id") {
+            anyhow::ensure!(thread.as_str() == Some(id), "会话元数据身份字段不一致");
+        }
+        // Codex 的子代理线程有独立的 id，但 session_id 可以指向父会话。
+        if let Some(session) = payload.get("session_id")
+            && session.as_str() != Some(id)
+        {
+            let parent = payload.get("parent_thread_id");
+            let spawn_parent =
+                value.pointer("/payload/source/subagent/thread_spawn/parent_thread_id");
+            anyhow::ensure!(
+                session.as_str().is_some_and(|s| !s.trim().is_empty())
+                    && parent.or(spawn_parent) == Some(session)
+                    && spawn_parent.is_none_or(|p| p == session),
+                "会话元数据身份字段不一致"
+            );
+        }
+        self.last_metadata_id = Some(id.to_owned());
+        Ok(id == owner)
+    }
+
+    fn validate(&self) -> Result<()> {
+        anyhow::ensure!(self.records > 0, "会话数据为空");
+        anyhow::ensure!(
+            self.last_metadata_id.is_some(),
+            "会话数据缺少 session_meta 记录"
+        );
+        Ok(())
+    }
+}
+
 fn write_session_bundle(
-    writer: &mut impl Write,
-    thread: &Map<String, Value>,
-    rollout_path: &Path,
+    writer: &mut LimitedWriter<impl Write>,
+    source: &SessionExportSource,
 ) -> Result<()> {
+    let rollout_path = &source.rollout_path;
     writer.write_all(b"{\"format\":")?;
     serde_json::to_writer(&mut *writer, SESSION_BUNDLE_FORMAT)?;
     write!(
@@ -734,33 +910,33 @@ fn write_session_bundle(
         ",\"version\":{SESSION_BUNDLE_VERSION},\"exportedAtMs\":{},\"thread\":",
         timestamp_millis()
     )?;
-    serde_json::to_writer(&mut *writer, thread)?;
+    serde_json::to_writer(&mut *writer, &source.thread)?;
     writer.write_all(b",\"rollout\":\"")?;
+    anyhow::ensure!(
+        writer.written() <= SESSION_BUNDLE_METADATA_MAX_BYTES as u64,
+        "会话元数据超过安全上限（{} MB）",
+        SESSION_BUNDLE_METADATA_MAX_BYTES / 1024 / 1024
+    );
 
     let file = File::open(rollout_path)
         .with_context(|| format!("读取会话数据失败：{}", rollout_path.display()))?;
-    let mut reader = BufReader::new(file);
+    let input: Box<dyn Read> = if is_compressed_rollout(rollout_path) {
+        Box::new(zstd::Decoder::new(file).context("打开压缩会话数据失败")?)
+    } else {
+        Box::new(file)
+    };
+    let mut reader = BufReader::new(input);
     let mut line = String::new();
-    let mut found_session_meta = false;
-    let mut records = 0usize;
-    loop {
-        line.clear();
-        if reader
-            .read_line(&mut line)
-            .with_context(|| format!("读取会话数据失败：{}", rollout_path.display()))?
-            == 0
-        {
-            break;
-        }
+    let mut summary = RolloutSummary::default();
+    while read_rollout_record(&mut reader, &mut line)? {
         if !line.trim().is_empty() {
             let value: Value =
                 serde_json::from_str(&line).context("会话 rollout 包含无效的 JSONL 记录")?;
-            found_session_meta |= value.get("type").and_then(Value::as_str) == Some("session_meta");
-            records += 1;
+            summary.observe(&value, &source.session_id)?;
         }
         write_json_string_content(writer, &line)?;
     }
-    validate_rollout_summary(records, found_session_meta)?;
+    summary.validate()?;
     writer.write_all(b"\"}")?;
     Ok(())
 }
@@ -842,62 +1018,23 @@ fn rewrite_rollout_reader_to(
     project_path: &str,
     provider_id: &str,
 ) -> Result<()> {
-    let mut found_session_meta = false;
-    let mut records = 0usize;
+    let mut summary = RolloutSummary::default();
     let mut line = String::new();
-    loop {
-        line.clear();
-        let read = reader
-            .take(SESSION_ROLLOUT_RECORD_MAX_BYTES + 1)
-            .read_line(&mut line)
-            .context("读取会话 rollout 记录失败")?;
-        if read == 0 {
-            break;
-        }
-        if read as u64 > SESSION_ROLLOUT_RECORD_MAX_BYTES {
-            anyhow::bail!(
-                "会话 rollout 单条记录超过安全上限（{} MB）",
-                SESSION_ROLLOUT_RECORD_MAX_BYTES / 1024 / 1024
-            );
-        }
+    while read_rollout_record(reader, &mut line)? {
         if line.trim().is_empty() {
             continue;
         }
         let mut value: Value =
             serde_json::from_str(&line).context("会话 rollout 包含无效的 JSONL 记录")?;
-        if value.get("type").and_then(Value::as_str) == Some("session_meta") {
-            anyhow::ensure!(!found_session_meta, "会话数据包含重复的 session_meta 记录");
-            let payload = value
-                .get("payload")
-                .and_then(Value::as_object)
-                .context("会话 session_meta 缺少有效 payload")?;
-            anyhow::ensure!(
-                payload.get("id").and_then(Value::as_str) == Some(original_id),
-                "会话元数据 ID 与索引不一致"
-            );
-            for key in ["session_id", "thread_id"] {
-                if let Some(identity) = payload.get(key) {
-                    anyhow::ensure!(
-                        identity.as_str() == Some(original_id),
-                        "会话元数据身份字段不一致"
-                    );
-                }
-            }
-            found_session_meta = true;
-            if let Some(payload) = value.get_mut("payload").and_then(Value::as_object_mut) {
-                payload.insert("cwd".to_string(), Value::String(project_path.to_string()));
-                payload.insert(
-                    "model_provider".to_string(),
-                    Value::String(provider_id.to_string()),
-                );
-            }
+        if summary.observe(&value, original_id)? {
+            value["payload"]["cwd"] = Value::String(project_path.to_string());
+            value["payload"]["model_provider"] = Value::String(provider_id.to_string());
         }
         replace_exact_string(&mut value, original_id, session_id);
-        records += 1;
         serde_json::to_writer(&mut *writer, &value)?;
         writer.write_all(b"\n")?;
     }
-    validate_rollout_summary(records, found_session_meta)
+    summary.validate()
 }
 
 fn read_session_bundle_metadata<R: BufRead>(reader: &mut R) -> Result<SessionBundleMetadata> {
@@ -1134,16 +1271,6 @@ fn replace_exact_string(value: &mut Value, old: &str, new: &str) {
     }
 }
 
-fn validate_rollout_summary(records: usize, found_session_meta: bool) -> Result<()> {
-    if records == 0 {
-        anyhow::bail!("会话数据为空");
-    }
-    if !found_session_meta {
-        anyhow::bail!("会话数据缺少 session_meta 记录");
-    }
-    Ok(())
-}
-
 fn import_transfer_lock(transfer_id: &str) -> Result<Arc<Mutex<()>>> {
     let transfer_id = Uuid::parse_str(transfer_id.trim()).context("会话传输 ID 无效")?;
     let locks = IMPORT_TRANSFER_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
@@ -1282,6 +1409,288 @@ fn remove_transfer_file(home: &Path, kind: TransferKind, transfer_id: &str) -> R
         .with_context(|| format!("清理会话传输临时文件失败：{}", path.display()))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SessionTransferFileStatus {
+    CleanableStale {
+        kind_label: &'static str,
+        fingerprint: crate::fs_util::FileFingerprint,
+        size_bytes: u64,
+    },
+    ProtectedInUse {
+        reason: String,
+        size_bytes: u64,
+    },
+    ProtectedUnverified {
+        reason: String,
+        size_bytes: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SessionTransferScannedEntry {
+    pub path: PathBuf,
+    pub status: SessionTransferFileStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DeleteTransferOutcome {
+    Cleaned(u64),
+    Skipped(String),
+}
+
+fn parse_known_transfer_part_name(file_name: &str) -> Option<(TransferKind, Uuid)> {
+    let stem = file_name.strip_suffix(".part")?;
+    if let Some(rest) = stem.strip_prefix("export-") {
+        Some((TransferKind::Export, Uuid::parse_str(rest).ok()?))
+    } else if let Some(rest) = stem.strip_prefix("import-") {
+        Some((TransferKind::Import, Uuid::parse_str(rest).ok()?))
+    } else {
+        None
+    }
+}
+
+fn transfer_file_lock_contended(path: &Path) -> bool {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(false);
+    match options.open(path) {
+        Ok(file) => match file.try_lock() {
+            Ok(()) => {
+                let _ = file.unlock();
+                false
+            }
+            Err(_) => true,
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        // 只读或权限受限时不在扫描期误判为锁占用，交由年龄与活动表继续判断；Windows 独占句柄打开会在此报错并视为占用。
+        Err(error) => {
+            #[cfg(windows)]
+            {
+                const ERROR_SHARING_VIOLATION: i32 = 32;
+                const ERROR_LOCK_VIOLATION: i32 = 33;
+                matches!(
+                    error.raw_os_error(),
+                    Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = error;
+                false
+            }
+        }
+    }
+}
+
+fn active_transfer_busy_reason(path: &Path, now: SystemTime) -> Option<&'static str> {
+    let guard = active_transfers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let state = guard.get(path)?;
+    if state.in_flight_ops > 0 {
+        return Some("会话导入/导出分块读写正在进行中");
+    }
+    let active_recently = now
+        .duration_since(state.last_activity)
+        .map_or(true, |age| age < SESSION_TRANSFER_MAX_AGE);
+    if active_recently {
+        return Some("会话导入/导出任务尚未结束（未满 6 小时保留时限）");
+    }
+    None
+}
+
+/// 纯只读扫描会话传输目录，绝不创建目录或触发 `prepare_transfer_directory` 的自动清理。
+pub(crate) fn inspect_transfer_files_readonly(
+    home: &Path,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<Vec<SessionTransferScannedEntry>> {
+    use std::sync::atomic::Ordering;
+
+    let directory = home.join(SESSION_TRANSFER_DIR);
+    match fs::symlink_metadata(&directory) {
+        Ok(meta) if crate::fs_util::is_symlink_or_reparse_point(&meta) => {
+            return Ok(vec![SessionTransferScannedEntry {
+                path: directory,
+                status: SessionTransferFileStatus::ProtectedUnverified {
+                    reason: "会话传输目录为符号链接，已拒绝跟随".to_string(),
+                    size_bytes: 0,
+                },
+            }]);
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Ok(vec![SessionTransferScannedEntry {
+                path: directory,
+                status: SessionTransferFileStatus::ProtectedUnverified {
+                    reason: "会话传输路径不是普通目录".to_string(),
+                    size_bytes: meta.len(),
+                },
+            }]);
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    }
+
+    let now = SystemTime::now();
+    let mut results = Vec::new();
+    for entry in fs::read_dir(&directory)? {
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
+        let entry = entry?;
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if crate::fs_util::is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+            results.push(SessionTransferScannedEntry {
+                path,
+                status: SessionTransferFileStatus::ProtectedUnverified {
+                    reason: "非普通暂存文件或包含链接，保留原状".to_string(),
+                    size_bytes: 0,
+                },
+            });
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some((kind, _uuid)) = file_name.to_str().and_then(parse_known_transfer_part_name)
+        else {
+            results.push(SessionTransferScannedEntry {
+                path,
+                status: SessionTransferFileStatus::ProtectedUnverified {
+                    reason: "文件名不属于已知会话导入/导出 .part 暂存格式".to_string(),
+                    size_bytes: meta.len(),
+                },
+            });
+            continue;
+        };
+        let kind_label = match kind {
+            TransferKind::Export => "会话导出暂存",
+            TransferKind::Import => "会话导入暂存",
+        };
+        if let Some(reason) = active_transfer_busy_reason(&path, now) {
+            results.push(SessionTransferScannedEntry {
+                path,
+                status: SessionTransferFileStatus::ProtectedInUse {
+                    reason: reason.to_string(),
+                    size_bytes: meta.len(),
+                },
+            });
+            continue;
+        }
+        if transfer_file_lock_contended(&path) {
+            results.push(SessionTransferScannedEntry {
+                path,
+                status: SessionTransferFileStatus::ProtectedInUse {
+                    reason: "暂存文件正被进程持锁占用".to_string(),
+                    size_bytes: meta.len(),
+                },
+            });
+            continue;
+        }
+        let age_ok = meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= SESSION_TRANSFER_MAX_AGE);
+        if !age_ok {
+            results.push(SessionTransferScannedEntry {
+                path,
+                status: SessionTransferFileStatus::ProtectedInUse {
+                    reason: "距最后修改未满 6 小时保留时限，可能仍有传输续接".to_string(),
+                    size_bytes: meta.len(),
+                },
+            });
+            continue;
+        }
+        results.push(SessionTransferScannedEntry {
+            path,
+            status: SessionTransferFileStatus::CleanableStale {
+                kind_label,
+                fingerprint: crate::fs_util::FileFingerprint::from_metadata(&meta),
+                size_bytes: meta.len(),
+            },
+        });
+    }
+    results.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(results)
+}
+
+/// 在目录互斥与导入锁保护下重新核对归属、指纹、年龄与占用后永久删除单个 `.part` 文件。
+pub(crate) fn delete_verified_transfer_file(
+    home: &Path,
+    target_path: &Path,
+    expected: &crate::fs_util::FileFingerprint,
+) -> std::io::Result<DeleteTransferOutcome> {
+    let Some((kind, transfer_id)) = target_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(parse_known_transfer_part_name)
+    else {
+        return Ok(DeleteTransferOutcome::Skipped(
+            "目标不是已知会话传输 .part 文件".to_string(),
+        ));
+    };
+    let import_lock = if matches!(kind, TransferKind::Import) {
+        import_transfer_lock(&transfer_id.to_string()).ok()
+    } else {
+        None
+    };
+    let _import_guard = import_lock
+        .as_ref()
+        .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    let _directory_guard = transfer_directory_lock();
+
+    let meta = match crate::fs_util::ensure_managed_non_symlink_path(home, target_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            unregister_active_transfer(target_path);
+            return Ok(DeleteTransferOutcome::Skipped(
+                "暂存文件已不存在".to_string(),
+            ));
+        }
+        Err(error) => {
+            return Ok(DeleteTransferOutcome::Skipped(format!(
+                "路径核验未通过：{error}"
+            )));
+        }
+    };
+    if !meta.is_file() {
+        return Ok(DeleteTransferOutcome::Skipped(
+            "目标已不再是普通文件".to_string(),
+        ));
+    }
+    let current_fp = crate::fs_util::FileFingerprint::from_metadata(&meta);
+    if &current_fp != expected {
+        return Ok(DeleteTransferOutcome::Skipped(
+            "扫描后暂存文件已被修改或替换".to_string(),
+        ));
+    }
+    let now = SystemTime::now();
+    if let Some(reason) = active_transfer_busy_reason(target_path, now) {
+        return Ok(DeleteTransferOutcome::Skipped(reason.to_string()));
+    }
+    if transfer_file_lock_contended(target_path) {
+        return Ok(DeleteTransferOutcome::Skipped(
+            "暂存文件已被重新占用".to_string(),
+        ));
+    }
+    let age_ok = meta
+        .modified()
+        .ok()
+        .and_then(|modified| now.duration_since(modified).ok())
+        .is_some_and(|age| age >= SESSION_TRANSFER_MAX_AGE);
+    if !age_ok {
+        return Ok(DeleteTransferOutcome::Skipped(
+            "暂存文件最后修改时间已更新，未满 6 小时".to_string(),
+        ));
+    }
+    fs::remove_file(target_path)?;
+    unregister_active_transfer(target_path);
+    Ok(DeleteTransferOutcome::Cleaned(meta.len()))
+}
+
 pub(crate) fn checked_rollout_path(home: &Path, rollout_path: &Path) -> Result<PathBuf> {
     let canonical_home = home
         .canonicalize()
@@ -1373,7 +1782,11 @@ fn safe_filename(value: &str) -> String {
     if sanitized.is_empty() {
         "未命名会话".to_string()
     } else {
-        sanitized.chars().take(80).collect()
+        // 为文件前后缀、批量序号和保存时的临时扩展名留出空间。
+        sanitized[..sanitized.floor_char_boundary(192)]
+            .chars()
+            .take(80)
+            .collect()
     }
 }
 
@@ -1391,6 +1804,11 @@ mod tests {
             r#"{"type":"session_meta","payload":false}"#,
             r#"{"type":"session_meta","payload":{"id":"other"}}"#,
             r#"{"type":"session_meta","payload":{"id":"source","thread_id":"other"}}"#,
+            r#"{"type":"session_meta","payload":{"id":"source","session_id":"other"}}"#,
+            r#"{"type":"session_meta","payload":{"id":"source","parent_thread_id":"parent","session_id":"other"}}"#,
+            r#"{"type":"session_meta","payload":{"id":"source","parent_thread_id":"p","session_id":"p","source":{"subagent":{"thread_spawn":{"parent_thread_id":"other"}}}}}"#,
+            r#"{"type":"session_meta","payload":{"id":"source","forked_from_id":"parent"}}
+{"type":"session_meta","payload":{"id":"other"}}"#,
             "{\"type\":\"session_meta\",\"payload\":{\"id\":\"source\"}}\n{\"type\":\"session_meta\",\"payload\":{\"id\":\"source\"}}",
         ] {
             assert!(
@@ -1419,6 +1837,40 @@ mod tests {
         let metadata: Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(metadata["payload"]["id"], "copy");
         assert_eq!(metadata["payload"]["session_id"], "copy");
+    }
+
+    #[test]
+    fn import_preserves_parent_session_and_declared_ancestor_metadata() {
+        let owner = json!({"type":"session_meta","payload":{
+            "id":"child", "thread_id":"child", "session_id":"parent", "parent_thread_id":"parent",
+            "source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent"}}}
+        }});
+        let parent = json!({"type":"session_meta","payload":{
+            "id":"parent", "session_id":"parent", "model_provider":"original", "cwd":"/parent"
+        }});
+        let mut output = Vec::new();
+        rewrite_rollout_to(
+            &mut output,
+            &format!("{owner}\n{parent}\n{owner}\n"),
+            "child",
+            "copy",
+            "/project",
+            "relay",
+        )
+        .unwrap();
+        let records = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(records[1], parent);
+        for meta in [&records[0], &records[2]] {
+            assert_eq!(meta["payload"]["id"], "copy");
+            assert_eq!(meta["payload"]["thread_id"], "copy");
+            assert_eq!(meta["payload"]["session_id"], "parent");
+            assert_eq!(meta["payload"]["model_provider"], "relay");
+            assert_eq!(meta["payload"]["cwd"], "/project");
+        }
     }
 
     #[test]
@@ -1584,6 +2036,144 @@ mod tests {
             offset = progress.next_offset;
         }
         finish_import_transfer(home, project_path, &import.transfer_id).unwrap()
+    }
+
+    #[test]
+    fn exported_rollouts_follow_compression_migrations_and_round_trip() {
+        let source = tempdir().unwrap();
+        let home = source.path();
+        let id = "01900000-0000-7000-8000-000000000001";
+        let db = Connection::open(create_thread_db(home, id, home, "压缩会话")).unwrap();
+        let plain = home.join("sessions").join(format!("rollout-{id}.jsonl"));
+        let compressed = plain.with_extension("jsonl.zst");
+        let original = fs::read_to_string(&plain).unwrap();
+        let body =
+            format!("{original}{{\"type\":\"event_msg\",\"payload\":{{\"message\":\"中文\"}}}}\n");
+        let split = body.find('中').unwrap() + 1;
+        let mut frames = zstd::encode_all(&body.as_bytes()[..split], 1).unwrap();
+        frames.extend(zstd::encode_all(&body.as_bytes()[split..], 1).unwrap());
+        fs::write(&compressed, frames).unwrap();
+
+        let export = || {
+            let (_, bytes) = export_via_chunks(home, id);
+            serde_json::from_slice::<Value>(&bytes).unwrap()["rollout"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(export(), original);
+        fs::remove_file(&plain).unwrap();
+        assert_eq!(export(), body);
+        db.execute(
+            "UPDATE threads SET rollout_path=?1",
+            params![compressed.strip_prefix(home).unwrap().to_str().unwrap()],
+        )
+        .unwrap();
+        let (_, bytes) = export_via_chunks(home, id);
+        let target = tempdir().unwrap();
+        create_thread_db(target.path(), "seed", target.path(), "已有会话");
+        let imported = import_via_chunks(target.path(), target.path().to_str().unwrap(), &bytes);
+        assert_eq!(imported.session_id, id);
+        let (_, reexport) = export_via_chunks(target.path(), id);
+        let bundle: Value = serde_json::from_slice(&reexport).unwrap();
+        assert!(bundle["rollout"].as_str().unwrap().contains("中文"));
+
+        fs::write(&plain, &original).unwrap();
+        assert_eq!(export(), body);
+        fs::remove_file(compressed).unwrap();
+        assert_eq!(export(), original);
+    }
+
+    #[test]
+    fn export_checks_identity_in_both_formats_and_limits_decompressed_records() {
+        let source = tempdir().unwrap();
+        let home = source.path();
+        let db =
+            Connection::open(create_thread_db(home, "test", home, &"长标题".repeat(40))).unwrap();
+        let plain = home.join("sessions/rollout-test.jsonl");
+        let compressed = plain.with_extension("JSONL.ZST");
+        let original = fs::read(&plain).unwrap();
+        let wrong_id = br#"{"type":"session_meta","payload":{"id":"other"}}"#;
+        fs::write(&plain, wrong_id).unwrap();
+        assert!(
+            start_export_transfer(home, "test")
+                .unwrap_err()
+                .to_string()
+                .contains("ID 与索引不一致")
+        );
+        db.execute(
+            "UPDATE threads SET rollout_path=?1",
+            params![compressed.to_str().unwrap()],
+        )
+        .unwrap();
+        fs::write(&plain, &original).unwrap();
+        fs::write(&compressed, zstd::encode_all(&wrong_id[..], 1).unwrap()).unwrap();
+        assert!(
+            start_export_transfer(home, "test")
+                .unwrap_err()
+                .to_string()
+                .contains("ID 与索引不一致")
+        );
+        let huge = std::io::repeat(b' ').take(SESSION_ROLLOUT_RECORD_MAX_BYTES + 1);
+        fs::write(&compressed, zstd::encode_all(huge, 1).unwrap()).unwrap();
+        assert!(
+            start_export_transfer(home, "test")
+                .unwrap_err()
+                .to_string()
+                .contains("单条记录超过安全上限")
+        );
+        assert_eq!(
+            fs::read_dir(home.join(SESSION_TRANSFER_DIR))
+                .unwrap()
+                .count(),
+            0
+        );
+        fs::write(&compressed, zstd::encode_all(&original[..], 1).unwrap()).unwrap();
+        let (export, _) = export_via_chunks(home, "test");
+        assert!(format!("123-{}.crswap", export.filename).len() <= 255);
+    }
+
+    #[test]
+    fn export_rejects_metadata_that_cannot_be_imported() {
+        let source = tempdir().unwrap();
+        let home = source.path();
+        let db = Connection::open(create_thread_db(home, "test", home, "会话")).unwrap();
+        db.execute(
+            "UPDATE threads SET preview=?1",
+            params!["x".repeat(SESSION_BUNDLE_METADATA_MAX_BYTES)],
+        )
+        .unwrap();
+        let error = start_export_transfer(home, "test").unwrap_err();
+        assert!(error.to_string().contains("元数据超过安全上限"));
+        assert_eq!(
+            fs::read_dir(home.join(SESSION_TRANSFER_DIR))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn incomplete_compressed_exports_fail_and_leave_no_transfer() {
+        let source = tempdir().unwrap();
+        let home = source.path();
+        create_thread_db(home, "test", home, "损坏会话");
+        let plain = home.join("sessions/rollout-test.jsonl");
+        let compressed = plain.with_extension("jsonl.zst");
+        let mut frames = zstd::encode_all(&fs::read(&plain).unwrap()[..], 1).unwrap();
+        fs::remove_file(plain).unwrap();
+        frames.extend(zstd::encode_all(&b"{}\n"[..], 1).unwrap());
+        frames.pop();
+        for bytes in [vec![], b"not zstd".to_vec(), frames] {
+            fs::write(&compressed, bytes).unwrap();
+            assert!(start_export_transfer(home, "test").is_err());
+            assert_eq!(
+                fs::read_dir(home.join(SESSION_TRANSFER_DIR))
+                    .unwrap()
+                    .count(),
+                0
+            );
+        }
     }
 
     #[test]

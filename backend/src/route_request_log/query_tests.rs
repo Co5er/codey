@@ -18,6 +18,41 @@ use super::{
 use crate::config::RouteRequestLogBackend;
 
 #[test]
+fn session_usage_uses_latest_successful_main_response_only() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(SQLITE_FILE_NAME);
+    let mut sink = SqliteSink::open(&path, 30).unwrap();
+    let mut entries = Vec::new();
+    for (index, id) in [
+        "first", "switched", "failed", "child", "parent", "compact", "other",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut entry = sample_entry(id);
+        entry.timestamp_unix_ms = 1000 + index as u64;
+        entry.provider = Some(id.to_string());
+        entry.codex_session_id = Some("main".into());
+        match id {
+            "switched" => entry.codex_session_id = Some("local:main".into()),
+            "failed" => entry.status = RequestStatus::Failed,
+            "child" => entry.subagent = true,
+            "parent" => entry.codex_session_is_parent = true,
+            "compact" => entry.request_kind = "compact".into(),
+            "other" => entry.codex_session_id = Some("second".into()),
+            _ => {}
+        }
+        entries.push(queued(entry));
+    }
+    sink.write_batch(&entries).unwrap();
+    sink.finish().unwrap();
+    let lookup = |session| super::last_session_usage_provider(directory.path(), session);
+    assert_eq!(lookup("main").as_deref(), Some("switched"));
+    assert_eq!(lookup("second").as_deref(), Some("other"));
+    assert_eq!(lookup("unknown"), None);
+}
+
+#[test]
 fn model_candidates_paginate_all_models_and_apply_account_filters() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join(SQLITE_FILE_NAME);
@@ -1137,8 +1172,9 @@ fn last_turn_stats_query_isolates_window_and_runtime_with_session_time_index() {
         request_ids: std::collections::HashSet::from(["runtime".into()]),
         exclude_entire_millisecond: false,
     };
-    let totals =
-        super::last_turn_recorded_stats(root.path(), "own", &window, Some(&boundary)).unwrap();
+    let totals = super::last_turn_recorded_stats(root.path(), "own", &window, Some(&boundary))
+        .unwrap()
+        .unwrap();
     assert_eq!(totals.requests, 3);
     assert_eq!(totals.excluded_boundary_requests, 0);
     assert_eq!(totals.generation.speed(), Some(160.0));
@@ -1156,6 +1192,7 @@ fn last_turn_stats_query_isolates_window_and_runtime_with_session_time_index() {
             ..boundary.clone()
         }),
     )
+    .unwrap()
     .unwrap();
     assert_eq!(excluded_ms.requests, 2);
     assert_eq!(excluded_ms.generation.speed(), Some(175.0));
@@ -1179,7 +1216,11 @@ fn last_turn_stats_query_isolates_window_and_runtime_with_session_time_index() {
     connection
         .execute("DROP INDEX idx_route_request_logs_session_time", [])
         .unwrap();
-    assert!(super::last_turn_recorded_stats(root.path(), "own", &window, None).is_none());
+    assert!(
+        super::last_turn_recorded_stats(root.path(), "own", &window, None)
+            .unwrap()
+            .is_none()
+    );
 
     let old_schema = tempfile::tempdir().unwrap();
     let old_conn = Connection::open(old_schema.path().join(SQLITE_FILE_NAME)).unwrap();
@@ -1189,7 +1230,11 @@ fn last_turn_stats_query_isolates_window_and_runtime_with_session_time_index() {
              CREATE INDEX idx_route_request_logs_session_time ON route_request_logs(codex_session_id, timestamp_unix_ms);",
         )
         .unwrap();
-    assert!(super::last_turn_recorded_stats(old_schema.path(), "own", &window, None).is_none());
+    assert!(
+        super::last_turn_recorded_stats(old_schema.path(), "own", &window, None)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -1222,8 +1267,9 @@ fn last_turn_stats_excludes_boundary_milliseconds_without_hiding_partial_coverag
         request_ids: std::collections::HashSet::from(["runtime".into()]),
         exclude_entire_millisecond: false,
     };
-    let totals =
-        super::last_turn_recorded_stats(root.path(), "own", &window, Some(&boundary)).unwrap();
+    let totals = super::last_turn_recorded_stats(root.path(), "own", &window, Some(&boundary))
+        .unwrap()
+        .unwrap();
     assert_eq!(totals.requests, 1);
     assert_eq!(totals.model_duration_ms, 1200);
     assert_eq!(totals.generation.speed(), Some(200.0));
@@ -1236,7 +1282,9 @@ fn last_turn_stats_excludes_boundary_milliseconds_without_hiding_partial_coverag
         )
         .unwrap();
     let only_boundaries =
-        super::last_turn_recorded_stats(root.path(), "own", &window, Some(&boundary)).unwrap();
+        super::last_turn_recorded_stats(root.path(), "own", &window, Some(&boundary))
+            .unwrap()
+            .unwrap();
     assert_eq!(only_boundaries.requests, 0);
     assert_eq!(only_boundaries.model_samples, 0);
     assert_eq!(only_boundaries.ttft_samples, 0);
@@ -1244,8 +1292,9 @@ fn last_turn_stats_excludes_boundary_milliseconds_without_hiding_partial_coverag
     assert_eq!(only_boundaries.excluded_boundary_requests, 3);
 
     window.completed_at_unix_ms = Some(100);
-    let same_millisecond =
-        super::last_turn_recorded_stats(root.path(), "own", &window, None).unwrap();
+    let same_millisecond = super::last_turn_recorded_stats(root.path(), "own", &window, None)
+        .unwrap()
+        .unwrap();
     assert_eq!(same_millisecond.requests, 0);
     assert_eq!(same_millisecond.excluded_boundary_requests, 2);
 }
@@ -1604,6 +1653,132 @@ fn clear_only_removes_exact_request_log_artifacts() {
 }
 
 #[test]
+fn cursor_traversal_and_direct_page_jump_apply_identical_filters() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(SQLITE_FILE_NAME);
+    let mut sink = SqliteSink::open(&path, 30).unwrap();
+    let mut entries = (0..61)
+        .map(|index| {
+            let mut entry = sample_entry(&format!("provider-a-{index:02}"));
+            entry.timestamp_unix_ms = 1_000 + index;
+            entry.provider = Some("A".into());
+            entry.provider_name = Some("Provider A".into());
+            entry.requested_model = "alias/model-a".into();
+            entry.model = Some("model-a".into());
+            queued(entry)
+        })
+        .collect::<Vec<_>>();
+    let mut display_collision = sample_entry("provider-b-named-a");
+    display_collision.timestamp_unix_ms = 2_000;
+    display_collision.provider = Some("B".into());
+    display_collision.provider_name = Some("A".into());
+    display_collision.requested_model = "alias/model-a".into();
+    display_collision.model = Some("model-a".into());
+    entries.push(queued(display_collision));
+    sink.write_batch(&entries).unwrap();
+
+    let base_query = RouteRequestLogQuery {
+        page_size: 20,
+        from_unix_ms: Some(1_000),
+        to_unix_ms: Some(3_000),
+        provider: Some("A".into()),
+        ..RouteRequestLogQuery::default()
+    };
+    let page_1 = query_route_request_logs(
+        directory.path(),
+        RouteRequestLogBackend::Sqlite,
+        RouteRequestLogQuery {
+            page: 1,
+            cursor_mode: true,
+            ..base_query.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(page_1.items.len(), 20);
+    assert!(page_1.has_more);
+    let page_2 = query_route_request_logs(
+        directory.path(),
+        RouteRequestLogBackend::Sqlite,
+        RouteRequestLogQuery {
+            page: 2,
+            cursor_mode: true,
+            cursor: page_1.next_cursor,
+            ..base_query.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(page_2.items.len(), 20);
+    assert!(page_2.has_more);
+    let cursor_page_3 = query_route_request_logs(
+        directory.path(),
+        RouteRequestLogBackend::Sqlite,
+        RouteRequestLogQuery {
+            page: 3,
+            cursor_mode: true,
+            cursor: page_2.next_cursor,
+            ..base_query.clone()
+        },
+    )
+    .unwrap();
+    let direct_page_3 = query_route_request_logs(
+        directory.path(),
+        RouteRequestLogBackend::Sqlite,
+        RouteRequestLogQuery {
+            page: 3,
+            cursor_mode: false,
+            cursor: None,
+            ..base_query.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(direct_page_3.total, 61);
+    assert_eq!(direct_page_3.total_pages, 4);
+    assert!(cursor_page_3.has_more);
+    assert!(direct_page_3.has_more);
+    assert_eq!(direct_page_3.next_cursor, cursor_page_3.next_cursor);
+    let cursor_ids = cursor_page_3
+        .items
+        .iter()
+        .map(|item| item.request_id.as_str())
+        .collect::<Vec<_>>();
+    let direct_ids = direct_page_3
+        .items
+        .iter()
+        .map(|item| item.request_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(direct_ids.len(), 20);
+    assert_eq!(direct_ids, cursor_ids);
+
+    // 模型已解析为其他型号时，直接按页码跳转也只按 COALESCE(model, requested_model) 匹配。
+    let mut redirected_model = sample_entry("redirected-model");
+    redirected_model.timestamp_unix_ms = 2_500;
+    redirected_model.provider = Some("A".into());
+    redirected_model.requested_model = "model-a".into();
+    redirected_model.model = Some("model-b".into());
+    sink.write_batch(&[queued(redirected_model)]).unwrap();
+    sink.finish().unwrap();
+
+    let model_direct_page_3 = query_route_request_logs(
+        directory.path(),
+        RouteRequestLogBackend::Sqlite,
+        RouteRequestLogQuery {
+            page: 3,
+            cursor_mode: false,
+            model: Some("model-a".into()),
+            ..base_query
+        },
+    )
+    .unwrap();
+    assert_eq!(model_direct_page_3.total, 61);
+    let model_direct_ids = model_direct_page_3
+        .items
+        .iter()
+        .map(|item| item.request_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(model_direct_ids, cursor_ids);
+}
+
+#[test]
 fn clear_missing_or_empty_directory_is_idempotent() {
     let directory = tempfile::tempdir().unwrap();
     let missing = directory.path().join("missing");
@@ -1614,4 +1789,178 @@ fn clear_missing_or_empty_directory_is_idempotent() {
     assert_eq!(first.status, "ok");
     assert_eq!(first.removed_file_count, 0);
     assert_eq!(second, first);
+}
+
+#[test]
+fn restored_legacy_database_uses_its_own_columns_at_the_same_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(SQLITE_FILE_NAME);
+    let mut sink = SqliteSink::open(&path, 30).unwrap();
+    sink.write_batch(&[queued(sample_entry("before-restore"))])
+        .unwrap();
+    sink.finish().unwrap();
+    drop(sink);
+    let read = || {
+        query_route_request_logs(
+            dir.path(),
+            RouteRequestLogBackend::Sqlite,
+            RouteRequestLogQuery::default(),
+        )
+    };
+    assert_eq!(read().unwrap().items.len(), 1);
+    // 用户关闭写入后在原位置恢复了尚未引入并发等待字段的数据库。
+    let backup = dir.path().join("backup.sqlite");
+    fs::rename(&path, &backup).unwrap();
+    {
+        let restored = Connection::open(&path).unwrap();
+        restored
+            .execute("ATTACH DATABASE ? AS backup", [backup.to_str().unwrap()])
+            .unwrap();
+        restored
+            .execute_batch(
+                "CREATE TABLE route_request_logs AS SELECT * FROM backup.route_request_logs;
+            ALTER TABLE route_request_logs DROP COLUMN concurrency_wait_ms;",
+            )
+            .unwrap();
+    }
+    let restored = read().unwrap();
+    assert_eq!(restored.items[0].request_id, "before-restore");
+    assert_eq!(restored.items[0].concurrency_wait_ms, None);
+}
+
+#[test]
+fn a_broken_database_path_does_not_report_successful_empty_results() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join(SQLITE_FILE_NAME)).unwrap();
+    let backend = RouteRequestLogBackend::Sqlite;
+    assert!(query_route_request_logs(dir.path(), backend, Default::default()).is_err());
+    assert!(query_route_request_log_models(dir.path(), backend, Default::default()).is_err());
+    assert!(query_route_request_log_stats(dir.path(), backend, Default::default()).is_err());
+}
+
+#[test]
+fn corrupted_stats_are_distinct_from_an_older_database_without_session_timing() {
+    let dir = tempfile::tempdir().unwrap();
+    let window = crate::conversation_stats::TurnWindow {
+        id: "turn".into(),
+        started_at_unix_ms: 100,
+        completed_at_unix_ms: None,
+    };
+    fs::write(
+        dir.path().join(SQLITE_FILE_NAME),
+        b"this is not a SQLite database",
+    )
+    .unwrap();
+    assert!(super::last_turn_recorded_stats(dir.path(), "session", &window, None).is_err());
+}
+
+#[test]
+fn listed_models_keep_binary_order_and_fit_the_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sink = SqliteSink::open(&dir.path().join(SQLITE_FILE_NAME), 30).unwrap();
+    let long = format!("vendor/{}", "模型".repeat(60));
+    let names = ["Model-Z", "model-z", &long];
+    let entries = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let mut entry = sample_entry(&format!("model-case-{index}"));
+            entry.model = Some(name.to_string());
+            entry.timestamp_unix_ms = 100;
+            queued(entry)
+        })
+        .collect::<Vec<_>>();
+    sink.write_batch(&entries).unwrap();
+    sink.finish().unwrap();
+    let models = query_route_request_log_models(
+        dir.path(),
+        RouteRequestLogBackend::Sqlite,
+        RouteRequestLogModelQuery {
+            from_unix_ms: Some(0),
+            to_unix_ms: Some(101),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(models.models, names);
+    let page = query_route_request_logs(
+        dir.path(),
+        RouteRequestLogBackend::Sqlite,
+        RouteRequestLogQuery {
+            model: Some(long),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].request_id, "model-case-2");
+}
+
+#[test]
+fn indexed_and_legacy_model_pages_agree_across_case_range_and_cursor_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(SQLITE_FILE_NAME);
+    let mut sink = SqliteSink::open(&path, 30).unwrap();
+    // 同名模型重复上报，部分模型只在时间边界外出现。
+    let mut expected = std::collections::BTreeSet::new();
+    let mut entries = Vec::new();
+    for i in 0..900 {
+        let mut entry = sample_entry(&format!("row-{i}"));
+        let model = match i % 300 {
+            0 => "   ".to_string(),
+            1 => "Model".to_string(),
+            2 => "model".to_string(),
+            n => format!("模型-{n:03}"),
+        };
+        entry.timestamp_unix_ms = if i % 7 == 0 {
+            99
+        } else if i % 10 == 0 {
+            101
+        } else {
+            100
+        };
+        if entry.timestamp_unix_ms == 100 && !model.trim().is_empty() {
+            expected.insert(model.clone());
+        }
+        entry.requested_model = model.clone();
+        entry.model = (i % 3 != 0).then_some(model);
+        entries.push(queued(entry));
+    }
+    // 排在所有有效模型之前的过期名称超过一页，不能提前截断游标。
+    for i in 0..410 {
+        let mut entry = sample_entry(&format!("older-{i}"));
+        entry.timestamp_unix_ms = 99;
+        entry.model = Some(format!("A-{i:03}"));
+        entries.push(queued(entry));
+    }
+    sink.write_batch(&entries).unwrap();
+    sink.finish().unwrap();
+    let expected: Vec<_> = expected.into_iter().collect();
+    for legacy in [false, true] {
+        if legacy {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute("DROP INDEX idx_route_request_logs_model_cursor", [])
+                .unwrap();
+        }
+        let query = |after_model| {
+            query_route_request_log_models(
+                dir.path(),
+                RouteRequestLogBackend::Sqlite,
+                RouteRequestLogModelQuery {
+                    from_unix_ms: Some(100),
+                    to_unix_ms: Some(101),
+                    after_model,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let first = query(None);
+        assert_eq!(first.models, expected[..200]);
+        assert_eq!(first.next_cursor.as_ref(), Some(&expected[199]));
+        let last = query(first.next_cursor);
+        assert_eq!(last.models, expected[200..]);
+        assert!(last.next_cursor.is_none());
+    }
 }

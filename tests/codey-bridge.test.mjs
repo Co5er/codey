@@ -73,6 +73,57 @@ function createRuntime({
   };
 }
 
+test("file contents copy checks local metadata before reading a large or binary file (#69588, #56051)", async () => {
+  const { window, document } = createRuntime();
+  const alerts = [];
+  document.getElementById = () => null;
+  document.createElement = () => ({ dataset: {}, setAttribute() {} });
+  document.documentElement.appendChild = (node) => {
+    if (node.dataset.tone === "error") alerts.push(node.textContent);
+  };
+  const copy = window.__codeySharedRuntime.copyLocalFileContents;
+  let reads = 0;
+  const read = () => { reads += 1; return true; };
+  const limit = 16 * 1024 * 1024;
+  const inspections = [];
+  assert.equal(await copy("file.txt", read), false);
+  assert.match(alerts.at(-1), /文件检查服务不可用/);
+  let metadata;
+  window.__codeyAppServices = { workspaceFiles: { async inspect(options) {
+    inspections.push(options);
+    if (metadata instanceof Error) throw metadata;
+    return { isFile: true, ...metadata };
+  } } };
+  metadata = { sizeBytes: 310 * 1024 * 1024 };
+  assert.equal(await copy("large.mp4", read), false);
+  assert.deepEqual({ ...inspections[0] }, {
+    hostId: "local", path: "large.mp4", bypassCache: true,
+    contentSampleByteLimit: 4096, contentSampleMaxFileBytes: limit,
+  });
+  assert.match(alerts.at(-1), /16 MiB/);
+  for (const [file, contentKind] of [
+    ["sample.png", "image"], ["small.zip", "archive"], ["sample.mp4", "video"],
+    ["sound.mp3", "audio"], ["document.pdf", "pdf"], ["data.bin", "binary"],
+  ]) {
+    metadata = { sizeBytes: 1024, contentKind };
+    assert.equal(await copy(file, read), false);
+    assert.match(alerts.at(-1), /二进制/);
+  }
+  metadata = { isFile: false, sizeBytes: 0 };
+  assert.equal(await copy("pipe", read), false);
+  assert.match(alerts.at(-1), /普通文件/);
+  metadata = new Error("EACCES");
+  assert.equal(await copy("denied.txt", read), false);
+  assert.match(alerts.at(-1), /EACCES/);
+  assert.equal(reads, 0);
+  metadata = { sizeBytes: limit, contentKind: "text" };
+  assert.equal(await copy("source.txt", read), true);
+  metadata = { sizeBytes: 1024, contentKind: "image" };
+  assert.equal(await copy("icon.SVG", read), true);
+  assert.equal(reads, 2);
+  assert.equal(alerts.length, 10);
+});
+
 function createLifecycleRuntime(HTMLElement) {
   const animationFrames = new Map();
   let nextAnimationFrameId = 1;
@@ -1126,37 +1177,18 @@ test("non-control streaming records skip context lookup and turn buttons get at 
   assert.equal(probes, 8 + buttons.length);
 });
 
-test("shared runtime caches sorted fetch interceptors and exposes common helpers", async () => {
-  const runtime = createRuntime({ fetch: async (input) => ({ input }) });
+test("shared runtime exposes common helpers without wrapping window.fetch", () => {
+  const nativeFetch = async (input) => ({ input });
+  const runtime = createRuntime({ fetch: nativeFetch });
   const shared = runtime.window.__codeySharedRuntime;
-  const order = [];
-  const unregisterLow = shared.registerFetchInterceptor(
-    "low",
-    async (next, input, init) => {
-      order.push("low");
-      return next(input, init);
-    },
-    10,
-  );
-  const unregisterHigh = shared.registerFetchInterceptor(
-    "high",
-    async (next, input, init) => {
-      order.push("high");
-      return next(input, init);
-    },
-    20,
-  );
-  await runtime.window.fetch("/first");
-  await runtime.window.fetch("/second");
-  assert.deepEqual(order, ["high", "low", "high", "low"]);
-  unregisterHigh();
-  order.length = 0;
-  await runtime.window.fetch("/third");
-  assert.deepEqual(order, ["low"]);
-  unregisterLow();
+
+  assert.equal(runtime.window.fetch, nativeFetch);
+  assert.equal("registerFetchInterceptor" in shared, false);
+  assert.equal("fetchSnapshot" in shared, false);
 
   for (const name of [
     "appServerRequestClient",
+    "copyLocalFileContents",
     "callBridge",
     "codeyTimed",
     "createElementContinuation",
@@ -1608,47 +1640,6 @@ test("an ancestor with a different key filter can inspect an object already visi
     ignoredKeys: ["children", "return"], ancestorIgnoredKeys: ["return"], ancestorDepth: 1,
   }), true);
 });
-
-test("fetch interceptors share one stable wrapper and unregister independently", async () => {
-  const nativeCalls = [];
-  const nativeFetch = async (input) => {
-    nativeCalls.push(input);
-    return input;
-  };
-  const runtime = createRuntime({ fetch: nativeFetch });
-  const shared = runtime.window.__codeySharedRuntime;
-  const order = [];
-  const unregisterInner = shared.registerFetchInterceptor(
-    "inner",
-    (next, input) => {
-      order.push("inner");
-      return next(`${input}:inner`);
-    },
-    10,
-  );
-  const wrapper = runtime.window.fetch;
-  const unregisterOuter = shared.registerFetchInterceptor(
-    "outer",
-    (next, input) => {
-      order.push("outer");
-      return next(`${input}:outer`);
-    },
-    20,
-  );
-
-  assert.equal(runtime.window.fetch, wrapper);
-  assert.equal(await runtime.window.fetch("request"), "request:outer:inner");
-  assert.deepEqual(order, ["outer", "inner"]);
-  assert.deepEqual(nativeCalls, ["request:outer:inner"]);
-  assert.equal(shared.fetchSnapshot().interceptorCount, 2);
-
-  unregisterOuter();
-  assert.equal(runtime.window.fetch, wrapper);
-  unregisterInner();
-  assert.equal(runtime.window.fetch, nativeFetch);
-  assert.equal(shared.fetchSnapshot().installed, false);
-});
-
 test("mutation dispatcher exposes snapshot filter/oldValue and createScopedObserver", () => {
   const observedTargets = [];
   const runtime = createRuntime();

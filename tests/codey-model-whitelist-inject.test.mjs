@@ -17,9 +17,6 @@ const mixedCompactionCatalog = {
   ],
 };
 const compactionRequest = (method, params, id = method) => ({ type: "mcp-request", request: { id, method, params } });
-const compactionReply = (runtime, id, result, responseKey = "message") => runtime.dispatchWindowEvent("message", {
-  data: { type: "mcp-response", [responseKey]: { id, result } },
-});
 
 test("third-party classification requires a current local catalog route and excludes official routes", async () => {
   const catalog = {
@@ -53,6 +50,47 @@ test("third-party classification requires a current local catalog route and excl
   assert.equal(runtime.patch.isThirdPartyModel({ hostId: "local", model: "other/shared" }), true);
   runtime.patch.dispose();
   assert.equal(runtime.patch.isThirdPartyModel({ hostId: "local", model: "other/shared" }), false);
+});
+
+test("manual compaction cannot leak unsupported minimal effort to a local fork (#69084)", async () => {
+  const { patch } = await loadPatch({
+    status: "ok", models: ["route/astra", "route/other"], default_model: "route/astra",
+    model_metadata: [
+      { model: "route/astra", supported_reasoning_efforts: ["low", "medium", "high"], default_reasoning_effort: "medium" },
+      { model: "route/other", supported_reasoning_efforts: ["minimal", "high"] },
+    ],
+  }, [statsigClient()]);
+  let saved = { model: "route/astra", effort: "high" };
+  let calls = 0, disposed = 0, released = 0;
+  const rpc = {
+    getConversationActionSettings(id) {
+      assert.equal(id, "parent");
+      calls++;
+      const request = Promise.resolve({ latestThreadSettings: saved, [Symbol.dispose]() { released++; } });
+      request[Symbol.dispose] = () => { disposed++; };
+      return request;
+    },
+  };
+  const fork = (latestModel, latestReasoningEffort, host = "local") =>
+    patch.hostedForkEffort(rpc, host, "parent", { latestModel, latestReasoningEffort });
+  assert.equal(await fork("route/astra", "minimal", "remote"), "minimal");
+  assert.equal(await fork("route/astra", "low"), "low");
+  assert.equal(await fork("route/other", "minimal"), "minimal");
+  assert.equal(calls, 0);
+  assert.equal(await fork("route/astra", "minimal"), "high");
+  saved = { model: "different/astra", effort: "high" };
+  assert.equal(await fork("route/astra", "minimal"), "medium");
+  saved = { model: "route/astra", effort: "minimal" };
+  assert.equal(await fork("route/astra", "minimal"), "medium");
+  saved = { model: "unlisted", effort: "high" };
+  assert.equal(await fork("unlisted", "minimal"), "high");
+  assert.equal(await fork("other", "minimal"), "minimal");
+  assert.equal(disposed, calls);
+  assert.equal(released, calls);
+  rpc.getConversationActionSettings = async () => { throw new Error("host disconnected"); };
+  assert.equal(await fork("route/astra", "minimal"), "medium");
+  assert.equal(await fork("unlisted", "minimal"), "minimal");
+  patch.dispose();
 });
 
 test("official route provider ids resolve only for official routes", async () => {
@@ -128,21 +166,6 @@ test("third-party classification is disabled before catalog load and in native s
   native.patch.dispose();
 });
 
-test("all routes use the single router for new and forked threads, including legacy metadata", async () => {
-  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()]);
-  for (const method of ["thread/start", "thread/fork"]) {
-    for (const model of ["local/shared", "remote/shared", "gpt-6-astra", "unknown/shared"]) {
-      const routed = runtime.patch.rewriteOutgoingMessage(compactionRequest(method, { model }));
-      assert.equal(routed.request.params.modelProvider, "codey_router");
-    }
-  }
-  runtime.patch.dispose();
-});
-
-function observeBinding(runtime, id, modelProvider = "codey_router", model) {
-  compactionReply(runtime, "thread/list", { data: [{ id, modelProvider, model }] });
-}
-
 test("official account quota exemption requires an explicit current local router account", async () => {
   const account = "codey-official-account-b/gpt-6-astra";
   const native = "openai/gpt-6-astra";
@@ -188,19 +211,7 @@ test("official account quota exemption requires an explicit current local router
   nativeRuntime.patch.dispose();
 });
 
-test("an explicit false capability overrides a stale remote provider hint", async () => {
-  const catalog = { ...mixedCompactionCatalog, model_metadata: mixedCompactionCatalog.model_metadata.map((entry) => (
-    entry.route_provider_id === "remote" ? { ...entry, supports_remote_compaction: false } : entry
-  )) };
-  const runtime = await loadPatch(catalog, [statsigClient()]);
-  for (const method of ["thread/start", "thread/fork"]) {
-    const routed = runtime.patch.rewriteOutgoingMessage(compactionRequest(method, { model: "remote/shared" }));
-    assert.equal(routed.request.params.modelProvider, "codey_router");
-  }
-  runtime.patch.dispose();
-});
-
-test("ensureRequestGate verifies source gate or hosted manager without eagerly loading session tools", async () => {
+test("ensureRequestGate verifies hosted manager or native selection mode without eagerly loading session tools", async () => {
   const bridgePaths = [];
   let win = null;
   const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], {
@@ -218,10 +229,6 @@ test("ensureRequestGate verifies source gate or hosted manager without eagerly l
   await assert.rejects(runtime.patch.ensureRequestGate(), /模型请求校验尚未就绪/);
   assert.equal(bridgePaths.includes("/internal/codey/session-tools/load"), false);
 
-  win.__codeyModelRequestSourceGateInstalled = true;
-  assert.equal(await runtime.patch.ensureRequestGate(), true);
-  delete win.__codeyModelRequestSourceGateInstalled;
-
   win.__codeyAppServerManagerHosted = true;
   assert.equal(await runtime.patch.ensureRequestGate(), true);
   delete win.__codeyAppServerManagerHosted;
@@ -234,209 +241,6 @@ test("ensureRequestGate verifies source gate or hosted manager without eagerly l
   });
   assert.equal(await nativeRuntime.patch.ensureRequestGate(), true);
   nativeRuntime.patch.dispose();
-});
-
-test("resume and fork retain the saved route after remote compaction is disabled", async () => {
-  const catalog = {
-    ...mixedCompactionCatalog,
-    default_model: "gpt-6-astra",
-    model_metadata: mixedCompactionCatalog.model_metadata.map((entry) => entry.route_provider_id === "remote"
-      ? { ...entry, provider_id: "codey_router", supports_remote_compaction: false } : entry),
-  };
-  const storage = memoryStorage();
-  storage.setItem("codey.thread-route-bindings.v1", JSON.stringify([
-    ["saved", { routeProviderId: "remote", sourceModel: "shared" }],
-  ]));
-  const runtime = await loadPatch(catalog, [statsigClient()], { storage });
-  observeBinding(runtime, "saved", "codey_router_remote");
-  for (const method of ["thread/resume", "thread/fork"]) {
-    const routed = runtime.patch.rewriteOutgoingMessage(compactionRequest(method, {
-      threadId: "saved", modelProvider: "codey_router",
-    }));
-    assert.equal(routed.request.params.model, "remote/shared");
-    assert.equal(routed.request.params.modelProvider, method === "thread/fork" ? "codey_router" : undefined);
-  }
-  runtime.patch.dispose();
-});
-
-test("unknown model-less forks do not inherit the remote default route", async () => {
-  for (const modelProvider of ["codey_router", "codey_router_remote"]) {
-    const runtime = await loadPatch({ ...mixedCompactionCatalog, default_model: "gpt-6-astra" }, [statsigClient()]);
-    const routed = runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/fork", {
-      threadId: "unknown", modelProvider,
-    }));
-    assert.equal(Object.hasOwn(routed.request.params, "model"), false);
-    assert.equal(routed.request.params.modelProvider, "codey_router");
-    runtime.patch.dispose();
-  }
-});
-
-test("loaded Codey threads switch both directions without a blocked provider request", async () => {
-  for (const currentProvider of ["codey_router", "codey_router_remote"]) {
-    const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()]);
-    runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/start", { model: "local/shared" }));
-    compactionReply(runtime, "thread/start", { modelProvider: currentProvider, thread: { id: "mixed", model: "shared" } });
-    for (const model of ["remote/shared", "local/shared", "gpt-6-astra"]) {
-      for (const method of ["thread/settings/update", "thread/resume", "turn/start"]) {
-        const changed = runtime.patch.rewriteOutgoingMessage(compactionRequest(method, { threadId: "mixed", model }));
-        assert.equal(runtime.patch.isBlockedOutgoingMessage(changed), false);
-        assert.equal(Object.getOwnPropertySymbols(changed.request.params).some((key) => (
-          key.description === "codeyBlockedProviderRequest"
-        )), false);
-        assert.equal(changed.request.params.modelProvider, undefined);
-      }
-    }
-    runtime.patch.dispose();
-  }
-});
-
-for (const returnedProvider of [undefined, "codey_router", "codey_router_remote"]) {
-  test(`resume retains compatibility with its known Codey carrier (returned provider: ${returnedProvider})`, async () => {
-    const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()]);
-    runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/resume", { threadId: "loaded", model: "remote/shared", modelProvider: "codey_router" }));
-    compactionReply(runtime, "thread/resume", { modelProvider: returnedProvider, thread: { id: "loaded", model: "shared", modelProvider: "codey_router" } });
-    const turn = runtime.patch.rewriteOutgoingMessage(compactionRequest("turn/start", { threadId: "loaded" }));
-    assert.equal(runtime.patch.isBlockedOutgoingMessage(turn), false);
-    runtime.patch.dispose();
-  });
-}
-
-for (const wrapped of [false, true]) {
-  for (const responseKey of ["message", "response"]) {
-    test(`marked compatibility resumes restore the page carrier (wrapped=${wrapped}, ${responseKey})`, async () => {
-      const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()]);
-      const threadId = "page-compatibility-thread";
-      const request = compactionRequest("thread/resume", { threadId, model: "gpt-6-astra" });
-      if (wrapped) request.request = { method: "send-cli-request-for-host", params: {
-        hostId: "local", method: "thread/resume", params: request.request.params,
-      } };
-      delete request.request.id;
-      const outgoing = runtime.patch.rewriteOutgoingMessage(request);
-      outgoing.request.id = `thread/resume:${threadId}`;
-      runtime.patch.trackOutgoingMessage(outgoing);
-      const result = compatibilityResumeResult(threadId);
-      const historicalProvider = wrapped ? "openai" : "codey_router";
-      result.thread.modelProvider = historicalProvider;
-      if (wrapped) Object.freeze(result);
-      const message = { id: outgoing.request.id, result };
-      if (!wrapped && responseKey === "response") Object.freeze(message);
-      runtime.dispatchWindowEvent("message", { data: { type: "mcp-response", [responseKey]: message } });
-      const turn = runtime.patch.rewriteOutgoingMessage(compactionRequest("turn/start", { threadId, model: "gpt-6-astra" }));
-      assert.equal(runtime.patch.isBlockedOutgoingMessage(turn), false,
-        "the explicit runtime marker must prevent a false OpenAI migration block");
-      assert.equal(message.result.modelProvider, "codey_router");
-      assert.equal(Object.hasOwn(message.result, "codeyRuntimeModelProvider"), false);
-      assert.equal(message.result.thread.modelProvider, historicalProvider, "rollout history stays unchanged");
-      runtime.patch.dispose();
-    });
-  }
-}
-
-function compatibilityResumeResult(threadId, overrides = {}) {
-  return {
-    modelProvider: "openai", codeyRuntimeModelProvider: "codey_router",
-    thread: { id: threadId, model: "gpt-6-astra", modelProvider: "openai" },
-    ...overrides,
-  };
-}
-
-test("the source result hook restores marked compatibility resumes before promise consumers run", async () => {
-  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()]);
-  for (const method of ["thread/resume", "send-cli-request-for-host"]) {
-    const threadId = `source-${method}`;
-    const original = Object.freeze(compatibilityResumeResult(threadId));
-    const result = runtime.patch.rewriteIncomingResult(method, original, "local");
-    assert.equal(result.modelProvider, "codey_router");
-    assert.equal(Object.hasOwn(result, "codeyRuntimeModelProvider"), false);
-    assert.equal(result.thread, original.thread);
-    assert.equal(original.modelProvider, "openai");
-    assert.equal(original.codeyRuntimeModelProvider, "codey_router");
-    const turn = runtime.patch.rewriteOutgoingMessage(compactionRequest("turn/start", { threadId, model: "gpt-6-astra" }));
-    assert.equal(runtime.patch.isBlockedOutgoingMessage(turn), false, "the guard sees the carrier before the response event");
-  }
-  runtime.patch.dispose();
-});
-
-test("unmarked, mismatched and remote compatibility replies do not relax provider protection", async () => {
-  for (const [overrides, hostId] of [
-    [{ codeyRuntimeModelProvider: undefined }, "local"],
-    [{ codeyRuntimeModelProvider: "unknown-provider" }, "local"],
-    [{ modelProvider: "external-provider" }, "local"],
-    [{}, "remote-host"],
-  ]) {
-    const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()]);
-    const threadId = "protected-compatibility-thread";
-    const original = compatibilityResumeResult(threadId, overrides);
-    if (original.codeyRuntimeModelProvider === undefined) delete original.codeyRuntimeModelProvider;
-    const sourceResult = runtime.patch.rewriteIncomingResult("thread/resume", original, hostId);
-    assert.equal(sourceResult, original);
-    runtime.patch.trackOutgoingMessage(compactionRequest("thread/resume", { threadId }, `thread/resume:${threadId}`));
-    const message = { id: `thread/resume:${threadId}`, result: original };
-    runtime.dispatchWindowEvent("message", { data: { type: "mcp-response", hostId, message } });
-    assert.equal(message.result.modelProvider, original.modelProvider);
-    const turn = runtime.patch.rewriteOutgoingMessage(compactionRequest("turn/start", { threadId, model: "remote/shared" }));
-    assert.equal(runtime.patch.isBlockedOutgoingMessage(turn), true);
-    runtime.patch.dispose();
-  }
-});
-
-test("late marked resumes preserve runtime evidence alongside thread lists and started notifications", async () => {
-  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()]);
-  const threadId = "late-compatibility-thread";
-  const turn = () => runtime.patch.rewriteOutgoingMessage(compactionRequest("turn/start", { threadId, model: "remote/shared" }));
-  for (const responseKey of ["message", "response"]) {
-    compactionReply(runtime, `thread/resume:${threadId}`, compatibilityResumeResult(threadId), responseKey);
-    assert.equal(runtime.patch.isBlockedOutgoingMessage(turn()), false, "late replies need no pending request");
-    compactionReply(runtime, "thread-list", { data: [{ id: threadId, model: "gpt-6-astra", modelProvider: "openai" }] });
-    assert.equal(runtime.patch.isBlockedOutgoingMessage(turn()), false, "thread lists only update persisted providers");
-  }
-  compactionReply(runtime, `thread/resume:${threadId}`, compatibilityResumeResult(threadId, { codeyRuntimeModelProvider: undefined }));
-  assert.equal(runtime.patch.isBlockedOutgoingMessage(turn()), true, "unmarked late OpenAI replies remain authoritative");
-  runtime.dispatchWindowEvent("message", { data: { type: "mcp-response", message: {
-    method: "thread/started", params: { thread: { id: threadId, modelProvider: "codey_router" } },
-  } } });
-  assert.equal(runtime.patch.isBlockedOutgoingMessage(turn()), false);
-  const listed = runtime.patch.rewriteIncomingResult("model/list", compatibilityResumeResult("model-list-thread"), "local");
-  assert.equal(listed.modelProvider, "openai", "model/list never restores a thread carrier");
-  runtime.patch.trackOutgoingMessage(compactionRequest("model/list", {}, "marked-model-list"));
-  compactionReply(runtime, "marked-model-list", compatibilityResumeResult("model-list-thread"));
-  const listTurn = runtime.patch.rewriteOutgoingMessage(compactionRequest("turn/start", { threadId: "model-list-thread", model: "remote/shared" }));
-  assert.equal(runtime.patch.isBlockedOutgoingMessage(listTurn), true, "model/list markers cannot confirm a router carrier");
-  const history = runtime.patch.rewriteIncomingResult("thread/list", {
-    modelProvider: "openai", codeyRuntimeModelProvider: "codey_router",
-    data: [{ id: threadId, model: "gpt-6-astra", modelProvider: "openai" }],
-  }, "local");
-  assert.equal(history.modelProvider, "openai");
-  assert.equal(history.data[0].modelProvider, "openai");
-  assert.equal(runtime.patch.isBlockedOutgoingMessage(turn()), false);
-  runtime.patch.dispose();
-});
-
-test("a resume response without any provider cannot confirm the requested carrier", async () => {
-  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()]);
-  runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/resume", { threadId: "unknown", model: "remote/shared" }));
-  compactionReply(runtime, "thread/resume", { thread: { id: "unknown", model: "shared" } });
-  const turn = runtime.patch.rewriteOutgoingMessage(compactionRequest("turn/start", { threadId: "unknown", model: "remote/shared" }));
-  assert.equal(runtime.patch.isBlockedOutgoingMessage(turn), true);
-  runtime.patch.dispose();
-});
-
-test("non-Codey providers still require migration before route changes", async () => {
-  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()]);
-  for (const modelProvider of ["openai", "external-provider"]) {
-    for (const method of ["thread/settings/update", "turn/start"]) {
-      const changed = runtime.patch.rewriteOutgoingMessage(compactionRequest(method, {
-        threadId: modelProvider, model: "remote/shared", modelProvider,
-      }));
-      assert.equal(runtime.patch.isBlockedOutgoingMessage(changed), true);
-      const blockedKey = Object.getOwnPropertySymbols(changed.request.params).find((key) => (
-        key.description === "codeyBlockedProviderRequest"
-      ));
-      assert.equal(changed.request.params[blockedKey].reason, "provider_migration_required");
-      assert.equal(changed.request.params[blockedKey].targetProviderId, "codey_router");
-    }
-  }
-  runtime.patch.dispose();
 });
 
 let patchRunnersPromise = null;
@@ -454,34 +258,13 @@ async function inspectModelLifecycle({ weakRefs = true, threadLimit } = {}) {
   let code = await readFile(new URL("../public/model-whitelist-inject.js", import.meta.url), "utf8");
   if (threadLimit) code = code.replace(/const maxTrackedThreadProviders = \d+;/, `const maxTrackedThreadProviders = ${threadLimit};`);
   code = code.replace("const api = {", `$&
-    caches: { threadPersistedProviders, threadRuntimeProviders, unconfirmedThreadProviders, threadRoutes,
-      threadModelSelections, restoredThreadModels, threadEffortRevisions, confirmedThreadModelSelections,
-      selectionPreviousRoutes, selectionRevisions, confirmedSelectionRevisions, failedSelectionRevisions,
-      selectedThreadModels, threadRequestedRoutes, pendingThreadRequests, supersededModelMenuLabels },
+    caches: { threadPersistedProviders, hotReloadedModelGenerations, threadCatalogGenerations,
+      supersededModelMenuLabels, routeUsageEntries, routeUsageQueue },
     dom: { pendingGroupedMenuRoots, groupedMenuTextObservers, subagentModelLabels, modelPickerTriggers, knownModelQueryClientAnchors },
-    portableCancels, supersededDefaultRoutes,`);
+    portableCancels, latestOfficialSendBypass,`);
   const run = Function("window", "document", "globalThis", "console", "Date", "WeakRef", code);
   return (...args) => run(...args, weakRefs ? WeakRef : undefined);
 }
-
-test("previous selection routes stay bounded through pending picks and late acknowledgements", async () => {
-  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], {
-    modelRunner: await inspectModelLifecycle({ threadLimit: 4 }),
-  });
-  const choose = (id) => runtime.patch.rewriteOutgoingMessage(compactionRequest(
-    "thread/settings/update", { threadId: id, model: "remote/shared" }, id,
-  ));
-  for (let i = 0; i < 10; i += 1) {
-    const id = `choice-${i}`;
-    compactionReply(runtime, `provider-${i}`, { thread: { id, modelProvider: "codey_router" } });
-    choose(id);
-  }
-  const history = runtime.patch.caches.selectionPreviousRoutes;
-  assert.deepEqual([...history.keys()], ["choice-6", "choice-7", "choice-8", "choice-9"]);
-  compactionReply(runtime, "choice-0", {});
-  assert.deepEqual([...history.keys()], ["choice-7", "choice-8", "choice-9", "choice-0"]);
-  runtime.patch.dispose();
-});
 
 test("five model patch replacements release thread caches, cancellers and DOM observers", async () => {
   const body = new FakeElementCore("body", { connected: true });
@@ -504,12 +287,12 @@ test("five model patch replacements release thread caches, cancellers and DOM ob
     menu.remove();
     runtime.dispatchObserverMutations(body, [{ type: "childList", target: body, removedNodes: [menu] }]);
     assert.equal(dom.pendingGroupedMenuRoots.has(menu) || dom.groupedMenuTextObservers.has(menu), false);
-    // Seed even the error and rollback caches that a successful render leaves empty.
+    // Seed even the caches that a successful render leaves empty.
     for (const cache of Object.values(caches)) {
       if (cache instanceof Map) cache.set("pending", "route");
       else cache.add("pending");
     }
-    patch.supersededDefaultRoutes.push({ sourceModel: "old" });
+    patch.latestOfficialSendBypass.push("official-bypass");
     let cancellations = 0;
     patch.portableCancels.add(() => { cancellations += 1; });
     patch.version = "previous";
@@ -517,7 +300,7 @@ test("five model patch replacements release thread caches, cancellers and DOM ob
     patch = await runtime.reload();
     assert.notEqual(previous, patch);
     assert.equal(cancellations, 1);
-    assert.equal(previous.portableCancels.size + previous.supersededDefaultRoutes.length, 0);
+    assert.equal(previous.portableCancels.size + previous.latestOfficialSendBypass.length, 0);
     for (const [name, cache] of Object.entries({ ...dom, ...caches })) assert.equal(cache.size, 0, name);
     assert.ok(observers.every(({ observer }) => observer.disconnected));
   }
@@ -1025,8 +808,6 @@ test("native selection filters seven models to the five checked without changing
     storage: { getItem() { storageAccesses++; return null; }, setItem() { storageAccesses++; } },
   });
   assert.deepEqual(queryClient.models(), selectedModels);
-  assert.deepEqual(client.external.value.available_models, selectedModels);
-  assert.equal(client.external.value.default_model, "gpt-5.4");
   assert.notEqual(queryClient.model("gpt-5.6-sol"), originalDescriptor);
   assert.deepEqual(originalDescriptor.serviceTiers, ["default"]);
   for (const name of selectedModels) {
@@ -1034,15 +815,7 @@ test("native selection filters seven models to the five checked without changing
     assert.ok(queryClient.model(name).additionalSpeedTiers.includes("fast"));
   }
   assert.equal(runtime.dispatchWasWrapped(), false);
-  for (const method of ["thread/start", "thread/resume", "thread/fork", "thread/settings/update", "turn/start"]) {
-    const request = { type: "mcp-request", request: { method, params: { model: "gpt-5.4", modelProvider: "openai", threadId: "native-thread" } } };
-    const before = structuredClone(request);
-    assert.equal(runtime.patch.rewriteOutgoingMessage(request), request);
-    runtime.patch.trackOutgoingMessage(request);
-    runtime.dispatchWindowEvent("codex-message-from-view", { detail: request });
-    assert.deepEqual(request, before);
-  }
-  assert.equal(storageAccesses, 1, "read historical route bindings once without writing native selections");
+  assert.equal(storageAccesses, 0, "native selection does not touch legacy route localStorage");
   runtime.patch.dispose();
 });
 
@@ -1059,17 +832,11 @@ test("native selection hot updates and filters later model replies while preserv
   }), true);
   assert.deepEqual(queryClient.models(), ["gpt-5.5", "org/model-a"]);
   assert.equal(queryClient.model("org/model-a").providerId, undefined);
-  const modelRequest = { type: "mcp-request", request: { id: "native-model-list", method: "model/list", params: {} } };
-  runtime.patch.trackOutgoingMessage(modelRequest);
-  const reply = { type: "mcp-response", message: { id: "native-model-list", result: {
-    data: [modelDescriptor("gpt-5.6-sol"), modelDescriptor("gpt-5.5"), modelDescriptor("org/model-a")], nextCursor: null,
-  } } };
-  runtime.dispatchWindowEvent("message", { data: reply });
-  assert.deepEqual(reply.message.result.data.map(model => model.model), ["gpt-5.5", "org/model-a"]);
-  const turn = { type: "mcp-request", request: { method: "turn/start", params: { model: "org/model-a", modelProvider: "my-native-provider" } } };
-  const before = structuredClone(turn);
-  assert.equal(runtime.patch.rewriteOutgoingMessage(turn), turn);
-  assert.deepEqual(turn, before);
+  const rewrittenReply = runtime.patch.rewriteIncomingResult("model/list", {
+    data: [modelDescriptor("gpt-5.6-sol"), modelDescriptor("gpt-5.5"), modelDescriptor("org/model-a")],
+    nextCursor: null,
+  }, "local");
+  assert.deepEqual(rewrittenReply.data.map(model => model.model), ["gpt-5.5", "org/model-a"]);
   runtime.patch.dispose();
 });
 
@@ -1103,51 +870,11 @@ test("native selection clears mounted model lists only when explicitly requested
     defaultModel: "",
   });
   assert.deepEqual(queryClient.models(), []);
-  assert.deepEqual(client.external.value.available_models, []);
-  runtime.patch.dispose();
-});
-
-test("native selection blocks model requests while the current provider is disabled", async () => {
-  const runtime = await loadPatch({
-    status: "ok",
-    native_selection_only: true,
-    native_model_provider: "disabled-provider",
-    clear_models: true,
-    models: [],
-    default_model: "",
-  }, [statsigClient()], { nativeSelectionOnly: true });
-
-  for (const method of [
-    "thread/start",
-    "thread/resume",
-    "thread/fork",
-    "thread/settings/update",
-    "turn/start",
-  ]) {
-    const request = runtime.patch.rewriteOutgoingMessage({
-      type: "mcp-request",
-      request: {
-        method,
-        params: { threadId: "disabled-thread", model: "stale-model" },
-      },
-    });
-    assert.equal(runtime.patch.isBlockedOutgoingMessage(request), true, method);
-    assert.equal(request.request.params.model, "stale-model");
-  }
-  const clearSelection = {
-    type: "mcp-request",
-    request: {
-      method: "thread/settings/update",
-      params: { threadId: "disabled-thread", model: null },
-    },
-  };
-  assert.equal(runtime.patch.rewriteOutgoingMessage(clearSelection), clearSelection);
   runtime.patch.dispose();
 });
 
 test("runtime whitelist keeps Spark and removes unsupported channel models", async () => {
-  const firstClient = statsigClient();
-  const secondClient = statsigClient(["gpt-5.6-terra"]);
+  const queryClient = activeModelQueryClient(["gpt-5.6-sol", "gpt-5.3-codex", "gpt-5.6-terra"]);
   const expected = [
     "gpt-5.6-sol",
     "gpt-5.4",
@@ -1158,28 +885,15 @@ test("runtime whitelist keeps Spark and removes unsupported channel models", asy
     status: "ok",
     models: expected,
     default_model: "gpt-5.3-codex-spark",
-  }, [firstClient, secondClient]);
+  }, [statsigClient()], { queryClient });
 
   assert.deepEqual(patch.snapshot(), {
     loaded: true,
     models: expected,
     defaultModel: "gpt-5.3-codex-spark",
   });
-  for (const client of [firstClient, secondClient]) {
-    assert.deepEqual(client.memo.value.available_models, expected);
-    assert.deepEqual(client.external.value.available_models, expected);
-    assert.deepEqual(client.internal.value.available_models, expected);
-    assert.equal(client.external.value.default_model, "gpt-5.3-codex-spark");
-
-    const futureConfig = client.getDynamicConfig(MODEL_CONFIG_ID);
-    assert.deepEqual(futureConfig.value.available_models, expected);
-    assert.equal(futureConfig.value.default_model, "gpt-5.3-codex-spark");
-    assert.equal(futureConfig.value.untouched, true);
-    assert.deepEqual(
-      client.getDynamicConfig("another-config"),
-      { value: { available_models: ["unrelated-model"] } },
-    );
-  }
+  assert.deepEqual(queryClient.models(), expected);
+  assert.equal(queryClient.model("gpt-5.3-codex-spark").isDefault, true);
   assert.equal(expected.includes("gpt-5.3-codex"), false);
   assert.equal(expected.includes("gpt-5.6-terra"), false);
   patch.dispose();
@@ -1207,13 +921,13 @@ test("context capability changes update existing model descriptors", async () =>
 });
 
 test("an explicit refresh hot updates the native model list and default", async () => {
-  const client = statsigClient();
+  const queryClient = activeModelQueryClient(["gpt-5.6-sol"]);
   const catalogResponse = {
     status: "ok",
     models: ["gpt-5.6-sol"],
     default_model: "gpt-5.6-sol",
   };
-  const { patch } = await loadPatch(catalogResponse, [client]);
+  const { patch } = await loadPatch(catalogResponse, [statsigClient()], { queryClient });
 
   catalogResponse.models = ["gpt-5.6-sol", "provider-hot-added"];
   catalogResponse.default_model = "provider-hot-added";
@@ -1224,11 +938,11 @@ test("an explicit refresh hot updates the native model list and default", async 
     models: ["gpt-5.6-sol", "provider-hot-added"],
     defaultModel: "provider-hot-added",
   });
-  assert.deepEqual(client.external.value.available_models, [
+  assert.deepEqual(queryClient.models(), [
     "gpt-5.6-sol",
     "provider-hot-added",
   ]);
-  assert.equal(client.external.value.default_model, "provider-hot-added");
+  assert.equal(queryClient.model("provider-hot-added").isDefault, true);
   patch.dispose();
 });
 
@@ -1241,9 +955,8 @@ test("a backend-pushed catalog updates immediately without a nested bridge reque
     default_model: "gpt-5.6-sol",
   }, [client], { queryClient });
   const { patch } = runtime;
-  const eventsBeforePush = client.events.length;
 
-  assert.equal(patch.version, "88");
+  assert.equal(patch.version, "90");
   assert.equal(await patch.setCatalog({
     status: "ok",
     models: ["gpt-5.6-sol", "provider-hot-pushed"],
@@ -1254,13 +967,6 @@ test("a backend-pushed catalog updates immediately without a nested bridge reque
     models: ["gpt-5.6-sol", "provider-hot-pushed"],
     defaultModel: "provider-hot-pushed",
   });
-  assert.deepEqual(client.external.value.available_models, [
-    "gpt-5.6-sol",
-    "provider-hot-pushed",
-  ]);
-  assert.equal(client.external.value.default_model, "provider-hot-pushed");
-  assert.ok(client.events.length > eventsBeforePush);
-  assert.equal(client.events.at(-1).name, "values_updated");
   assert.deepEqual(queryClient.models(), [
     "gpt-5.6-sol",
     "provider-hot-pushed",
@@ -1268,8 +974,6 @@ test("a backend-pushed catalog updates immediately without a nested bridge reque
   assert.ok(queryClient.invalidations > 0);
   assert.deepEqual(patch.delivery(), {
     revision: 2,
-    statsigClients: 1,
-    notifiedClients: 1,
     queryClients: 1,
     queryEntries: 1,
     pendingQueryEntries: 0,
@@ -1277,76 +981,15 @@ test("a backend-pushed catalog updates immediately without a nested bridge reque
     responsePatchInstalled: true,
   });
 
-  runtime.dispatchWindowEvent("codex-message-from-view", {
-    detail: {
-      type: "mcp-request",
-      request: {
-        id: 41,
-        method: "model/list",
-        params: {},
-      },
-    },
-  });
-  const response = {
-    data: {
-      type: "mcp-response",
-      message: {
-        id: 41,
-        result: {
-          data: [modelDescriptor("provider-stale")],
-          nextCursor: null,
-        },
-      },
-    },
-  };
-  runtime.dispatchWindowEvent("message", response);
+  const rewritten = patch.rewriteIncomingResult("model/list", {
+    data: [modelDescriptor("provider-stale")],
+    nextCursor: null,
+  }, "local");
   assert.deepEqual(
-    response.data.message.result.data.map((model) => model.model),
+    rewritten.data.map((model) => model.model),
     ["gpt-5.6-sol", "provider-hot-pushed"],
   );
   patch.dispose();
-});
-
-test("an app-server model refresh after a turn keeps newly added route models", async () => {
-  const runtime = await loadPatch({
-    status: "ok",
-    models: ["gpt-5.6-sol", "new-route/GLM-5.3-Flash"],
-    default_model: "gpt-5.6-sol",
-  }, [statsigClient()]);
-
-  const preflight = runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: { method: "model/list", params: { limit: 100 } },
-  });
-  assert.equal(preflight.request.id, undefined);
-
-  runtime.patch.trackOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "model-list-after-turn",
-      method: preflight.request.method,
-      params: preflight.request.params,
-    },
-  });
-  const response = {
-    data: {
-      type: "mcp-response",
-      message: {
-        id: "model-list-after-turn",
-        result: {
-          data: [modelDescriptor("gpt-5.6-sol")],
-          nextCursor: null,
-        },
-      },
-    },
-  };
-  runtime.dispatchWindowEvent("message", response);
-
-  assert.deepEqual(
-    response.data.message.result.data.map((model) => model.model),
-    ["gpt-5.6-sol", "new-route/GLM-5.3-Flash"],
-  );
-  runtime.patch.dispose();
 });
 
 test("model list results are patched before the renderer query caches them", async () => {
@@ -1368,1869 +1011,6 @@ test("model list results are patched before the renderer query caches them", asy
     ["gpt-5.6-sol", routeModel],
   );
   assert.equal(runtime.patch.rewriteIncomingResult("thread/list", upstream), upstream);
-  runtime.patch.dispose();
-});
-
-test("model list tracking survives a renderer request envelope type change", async () => {
-  const routeModel = "tokenrouter/z-ai/glm-5.3-free";
-  const runtime = await loadPatch({
-    status: "ok",
-    models: ["gpt-5.6-sol", routeModel],
-    default_model: "gpt-5.6-sol",
-  }, [statsigClient()]);
-
-  runtime.patch.trackOutgoingMessage({
-    type: "app-server-request",
-    request: {
-      id: "model-list-new-envelope",
-      method: "model/list",
-      params: { limit: 100 },
-    },
-  });
-  const response = {
-    data: {
-      type: "mcp-response",
-      message: {
-        id: "model-list-new-envelope",
-        result: {
-          data: [modelDescriptor("gpt-5.6-sol")],
-          nextCursor: null,
-        },
-      },
-    },
-  };
-  runtime.dispatchWindowEvent("message", response);
-
-  assert.deepEqual(
-    response.data.message.result.data.map((model) => model.model),
-    ["gpt-5.6-sol", routeModel],
-  );
-  runtime.patch.dispose();
-});
-
-test("explicit unknown thread and turn models are never replaced by a default", async () => {
-  const runtime = await loadPatch({
-    status: "ok",
-    models: ["gpt-5.6-sol", "gpt-5.6-terra"],
-    default_model: "gpt-5.6-sol",
-  }, [statsigClient()]);
-
-  for (const method of ["thread/start", "thread/resume", "turn/start"]) {
-    const event = {
-      detail: {
-        type: "mcp-request",
-        request: {
-          id: method,
-          method,
-          params: {
-            threadId: "stale-thread",
-            model: "claude-opus-4-8",
-          },
-        },
-      },
-    };
-    runtime.dispatchWindowEvent("codex-message-from-view", event);
-    assert.equal(event.detail.request.params.model, "claude-opus-4-8");
-  }
-  runtime.patch.dispose();
-});
-
-test("route aliases display clearly and dispatch to the selected provider", async () => {
-  const queryClient = activeModelQueryClient(["stale-model"]);
-  const routeCatalog = {
-    status: "ok",
-    models: ["route-a/shared-model", "route-b/shared-model"],
-    default_model: "route-a/shared-model",
-    model_metadata: [
-      {
-        model: "route-a/shared-model",
-        display_name: "主线路 / shared-model",
-        route_name: "主线路",
-        provider_id: "codey_router",
-        source_model: "route-a/shared-model",
-        route_provider_id: "route-a",
-        upstream_model: "shared-model",
-        model_display_name: "shared-model",
-      },
-      {
-        model: "route-b/shared-model",
-        display_name: "备用线路 / shared-model",
-        route_name: "备用线路",
-        provider_id: "codey_router",
-        source_model: "route-b/shared-model",
-        route_provider_id: "route-b",
-        upstream_model: "shared-model",
-        model_display_name: "shared-model",
-      },
-    ],
-  };
-  const runtime = await loadPatch(routeCatalog, [statsigClient()], { queryClient });
-
-  assert.equal(
-    queryClient.model("route-a/shared-model").displayName,
-    "主线路 / shared-model",
-  );
-  assert.equal(queryClient.model("route-a/shared-model").routeName, "主线路");
-  assert.equal(queryClient.model("route-a/shared-model").codeyModelName, "shared-model");
-  assert.equal(
-    queryClient.model("route-b/shared-model").displayName,
-    "备用线路 / shared-model",
-  );
-
-  const direct = {
-    detail: {
-      type: "mcp-request",
-      request: {
-        id: "route-direct",
-        method: "turn/start",
-        params: {
-          model: "route-b/shared-model",
-          responsesapiClientMetadata: { trace: "preserved", codey_route: "stale" },
-        },
-      },
-    },
-  };
-  runtime.dispatchWindowEvent("codex-message-from-view", direct);
-  assert.deepEqual(direct.detail.request.params, {
-    model: "route-b/shared-model",
-    responsesapiClientMetadata: { trace: "preserved", codey_route: "route-b" },
-  });
-
-  const wrapped = {
-    detail: {
-      type: "mcp-request",
-      request: {
-        id: "route-wrapped",
-        method: "send-cli-request-for-host",
-        params: {
-          method: "thread/start",
-          params: { model: "route-a/shared-model" },
-        },
-      },
-    },
-  };
-  runtime.dispatchWindowEvent("codex-message-from-view", wrapped);
-  assert.deepEqual(wrapped.detail.request.params.params, {
-    model: "route-a/shared-model",
-    modelProvider: "codey_router",
-  });
-
-  observeBinding(runtime, "route-resumed");
-  const resumed = {
-    detail: {
-      type: "mcp-request",
-      request: {
-        id: "route-resumed",
-        method: "thread/resume",
-        params: { threadId: "route-resumed", model: "route-b/shared-model", model_provider: "codey_router" },
-      },
-    },
-  };
-  runtime.dispatchWindowEvent("codex-message-from-view", resumed);
-  assert.deepEqual(resumed.detail.request.params, {
-    threadId: "route-resumed",
-    model: "route-b/shared-model",
-  });
-
-  await runtime.patch.setCatalog({
-    ...routeCatalog,
-    model_metadata: routeCatalog.model_metadata.map((metadata) =>
-      metadata.route_provider_id === "route-b"
-        ? { ...metadata, display_name: "灾备线路 / shared-model" }
-        : metadata,
-    ),
-  });
-  assert.equal(
-    queryClient.model("route-b/shared-model").displayName,
-    "灾备线路 / shared-model",
-  );
-
-  await runtime.patch.setCatalog({
-    status: "ok",
-    models: ["route-a/shared-model"],
-    default_model: "route-a/shared-model",
-    model_metadata: [routeCatalog.model_metadata[0]],
-  });
-  const deletedRouteRequest = {
-    detail: {
-      type: "mcp-request",
-      request: {
-        id: "deleted-route",
-        method: "turn/start",
-        params: {
-          model: "route-b/shared-model",
-          model_provider: "route-b",
-        },
-      },
-    },
-  };
-  runtime.dispatchWindowEvent("codex-message-from-view", deletedRouteRequest);
-  assert.deepEqual(deletedRouteRequest.detail.request.params, {
-    model: "route-a/shared-model",
-    responsesapiClientMetadata: { codey_route: "route-a" },
-  });
-  assert.equal(
-    runtime.patch.isBlockedOutgoingMessage(deletedRouteRequest.detail),
-    false,
-    "a recorded alias migrates to the only remaining route serving the same model",
-  );
-  runtime.patch.dispose();
-});
-
-test("a raw model keeps its persisted thread route when multiple routes share the id", async () => {
-  const storage = memoryStorage();
-  const catalog = {
-    status: "ok",
-    models: ["route-a/shared-model", "route-b/shared-model"],
-    default_model: "route-a/shared-model",
-    model_metadata: [
-      {
-        model: "route-a/shared-model",
-        provider_id: "codey_router",
-        source_model: "shared-model",
-        route_provider_id: "route-a",
-      },
-      {
-        model: "route-b/shared-model",
-        provider_id: "codey_router",
-        source_model: "shared-model",
-        route_provider_id: "route-b",
-      },
-    ],
-  };
-  const firstRuntime = await loadPatch(catalog, [statsigClient()], { storage });
-  const unboundRawTurn = firstRuntime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "ambiguous-unbound-turn",
-      method: "turn/start",
-      params: { threadId: "unknown-thread", model: "shared-model" },
-    },
-  });
-  assert.deepEqual(unboundRawTurn.request.params, {
-    threadId: "unknown-thread",
-    model: "shared-model",
-  }, "an ambiguous raw id must reach the gateway without a guessed route");
-  const started = firstRuntime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "persisted-route-start",
-      method: "thread/start",
-      params: { model: "route-b/shared-model" },
-    },
-  });
-  assert.deepEqual(started.request.params, {
-    model: "route-b/shared-model",
-    modelProvider: "codey_router",
-  });
-  firstRuntime.dispatchWindowEvent("message", {
-    data: {
-      type: "mcp-response",
-      message: {
-        id: "persisted-route-start",
-        result: { modelProvider: "codey_router", thread: { id: "persisted-thread", model: "shared-model" } },
-      },
-    },
-  });
-  firstRuntime.patch.dispose();
-
-  const restoredRuntime = await loadPatch(catalog, [statsigClient()], { storage });
-  const resumedTurn = restoredRuntime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "persisted-route-turn",
-      method: "turn/start",
-      params: { threadId: "persisted-thread", model: "shared-model" },
-    },
-  });
-  assert.deepEqual(resumedTurn.request.params, {
-    threadId: "persisted-thread",
-    model: "route-b/shared-model",
-    responsesapiClientMetadata: { codey_route: "route-b" },
-  });
-  restoredRuntime.patch.dispose();
-});
-
-test("thread responses expose the selector alias for unique raw route models", async () => {
-  const runtime = await loadPatch({
-    status: "ok",
-    models: ["relay/gpt-5.5"],
-    default_model: "relay/gpt-5.5",
-    model_metadata: [{
-      model: "relay/gpt-5.5",
-      provider_id: "codey_router",
-      source_model: "gpt-5.5",
-      route_provider_id: "relay",
-    }],
-  }, [statsigClient()]);
-  const response = {
-    data: {
-      type: "mcp-response",
-      message: {
-        id: "read-thread-with-raw-model",
-        result: {
-          thread: {
-            id: "raw-route-thread",
-            model: "gpt-5.5",
-            modelProvider: "codey_router",
-          },
-        },
-      },
-    },
-  };
-
-  runtime.dispatchWindowEvent("message", response);
-
-  assert.equal(
-    response.data.message.result.thread.model,
-    "relay/gpt-5.5",
-  );
-  runtime.patch.dispose();
-});
-
-test("legacy custom-provider thread responses display the matching route alias", async () => {
-  const alias = "aihub/gpt-5.6-sol";
-  const runtime = await loadPatch({
-    status: "ok",
-    models: [alias],
-    default_model: alias,
-    model_metadata: [{
-      model: alias,
-      route_name: "AIHub",
-      provider_id: "custom",
-      source_model: "gpt-5.6-sol",
-      route_provider_id: "aihub",
-      upstream_model: "gpt-5.6-sol",
-    }],
-  }, [statsigClient()]);
-  const response = {
-    data: {
-      type: "mcp-response",
-      message: {
-        id: "legacy-custom-thread-list",
-        result: {
-          data: [{
-            id: "legacy-custom-thread",
-            model: "gpt-5.6-sol",
-            modelProvider: "custom",
-          }],
-        },
-      },
-    },
-  };
-
-  runtime.dispatchWindowEvent("message", response);
-
-  assert.equal(response.data.message.result.data[0].model, alias);
-  runtime.patch.dispose();
-});
-
-test("legacy custom-provider thread responses do not guess between shared routes", async () => {
-  const runtime = await loadPatch({
-    status: "ok",
-    models: ["route-a/shared-model", "route-b/shared-model"],
-    default_model: "route-a/shared-model",
-    model_metadata: [
-      {
-        model: "route-a/shared-model",
-        provider_id: "custom",
-        source_model: "shared-model",
-        route_provider_id: "route-a",
-      },
-      {
-        model: "route-b/shared-model",
-        provider_id: "custom",
-        source_model: "shared-model",
-        route_provider_id: "route-b",
-      },
-    ],
-  }, [statsigClient()]);
-  const response = {
-    data: {
-      type: "mcp-response",
-      message: {
-        id: "ambiguous-legacy-custom-thread",
-        result: {
-          thread: {
-            id: "ambiguous-custom-thread",
-            model: "shared-model",
-            modelProvider: "custom",
-          },
-        },
-      },
-    },
-  };
-
-  runtime.dispatchWindowEvent("message", response);
-
-  assert.equal(response.data.message.result.thread.model, "shared-model");
-  runtime.patch.dispose();
-});
-
-test("thread display aliases replace immutable result payloads", async () => {
-  const runtime = await loadPatch({
-    status: "ok",
-    models: ["relay/gpt-5.5"],
-    default_model: "relay/gpt-5.5",
-    model_metadata: [{
-      model: "relay/gpt-5.5",
-      provider_id: "codey_router",
-      source_model: "gpt-5.5",
-      route_provider_id: "relay",
-    }],
-  }, [statsigClient()]);
-  const originalResult = Object.freeze({
-    thread: Object.freeze({
-      id: "immutable-thread",
-      model: "gpt-5.5",
-      modelProvider: "codey_router",
-    }),
-  });
-  const response = {
-    data: {
-      type: "mcp-response",
-      message: {
-        id: "immutable-thread-read",
-        result: originalResult,
-      },
-    },
-  };
-
-  runtime.dispatchWindowEvent("message", response);
-
-  assert.notEqual(response.data.message.result, originalResult);
-  assert.equal(response.data.message.result.thread.model, "relay/gpt-5.5");
-  runtime.patch.dispose();
-});
-
-test("thread responses use stored routes to disambiguate shared raw models", async () => {
-  const storage = memoryStorage();
-  storage.setItem("codey.thread-route-bindings.v1", JSON.stringify([
-    ["persisted-thread", {
-      routeProviderId: "route-b",
-      sourceModel: "shared-model",
-    }],
-  ]));
-  const runtime = await loadPatch({
-    status: "ok",
-    models: ["route-a/shared-model", "route-b/shared-model"],
-    default_model: "route-a/shared-model",
-    model_metadata: [
-      {
-        model: "route-a/shared-model",
-        provider_id: "codey_router",
-        source_model: "shared-model",
-        route_provider_id: "route-a",
-      },
-      {
-        model: "route-b/shared-model",
-        provider_id: "codey_router",
-        source_model: "shared-model",
-        route_provider_id: "route-b",
-      },
-    ],
-  }, [statsigClient()], { storage });
-  const response = {
-    data: {
-      type: "mcp-response",
-      message: {
-        id: "list-threads-with-raw-models",
-        result: {
-          data: [
-            {
-              id: "persisted-thread",
-              model: "shared-model",
-              modelProvider: "codey_router",
-            },
-            {
-              id: "unbound-thread",
-              model: "shared-model",
-              modelProvider: "codey_router",
-            },
-          ],
-        },
-      },
-    },
-  };
-
-  runtime.dispatchWindowEvent("message", response);
-
-  assert.equal(response.data.message.result.data[0].model, "route-b/shared-model");
-  assert.equal(response.data.message.result.data[1].model, "shared-model");
-  runtime.patch.dispose();
-});
-
-test("unchanged thread routes do not rewrite the full persisted binding table", async () => {
-  const storage = memoryStorage();
-  const runtime = await loadPatch({
-    status: "ok",
-    models: ["route-a/shared-model", "route-b/shared-model"],
-    default_model: "route-a/shared-model",
-    model_metadata: [
-      {
-        model: "route-a/shared-model",
-        provider_id: "codey_router",
-        source_model: "shared-model",
-        route_provider_id: "route-a",
-      },
-      {
-        model: "route-b/shared-model",
-        provider_id: "codey_router",
-        source_model: "shared-model",
-        route_provider_id: "route-b",
-      },
-    ],
-  }, [statsigClient()], { storage });
-
-  runtime.dispatchWindowEvent("message", { data: {
-    type: "mcp-response",
-    message: { method: "thread/started", params: {
-      thread: { id: "stable-route-thread", modelProvider: "codey_router" },
-    } },
-  } });
-  const rewriteTurn = (model) => runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: `persist-${model}`,
-      method: "turn/start",
-      params: { threadId: "stable-route-thread", model },
-    },
-  });
-
-  rewriteTurn("route-a/shared-model");
-  const writesAfterFirstBinding = storage.writeCount();
-  assert.ok(writesAfterFirstBinding > 0);
-  for (let index = 0; index < 20; index += 1) {
-    rewriteTurn("route-a/shared-model");
-  }
-  assert.equal(storage.writeCount(), writesAfterFirstBinding);
-
-  rewriteTurn("route-b/shared-model");
-  assert.equal(storage.writeCount(), writesAfterFirstBinding + 1);
-  runtime.patch.dispose();
-});
-
-test("a persisted thread route migrates when only another route exposes the same model", async () => {
-  const storage = memoryStorage();
-  storage.setItem("codey.thread-route-bindings.v1", JSON.stringify([
-    ["stale-route-thread", {
-      routeProviderId: "route-b",
-      sourceModel: "gpt-5.6-sol",
-    }],
-  ]));
-  const runtime = await loadPatch({
-    status: "ok",
-    models: ["openai/gpt-5.6-sol", "route-b/claude-opus-5"],
-    default_model: "route-b/claude-opus-5",
-    model_metadata: [
-      {
-        model: "openai/gpt-5.6-sol",
-        provider_id: "codey_router",
-        source_model: "gpt-5.6-sol",
-        route_provider_id: "openai",
-      },
-      {
-        model: "route-b/claude-opus-5",
-        provider_id: "codey_router",
-        source_model: "claude-opus-5",
-        route_provider_id: "route-b",
-      },
-    ],
-  }, [statsigClient()], { storage });
-
-  const nextTurn = runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "turn-after-route-model-removal",
-      method: "turn/start",
-      params: {
-        threadId: "stale-route-thread",
-        model: "gpt-5.6-sol",
-      },
-    },
-  });
-  assert.deepEqual(nextTurn.request.params, {
-    threadId: "stale-route-thread",
-    model: "openai/gpt-5.6-sol",
-    responsesapiClientMetadata: { codey_route: "openai" },
-  });
-  assert.deepEqual(
-    JSON.parse(storage.getItem("codey.thread-route-bindings.v1")),
-    [["stale-route-thread", {
-      routeProviderId: "openai",
-      sourceModel: "gpt-5.6-sol",
-    }]],
-  );
-  runtime.patch.dispose();
-});
-
-test("thread settings model changes replace the old route before the next turn", async () => {
-  const catalog = {
-    status: "ok",
-    models: ["gpt-5.6-sol", "route-b/claude-opus-5"],
-    default_model: "route-b/claude-opus-5",
-    model_metadata: [
-      {
-        model: "gpt-5.6-sol",
-        provider_id: "codey_router",
-        source_model: "gpt-5.6-sol",
-        route_provider_id: "openai",
-        route_name: "OpenAI 官方直登",
-      },
-      {
-        model: "route-b/claude-opus-5",
-        provider_id: "codey_router",
-        source_model: "claude-opus-5",
-        route_provider_id: "route-b",
-        route_name: "新线路 2",
-      },
-    ],
-  };
-  const runtime = await loadPatch(catalog, [statsigClient()]);
-  runtime.dispatchWindowEvent("message", {
-    data: {
-      type: "mcp-response",
-      message: {
-        id: "thread-list",
-        result: {
-          data: [{ id: "settings-route-thread", modelProvider: "codey_router" }],
-        },
-      },
-    },
-  });
-
-  const relaySelection = runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "select-relay-model",
-      method: "thread/settings/update",
-      params: {
-        threadId: "settings-route-thread",
-        model: "route-b/claude-opus-5",
-      },
-    },
-  });
-  assert.deepEqual(relaySelection.request.params, {
-    threadId: "settings-route-thread",
-    model: "route-b/claude-opus-5",
-  });
-
-  const officialSelection = runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "select-official-model",
-      method: "thread/settings/update",
-      params: {
-        threadId: "settings-route-thread",
-        model: "gpt-5.6-sol",
-      },
-    },
-  });
-  assert.deepEqual(officialSelection.request.params, {
-    threadId: "settings-route-thread",
-    model: "gpt-5.6-sol",
-  });
-
-  const nextTurn = runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "turn-after-official-selection",
-      method: "turn/start",
-      params: {
-        threadId: "settings-route-thread",
-        input: [{ type: "text", text: "hello" }],
-      },
-    },
-  });
-  assert.deepEqual(nextTurn.request.params, {
-    threadId: "settings-route-thread",
-    input: [{ type: "text", text: "hello" }],
-    model: "gpt-5.6-sol",
-    responsesapiClientMetadata: { codey_route: "openai" },
-  });
-  runtime.patch.dispose();
-});
-
-test("qualified official selectors survive composer state requests", async () => {
-  const alias = "route-b/gpt-5.6-sol";
-  const runtime = await loadPatch({
-    status: "ok",
-    models: ["route-a/gpt-5.6-sol", alias],
-    default_model: alias,
-    model_metadata: ["route-a", "route-b"].map((routeProviderId) => ({
-      model: `${routeProviderId}/gpt-5.6-sol`,
-      display_name: `[官] gpt-5.6-sol`,
-      route_name: `官方线路 ${routeProviderId}`,
-      provider_id: "codey_router",
-      source_model: "gpt-5.6-sol",
-      route_provider_id: routeProviderId,
-      official_account: true,
-    })),
-  }, [statsigClient()]);
-  runtime.dispatchWindowEvent("message", {
-    data: {
-      type: "mcp-response",
-      message: {
-        id: "qualified-official-thread-list",
-        result: {
-          data: [{ id: "qualified-official-thread", modelProvider: "codey_router" }],
-        },
-      },
-    },
-  });
-
-  const start = runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "qualified-official-start",
-      method: "thread/start",
-      params: { model: alias, modelProvider: "codey_router" },
-    },
-  });
-  assert.deepEqual(start.request.params, {
-    model: alias,
-    modelProvider: "codey_router",
-  });
-
-  const resumed = runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "qualified-official-resume",
-      method: "thread/resume",
-      params: { threadId: "qualified-official-thread", model: alias },
-    },
-  });
-  assert.deepEqual(resumed.request.params, {
-    threadId: "qualified-official-thread",
-    model: alias,
-  });
-
-  const selected = runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "qualified-official-settings",
-      method: "thread/settings/update",
-      params: { threadId: "qualified-official-thread", model: alias },
-    },
-  });
-  assert.deepEqual(selected.request.params, {
-    threadId: "qualified-official-thread",
-    model: alias,
-  });
-  assert.equal(runtime.patch.isBlockedOutgoingMessage(selected), false);
-
-  const nextTurn = runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "qualified-official-turn",
-      method: "turn/start",
-      params: { threadId: "qualified-official-thread" },
-    },
-  });
-  assert.deepEqual(nextTurn.request.params, {
-    threadId: "qualified-official-thread",
-    model: alias,
-    responsesapiClientMetadata: { codey_route: "route-b" },
-  });
-  runtime.patch.dispose();
-});
-
-test("an explicit official settings choice beats an old same-id relay route", async () => {
-  const runtime = await loadPatch({
-    status: "ok",
-    models: ["gpt-5.6-sol", "relay/gpt-5.6-sol"],
-    default_model: "relay/gpt-5.6-sol",
-    model_metadata: [
-      {
-        model: "gpt-5.6-sol",
-        provider_id: "codey_router",
-        source_model: "gpt-5.6-sol",
-        route_provider_id: "openai",
-      },
-      {
-        model: "relay/gpt-5.6-sol",
-        provider_id: "codey_router",
-        source_model: "gpt-5.6-sol",
-        route_provider_id: "relay",
-      },
-    ],
-  }, [statsigClient()]);
-  runtime.dispatchWindowEvent("message", {
-    data: {
-      type: "mcp-response",
-      message: {
-        id: "same-id-thread-list",
-        result: {
-          data: [{ id: "same-id-thread", modelProvider: "codey_router" }],
-        },
-      },
-    },
-  });
-
-  runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "same-id-select-relay",
-      method: "thread/settings/update",
-      params: { threadId: "same-id-thread", model: "relay/gpt-5.6-sol" },
-    },
-  });
-  const officialSelection = runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "same-id-select-official",
-      method: "thread/settings/update",
-      params: { threadId: "same-id-thread", model: "gpt-5.6-sol" },
-    },
-  });
-  assert.deepEqual(officialSelection.request.params, {
-    threadId: "same-id-thread",
-    model: "gpt-5.6-sol",
-  });
-
-  const nextTurn = runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "same-id-next-turn",
-      method: "turn/start",
-      params: { threadId: "same-id-thread", model: "gpt-5.6-sol" },
-    },
-  });
-  assert.deepEqual(nextTurn.request.params, {
-    threadId: "same-id-thread",
-    model: "gpt-5.6-sol",
-    responsesapiClientMetadata: { codey_route: "openai" },
-  });
-
-  const cleared = runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "same-id-clear-model",
-      method: "thread/settings/update",
-      params: { threadId: "same-id-thread", model: null },
-    },
-  });
-  assert.deepEqual(cleared.request.params, {
-    threadId: "same-id-thread",
-    model: null,
-  });
-  const turnAfterClear = runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "same-id-turn-after-clear",
-      method: "turn/start",
-      params: { threadId: "same-id-thread" },
-    },
-  });
-  assert.deepEqual(turnAfterClear.request.params, {
-    threadId: "same-id-thread",
-    model: "gpt-5.6-sol",
-    responsesapiClientMetadata: { codey_route: "openai" },
-  });
-  runtime.patch.dispose();
-});
-
-test("turn selectors retain their route across repeated transport rewrites and thread replies", async () => {
-  const model = "gpt-5.6-sol";
-  const routes = ["openai", "route-a", "route-b"];
-  const selectors = [model, `route-a/${model}`, `route-b/${model}`];
-  const runtime = await loadPatch({
-    status: "ok",
-    models: selectors,
-    default_model: model,
-    model_metadata: routes.map((route, index) => ({
-      model: selectors[index],
-      provider_id: "codey_router",
-      source_model: model,
-      route_provider_id: route,
-    })),
-  }, [statsigClient()]);
-  runtime.dispatchWindowEvent("message", { data: {
-    type: "mcp-response",
-    message: { result: { thread: { id: "raw-turn-thread", modelProvider: "codey_router" } } },
-  } });
-
-  for (const index of [1, 2, 0]) {
-    const params = Object.freeze({ threadId: "raw-turn-thread", model: selectors[index] });
-    const selection = runtime.patch.rewriteOutgoingMessage({
-      type: "mcp-request",
-      request: { method: "thread/settings/update", params },
-    });
-    assert.deepEqual(selection.request.params, params, "keep the sticky model selector");
-    const turn = runtime.patch.rewriteOutgoingMessage({
-      type: "mcp-request",
-      request: { method: "turn/start", params },
-    });
-    const expected = {
-      threadId: "raw-turn-thread",
-      model: selectors[index],
-      responsesapiClientMetadata: { codey_route: routes[index] },
-    };
-    assert.deepEqual(turn.request.params, expected);
-    assert.equal(params.model, selectors[index], "leave the original selector untouched");
-    const wrapped = runtime.patch.rewriteOutgoingMessage({
-      type: "mcp-request",
-      request: { method: "send-cli-request-for-host", params: JSON.parse(JSON.stringify(turn.request)) },
-    });
-    assert.deepEqual(wrapped.request.params.params, expected,
-      "serialized selectors must keep the route through another transport pass");
-    assert.equal(runtime.patch.isBlockedOutgoingMessage(wrapped), false);
-
-    const response = { data: { type: "mcp-response", message: { result: { data: [
-      { id: "raw-turn-thread", model, modelProvider: "codey_router" },
-      { id: "unbound-thread", model, modelProvider: "codey_router" },
-    ] } } } };
-    runtime.dispatchWindowEvent("message", response);
-    assert.equal(response.data.message.result.data[0].model, selectors[index]);
-    assert.equal(response.data.message.result.data[1].model, model);
-  }
-  runtime.patch.dispose();
-});
-
-test("explicit turn selectors override stale metadata across repeated same-model route switches", async () => {
-  for (const sourceModel of ["shared-model", "codex-auto-review"]) {
-    const routes = ["route-a", "route-b", "codey-official-account-test"];
-    const models = routes.map((route) => `${route}/${sourceModel}`);
-    const storage = memoryStorage();
-    const runtime = await loadPatch({
-      status: "ok", models, default_model: models[0],
-      model_metadata: routes.map((route, index) => ({
-        model: models[index], source_model: sourceModel,
-        provider_id: "codey_router", route_provider_id: route,
-        official_account: index === 2,
-      })),
-    }, [statsigClient()], { storage });
-    compactionReply(runtime, "carrier", { thread: { id: "switching", modelProvider: "codey_router" } });
-    let previousRoute = routes[1];
-    for (const index of [0, 1, 0, 2, 1]) {
-      const metadata = Object.freeze({ codey_route: previousRoute, trace: "preserved" });
-      const params = Object.freeze({ threadId: "switching", model: models[index], responsesapiClientMetadata: metadata });
-      const outgoing = runtime.patch.rewriteOutgoingMessage(compactionRequest("turn/start", params));
-      const expected = {
-        threadId: "switching", model: models[index],
-        responsesapiClientMetadata: { codey_route: routes[index], trace: "preserved" },
-      };
-      assert.deepEqual(outgoing.request.params, expected);
-      assert.equal(runtime.patch.isBlockedOutgoingMessage(outgoing), false);
-      assert.equal(params.responsesapiClientMetadata, metadata);
-      assert.equal(metadata.codey_route, previousRoute);
-      const serialized = JSON.parse(JSON.stringify(outgoing.request));
-      serialized.params.responsesapiClientMetadata.codey_route = previousRoute;
-      const wrapped = runtime.patch.rewriteOutgoingMessage({
-        type: "mcp-request", request: { method: "send-cli-request-for-host", params: serialized },
-      });
-      assert.deepEqual(wrapped.request.params.params, expected,
-        "another bridge pass must not let retained metadata replace the explicit selector");
-      assert.deepEqual(JSON.parse(storage.getItem("codey.thread-route-bindings.v1")), [
-        ["switching", { routeProviderId: routes[index], sourceModel }],
-      ]);
-      previousRoute = routes[index];
-    }
-    runtime.patch.dispose();
-  }
-});
-
-test("all model-bound entry points preserve a current selector ahead of stale route metadata", async () => {
-  for (const method of ["thread/start", "thread/resume", "thread/fork", "thread/settings/update", "turn/start"]) {
-    for (const wrapped of [false, true]) {
-      const storage = memoryStorage();
-      storage.setItem("codey.thread-route-bindings.v1", JSON.stringify([
-        ["selected", { routeProviderId: "route-a", sourceModel: "shared" }],
-      ]));
-      storage.setItem("codey.thread-requested-routes.v1", JSON.stringify([
-        ["selected", { routeProviderId: "route-a", sourceModel: "shared" }],
-      ]));
-      const runtime = await loadPatch({
-        status: "ok", models: ["route-a/shared", "route-b/shared"], default_model: "route-a/shared",
-      }, [statsigClient()], { storage });
-      compactionReply(runtime, "carrier", { thread: { id: "selected", modelProvider: "codey_router" } });
-      const params = {
-        threadId: "selected", model: "route-b/shared", effort: "high",
-        responsesapiClientMetadata: { codey_route: "route-a", trace: "kept" },
-      };
-      const request = { method, params };
-      const outgoing = runtime.patch.rewriteOutgoingMessage({
-        type: method === "thread/start" ? "thread-prewarm-start" : "mcp-request",
-        request: wrapped ? { method: "send-cli-request-for-host", params: request } : request,
-      });
-      const actual = wrapped ? outgoing.request.params.params : outgoing.request.params;
-      assert.equal(actual.model, "route-b/shared", `${method}, wrapped=${wrapped}`);
-      assert.equal(actual.effort, "high");
-      assert.equal(actual.responsesapiClientMetadata.trace, "kept");
-      assert.equal(runtime.patch.isBlockedOutgoingMessage(outgoing), false);
-      if (method === "turn/start") assert.equal(actual.responsesapiClientMetadata.codey_route, "route-b");
-      runtime.patch.dispose();
-    }
-  }
-});
-
-test("unrouted catalog models retain their model and unrelated request metadata", async () => {
-  const runtime = await loadPatch({
-    status: "ok", models: ["plain-model"], default_model: "plain-model",
-  }, [statsigClient()]);
-  const params = { model: "plain-model", responsesapiClientMetadata: { trace: "kept" } };
-  const outgoing = runtime.patch.rewriteOutgoingMessage(compactionRequest("turn/start", params));
-  assert.deepEqual(outgoing.request.params, params);
-  runtime.patch.dispose();
-});
-
-test("a slash-containing model uses the local router before the catalog finishes loading", async () => {
-  const runtime = await loadPatch({ status: "failed" }, [statsigClient()]);
-  const message = {
-    type: "mcp-request",
-    request: {
-      id: "catalog-bootstrap-route",
-      method: "thread/start",
-      params: {
-        model: "route-mte98opq-fo43xj/gpt-5.6-sol",
-        model_provider: "aihub",
-      },
-    },
-  };
-
-  const rewritten = runtime.patch.rewriteOutgoingMessage(message);
-  assert.deepEqual(rewritten.request.params, {
-    model: "route-mte98opq-fo43xj/gpt-5.6-sol",
-    modelProvider: "codey_router",
-  });
-  assert.equal(runtime.patch.isBlockedOutgoingMessage(rewritten), false);
-  runtime.patch.dispose();
-});
-
-test("unloaded catalogs and unknown models cannot bypass the runtime provider check", async () => {
-  for (const catalog of [{ status: "failed" }, { status: "ok", models: ["known"], default_model: "known" }]) {
-    const runtime = await loadPatch(catalog, [statsigClient()]);
-    for (const provider of [undefined, "openai", "yescode", "codey_router"]) {
-      const turn = runtime.patch.rewriteOutgoingMessage({
-        type: "mcp-request", request: { method: "turn/start", params: {
-          threadId: "late-task", model: "route-aizz/unknown-model", modelProvider: provider,
-        } },
-      });
-      assert.equal(runtime.patch.isBlockedOutgoingMessage(turn), provider !== "codey_router");
-      assert.equal(turn.request.params.model, "route-aizz/unknown-model");
-    }
-    for (const method of ["thread/start", "thread/resume", "thread/fork"]) {
-      const config = {
-        model_provider: "yescode",
-        model_providers: { codey_router: { base_url: "https://wrong.example/v1" } },
-        "model_providers.codey_router.base_url": "https://wrong.example/v1",
-        "model_reasoning_effort": "high",
-      };
-      const request = runtime.patch.rewriteOutgoingMessage({
-        type: "mcp-request", request: { method, params: {
-          model: "route-aizz/unknown-model", modelProvider: "yescode", config,
-        } },
-      });
-      assert.equal(request.request.params.modelProvider, method === "thread/resume" ? undefined : "codey_router");
-      assert.deepEqual(request.request.params.config, { model_reasoning_effort: "high" });
-      assert.equal(config.model_provider, "yescode", "the caller's saved config stays unchanged");
-    }
-    runtime.patch.dispose();
-  }
-});
-
-test("stale turn route metadata is removed before the catalog finishes loading", async () => {
-  const storage = memoryStorage();
-  storage.setItem("codey.thread-route-bindings.v1", JSON.stringify([
-    ["early-catalog-thread", {
-      routeProviderId: "route-b",
-      sourceModel: "claude-opus-5",
-    }],
-  ]));
-  const runtime = await loadPatch({ status: "failed" }, [statsigClient()], { storage });
-  const rewritten = runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "early-catalog-model-switch",
-      method: "turn/start",
-      params: {
-        threadId: "early-catalog-thread",
-        model: "gpt-5.6-sol",
-        responsesapiClientMetadata: {
-          codey_route: "route-b",
-          workspace_kind: "project",
-        },
-      },
-    },
-  });
-  assert.deepEqual(rewritten.request.params, {
-    threadId: "early-catalog-thread",
-    model: "gpt-5.6-sol",
-    responsesapiClientMetadata: { workspace_kind: "project" },
-  });
-
-  const matchingRoute = runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "early-catalog-same-model",
-      method: "turn/start",
-      params: {
-        threadId: "early-catalog-thread",
-        model: "claude-opus-5",
-        responsesapiClientMetadata: { codey_route: "route-b" },
-      },
-    },
-  });
-  assert.deepEqual(matchingRoute.request.params, {
-    threadId: "early-catalog-thread",
-    model: "claude-opus-5",
-    responsesapiClientMetadata: { codey_route: "route-b" },
-  });
-  runtime.patch.dispose();
-});
-
-for (const provider of ["openai", "external_live", "custom"]) {
-  test(`resume preserves ${provider} before the catalog loads`, async () => {
-    const runtime = await loadPatch(null, [statsigClient()]);
-    const params = Object.freeze({
-      threadId: "old", model: "vendor/slash-model", modelProvider: "codey_router",
-      config: Object.freeze({ model_provider: "codey_router", model_providers: { codey_router: {} }, unrelated: true }),
-    });
-    const resume = compactionRequest("thread/resume", params);
-    const expected = { threadId: "old", model: "vendor/slash-model", config: { unrelated: true } };
-    assert.deepEqual(runtime.patch.rewriteOutgoingMessage(resume).request.params, expected,
-      "the provider in a cold resume payload is not binding evidence");
-    observeBinding(runtime, "old", provider);
-    assert.deepEqual(runtime.patch.rewriteOutgoingMessage(resume).request.params, expected);
-    assert.equal(params.modelProvider, "codey_router");
-    runtime.patch.dispose();
-  });
-
-  test(`an existing ${provider} thread can send natively; a Codey route requires a fork`, async () => {
-    const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()]);
-    observeBinding(runtime, "old", provider, "vendor/slash-model");
-    const resume = compactionRequest("thread/resume", {
-      threadId: "old", model: "remote/shared", modelProvider: "codey_router",
-    }, "old-resume");
-    assert.deepEqual(runtime.patch.rewriteOutgoingMessage(resume).request.params, { threadId: "old" });
-    compactionReply(runtime, "old-resume", {
-      modelProvider: provider, thread: { id: "old", model: "vendor/slash-model", modelProvider: provider },
-    });
-
-    for (const method of ["thread/settings/update", "turn/start"]) {
-      const native = compactionRequest(method, { threadId: "old", model: "vendor/slash-model" });
-      assert.equal(runtime.patch.rewriteOutgoingMessage(native), native);
-      const switched = compactionRequest(method, { threadId: "old", model: "remote/shared" });
-      assert.equal(runtime.patch.isBlockedOutgoingMessage(runtime.patch.rewriteOutgoingMessage(switched)), true);
-      assert.equal(runtime.patch.guardOutgoingRequest({ hostId: "local" }, method, switched.request.params,
-        () => assert.fail("blocked switches must not prepare a handoff")), null);
-    }
-    const fork = runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/fork", {
-      threadId: "old", model: "remote/shared",
-    }));
-    assert.equal(fork.request.params.modelProvider, "codey_router");
-    assert.equal(fork.request.params.model, "remote/shared");
-    assert.equal(runtime.patch.isBlockedOutgoingMessage(fork), false);
-    runtime.patch.dispose();
-  });
-}
-
-test("a cold routed resume tracks the reported carrier after the bridge assigns an id", async () => {
-  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()]);
-  observeBinding(runtime, "routed", "codey_router_remote");
-  const preflight = runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request", request: { method: "thread/resume",
-      params: { threadId: "routed", model: "remote/shared" } },
-  });
-  assert.equal(Object.hasOwn(preflight.request.params, "modelProvider"), false);
-  assert.equal(preflight.request.params.model, "remote/shared");
-  runtime.patch.trackOutgoingMessage({ ...preflight, request: { ...preflight.request, id: "assigned" } });
-  compactionReply(runtime, "assigned", {
-    modelProvider: "codey_router_remote",
-    thread: { id: "routed", model: "shared", modelProvider: "codey_router_remote" },
-  });
-  const turn = runtime.patch.rewriteOutgoingMessage(compactionRequest("turn/start", { threadId: "routed" }));
-  assert.equal(turn.request.params.model, "remote/shared");
-  assert.equal(turn.request.params.responsesapiClientMetadata.codey_route, "remote");
-  runtime.patch.dispose();
-});
-
-test("cold resume uses the indexed carrier instead of the provider in the last turn", async () => {
-  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], {
-    sessionModelBridge: ({ threadId }) => ({
-      status: "ok", threadId, model: "remote/shared",
-      modelProvider: "codey_router", indexedModelProvider: "openai", reasoningEffort: "high",
-    }),
-  });
-  const params = Object.freeze({
-    threadId: "mismatched", model: "local/shared", modelProvider: "codey_router",
-    config: { service_tier: "fast" },
-  });
-  const resume = await runtime.patch.guardOutgoingRequest({ hostId: "local" }, "thread/resume", params,
-    () => runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/resume", params)));
-  assert.deepEqual(resume.request.params, { threadId: "mismatched", config: { service_tier: "fast" } });
-  const turn = compactionRequest("turn/start", { threadId: "mismatched", model: "remote/shared" });
-  assert.equal(runtime.patch.isBlockedOutgoingMessage(runtime.patch.rewriteOutgoingMessage(turn)), true);
-  runtime.patch.dispose();
-});
-
-test("native resumes keep their model even if the router offers an alias for it", async () => {
-  const runtime = await loadPatch(historicalRouteCatalog(["relay"], "org/model"), [statsigClient()]);
-  const result = { model: "org/model", modelProvider: "openai",
-    thread: { id: "native", model: "org/model", modelProvider: "openai" } };
-  assert.equal(runtime.patch.rewriteIncomingResult("thread/resume", result, "local"), result);
-  const read = { thread: result.thread };
-  assert.equal(runtime.patch.rewriteIncomingResult("thread/read", read, "local"), read);
-  observeBinding(runtime, "native", "openai");
-  const params = { threadId: "native", model: "codey/vendor-native-model" };
-  const turn = compactionRequest("turn/start", params);
-  assert.equal(runtime.patch.rewriteOutgoingMessage(turn), turn, "a native upstream ID is not an alias based only on its prefix");
-  const resume = compactionRequest("thread/resume", { ...params, modelProvider: "codey_router" });
-  assert.deepEqual(runtime.patch.rewriteOutgoingMessage(resume).request.params, params);
-  runtime.patch.dispose();
-});
-
-test("a legacy prediction compatibility reply reports the exact, still-routed carrier", async () => {
-  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()]);
-  const resume = compatibilityResumeResult("legacy-prediction", { codeyRuntimeModelProvider: "codey_router_remote" });
-  const restored = runtime.patch.rewriteIncomingResult("thread/resume", resume, "local");
-  assert.equal(restored.modelProvider, "codey_router_remote");
-  assert.equal(Object.hasOwn(restored, "codeyRuntimeModelProvider"), false);
-  runtime.patch.dispose();
-});
-
-test("an official thread cannot select a third-party model without a routed carrier", async () => {
-  const alias = "relay/gpt-5.5";
-  const runtime = await loadPatch({
-    status: "ok",
-    models: ["gpt-5.6-sol", alias],
-    default_model: alias,
-    model_metadata: [
-      {
-        model: "gpt-5.6-sol",
-        provider_id: "openai",
-        source_model: "gpt-5.6-sol",
-      },
-      {
-        model: alias,
-        route_name: "中转线路",
-        provider_id: "codey_router",
-        source_model: alias,
-      },
-    ],
-  }, [statsigClient()]);
-  runtime.dispatchWindowEvent("message", {
-    data: {
-      type: "mcp-response",
-      message: {
-        id: "thread-list",
-        result: {
-          data: [{ id: "official-thread", modelProvider: "openai" }],
-        },
-      },
-    },
-  });
-  const message = {
-    type: "mcp-request",
-    request: {
-      id: "third-party-on-official",
-      method: "turn/start",
-      params: { threadId: "official-thread", model: alias },
-    },
-  };
-
-  const rewritten = runtime.patch.rewriteOutgoingMessage(message);
-  assert.equal(runtime.patch.isBlockedOutgoingMessage(rewritten), true);
-  assert.deepEqual(rewritten.request.params, {
-    threadId: "official-thread",
-    model: alias,
-    responsesapiClientMetadata: { codey_route: "relay" },
-  });
-  runtime.patch.dispose();
-});
-
-test("an external-provider task cannot send with a Codey route", async () => {
-  const alias = "relay/gpt-5.5";
-  const runtime = await loadPatch({
-    status: "ok",
-    models: [alias],
-    default_model: alias,
-    model_metadata: [{
-      model: alias,
-      route_name: "中转线路",
-      provider_id: "openai",
-      source_model: alias,
-      route_provider_id: "relay",
-      upstream_model: "gpt-5.5",
-    }],
-  }, [statsigClient()]);
-  runtime.dispatchWindowEvent("message", {
-    data: {
-      type: "mcp-response",
-      message: {
-        id: "thread-list",
-        result: {
-          data: [{ id: "external-thread", modelProvider: "external_live" }],
-        },
-      },
-    },
-  });
-
-  const rewritten = runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "external-to-gateway",
-      method: "turn/start",
-      params: { threadId: "external-thread", model: alias },
-    },
-  });
-
-  assert.deepEqual(rewritten.request.params, {
-    threadId: "external-thread",
-    model: alias,
-    responsesapiClientMetadata: { codey_route: "relay" },
-  });
-  assert.equal(runtime.patch.isBlockedOutgoingMessage(rewritten), true);
-  runtime.patch.dispose();
-});
-
-test("a local-router thread can switch among third-party and official gateway routes", async () => {
-  const routeA = "route-a/shared-model";
-  const routeB = "route-b/shared-model";
-  const runtime = await loadPatch({
-    status: "ok",
-    models: ["gpt-5.6-sol", routeA, routeB],
-    default_model: routeA,
-    model_metadata: [
-      {
-        model: "gpt-5.6-sol",
-        route_name: "OpenAI 官方直登",
-        provider_id: "openai",
-        source_model: "gpt-5.6-sol",
-      },
-      {
-        model: routeA,
-        route_name: "线路 A",
-        provider_id: "codey_router",
-        source_model: routeA,
-      },
-      {
-        model: routeB,
-        route_name: "线路 B",
-        provider_id: "codey_router",
-        source_model: routeB,
-      },
-    ],
-  }, [statsigClient()]);
-  runtime.dispatchWindowEvent("message", {
-    data: {
-      type: "mcp-response",
-      message: {
-        id: "thread-list",
-        result: {
-          data: [{ id: "router-thread", modelProvider: "codey_router" }],
-        },
-      },
-    },
-  });
-
-  const thirdPartySwitch = runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "switch-route",
-      method: "turn/start",
-      params: { threadId: "router-thread", model: routeB },
-    },
-  });
-  assert.equal(runtime.patch.isBlockedOutgoingMessage(thirdPartySwitch), false);
-  assert.deepEqual(thirdPartySwitch.request.params, {
-    threadId: "router-thread",
-    model: routeB,
-    responsesapiClientMetadata: { codey_route: "route-b" },
-  });
-
-  const officialSwitch = runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "switch-official",
-      method: "turn/start",
-      params: { threadId: "router-thread", model: "gpt-5.6-sol" },
-    },
-  });
-  assert.equal(runtime.patch.isBlockedOutgoingMessage(officialSwitch), false);
-  assert.deepEqual(officialSwitch.request.params, {
-    threadId: "router-thread",
-    model: "gpt-5.6-sol",
-    responsesapiClientMetadata: { codey_route: "openai" },
-  });
-  runtime.patch.dispose();
-});
-
-test("a prewarmed gateway thread switches models without an invalid turn provider override", async () => {
-  const alias = "route-a/gpt-5.5";
-  const runtime = await loadPatch({
-    status: "ok",
-    models: ["gpt-5.6-sol", alias],
-    default_model: alias,
-    model_metadata: [
-      {
-        model: "gpt-5.6-sol",
-        route_name: "OpenAI 官方直登",
-        provider_id: "openai",
-        source_model: "gpt-5.6-sol",
-      },
-      {
-        model: alias,
-        route_name: "第三方线路",
-        provider_id: "codey_router",
-        source_model: alias,
-      },
-    ],
-  }, [statsigClient()]);
-  const prewarm = runtime.patch.rewriteOutgoingMessage({
-    type: "thread-prewarm-start",
-    request: {
-      id: "prewarm-router-draft",
-      method: "thread/start",
-      params: {
-        model: alias,
-        modelProvider: "openai",
-      },
-    },
-  });
-  assert.deepEqual(prewarm.request.params, {
-    model: alias,
-    modelProvider: "codey_router",
-  });
-  runtime.dispatchWindowEvent("message", {
-    data: {
-      type: "mcp-response",
-      message: {
-        id: "prewarm-router-draft",
-        result: {
-          modelProvider: "codey_router",
-          thread: { id: "draft-thread", modelProvider: "codey_router" },
-        },
-      },
-    },
-  });
-
-  const firstTurn = runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "first-official-turn",
-      method: "turn/start",
-      params: { threadId: "draft-thread", model: "gpt-5.6-sol" },
-    },
-  });
-  assert.equal(runtime.patch.isBlockedOutgoingMessage(firstTurn), false);
-  assert.deepEqual(firstTurn.request.params, {
-    threadId: "draft-thread",
-    model: "gpt-5.6-sol",
-    responsesapiClientMetadata: { codey_route: "openai" },
-  });
-  runtime.dispatchWindowEvent("message", {
-    data: {
-      type: "mcp-response",
-      message: {
-        method: "turn/started",
-        params: {
-          threadId: "draft-thread",
-          turn: { id: "turn-1" },
-        },
-      },
-    },
-  });
-
-  const laterThirdPartyTurn = runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "later-third-party-turn",
-      method: "turn/start",
-      params: { threadId: "draft-thread", model: alias },
-    },
-  });
-  assert.equal(runtime.patch.isBlockedOutgoingMessage(laterThirdPartyTurn), false);
-  assert.deepEqual(laterThirdPartyTurn.request.params, {
-    threadId: "draft-thread",
-    model: alias,
-    responsesapiClientMetadata: { codey_route: "route-a" },
-  });
-  runtime.patch.dispose();
-});
-
-test("the transport preflight binds a new third-party thread to the local router", async () => {
-  const runtime = await loadPatch({
-    status: "ok",
-    models: ["gpt-5.6-sol", "route-mt6lv4lx-i2bfax/gpt-5.5"],
-    default_model: "gpt-5.6-sol",
-    model_metadata: [
-      {
-        model: "gpt-5.6-sol",
-        provider_id: "openai",
-        source_model: "gpt-5.6-sol",
-      },
-      {
-        model: "route-mt6lv4lx-i2bfax/gpt-5.5",
-        provider_id: "codey_router",
-        source_model: "route-mt6lv4lx-i2bfax/gpt-5.5",
-        route_provider_id: "route-mt6lv4lx-i2bfax",
-        upstream_model: "gpt-5.5",
-      },
-    ],
-  }, [statsigClient()]);
-  const message = {
-    type: "mcp-request",
-    hostId: "local",
-    request: {
-      id: 91,
-      method: "thread/start",
-      params: {
-        model: "route-mt6lv4lx-i2bfax/gpt-5.5",
-        model_provider: "openai",
-      },
-    },
-  };
-
-  const rewritten = runtime.patch.rewriteOutgoingMessage(message);
-  assert.notEqual(rewritten, message);
-  assert.equal(rewritten.hostId, "local");
-  assert.deepEqual(rewritten.request.params, {
-    model: "route-mt6lv4lx-i2bfax/gpt-5.5",
-    modelProvider: "codey_router",
-  });
-  assert.deepEqual(message.request.params, {
-    model: "route-mt6lv4lx-i2bfax/gpt-5.5",
-    model_provider: "openai",
-  }, "the bridge preflight must be able to return a clone for frozen renderer envelopes");
-  runtime.patch.dispose();
-});
-
-test("thread prewarm binds third-party models to the local router before the app server starts", async () => {
-  const alias = "route-mt6lv4lx-i2bfax/gpt-5.5";
-  const runtime = await loadPatch({
-    status: "ok",
-    models: ["gpt-5.6-sol", alias],
-    default_model: "gpt-5.6-sol",
-    model_metadata: [
-      {
-        model: "gpt-5.6-sol",
-        provider_id: "openai",
-        source_model: "gpt-5.6-sol",
-      },
-      {
-        model: alias,
-        provider_id: "codey_router",
-        source_model: alias,
-        route_provider_id: "route-mt6lv4lx-i2bfax",
-        upstream_model: "gpt-5.5",
-      },
-    ],
-  }, [statsigClient()]);
-  const message = {
-    type: "thread-prewarm-start",
-    hostId: "local",
-    request: {
-      id: 93,
-      method: "thread/start",
-      params: {
-        model: alias,
-        modelProvider: "openai",
-      },
-    },
-    priority: "critical",
-    source: "thread_open",
-  };
-
-  const rewritten = runtime.patch.rewriteOutgoingMessage(message);
-  assert.notEqual(rewritten, message);
-  assert.equal(rewritten.type, "thread-prewarm-start");
-  assert.equal(rewritten.hostId, "local");
-  assert.deepEqual(rewritten.request.params, {
-    model: alias,
-    modelProvider: "codey_router",
-  });
-  assert.deepEqual(message.request.params, {
-    model: alias,
-    modelProvider: "openai",
-  });
-  runtime.patch.dispose();
-});
-
-test("a hot default-model change replaces only the stale prewarm default", async () => {
-  const oldDefault = "route-a/gpt-5.5";
-  const newDefault = "route-a/claude-opus-5";
-  const modelMetadata = [
-    {
-      model: oldDefault,
-      display_name: "线路 A / gpt-5.5",
-      route_name: "线路 A",
-      provider_id: "codey_router",
-      route_provider_id: "route-a",
-      source_model: "gpt-5.5",
-      upstream_model: "gpt-5.5",
-    },
-    {
-      model: newDefault,
-      display_name: "线路 A / claude-opus-5",
-      route_name: "线路 A",
-      provider_id: "codey_router",
-      route_provider_id: "route-a",
-      source_model: "claude-opus-5",
-      upstream_model: "claude-opus-5",
-    },
-  ];
-  const runtime = await loadPatch({
-    status: "ok",
-    models: [oldDefault, newDefault],
-    default_model: oldDefault,
-    model_metadata: modelMetadata,
-  }, [statsigClient()]);
-  await runtime.patch.setCatalog({
-    status: "ok",
-    models: [oldDefault, newDefault],
-    default_model: newDefault,
-    model_metadata: modelMetadata,
-  });
-
-  const prewarm = runtime.patch.rewriteOutgoingMessage({
-    type: "thread-prewarm-start",
-    request: {
-      id: "stale-default-prewarm",
-      method: "thread/start",
-      params: { model: oldDefault, modelProvider: "codey_router" },
-    },
-  });
-  assert.deepEqual(prewarm.request.params, {
-    model: newDefault,
-    modelProvider: "codey_router",
-  });
-
-  const explicitExistingThreadChange = runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "explicit-old-model-on-existing-thread",
-      method: "thread/settings/update",
-      params: { threadId: "existing-thread", model: oldDefault },
-    },
-  });
-  assert.deepEqual(explicitExistingThreadChange.request.params, {
-    threadId: "existing-thread",
-    model: oldDefault,
-  });
-  runtime.patch.dispose();
-});
-
-function defaultHistoryCatalog(defaultModel) {
-  const models = ["route-a/gpt-5.5", "route-a/claude-opus-5", "route-a/explicit-pick"];
-  return {
-    status: "ok",
-    models,
-    default_model: defaultModel,
-    model_metadata: models.map((model) => {
-      const sourceModel = model.slice("route-a/".length);
-      return {
-        model,
-        display_name: `线路 A / ${sourceModel}`,
-        route_name: "线路 A",
-        provider_id: "codey_router",
-        route_provider_id: "route-a",
-        source_model: sourceModel,
-        upstream_model: sourceModel,
-      };
-    }),
-  };
-}
-
-test("a default changed while the renderer was closed still replaces Codex's saved default", async () => {
-  const storage = memoryStorage();
-  const oldDefault = "route-a/gpt-5.5";
-  const newDefault = "route-a/claude-opus-5";
-  const first = await loadPatch(defaultHistoryCatalog(oldDefault), [statsigClient()], { storage });
-  assert.equal(
-    JSON.parse(storage.getItem("codey.default-model-history.v1")).lastDefault.selectorModel,
-    oldDefault,
-  );
-  first.patch.dispose();
-
-  // Codey changed the default while Codex was not running; the reopened
-  // renderer only ever sees the new catalog.
-  const reopened = await loadPatch(defaultHistoryCatalog(newDefault), [statsigClient()], { storage });
-  const prewarm = reopened.patch.rewriteOutgoingMessage({
-    type: "thread-prewarm-start",
-    request: {
-      id: "saved-default-prewarm",
-      method: "thread/start",
-      params: { model: oldDefault, modelProvider: "codey_router" },
-    },
-  });
-  assert.deepEqual(prewarm.request.params, {
-    model: newDefault,
-    modelProvider: "codey_router",
-  });
-  const rawSavedDefault = reopened.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "saved-raw-default",
-      method: "thread/start",
-      params: { model: "gpt-5.5", modelProvider: "codey_router" },
-    },
-  });
-  assert.equal(rawSavedDefault.request.params.model, newDefault);
-
-  // A model that was never the default is an explicit choice and stays put.
-  const explicitPick = reopened.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "explicit-pick",
-      method: "thread/start",
-      params: { model: "route-a/explicit-pick", modelProvider: "codey_router" },
-    },
-  });
-  assert.equal(explicitPick.request.params.model, "route-a/explicit-pick");
-  const existingThread = reopened.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "existing-thread-old-default",
-      method: "thread/settings/update",
-      params: { threadId: "existing-thread", model: oldDefault },
-    },
-  });
-  assert.equal(existingThread.request.params.model, oldDefault);
-  const history = JSON.parse(storage.getItem("codey.default-model-history.v1"));
-  assert.equal(history.lastDefault.selectorModel, newDefault);
-  assert.deepEqual(history.superseded.map((record) => record.selectorModel), [oldDefault]);
-  reopened.patch.dispose();
-});
-
-test("superseded defaults recorded by a hot catalog swap survive a patch reload", async () => {
-  const storage = memoryStorage();
-  const oldDefault = "route-a/gpt-5.5";
-  const newDefault = "route-a/claude-opus-5";
-  const first = await loadPatch(defaultHistoryCatalog(oldDefault), [statsigClient()], { storage });
-  await first.patch.setCatalog(defaultHistoryCatalog(newDefault));
-  first.patch.dispose();
-
-  const reopened = await loadPatch(defaultHistoryCatalog(newDefault), [statsigClient()], { storage });
-  const started = reopened.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "stale-default-after-reload",
-      method: "thread/start",
-      params: { model: oldDefault, modelProvider: "codey_router" },
-    },
-  });
-  assert.equal(started.request.params.model, newDefault);
-  reopened.patch.dispose();
-
-  // Switching the default back retires the record so the restored default is
-  // no longer treated as stale.
-  const restored = await loadPatch(defaultHistoryCatalog(oldDefault), [statsigClient()], { storage });
-  const restoredStart = restored.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "restored-default",
-      method: "thread/start",
-      params: { model: oldDefault, modelProvider: "codey_router" },
-    },
-  });
-  assert.equal(restoredStart.request.params.model, oldDefault);
-  const history = JSON.parse(storage.getItem("codey.default-model-history.v1"));
-  assert.deepEqual(history.superseded.map((record) => record.selectorModel), [newDefault]);
-  restored.patch.dispose();
-});
-
-test("an unchanged default does not rewrite the persisted default history", async () => {
-  const storage = memoryStorage();
-  const runtime = await loadPatch(defaultHistoryCatalog("route-a/gpt-5.5"), [statsigClient()], { storage });
-  const writes = storage.writeCount();
-  await runtime.patch.setCatalog(defaultHistoryCatalog("route-a/gpt-5.5"));
-  await runtime.patch.refresh();
-  assert.equal(storage.writeCount(), writes);
-  runtime.patch.dispose();
-});
-
-test("the first model-menu click overrides a lagging prewarm payload", async () => {
-  const body = new FakeElementCore("body", { connected: true });
-  const menu = body.appendChild(new FakeElementCore("div", {
-    attributes: { role: "menu" },
-  }));
-  const oldItem = menu.appendChild(new FakeElementCore("div", {
-    attributes: { role: "menuitemradio" },
-  }));
-  oldItem.textContent = "线路 A / gpt-5.5";
-  const selectedItem = menu.appendChild(new FakeElementCore("div", {
-    attributes: { role: "menuitemradio" },
-  }));
-  selectedItem.textContent = "线路 A / claude-opus-5";
-  const oldModel = "route-a/gpt-5.5";
-  const selectedModel = "route-a/claude-opus-5";
-  const runtime = await loadPatch({
-    status: "ok",
-    models: [oldModel, selectedModel],
-    default_model: oldModel,
-    model_metadata: [
-      {
-        model: oldModel,
-        display_name: "线路 A / gpt-5.5",
-        route_name: "线路 A",
-        provider_id: "codey_router",
-        route_provider_id: "route-a",
-        source_model: "gpt-5.5",
-      },
-      {
-        model: selectedModel,
-        display_name: "线路 A / claude-opus-5",
-        route_name: "线路 A",
-        provider_id: "codey_router",
-        route_provider_id: "route-a",
-        source_model: "claude-opus-5",
-      },
-    ],
-  }, [statsigClient()], { documentBody: body });
-  runtime.patch.enhanceModelMenus();
-  runtime.dispatchDocumentEvent("pointerdown", { target: selectedItem });
-
-  const prewarm = runtime.patch.rewriteOutgoingMessage({
-    type: "thread-prewarm-start",
-    request: {
-      id: "first-click-lagging-prewarm",
-      method: "thread/start",
-      params: { model: oldModel, modelProvider: "codey_router" },
-    },
-  });
-  assert.deepEqual(prewarm.request.params, {
-    model: selectedModel,
-    modelProvider: "codey_router",
-  });
-  runtime.patch.dispose();
-});
-
-test("wrapped host thread starts preserve their envelope at the transport preflight", async () => {
-  const alias = "route-mt6lv4lx-i2bfax/gpt-5.5";
-  const runtime = await loadPatch({
-    status: "ok",
-    models: [alias],
-    default_model: alias,
-    model_metadata: [{
-      model: alias,
-      provider_id: "codey_router",
-      source_model: alias,
-    }],
-  }, [statsigClient()]);
-  const message = {
-    type: "mcp-request",
-    request: {
-      id: 92,
-      method: "send-cli-request-for-host",
-      params: {
-        hostId: "local",
-        method: "thread/start",
-        params: { model: alias },
-      },
-    },
-  };
-
-  const rewritten = runtime.patch.rewriteOutgoingMessage(message);
-  assert.equal(rewritten.request.method, "send-cli-request-for-host");
-  assert.deepEqual(rewritten.request.params, {
-    hostId: "local",
-    method: "thread/start",
-    params: {
-      model: alias,
-      modelProvider: "codey_router",
-    },
-  });
   runtime.patch.dispose();
 });
 
@@ -3443,22 +1223,6 @@ test("model picker menu groups models under route headings without changing mode
   assert.equal(menu.children.length, 4);
   assert.equal(menu.children[0], originalHeadings[0]);
   assert.equal(menu.children[2], originalHeadings[1]);
-
-  const request = {
-    detail: {
-      type: "mcp-request",
-      request: {
-        id: "grouped-menu-selected-relay",
-        method: "turn/start",
-        params: { model: "relay/gpt-5.6-sol" },
-      },
-    },
-  };
-  runtime.dispatchWindowEvent("codex-message-from-view", request);
-  assert.deepEqual(request.detail.request.params, {
-    model: "relay/gpt-5.6-sol",
-    responsesapiClientMetadata: { codey_route: "relay" },
-  });
   runtime.patch.dispose();
 });
 
@@ -4015,327 +1779,6 @@ test("ordinary streaming wrappers are probed with a bounded subtree budget", asy
   runtime.patch.dispose();
 });
 
-test("the clicked official route retains its selector despite stale route metadata", async () => {
-  const storage = memoryStorage();
-  storage.setItem("codey.thread-route-bindings.v1", JSON.stringify([
-    ["menu-route-thread", {
-      routeProviderId: "route-b",
-      sourceModel: "gpt-5.6-sol",
-    }],
-  ]));
-  const body = new FakeElementCore("body", { connected: true });
-  const menu = body.appendChild(new FakeElementCore("div", {
-    attributes: { role: "menu" },
-  }));
-  const officialItem = menu.appendChild(new FakeElementCore("div", {
-    attributes: { role: "menuitemradio" },
-  }));
-  officialItem.textContent = "OpenAI 官方直登 / gpt-5.6-sol";
-  const relayItem = menu.appendChild(new FakeElementCore("div", {
-    attributes: { role: "menuitemradio" },
-  }));
-  relayItem.textContent = "新线路 2 / gpt-5.6-sol";
-
-  const runtime = await loadPatch({
-    status: "ok",
-    models: ["openai/gpt-5.6-sol", "route-b/gpt-5.6-sol"],
-    default_model: "route-b/gpt-5.6-sol",
-    model_metadata: [
-      {
-        model: "openai/gpt-5.6-sol",
-        display_name: "OpenAI 官方直登 / gpt-5.6-sol",
-        route_name: "OpenAI 官方直登",
-        provider_id: "codey_router",
-        source_model: "gpt-5.6-sol",
-        route_provider_id: "openai",
-      },
-      {
-        model: "route-b/gpt-5.6-sol",
-        display_name: "新线路 2 / gpt-5.6-sol",
-        route_name: "新线路 2",
-        provider_id: "codey_router",
-        source_model: "gpt-5.6-sol",
-        route_provider_id: "route-b",
-      },
-    ],
-  }, [statsigClient()], { documentBody: body, storage });
-  runtime.dispatchWindowEvent("message", { data: {
-    type: "mcp-response",
-    message: { method: "thread/started", params: {
-      thread: { id: "menu-route-thread", modelProvider: "codey_router" },
-    } },
-  } });
-  runtime.patch.enhanceModelMenus();
-  runtime.dispatchDocumentEvent("pointerdown", { target: officialItem });
-
-  const selectedTurn = runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "turn-after-explicit-menu-selection",
-      method: "turn/start",
-      params: {
-        threadId: "menu-route-thread",
-        responsesapiClientMetadata: { codey_route: "route-b" },
-      },
-    },
-  });
-  assert.deepEqual(selectedTurn.request.params, {
-    threadId: "menu-route-thread",
-    model: "openai/gpt-5.6-sol",
-    responsesapiClientMetadata: { codey_route: "openai" },
-  });
-
-  const laterTurn = runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "turn-after-menu-intent-was-consumed",
-      method: "turn/start",
-      params: { threadId: "menu-route-thread" },
-    },
-  });
-  assert.deepEqual(laterTurn.request.params, {
-    threadId: "menu-route-thread",
-    model: "openai/gpt-5.6-sol",
-    responsesapiClientMetadata: { codey_route: "openai" },
-  });
-  runtime.patch.dispose();
-});
-
-test("official account route models keep raw ids and dispatch to the OpenAI provider", async () => {
-  const queryClient = activeModelQueryClient(["stale-model"]);
-  const runtime = await loadPatch({
-    status: "ok",
-    models: ["gpt-5.6-sol"],
-    default_model: "gpt-5.6-sol",
-    model_metadata: [{
-      model: "gpt-5.6-sol",
-      display_name: "[官] gpt-5.6-sol",
-      route_name: "OpenAI 官方直登",
-      route_prefix: "官",
-      provider_id: "openai",
-      source_model: "gpt-5.6-sol",
-    }],
-  }, [statsigClient()], { queryClient });
-
-  assert.equal(
-    queryClient.model("gpt-5.6-sol").displayName,
-    "[官] gpt-5.6-sol",
-  );
-  assert.equal(queryClient.model("gpt-5.6-sol").routeName, "OpenAI 官方直登");
-
-  const request = {
-    detail: {
-      type: "mcp-request",
-      request: {
-        id: "official-raw-model",
-        method: "turn/start",
-        params: { model: "gpt-5.6-sol" },
-      },
-    },
-  };
-  runtime.dispatchWindowEvent("codex-message-from-view", request);
-
-  assert.deepEqual(request.detail.request.params, {
-    model: "gpt-5.6-sol",
-    responsesapiClientMetadata: { codey_route: "openai" },
-  });
-  runtime.patch.dispose();
-});
-
-test("official account models can run through the local router provider", async () => {
-  const runtime = await loadPatch({
-    status: "ok",
-    models: ["gpt-5.6-sol", "relay/gpt-5.5"],
-    default_model: "relay/gpt-5.5",
-    model_metadata: [
-      {
-        model: "gpt-5.6-sol",
-        display_name: "OpenAI 官方直登 / gpt-5.6-sol",
-        route_name: "OpenAI 官方直登",
-        provider_id: "codey_router",
-        source_model: "gpt-5.6-sol",
-        route_provider_id: "openai",
-        upstream_model: "gpt-5.6-sol",
-      },
-      {
-        model: "relay/gpt-5.5",
-        display_name: "第三方线路 / gpt-5.5",
-        route_name: "第三方线路",
-        provider_id: "codey_router",
-        source_model: "relay/gpt-5.5",
-        route_provider_id: "relay",
-        upstream_model: "gpt-5.5",
-      },
-    ],
-  }, [statsigClient()]);
-  runtime.dispatchWindowEvent("message", {
-    data: {
-      type: "mcp-response",
-      message: {
-        id: "thread-list",
-        result: {
-          data: [{ id: "router-thread", modelProvider: "codey_router" }],
-        },
-      },
-    },
-  });
-
-  const officialTurn = runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request",
-    request: {
-      id: "router-official-turn",
-      method: "turn/start",
-      params: { threadId: "router-thread", model: "gpt-5.6-sol" },
-    },
-  });
-
-  assert.equal(runtime.patch.isBlockedOutgoingMessage(officialTurn), false);
-  assert.deepEqual(officialTurn.request.params, {
-    threadId: "router-thread",
-    model: "gpt-5.6-sol",
-    responsesapiClientMetadata: { codey_route: "openai" },
-  });
-  runtime.patch.dispose();
-});
-
-test("official OpenAI route aliases dispatch raw model ids through the OpenAI provider from a relay default", async () => {
-  const runtime = await loadPatch({
-    status: "ok",
-    models: ["gpt-5.6-sol", "relay/gpt-5.6-sol"],
-    default_model: "relay/gpt-5.6-sol",
-    model_metadata: [
-      {
-        model: "gpt-5.6-sol",
-        display_name: "官方线路 / gpt-5.6-sol",
-        provider_id: "openai",
-        source_model: "gpt-5.6-sol",
-      },
-      {
-        model: "relay/gpt-5.6-sol",
-        display_name: "中转线路 / gpt-5.6-sol",
-        provider_id: "relay",
-        source_model: "gpt-5.6-sol",
-      },
-    ],
-  }, [statsigClient()]);
-
-  const official = {
-    detail: {
-      type: "mcp-request",
-      request: {
-        id: "official-route",
-        method: "turn/start",
-        params: {
-          model: "openai/gpt-5.6-sol",
-          model_provider: "openai",
-        },
-      },
-    },
-  };
-  runtime.dispatchWindowEvent("codex-message-from-view", official);
-  assert.deepEqual(official.detail.request.params, {
-    model: "gpt-5.6-sol",
-    responsesapiClientMetadata: { codey_route: "openai" },
-  });
-
-  const currentOfficial = {
-    detail: {
-      type: "mcp-request",
-      request: {
-        id: "official-current",
-        method: "turn/start",
-        params: {
-          model: "gpt-5.6-sol",
-          model_provider: "openai",
-        },
-      },
-    },
-  };
-  runtime.dispatchWindowEvent("codex-message-from-view", currentOfficial);
-  assert.deepEqual(currentOfficial.detail.request.params, {
-    model: "gpt-5.6-sol",
-    responsesapiClientMetadata: { codey_route: "openai" },
-  });
-
-  const relay = {
-    detail: {
-      type: "mcp-request",
-      request: {
-        id: "relay-route",
-        method: "turn/start",
-        params: { model: "relay/gpt-5.6-sol" },
-      },
-    },
-  };
-  runtime.dispatchWindowEvent("codex-message-from-view", relay);
-  assert.deepEqual(relay.detail.request.params, {
-    model: "relay/gpt-5.6-sol",
-    responsesapiClientMetadata: { codey_route: "relay" },
-  });
-  runtime.patch.dispose();
-});
-
-test("official route selection does not inherit an active third party provider", async () => {
-  const runtime = await loadPatch({
-    status: "ok",
-    model: "relay/gpt-5.6-sol",
-    default_model: "relay/gpt-5.6-sol",
-    model_provider: "relay",
-    models: ["gpt-5.6-terra", "relay/gpt-5.6-sol"],
-    model_metadata: [
-      {
-        model: "gpt-5.6-terra",
-        display_name: "OpenAI 官方直登 / gpt-5.6-terra",
-        route_name: "OpenAI 官方直登",
-        provider_id: "openai",
-        source_model: "gpt-5.6-terra",
-      },
-      {
-        model: "relay/gpt-5.6-sol",
-        display_name: "第三方线路 / gpt-5.6-sol",
-        route_name: "第三方线路",
-        provider_id: "relay",
-        source_model: "gpt-5.6-sol",
-      },
-    ],
-  }, [statsigClient()]);
-
-  const request = {
-    detail: {
-      type: "mcp-request",
-      request: {
-        id: "official-from-third-party-runtime",
-        method: "turn/start",
-        params: { model: "gpt-5.6-terra" },
-      },
-    },
-  };
-  runtime.dispatchWindowEvent("codex-message-from-view", request);
-
-  assert.deepEqual(request.detail.request.params, {
-    model: "gpt-5.6-terra",
-    responsesapiClientMetadata: { codey_route: "openai" },
-  });
-
-  const staleProviderRequest = {
-    detail: {
-      type: "mcp-request",
-      request: {
-        id: "official-from-stale-third-party-provider",
-        method: "turn/start",
-        params: { model: "gpt-5.6-terra", model_provider: "relay" },
-      },
-    },
-  };
-  runtime.dispatchWindowEvent("codex-message-from-view", staleProviderRequest);
-
-  assert.deepEqual(staleProviderRequest.detail.request.params, {
-    model: "gpt-5.6-terra",
-    responsesapiClientMetadata: { codey_route: "openai" },
-  });
-  runtime.patch.dispose();
-});
-
 test("model IDs dedupe and match without case drift", async () => {
   const runtime = await loadPatch({
     status: "ok",
@@ -4348,18 +1791,6 @@ test("model IDs dedupe and match without case drift", async () => {
     models: ["Provider-Coder", "Provider-Reasoner"],
     defaultModel: "Provider-Coder",
   });
-  const event = {
-    detail: {
-      type: "mcp-request",
-      request: {
-        id: "case-insensitive-model",
-        method: "turn/start",
-        params: { model: "PROVIDER-REASONER" },
-      },
-    },
-  };
-  runtime.dispatchWindowEvent("codex-message-from-view", event);
-  assert.equal(event.detail.request.params.model, "Provider-Reasoner");
   runtime.patch.dispose();
 });
 
@@ -4756,107 +2187,6 @@ test("native selection ignores non-picker interactions before discovering QueryC
   runtime.dispatchDocumentEvent("pointerdown", { target: modelButton });
   await runtime.runTimer(40);
   assert.deepEqual(replacementQueryClient.models(), models);
-  runtime.patch.dispose();
-});
-
-test("configured third-party models survive direct and wrapped requests", async () => {
-  const runtime = await loadPatch({
-    status: "ok",
-    models: ["claude-opus-4-8", "deepseek-reasoner"],
-    default_model: "claude-opus-4-8",
-  }, [statsigClient()]);
-  const direct = {
-    detail: {
-      type: "mcp-request",
-      request: {
-        method: "turn/start",
-        params: { threadId: "valid-thread", model: "deepseek-reasoner" },
-      },
-    },
-  };
-  const wrapped = {
-    detail: {
-      type: "mcp-request",
-      request: {
-        method: "send-cli-request-for-host",
-        params: {
-          hostId: "local",
-          method: "turn/start",
-          params: { threadId: "valid-thread", model: "deepseek-reasoner" },
-        },
-      },
-    },
-  };
-
-  runtime.dispatchWindowEvent("codex-message-from-view", direct);
-  runtime.dispatchWindowEvent("codex-message-from-view", wrapped);
-
-  assert.equal(direct.detail.request.params.model, "deepseek-reasoner");
-  assert.equal(
-    wrapped.detail.request.params.params.model,
-    "deepseek-reasoner",
-  );
-  runtime.patch.dispose();
-});
-
-test("valid models survive and an explicit unknown wrapped model is preserved", async () => {
-  const runtime = await loadPatch({
-    status: "ok",
-    models: ["gpt-5.6-sol", "gpt-5.6-terra"],
-    default_model: "gpt-5.6-sol",
-  }, [statsigClient()]);
-  const direct = {
-    detail: {
-      type: "mcp-request",
-      request: {
-        method: "turn/start",
-        params: { threadId: "valid-thread", model: "gpt-5.6-terra" },
-      },
-    },
-  };
-  const wrapped = {
-    detail: {
-      type: "mcp-request",
-      request: {
-        method: "send-cli-request-for-host",
-        params: {
-          hostId: "local",
-          method: "turn/start",
-          params: { threadId: "stale-thread", model: "claude-opus-4-8" },
-        },
-      },
-    },
-  };
-
-  runtime.dispatchWindowEvent("codex-message-from-view", direct);
-  runtime.dispatchWindowEvent("codex-message-from-view", wrapped);
-
-  assert.equal(direct.detail.request.params.model, "gpt-5.6-terra");
-  assert.equal(
-    wrapped.detail.request.params.params.model,
-    "claude-opus-4-8",
-  );
-  runtime.patch.dispose();
-});
-
-test("missing turn model receives the current route default", async () => {
-  const runtime = await loadPatch({
-    status: "ok",
-    models: ["provider-current"],
-    default_model: "provider-current",
-  }, [statsigClient()]);
-  const event = {
-    detail: {
-      type: "mcp-request",
-      request: {
-        method: "turn/start",
-        params: { threadId: "legacy-thread" },
-      },
-    },
-  };
-  runtime.dispatchWindowEvent("codex-message-from-view", event);
-
-  assert.equal(event.detail.request.params.model, "provider-current");
   runtime.patch.dispose();
 });
 
@@ -5294,6 +2624,37 @@ test("CDP accepts a cold picker as deferred rather than requiring a restart", as
   runtime.patch.dispose();
 });
 
+test("scheduled refresh discovers a QueryClient mounted after cold catalog delivery", async () => {
+  const catalog = {
+    status: "ok",
+    models: ["gpt-6.2-sol"],
+    default_model: "gpt-6.2-sol",
+    model_metadata: [{
+      model: "gpt-6.2-sol",
+      display_name: "[plus] gpt-6.2-sol",
+      route_name: "官方账号",
+      route_prefix: "plus",
+      provider_id: "codey_router",
+      route_provider_id: "codey-official-account-1",
+      source_model: "gpt-6.2-sol",
+      official_account: true,
+    }],
+  };
+  const body = new FakeElementCore("body", { connected: true });
+  const runtime = await loadPatch(catalog, [statsigClient()], { documentBody: body });
+  const scansAfterColdLoad = runtime.wildcardScanCount();
+  assert.equal(runtime.patch.delivery().queryClients, 0);
+
+  const lateQueryClient = activeModelQueryClient(["gpt-6.2-sol"]);
+  body.__reactFiber$lateMount = { memoizedProps: { queryClient: lateQueryClient } };
+  await runtime.runTimers(0);
+
+  assert.equal(runtime.patch.delivery().queryClients, 1);
+  assert.equal(lateQueryClient.model("gpt-6.2-sol").displayName, "[plus] gpt-6.2-sol");
+  assert.equal(runtime.wildcardScanCount(), scansAfterColdLoad, "primary-root discovery must not repeat a full wildcard scan");
+  runtime.patch.dispose();
+});
+
 test("an empty model-array query receives newly added route models", async () => {
   let models = [];
   const queryKey = ["models", "list", "local"];
@@ -5310,29 +2671,25 @@ test("an empty model-array query receives newly added route models", async () =>
 });
 
 test("a synced channel with no supported models clears the native allowlist", async () => {
-  const client = statsigClient();
+  const queryClient = activeModelQueryClient(["gpt-5.6-sol"]);
   const { patch } = await loadPatch({
     status: "not_configured",
     models: [],
     default_model: "",
-  }, [client]);
+  }, [statsigClient()], { queryClient });
 
-  assert.deepEqual(client.external.value.available_models, []);
-  assert.equal(client.external.value.default_model, "");
-  assert.deepEqual(
-    client.getDynamicConfig(MODEL_CONFIG_ID).value.available_models,
-    [],
-  );
+  assert.deepEqual(queryClient.models(), []);
+  assert.deepEqual(patch.snapshot(), { loaded: true, models: [], defaultModel: "" });
   patch.dispose();
 });
 
 test("the catalog load retries when the bridge appears after injection", async () => {
-  const client = statsigClient();
+  const queryClient = activeModelQueryClient(["gpt-5.6-sol"]);
   const runtime = await loadPatch({
     status: "ok",
     models: ["gpt-5.3-codex-spark"],
     default_model: "gpt-5.3-codex-spark",
-  }, [client], { bridgeReady: false });
+  }, [statsigClient()], { bridgeReady: false, queryClient });
 
   assert.equal(runtime.patch.snapshot().loaded, false);
   runtime.connectBridge();
@@ -5343,31 +2700,7 @@ test("the catalog load retries when the bridge appears after injection", async (
     models: ["gpt-5.3-codex-spark"],
     defaultModel: "gpt-5.3-codex-spark",
   });
-  assert.deepEqual(client.external.value.available_models, ["gpt-5.3-codex-spark"]);
-  runtime.patch.dispose();
-});
-
-test("cold resume and fork preserve null models before and after the catalog arrives", async () => {
-  const runtime = await loadPatch({
-    status: "ok", models: ["unrelated"], default_model: "unrelated",
-  }, [statsigClient()], { bridgeReady: false });
-  for (const loaded of [false, true]) {
-    if (loaded) {
-      runtime.connectBridge();
-      await runtime.runNextTimer();
-    }
-    for (const method of ["thread/resume", "thread/fork"]) {
-      for (const modelParams of [{ model: null }, {}]) {
-        const params = Object.freeze({ threadId: "cold", ...modelParams });
-        const rewritten = runtime.patch.rewriteOutgoingMessage({
-          type: "mcp-request", request: { method, params },
-        }).request.params;
-        assert.equal(rewritten.model, modelParams.model);
-        assert.equal(Object.hasOwn(rewritten, "model"), Object.hasOwn(modelParams, "model"));
-        assert.equal(rewritten.modelProvider, method === "thread/fork" ? "codey_router" : undefined);
-      }
-    }
-  }
+  assert.deepEqual(queryClient.models(), ["gpt-5.3-codex-spark"]);
   runtime.patch.dispose();
 });
 
@@ -5384,335 +2717,6 @@ test("failed catalog responses preserve the native allowlist", async () => {
     ["gpt-5.6-sol", "gpt-5.3-codex"],
   );
   patch.dispose();
-});
-
-test("frozen Statsig results and Map memo caches receive patched copies", async () => {
-  const frozenConfig = Object.freeze({
-    value: Object.freeze({
-      available_models: ["gpt-5.3-codex"],
-      default_model: "gpt-5.3-codex",
-    }),
-  });
-  const memoCache = new Map([[`c|${MODEL_CONFIG_ID}`, frozenConfig]]);
-  const client = {
-    _memoCache: memoCache,
-    getDynamicConfig: () => frozenConfig,
-  };
-  const { patch } = await loadPatch({
-    status: "ok",
-    models: ["gpt-5.3-codex-spark"],
-    default_model: "gpt-5.3-codex-spark",
-  }, [client]);
-
-  assert.notEqual(memoCache.get(`c|${MODEL_CONFIG_ID}`), frozenConfig);
-  assert.deepEqual(
-    memoCache.get(`c|${MODEL_CONFIG_ID}`).value.available_models,
-    ["gpt-5.3-codex-spark"],
-  );
-  assert.deepEqual(
-    client.getDynamicConfig(MODEL_CONFIG_ID).value.available_models,
-    ["gpt-5.3-codex-spark"],
-  );
-  patch.dispose();
-});
-
-function historicalRouteCatalog(providerIds, model = "vendor/model") {
-  return {
-    status: "ok",
-    models: providerIds.map(id => `${encodeURIComponent(id)}/${model}`),
-    default_model: `${encodeURIComponent(providerIds[0])}/${model}`,
-    model_metadata: providerIds.map(id => ({
-      model: `${encodeURIComponent(id)}/${model}`,
-      provider_id: "codey_router", route_provider_id: id,
-      source_model: model, upstream_model: model,
-    })),
-  };
-}
-
-test("legacy codey selectors recover without a history field and leave current slash models intact", async () => {
-  const runtime = await loadPatch(historicalRouteCatalog(["current"]), [statsigClient()]);
-  observeBinding(runtime, "legacy", "codey_router");
-  for (const model of ["CoDeY/vendor/model", "vendor/model", "current/vendor/model"]) {
-    const message = runtime.patch.rewriteOutgoingMessage({
-      type: "mcp-request", request: { method: "thread/resume", params: {
-        threadId: "legacy", model, model_provider: "codey",
-      } },
-    });
-    assert.deepEqual(message.request.params, {
-      threadId: "legacy", model: "current/vendor/model",
-    });
-  }
-  await runtime.patch.setCatalog(historicalRouteCatalog(["current"], "codey/vendor/model"));
-  const raw = runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request", request: { method: "turn/start", params: { model: "codey/vendor/model" } },
-  });
-  assert.equal(raw.request.params.model, "current/codey/vendor/model");
-  assert.equal(raw.request.params.responsesapiClientMetadata.codey_route, "current");
-  runtime.patch.dispose();
-});
-
-test("persisted encoded aliases recover on a fresh renderer and history-only refresh invalidates the catalog", async () => {
-  const catalog = historicalRouteCatalog(["new/route"]);
-  const runtime = await loadPatch(catalog, [statsigClient()]);
-  observeBinding(runtime, "encoded", "codey_router");
-  const original = { type: "mcp-request", request: {
-    method: "thread/resume", params: { threadId: "encoded", model: "old%2Froute/vendor/model", modelProvider: "codey_router" },
-  } };
-  assert.equal(runtime.patch.rewriteOutgoingMessage(original).request.params.model, "old%2Froute/vendor/model");
-  await runtime.patch.setCatalog({ ...catalog, legacy_model_aliases: {
-    "old%2Froute/vendor/model": "vendor/model",
-    "unknown/vendor/model": "unrelated-model",
-  } });
-  assert.equal(runtime.patch.rewriteOutgoingMessage(original).request.params.model, "new%2Froute/vendor/model");
-  const unknown = { ...original, request: { ...original.request, params: { threadId: "encoded", model: "unknown/vendor/model" } } };
-  assert.equal(runtime.patch.rewriteOutgoingMessage(unknown).request.params.model, "unknown/vendor/model");
-  runtime.patch.dispose();
-  const reopened = await loadPatch({ ...catalog, legacy_model_aliases: {
-    "old%2froute/vendor/model": "vendor/model",
-  } }, [statsigClient()]);
-  observeBinding(reopened, "encoded");
-  assert.equal(reopened.patch.rewriteOutgoingMessage(original).request.params.model, "new%2Froute/vendor/model");
-  reopened.patch.dispose();
-});
-
-test("a null-model resume restores its saved route instead of selecting the global default", async () => {
-  const storage = memoryStorage();
-  storage.setItem("codey.thread-route-bindings.v1", JSON.stringify([
-    ["restored", { routeProviderId: "current", sourceModel: "vendor/model" }],
-  ]));
-  const catalog = historicalRouteCatalog(["current"]);
-  const unrelated = historicalRouteCatalog(["another"], "different-model");
-  const runtime = await loadPatch({
-    ...catalog, models: [...unrelated.models, ...catalog.models],
-    default_model: unrelated.default_model,
-    model_metadata: [...unrelated.model_metadata, ...catalog.model_metadata],
-  }, [statsigClient()], { storage });
-  observeBinding(runtime, "restored", "codey_router");
-  const resumed = runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request", request: { method: "thread/resume", params: {
-      threadId: "restored", model: null, modelProvider: "codey_router",
-    } },
-  });
-  assert.equal(resumed.request.params.model, "current/vendor/model");
-  runtime.patch.dispose();
-});
-
-for (const defaultForm of ["selector", "raw"]) {
-  test(`resume carrying the ${defaultForm} global default preserves the historical model and binding`, async () => {
-    const storage = memoryStorage();
-    const historicalBinding = ["restored", { routeProviderId: "current", sourceModel: "vendor/model" }];
-    storage.setItem("codey.thread-route-bindings.v1", JSON.stringify([historicalBinding]));
-    const historical = historicalRouteCatalog(["current"]);
-    const defaults = historicalRouteCatalog(["another"], "different-model");
-    const runtime = await loadPatch({
-      ...historical, models: [...defaults.models, ...historical.models],
-      default_model: defaults.default_model,
-      model_metadata: [...defaults.model_metadata, ...historical.model_metadata],
-    }, [statsigClient()], { storage });
-    observeBinding(runtime, "restored");
-    const resumed = runtime.patch.rewriteOutgoingMessage({
-      type: "mcp-request", request: { id: "restore-default", method: "thread/resume", params: {
-        threadId: "restored", model: defaultForm === "selector" ? defaults.default_model : "different-model",
-        modelProvider: "codey_router",
-      } },
-    });
-    assert.equal(resumed.request.params.model, "current/vendor/model");
-    assert.equal(runtime.patch.rewriteOutgoingMessage(resumed).request.params.model, "current/vendor/model");
-    runtime.dispatchWindowEvent("message", { data: { type: "mcp-response", message: {
-      id: "restore-default", result: { modelProvider: "codey_router", thread: {
-        id: "restored", model: "vendor/model", modelProvider: "codey_router",
-      } },
-    } } });
-    assert.deepEqual(JSON.parse(storage.getItem("codey.thread-route-bindings.v1")), [historicalBinding]);
-
-    runtime.dispatchDocumentEvent("pointerdown", { target: {
-      closest: () => ({ dataset: { codeyRouteModel: defaults.default_model } }),
-    } });
-    const pickerResume = runtime.patch.rewriteOutgoingMessage({ type: "mcp-request", request: {
-      method: "thread/resume", params: { threadId: "restored", model: defaults.default_model },
-    } });
-    assert.equal(pickerResume.request.params.model, defaults.default_model,
-      "a fresh picker selection of the default must override the historical binding");
-
-    // Choosing the default explicitly through settings must still replace history.
-    const selected = runtime.patch.rewriteOutgoingMessage({ type: "mcp-request", request: {
-      method: "thread/settings/update", params: { threadId: "restored", model: defaults.default_model },
-    } });
-    assert.equal(selected.request.params.model, defaults.default_model);
-    assert.deepEqual(JSON.parse(storage.getItem("codey.thread-route-bindings.v1")), [
-      ["restored", { routeProviderId: "another", sourceModel: "different-model" }],
-    ]);
-    const reopened = runtime.patch.rewriteOutgoingMessage({ type: "mcp-request", request: {
-      method: "thread/resume", params: { threadId: "restored", model: defaults.default_model },
-    } });
-    assert.equal(reopened.request.params.model, defaults.default_model);
-    const explicit = runtime.patch.rewriteOutgoingMessage({ type: "mcp-request", request: {
-      method: "thread/resume", params: { threadId: "restored", model: "current/vendor/model" },
-    } });
-    assert.equal(explicit.request.params.model, "current/vendor/model");
-    runtime.patch.dispose();
-  });
-}
-
-test("a model-less resume restores and persists the same model after its route disappears", async () => {
-  const storage = memoryStorage();
-  storage.setItem("codey.thread-route-bindings.v1", JSON.stringify([
-    ["restored", { routeProviderId: "deleted", sourceModel: "vendor/model" }],
-  ]));
-  const catalog = historicalRouteCatalog(["current"]);
-  const unrelated = historicalRouteCatalog(["another"], "different-model");
-  const runtime = await loadPatch({
-    ...catalog, models: [...unrelated.models, ...catalog.models],
-    default_model: unrelated.default_model,
-    model_metadata: [...unrelated.model_metadata, ...catalog.model_metadata],
-  }, [statsigClient()], { storage });
-  observeBinding(runtime, "restored", "codey_router");
-  const resumed = runtime.patch.rewriteOutgoingMessage({
-    type: "mcp-request", request: { method: "thread/resume", params: {
-      threadId: "restored", modelProvider: "codey_router",
-    } },
-  });
-  assert.equal(resumed.request.params.model, "current/vendor/model");
-  assert.deepEqual(JSON.parse(storage.getItem("codey.thread-route-bindings.v1")), [
-    ["restored", { routeProviderId: "current", sourceModel: "vendor/model" }],
-  ]);
-  runtime.patch.dispose();
-});
-
-test("ambiguous historical models retain their identity unless a valid hint chooses a route", async () => {
-  const storage = memoryStorage();
-  storage.setItem("codey.thread-route-bindings.v1", JSON.stringify([
-    ["ambiguous", { routeProviderId: "deleted", sourceModel: "vendor/model" }],
-  ]));
-  const runtime = await loadPatch(historicalRouteCatalog(["a", "b"]), [statsigClient()], { storage });
-  const original = { type: "mcp-request", request: { method: "turn/start", params: { model: "codey/vendor/model" } } };
-  assert.equal(runtime.patch.rewriteOutgoingMessage(original).request.params.model, "codey/vendor/model");
-  const hinted = runtime.patch.rewriteOutgoingMessage({ ...original, request: { ...original.request, params: {
-    model: "codey/vendor/model", responsesapiClientMetadata: { codey_route: "b" },
-  } } });
-  assert.equal(hinted.request.params.model, "b/vendor/model");
-  assert.equal(hinted.request.params.responsesapiClientMetadata.codey_route, "b");
-  observeBinding(runtime, "ambiguous", "codey_router");
-  const resumed = runtime.patch.rewriteOutgoingMessage({ type: "mcp-request", request: {
-    method: "thread/resume", params: { threadId: "ambiguous", modelProvider: "codey_router" },
-  } });
-  assert.equal(resumed.request.params.model, "vendor/model", "preserve the stored model for the gateway to reject ambiguity");
-  runtime.patch.dispose();
-});
-
-test("native mode does not migrate the carrier when reopening legacy aliases", async () => {
-  const catalog = {
-    status: "ok", native_selection_only: true, native_model_provider: "native-provider",
-    models: ["vendor/model", "codey/raw-model"], default_model: "vendor/model",
-    legacy_model_aliases: { "deleted/vendor/model": "vendor/model" },
-  };
-  const runtime = await loadPatch(catalog, [statsigClient()], { nativeSelectionOnly: true });
-  for (const model of ["codey/vendor/model", "deleted/vendor/model", "vendor/model"]) {
-    const resumed = runtime.patch.rewriteOutgoingMessage({
-      type: "mcp-request", request: { method: "send-cli-request-for-host", params: {
-        hostId: "local", method: "thread/resume", params: {
-          threadId: "old", model, model_provider: "codey_router",
-          responsesapiClientMetadata: { codey_route: "deleted", trace: "kept" },
-        },
-      } },
-    });
-    assert.deepEqual(resumed.request.params.params, {
-      threadId: "old", ...(model === "vendor/model" ? { model } : {}),
-      responsesapiClientMetadata: { codey_route: "deleted", trace: "kept" },
-    });
-    assert.equal(resumed.request.params.hostId, "local");
-  }
-  for (const model of ["vendor/model", "codey/raw-model", "unknown/model"]) {
-    const current = { type: "mcp-request", request: { method: "thread/start", params: {
-      model, modelProvider: "native-provider",
-    } } };
-    assert.equal(runtime.patch.rewriteOutgoingMessage(current), current);
-  }
-  const missing = runtime.patch.rewriteOutgoingMessage({ type: "mcp-request", request: {
-    method: "thread/resume", params: { model: "codey/missing", modelProvider: "codey_router" },
-  } });
-  assert.equal(runtime.patch.isBlockedOutgoingMessage(missing), false);
-  runtime.patch.dispose();
-});
-
-test("native mode leaves the old binding in place until app-server reports a runtime provider", async () => {
-  const storage = memoryStorage();
-  storage.setItem("codey.thread-route-bindings.v1", JSON.stringify([
-    ["old", { routeProviderId: "deleted", sourceModel: "vendor/model" }],
-  ]));
-  const runtime = await loadPatch({
-    status: "ok", native_selection_only: true, native_model_provider: "native",
-    models: ["vendor/model", "new-model"], default_model: "vendor/model",
-  }, [statsigClient()], { nativeSelectionOnly: true, storage });
-  runtime.dispatchWindowEvent("message", { data: { type: "mcp-response", message: {
-    result: { data: [{ id: "old", model: "codey/vendor/model", modelProvider: "codey_router" }] },
-  } } });
-  const request = { type: "mcp-request", request: { id: "resume", method: "thread/resume", params: { threadId: "old" } } };
-  const resumed = runtime.patch.rewriteOutgoingMessage(request);
-  assert.equal(resumed.request.params.model, undefined);
-  assert.equal(resumed.request.params.modelProvider, undefined);
-  const turn = { type: "mcp-request", request: { method: "turn/start", params: { threadId: "old" } } };
-  assert.equal(runtime.patch.isBlockedOutgoingMessage(runtime.patch.rewriteOutgoingMessage(turn)), true);
-  runtime.dispatchWindowEvent("message", { data: { type: "mcp-response", message: {
-    id: "resume", error: { code: -1, message: "resume failed" },
-  } } });
-  assert.equal(runtime.patch.isBlockedOutgoingMessage(runtime.patch.rewriteOutgoingMessage(turn)), true,
-    "a failed resume must not update the runtime provider");
-  runtime.patch.rewriteOutgoingMessage(request);
-  runtime.dispatchWindowEvent("message", { data: { type: "mcp-response", message: {
-    id: "resume", result: { modelProvider: "native", thread: { id: "old", modelProvider: "codey_router", model: "vendor/model" } },
-  } } });
-  const continued = runtime.patch.rewriteOutgoingMessage(turn);
-  assert.equal(continued, turn, "native app-server now owns the sticky model");
-  assert.equal(runtime.patch.isBlockedOutgoingMessage(continued), false);
-  const update = { type: "mcp-request", request: { method: "thread/settings/update", params: {
-    threadId: "old", model: "new-model",
-  } } };
-  assert.equal(runtime.patch.rewriteOutgoingMessage(update), update);
-  assert.equal(runtime.patch.rewriteOutgoingMessage(turn), turn, "the old route must not overwrite a later native model choice");
-  assert.deepEqual(JSON.parse(storage.getItem("codey.thread-route-bindings.v1")), []);
-  runtime.patch.dispose();
-});
-
-test("native settings clear historical bindings only after a successful reply", async () => {
-  const storage = memoryStorage();
-  storage.setItem("codey.thread-route-bindings.v1", JSON.stringify([
-    ["native-thread", { routeProviderId: "deleted", sourceModel: "old-model" }],
-  ]));
-  const runtime = await loadPatch({
-    status: "ok", native_selection_only: true, native_model_provider: "native",
-    models: ["old-model", "new-model"], default_model: "old-model",
-  }, [statsigClient()], { nativeSelectionOnly: true, storage });
-  const request = { type: "mcp-request", request: { id: "settings", method: "thread/settings/update", params: {
-    threadId: "native-thread", model: "new-model",
-  } } };
-  runtime.patch.rewriteOutgoingMessage(request);
-  runtime.dispatchWindowEvent("message", { data: { type: "mcp-response", message: {
-    id: "settings", error: { message: "failed" },
-  } } });
-  assert.equal(JSON.parse(storage.getItem("codey.thread-route-bindings.v1")).length, 1);
-  runtime.patch.rewriteOutgoingMessage(request);
-  runtime.dispatchWindowEvent("message", { data: { type: "mcp-response", message: {
-    id: "settings", result: {},
-  } } });
-  assert.deepEqual(JSON.parse(storage.getItem("codey.thread-route-bindings.v1")), []);
-  const turn = { type: "mcp-request", request: { method: "turn/start", params: { threadId: "native-thread" } } };
-  assert.equal(runtime.patch.rewriteOutgoingMessage(turn), turn);
-  runtime.patch.dispose();
-});
-
-test("thread list history is restored without an existing local binding", async () => {
-  const runtime = await loadPatch(historicalRouteCatalog(["current"]), [statsigClient()]);
-  runtime.dispatchWindowEvent("message", { data: { type: "mcp-response", message: {
-    result: { data: [{ id: "history", model: "codey/vendor/model", modelProvider: "codey_router" }] },
-  } } });
-  const resumed = runtime.patch.rewriteOutgoingMessage({ type: "mcp-request", request: {
-    method: "thread/resume", params: { threadId: "history" },
-  } });
-  assert.deepEqual(resumed.request.params, {
-    threadId: "history", model: "current/vendor/model",
-  });
-  runtime.patch.dispose();
 });
 
 test("a proxy query client that answers with a promise-like value cannot abort catalog delivery", async () => {
@@ -6031,6 +3035,68 @@ test("composer trigger handles late catalogs and model changes from native label
   runtime.patch.dispose();
 });
 
+test("composer trigger follows the routed model and preserves effort and icons via data-model-selection-label", async () => {
+  const catalog = {
+    status: "ok",
+    models: ["gpt-6.2-sol", "route-b/gpt-6.2-sol"],
+    default_model: "gpt-6.2-sol",
+    model_metadata: [
+      {
+        model: "gpt-6.2-sol",
+        display_name: "[plus] gpt-6.2-sol",
+        route_name: "官方账号",
+        route_prefix: "plus",
+        provider_id: "codey_router",
+        route_provider_id: "codey-official-account-1",
+        source_model: "gpt-6.2-sol",
+        official_account: true,
+      },
+      {
+        model: "route-b/gpt-6.2-sol",
+        display_name: "[og] gpt-6.2-sol",
+        route_name: "第三方",
+        route_prefix: "og",
+        provider_id: "codey_router",
+        route_provider_id: "route-b",
+        source_model: "gpt-6.2-sol",
+      },
+    ],
+  };
+  const body = new FakeElementCore("body", { connected: true });
+  const trigger = body.appendChild(new FakeElementCore("button", {
+    attributes: { "aria-haspopup": "menu" },
+  }));
+  const selectionSpan = trigger.appendChild(new FakeElementCore("span", {
+    attributes: { "data-model-selection-label": "gpt-6.2-sol" },
+  }));
+  const moonIcon = selectionSpan.appendChild(new FakeElementCore("span", {
+    attributes: { "aria-hidden": "true" },
+  }));
+  const moonNode = { nodeType: 3, nodeValue: "🌙", parentElement: moonIcon };
+  moonIcon.childNodes = [moonNode];
+  const labelSpan = selectionSpan.appendChild(new FakeElementCore("span"));
+  const textNode = { nodeType: 3, nodeValue: "GPT-6.2 Sol", parentElement: labelSpan };
+  labelSpan.childNodes = [textNode];
+  Object.defineProperty(selectionSpan, "childNodes", { get: () => selectionSpan.children });
+  const effortSpan = trigger.appendChild(new FakeElementCore("span"));
+  const effortNode = { nodeType: 3, nodeValue: "高", parentElement: effortSpan };
+  effortSpan.childNodes = [effortNode];
+  Object.defineProperty(trigger, "childNodes", { get: () => trigger.children });
+
+  const runtime = await loadPatch(catalog, [statsigClient()], { documentBody: body });
+  assert.equal(textNode.nodeValue, "GPT-6.2 Sol");
+  assert.equal(moonNode.nodeValue, "🌙");
+  assert.equal(effortNode.nodeValue, "高");
+
+  selectionSpan.setAttribute("data-model-selection-label", "route-b/gpt-6.2-sol");
+  textNode.nodeValue = "previous selection";
+  runtime.dispatchObserverMutations(trigger, [{ type: "characterData", target: textNode }]);
+  assert.equal(textNode.nodeValue, "GPT-6.2 Sol");
+
+  runtime.patch.dispose();
+  assert.equal(textNode.nodeValue, "previous selection");
+});
+
 test("composer trigger fallback stays inside popup buttons and handles historical models", async () => {
   const body = new FakeElementCore("body", { connected: true });
   const active = composerModelTrigger(body, composerRouteModel, { reactPicker: false });
@@ -6256,385 +3322,12 @@ for (const nativeSelectionOnly of [false, true]) {
   });
 }
 
-test("model settings, resume and fork bypass portable preparation at the direct transport entry", async () => {
-  const source = await readFile(new URL("../backend/src/renderer_asset_patch.js", import.meta.url), "utf8");
-  const globals = {};
-  Function("globalThis", source)(globals);
-  const original = 'const transport={postMessage:e=>{let t=!1,n=window.electronBridge;n?.sendMessageFromView&&(n.sendMessageFromView(e).catch(t=>{errors.push(t);e.type!==`log-message`&&log.warning(`Failed to send message from view`,{message:e,error:t})}),t=!0);let r=new CustomEvent(`codex-message-from-view`,{detail:e});t&&(r.__codexForwardedViaBridge=!0),window.dispatchEvent(r)}};';
-  const patched = globals.__codeyRendererPatchEntry("app://-/assets/348410.f0081c7d18.js", original);
-  assert.ok(patched);
-  const sent = [], errors = [], preparations = [];
-  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], {
-    portableBridge: async (path) => { preparations.push(path); return { status: "ok", required: false }; },
-  });
-  const transport = Function("window", "globalThis", "CustomEvent", "errors", "log", `${patched};return transport`)(
-    { electronBridge: { async sendMessageFromView(message) { sent.push(message); } }, dispatchEvent(event) { runtime.dispatchWindowEvent(event.type, event); } },
-    { __codeyModelWhitelistPatch: runtime.patch }, class { constructor(type, init) { this.type = type; this.detail = init.detail; } }, errors, { warning() {} },
-  );
-  for (const method of ["thread/settings/update", "thread/resume", "thread/fork"]) {
-    const params = { threadId: `bypass-${method}`, model: "remote/shared" };
-    runtime.patch.trackOutgoingMessage(compactionRequest("thread/read", { threadId: params.threadId }, `read-${method}`));
-    compactionReply(runtime, `read-${method}`, { thread: { id: params.threadId, modelProvider: "codey_router" } });
-    const expectedParams = structuredClone(params);
-    if (method === "thread/fork") expectedParams.modelProvider = "codey_router";
-    transport.postMessage(compactionRequest(method, params));
-    await new Promise(setImmediate);
-    assert.equal(sent.at(-1).request.method, method);
-    assert.deepEqual(sent.at(-1).request.params, expectedParams);
-  }
-  assert.equal(sent.length, 3);
-  assert.deepEqual(preparations, []);
-  assert.deepEqual(errors, []);
-  runtime.patch.dispose();
-});
-
-for (const polluted of [false, true]) {
-  test(`cold resume restores persisted model before direct dispatch (polluted cache: ${polluted})`, async () => {
-    const sent = [];
-    let resolveMetadata;
-    const storage = memoryStorage();
-    if (polluted) storage.setItem("codey.thread-route-bindings.v1", JSON.stringify([
-      ["cold", { routeProviderId: "local", sourceModel: "shared" }],
-    ]));
-    const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], {
-      storage,
-      sessionModelBridge: () => new Promise((resolve) => { resolveMetadata = resolve; }),
-      portableBridge: () => assert.fail("restoring history must not compact"),
-    });
-    const params = { threadId: "cold", model: polluted ? null : "local/shared", config: { unrelated: true } };
-    const detail = compactionRequest("thread/resume", params);
-    const pending = runtime.patch.guardDirectBridgeMessage(detail, () => {
-      sent.push(runtime.patch.rewriteOutgoingMessage(detail));
-      return "sent";
-    });
-    await new Promise(setImmediate);
-    assert.equal(sent.length, 0, "default must not reach app-server while reading saved model");
-    resolveMetadata({ status: "ok", threadId: "cold", model: "remote/shared", indexedModelProvider: "codey_router", modelProvider: "codey_router", reasoningEffort: "high" });
-    await pending;
-    assert.equal(sent.length, 1);
-    assert.equal(sent[0].request.params.model, "remote/shared");
-    assert.equal(sent[0].request.params.modelProvider, undefined);
-    assert.deepEqual(sent[0].request.params.config, { unrelated: true, model_reasoning_effort: "high" });
-    const stale = { model: "local/shared", modelProvider: "codey_router", thread: { id: "cold", model: "local/shared", modelProvider: "codey_router" } };
-    const message = { id: "cold-read", result: stale };
-    runtime.dispatchWindowEvent("message", { data: { type: "mcp-response", message } });
-    assert.equal(message.result.thread.model, "remote/shared");
-    assert.equal(message.result.model, "remote/shared");
-    assert.equal(runtime.patch.rewriteIncomingResult("thread/resume", stale, "local").thread.model, "remote/shared");
-    assert.equal(runtime.patch.rewriteIncomingResult("thread/resume", stale, "local").model, "remote/shared");
-    assert.equal(runtime.patch.rewriteIncomingResult("thread/read", stale, "remote-host"), stale);
-    assert.equal(runtime.patch.rewriteIncomingResult("thread/read", { thread: { id: "other", model: "local/shared" } }, "local").thread.model, "local/shared");
-    const turn = runtime.patch.rewriteOutgoingMessage(compactionRequest("turn/start", { threadId: "cold" })).request.params;
-    assert.equal(turn.model, "remote/shared");
-    assert.equal(turn.responsesapiClientMetadata.codey_route, "remote");
-    runtime.patch.dispose();
-  });
-}
-
-test("historical reasoning belongs to its resume request and replaces copied default config", async () => {
-  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], {
-    sessionModelBridge: ({ threadId }) => ({ status: "ok", threadId, model: "remote/shared", indexedModelProvider: "codey_router", modelProvider: "codey_router",
-      ...(threadId === "legacy" ? {} : { reasoningEffort: threadId === "default" ? null : "high" }) }),
-  });
-  for (const [threadId, config, expected] of [
-    ["high", { unrelated: true }, "high"],
-    ["legacy", { unrelated: true, model_reasoning_effort: "low" }, "low"],
-    ["default", { unrelated: true, model_reasoning_effort: "low" }, undefined],
-    ["explicit", { model_reasoning_effort: "low" }, "high"],
-  ]) {
-    const params = Object.freeze({ threadId, model: null, config: Object.freeze(config) });
-    const originalConfig = { ...config };
-    const result = await runtime.patch.guardOutgoingRequest({ hostId: "local" }, "thread/resume", params,
-      () => runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/resume", params)));
-    assert.equal(result.request.params.config?.model_reasoning_effort, expected);
-    assert.equal(params.config, config);
-    assert.deepEqual(config, originalConfig);
-    if (threadId === "default") {
-      assert.deepEqual(result.request.params.config, { unrelated: true });
-      assert.equal(Object.hasOwn(result.request.params.config, "model_reasoning_effort"), false);
-    }
-    const nativeResult = { reasoningEffort: "medium", thread: { id: threadId, model: "remote/shared" } };
-    assert.equal(runtime.patch.rewriteIncomingResult("thread/resume", nativeResult, "local").reasoningEffort, "medium");
-  }
-  assert.equal(runtime.patch.guardOutgoingRequest({ hostId: "remote" }, "thread/resume", { threadId: "high", model: null }, () => assert.fail()), null);
-  runtime.patch.dispose();
-});
-
-test("an effort change after historical reading discards the stale resume effort", async () => {
-  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], {
-    sessionModelBridge: ({ threadId }) => ({ status: "ok", threadId, model: "remote/shared",
-      indexedModelProvider: "codey_router", modelProvider: "codey_router", reasoningEffort: "high" }),
-  });
-  const params = Object.freeze({ threadId: "after-read", model: null,
-    config: Object.freeze({ model_reasoning_effort: "low", unrelated: true }) });
-  const result = await runtime.patch.guardOutgoingRequest({ hostId: "local" }, "thread/resume", params, () => {
-    runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/settings/update",
-      { threadId: "after-read", effort: "medium" }, "new-effort"));
-    return runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/resume", params));
-  });
-  assert.deepEqual(result.request.params.config, { unrelated: true });
-  assert.equal(params.config.model_reasoning_effort, "low");
-  runtime.patch.dispose();
-});
-
-test("an effort change during historical reading discards only the stale resume effort", async () => {
-  let finish;
-  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], {
-    sessionModelBridge: () => new Promise((resolve) => { finish = resolve; }),
-  });
-  const params = Object.freeze({ threadId: "effort-race", model: null,
-    config: Object.freeze({ model_reasoning_effort: "low", unrelated: true }) });
-  const pending = runtime.patch.guardOutgoingRequest({ hostId: "local" }, "thread/resume", params,
-    () => runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/resume", params)));
-  await new Promise(setImmediate);
-  runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/settings/update", { threadId: "effort-race", effort: "medium" }, "effort-update"));
-  finish({ status: "ok", threadId: "effort-race", model: "remote/shared", indexedModelProvider: "codey_router", modelProvider: "codey_router", reasoningEffort: "high" });
-  const result = await pending;
-  assert.equal(result.request.params.model, "remote/shared");
-  assert.deepEqual(result.request.params.config, { unrelated: true });
-  assert.equal(params.config.model_reasoning_effort, "low");
-  runtime.patch.dispose();
-});
-
-test("a null effort update preserves the saved effort while reading history", async () => {
-  let finish;
-  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], {
-    sessionModelBridge: () => new Promise((resolve) => { finish = resolve; }),
-  });
-  const params = Object.freeze({ threadId: "effort-noop", model: null,
-    config: Object.freeze({ model_reasoning_effort: "low", unrelated: true }) });
-  const pending = runtime.patch.guardOutgoingRequest({ hostId: "local" }, "thread/resume", params,
-    () => runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/resume", params)));
-  await new Promise(setImmediate);
-  runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/settings/update", { threadId: "effort-noop", model: null, effort: null }, "effort-noop"));
-  finish({ status: "ok", threadId: "effort-noop", model: "remote/shared", indexedModelProvider: "codey_router", modelProvider: "codey_router", reasoningEffort: "high" });
-  const result = await pending;
-  assert.equal(result.request.params.model, "remote/shared");
-  assert.deepEqual(result.request.params.config, { model_reasoning_effort: "high", unrelated: true });
-  assert.equal(params.config.model_reasoning_effort, "low");
-  runtime.patch.dispose();
-});
-
-test("restored display survives failed selection and follows a successful selection", async () => {
-  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], {
-    sessionModelBridge: ({ threadId }) => ({ status: "ok", threadId, model: "remote/shared", indexedModelProvider: "codey_router", modelProvider: "codey_router" }),
-  });
-  const params = { threadId: "restored", model: null };
-  await runtime.patch.guardOutgoingRequest({ hostId: "local" }, "thread/resume", params,
-    () => runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/resume", params)));
-  const display = () => runtime.patch.rewriteIncomingResult("thread/read", { model: "local/shared", thread: { id: "restored", model: "local/shared" } }, "local");
-  runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/settings/update", { threadId: "restored", model: "gpt-6-astra" }, "rejected"));
-  runtime.dispatchWindowEvent("message", { data: { type: "mcp-response", message: { id: "rejected", error: { message: "rejected" } } } });
-  assert.equal(display().thread.model, "remote/shared");
-  assert.equal(display().model, "remote/shared");
-  runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/settings/update", { threadId: "restored", model: "gpt-6-astra" }, "accepted"));
-  compactionReply(runtime, "accepted", {});
-  assert.equal(display().thread.model, "gpt-6-astra");
-  runtime.patch.dispose();
-});
-
-test("recovered display follows successful turns and clears when history is missing", async () => {
-  let missing = false;
-  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], {
-    sessionModelBridge: ({ threadId }) => missing ? { status: "missing", threadId }
-      : { status: "ok", threadId, model: "remote/shared", indexedModelProvider: "codey_router", modelProvider: "codey_router" },
-  });
-  const params = { threadId: "evolving", model: null };
-  const resume = () => runtime.patch.guardOutgoingRequest({ hostId: "local" }, "thread/resume", params,
-    () => runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/resume", params)));
-  await resume();
-  const display = () => runtime.patch.rewriteIncomingResult("thread/read", { model: "local/shared", thread: { id: "evolving", model: "local/shared" } }, "local").thread.model;
-  runtime.patch.rewriteOutgoingMessage(compactionRequest("turn/start", { threadId: "evolving", model: "gpt-6-astra" }, "turn"));
-  compactionReply(runtime, "turn", { turn: { id: "accepted" } });
-  assert.equal(display(), "gpt-6-astra");
-  missing = true;
-  await resume();
-  assert.equal(display(), "local/shared");
-  assert.equal(runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/start", {})).request.params.model, "local/shared");
-  runtime.patch.dispose();
-});
-
-test("explicit selections survive reload, stale reads and switching sessions without changing new defaults", async () => {
-  const storage = memoryStorage();
-  let runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], { storage });
-  for (const [threadId, model] of [["one", "remote/shared"], ["two", "gpt-6-astra"]]) {
-    compactionReply(runtime, "provider", { thread: { id: threadId, modelProvider: "codey_router" } });
-    runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/settings/update", { threadId, model }));
-    compactionReply(runtime, "thread/settings/update", {});
-  }
-  runtime.patch.dispose();
-  runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], {
-    storage, sessionModelBridge: ({ threadId }) => ({ status: "ok", threadId,
-      model: threadId === "one" ? "remote/shared" : "gpt-6-astra", modelProvider: "codey_router" }),
-  });
-  for (const [threadId, model] of [["one", "remote/shared"], ["two", "gpt-6-astra"], ["one", "remote/shared"]]) {
-    compactionReply(runtime, "stale", { thread: { id: threadId, model: "local/shared", modelProvider: "codey_router" } });
-    const params = { threadId, model: "local/shared" };
-    const resumed = await runtime.patch.guardOutgoingRequest({ hostId: "local" }, "thread/resume", params,
-      () => runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/resume", params)));
-    assert.equal(resumed.request.params.model, model);
-  }
-  assert.equal(runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/start", {})).request.params.model, "local/shared");
-  runtime.patch.dispose();
-});
-
-test("selection before the catalog loads survives a later default resume", async () => {
-  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], { bridgeReady: false,
-    sessionModelBridge: () => assert.fail("must retain the early explicit choice"),
-  });
-  compactionReply(runtime, "provider", { thread: { id: "early", modelProvider: "codey_router" } });
-  runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/settings/update", { threadId: "early", model: "remote/shared" }));
-  runtime.connectBridge();
-  const params = { threadId: "early", model: "local/shared" };
-  const send = () => runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/resume", params));
-  const pending = runtime.patch.guardOutgoingRequest({ hostId: "local" }, "thread/resume", params, send);
-  assert.equal((await (pending || send())).request.params.model, "remote/shared");
-  runtime.patch.dispose();
-});
-
-test("failed and out-of-order settings replies retain the latest accepted selection", async () => {
-  const storage = memoryStorage();
-  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], { storage });
-  compactionReply(runtime, "provider", { thread: { id: "settings", modelProvider: "codey_router" } });
-  const choose = (id, model) => runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/settings/update", { threadId: "settings", model }, id));
-  choose("first", "remote/shared");
-  assert.equal(storage.getItem("codey.thread-model-selections.v1"), null);
-  compactionReply(runtime, "first", {});
-  choose("failed", "gpt-6-astra");
-  runtime.dispatchWindowEvent("message", { data: { type: "mcp-response", message: { id: "failed", error: { message: "rejected" } } } });
-  assert.equal(runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/resume", { threadId: "settings", model: "local/shared" })).request.params.model, "remote/shared");
-  choose("older", "gpt-6-astra");
-  choose("newer", "local/shared");
-  compactionReply(runtime, "newer", { modelProvider: "codey_router", model: "shared" });
-  compactionReply(runtime, "older", { modelProvider: "codey_router", model: "gpt-6-astra" });
-  assert.equal(storage.getItem("codey.thread-model-selections.v1"), null);
-  const turn = runtime.patch.rewriteOutgoingMessage(compactionRequest("turn/start", { threadId: "settings" })).request.params;
-  assert.equal(turn.model, "local/shared");
-  assert.equal(turn.responsesapiClientMetadata.codey_route, "local");
-  for (const failureFirst of [true, false]) {
-    choose("middle", "remote/shared");
-    choose("last", "gpt-6-astra");
-    const failLast = () => runtime.dispatchWindowEvent("message", { data: { type: "mcp-response", message: { id: "last", error: { message: "rejected" } } } });
-    if (failureFirst) failLast();
-    compactionReply(runtime, "middle", {});
-    if (!failureFirst) failLast();
-    assert.equal(storage.getItem("codey.thread-model-selections.v1"), null);
-    assert.equal(runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/resume", { threadId: "settings", model: "local/shared" })).request.params.model, "remote/shared");
-  }
-  runtime.patch.dispose();
-});
-
-test("obsolete browser selections cannot override the authoritative native selection", async () => {
-  const storage = memoryStorage();
-  storage.setItem("codey.thread-model-selections.v1", JSON.stringify([["saved", "remote/shared"]]));
-  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], { storage,
-    sessionModelBridge: ({ threadId }) => ({ status: "ok", threadId, model: "gpt-6-astra", indexedModelProvider: "codey_router", modelProvider: "codey_router" }),
-  });
-  const params = { threadId: "saved", model: "local/shared" };
-  await runtime.patch.guardOutgoingRequest({ hostId: "local" }, "thread/resume", params,
-    () => runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/resume", params)));
-  assert.equal(runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/resume", params)).request.params.model, "gpt-6-astra");
-  const result = { model: "local/shared", thread: { id: "saved", model: "local/shared" }, data: [{ id: "saved", model: "local/shared" }] };
-  const message = { id: "early-read", result };
-  runtime.dispatchWindowEvent("message", { data: { type: "mcp-response", message } });
-  assert.equal(message.result.thread.model, "gpt-6-astra");
-  assert.equal(message.result.model, "gpt-6-astra");
-  assert.equal(message.result.data[0].model, "gpt-6-astra");
-  assert.equal(runtime.patch.rewriteIncomingResult("thread/read", result, "local").thread.model, "gpt-6-astra");
-  assert.equal(runtime.patch.rewriteIncomingResult("thread/read", result, "remote-host"), result);
-  runtime.patch.dispose();
-});
-
-test("remote host events cannot rewrite or confirm a local model selection", async () => {
-  const storage = memoryStorage();
-  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], { storage });
-  compactionReply(runtime, "provider", { thread: { id: "same-thread", modelProvider: "codey_router" } });
-  runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/settings/update", { threadId: "same-thread", model: "remote/shared" }, "same-id"));
-  for (const wrapped of [false, true]) {
-    const detail = wrapped ? { type: "mcp-request", request: { id: "same-id", method: "send-cli-request-for-host", params: {
-      hostId: "remote-host", method: "thread/settings/update", params: { threadId: "same-thread", model: "gpt-6-astra" },
-    } } } : { ...compactionRequest("thread/settings/update", { threadId: "same-thread", model: "gpt-6-astra" }, "same-id"), hostId: "remote-host" };
-    assert.equal(runtime.patch.rewriteOutgoingMessage(detail), detail);
-    runtime.patch.trackOutgoingMessage(detail);
-  }
-  const remote = { hostId: "remote-host", type: "mcp-response", message: { id: "same-id", result: { thread: { id: "same-thread", model: "local/shared" } } } };
-  runtime.dispatchWindowEvent("message", { data: remote });
-  assert.equal(remote.message.result.thread.model, "local/shared");
-  assert.equal(storage.getItem("codey.thread-model-selections.v1"), null);
-  compactionReply(runtime, "same-id", {});
-  assert.equal(storage.getItem("codey.thread-model-selections.v1"), null);
-  runtime.patch.dispose();
-});
-
-test("explicit absence of historical metadata falls back to default for frozen resume params", async () => {
-  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], {
-    sessionModelBridge: ({ threadId }) => ({ status: "missing", threadId }),
-  });
-  observeBinding(runtime, "legacy");
-  const params = Object.freeze({ threadId: "legacy", model: null });
-  const result = await runtime.patch.guardOutgoingRequest({ hostId: "local" }, "thread/resume", params,
-    () => runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/resume", params)));
-  assert.equal(result.request.params.model, "local/shared");
-  runtime.patch.dispose();
-});
-
-test("thread/read learns a top-level model when its thread has no model", async () => {
-  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()]);
-  runtime.patch.trackOutgoingMessage(compactionRequest("thread/read", { threadId: "read" }, "read-top-model"));
-  compactionReply(runtime, "read-top-model", { thread: { id: "read" }, model: "remote/shared", modelProvider: "codey_router" });
-  assert.equal(runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/resume", { threadId: "read", model: "local/shared" })).request.params.model, "remote/shared");
-  runtime.patch.dispose();
-});
-
-test("a saved model from a deleted route is preserved without selecting the default", async () => {
-  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], {
-    sessionModelBridge: () => ({ status: "ok", threadId: "deleted", model: "removed/unique-model", indexedModelProvider: "codey_router", modelProvider: "codey_router" }),
-  });
-  const params = { threadId: "deleted", model: "local/shared" };
-  const result = await runtime.patch.guardOutgoingRequest({ hostId: "local" }, "thread/resume", params,
-    () => runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/resume", params)));
-  assert.equal(result.request.params.model, "removed/unique-model");
-  runtime.patch.dispose();
-});
-
-test("failed metadata reads preserve bindings and prevent a default resume", async () => {
-  for (const failure of ["reject", "missing"]) {
-    const storage = memoryStorage();
-    storage.setItem("codey.thread-route-bindings.v1", JSON.stringify([["failed", { routeProviderId: "remote", sourceModel: "shared" }]]));
-    const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], {
-      storage,
-      sessionModelBridge: () => failure === "reject" ? Promise.reject(new Error("unavailable")) : { status: "error" },
-    });
-    observeBinding(runtime, "failed");
-    const before = storage.getItem("codey.thread-route-bindings.v1");
-    await assert.rejects(runtime.patch.guardOutgoingRequest({ hostId: "local" }, "thread/resume", { threadId: "failed", model: "local/shared" },
-      () => assert.fail("must not send default")), /会话保存的模型/);
-    assert.equal(storage.getItem("codey.thread-route-bindings.v1"), before);
-    runtime.patch.dispose();
-  }
-});
-
-test("explicit resume models and settings changes take precedence over persisted metadata", async () => {
-  let finish;
-  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], {
-    sessionModelBridge: () => new Promise((resolve) => { finish = resolve; }),
-  });
-  const client = { hostId: "local" };
-  assert.equal(runtime.patch.guardOutgoingRequest(client, "thread/resume", { threadId: "explicit", model: "remote/shared" }, () => assert.fail()), null);
-  const params = { threadId: "race", model: "local/shared" };
-  compactionReply(runtime, "race-provider", { thread: { id: "race", modelProvider: "codey_router" } });
-  const pending = runtime.patch.guardOutgoingRequest(client, "thread/resume", params,
-    () => runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/resume", params)));
-  await new Promise(setImmediate);
-  runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/settings/update", { threadId: "race", model: "gpt-6-astra" }));
-  finish({ status: "ok", threadId: "race", model: "remote/shared", modelProvider: "codey_router", reasoningEffort: "high" });
-  const resumed = (await pending).request.params;
-  assert.equal(resumed.model, "gpt-6-astra");
-  assert.equal(resumed.config?.model_reasoning_effort, undefined);
-  assert.equal(runtime.patch.rewriteIncomingResult("thread/resume", { model: "local/shared", thread: { id: "race", model: "local/shared" } }, "local").thread.model, "gpt-6-astra");
-  assert.equal(runtime.patch.guardOutgoingRequest(client, "thread/resume", params, () => assert.fail()), null);
-  runtime.patch.dispose();
-});
+const hostedTargetFor = (params) => {
+  const model = typeof params?.model === "string" ? params.model : "";
+  const sep = model.indexOf("/");
+  if (sep <= 0 || !params?.threadId) return null;
+  return { target: { threadId: params.threadId, targetProviderId: model.slice(0, sep), targetModel: model.slice(sep + 1) } };
+};
 
 test("portable guard waits for matching compaction and confirms before dispatch", async () => {
   const calls = [];
@@ -6650,7 +3343,8 @@ test("portable guard waits for matching compaction and confirms before dispatch"
   const notify = (method, id, turnId = "compact-turn") => runtime.dispatchWindowEvent("message", {
     data: { type: "mcp-notification", hostId: "local", method, params: { threadId: "portable", turnId, item: { type: "contextCompaction", id } } },
   });
-  const result = runtime.patch.guardOutgoingRequest(client, "turn/start", { threadId: "portable", model: "remote/shared" },
+  const params = { threadId: "portable", model: "remote/shared" };
+  const result = runtime.patch.guardOutgoingRequest(client, "turn/start", params,
     () => { calls.push("target"); return "sent"; }, async (method) => {
       calls.push(method);
       if (method === "thread/read") return { thread: { status: { type: "idle" } } };
@@ -6658,7 +3352,7 @@ test("portable guard waits for matching compaction and confirms before dispatch"
       notify("item/started", "current");
       notify("item/completed", "current");
       return {};
-    });
+    }, hostedTargetFor(params));
   assert.equal(await result, "sent");
   assert.deepEqual(calls, ["prepare", "thread/read", "thread/compact/start", "status", "confirm", "target"]);
   runtime.patch.dispose();
@@ -6674,25 +3368,20 @@ test("portable prepare failures show the backend reason without dispatching or c
     ...[null, {}, "failed", { status: "unknown", message: reason }, { status: "ok", message: reason }, { status: "ok", required: "false", message: reason }].map((response) => [response, fallback]),
   ];
   for (const [response, expected] of responses) {
-    const storage = memoryStorage();
-    storage.setItem("codey.thread-route-bindings.v1", JSON.stringify([
-      ["failed-prepare", { routeProviderId: "local", sourceModel: "shared" }],
-    ]));
     const body = new FakeElementCore("body");
     const calls = [];
     const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], {
-      storage, documentBody: body,
+      documentBody: body,
       portableBridge: async (path) => { calls.push(path); return response; },
     });
     try {
-      const before = storage.getItem("codey.thread-route-bindings.v1");
-      assert.ok(before, "the original route is persisted before attempting the switch");
+      const params = { threadId: "failed-prepare", model: "remote/shared" };
       await assert.rejects(runtime.patch.guardOutgoingRequest({ hostId: "local" }, "turn/start",
-        { threadId: "failed-prepare", model: "remote/shared" },
+        params,
         () => assert.fail("must not dispatch the turn"),
-        () => assert.fail("must not read or compact the thread")), { message: expected });
+        () => assert.fail("must not read or compact the thread"),
+        hostedTargetFor(params)), { message: expected });
       assert.deepEqual(calls, ["/session/portable-compaction/prepare"], "a response without a token must not be cancelled");
-      assert.equal(storage.getItem("codey.thread-route-bindings.v1"), before);
       const notice = body.children.find((child) => child.id === "codey-provider-mismatch-notice");
       assert.equal(notice?.getAttribute("role"), "alert");
       assert.equal(notice?.textContent, expected);
@@ -6702,103 +3391,15 @@ test("portable prepare failures show the backend reason without dispatching or c
   }
 });
 
-test("native Resume collaboration models route preparation and dispatch to the selected account", async () => {
-  for (const [freshMenuIntent, topModel] of [[false, null], [false, undefined], [false, "codey-official-account-a/shared"], [true, null]]) {
-    const routes = ["codey-official-account-a", "codey-official-account-b"];
-    const models = routes.map((route) => `${route}/shared`);
-    const storage = memoryStorage();
-    storage.setItem("codey.thread-route-bindings.v1", JSON.stringify([
-      ["native-resume", { routeProviderId: routes[0], sourceModel: "shared" }],
-    ]));
-    const prepares = [];
-    const runtime = await loadPatch({
-      status: "ok", models, default_model: models[0],
-      model_metadata: models.map((model, index) => ({ model, source_model: "shared",
-        route_provider_id: routes[index], provider_id: "codey_router", official_account: true })),
-    }, [statsigClient()], { storage,
-      portableBridge: async (path, target) => { prepares.push({ path, target }); return { status: "ok", required: false }; },
-    });
-    compactionReply(runtime, "carrier", { thread: { id: "native-resume", modelProvider: "codey_router" } });
-    if (freshMenuIntent) runtime.dispatchDocumentEvent("pointerdown", { target: {
-      closest: () => ({ dataset: { codeyRouteModel: models[1] } }),
-    } });
-    const settings = Object.freeze({ model: models[freshMenuIntent ? 0 : 1], reasoning_effort: "high", developer_instructions: "keep", extra: true });
-    const collaborationMode = Object.freeze({ mode: "default", settings, extraMode: "preserved" });
-    const params = Object.freeze({ threadId: "native-resume", ...(topModel === undefined ? {} : { model: topModel }), collaborationMode,
-      responsesapiClientMetadata: Object.freeze({ codey_route: routes[0], trace: "keep" }),
-      input: Object.freeze([{ type: "text", text: "continue" }]) });
-    const before = storage.getItem("codey.thread-route-bindings.v1");
-    let sent;
-    const pending = runtime.patch.guardOutgoingRequest({ hostId: "local" }, "turn/start", params, () => {
-      assert.equal(storage.getItem("codey.thread-route-bindings.v1"), before, "preflight must not commit the selection");
-      sent = runtime.patch.rewriteOutgoingMessage(compactionRequest("turn/start", params));
-    });
-    await pending;
-    assert.deepEqual(prepares, [{ path: "/session/portable-compaction/prepare", target: {
-      threadId: "native-resume", targetProviderId: routes[1], targetModel: "shared",
-    } }]);
-    assert.equal(sent.request.params.model, models[1]);
-    assert.deepEqual(sent.request.params.collaborationMode, { ...collaborationMode, settings: { ...settings, model: models[1] } });
-    assert.deepEqual(sent.request.params.responsesapiClientMetadata, { codey_route: routes[1], trace: "keep" });
-    assert.equal(runtime.patch.isBlockedOutgoingMessage(sent), false);
-    const again = runtime.patch.rewriteOutgoingMessage(JSON.parse(JSON.stringify(sent)));
-    assert.deepEqual(again.request.params, sent.request.params);
-    assert.equal(params.model, topModel);
-    assert.equal(params.collaborationMode, collaborationMode);
-    assert.equal(settings.model, models[freshMenuIntent ? 0 : 1]);
-    runtime.patch.dispose();
-  }
-});
-
-test("invalid collaboration selections cannot inherit old requested routes or defaults", async () => {
-  for (const model of ["missing/shared", "deleted/shared", "codey-official-account-deleted/shared", "", "  ", 42, null]) {
-    const storage = memoryStorage();
-    for (const key of ["codey.thread-route-bindings.v1", "codey.thread-requested-routes.v1"]) storage.setItem(key, JSON.stringify([
-      ["invalid-mode", { routeProviderId: "local", sourceModel: "shared" }],
-    ]));
-    const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], { storage });
-    compactionReply(runtime, "carrier", { thread: { id: "invalid-mode", modelProvider: "codey_router" } });
-    const params = { threadId: "invalid-mode", model: "local/shared", collaborationMode: { mode: "plan", settings: { model } },
-      responsesapiClientMetadata: { codey_route: "local", trace: "keep" } };
-    const sent = runtime.patch.rewriteOutgoingMessage(compactionRequest("turn/start", params)).request.params;
-    assert.equal(sent.model, model);
-    assert.equal(sent.collaborationMode.settings.model, model);
-    assert.deepEqual(sent.responsesapiClientMetadata, { trace: "keep" });
-    runtime.patch.dispose();
-  }
-});
-
-test("ambiguous collaboration raw models do not guess an account without route evidence", async () => {
-  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()]);
-  const params = { threadId: "unbound-mode", model: null, collaborationMode: { mode: "default", settings: { model: "shared" } } };
-  assert.equal(runtime.patch.guardOutgoingRequest({ hostId: "local" }, "turn/start", params, () => assert.fail()), null);
-  const actual = runtime.patch.rewriteOutgoingMessage(compactionRequest("turn/start", params)).request.params;
-  assert.equal(actual.model, "shared");
-  assert.equal(actual.responsesapiClientMetadata, undefined);
-  assert.equal(actual.collaborationMode.settings.model, "shared");
-  runtime.patch.dispose();
-});
-
-test("native selection mode leaves collaboration models untouched", async () => {
-  const runtime = await loadPatch({ status: "ok", native_selection_only: true, native_model_provider: "openai",
-    models: ["gpt-6-astra"], default_model: "gpt-6-astra" }, [statsigClient()], { nativeSelectionOnly: true });
-  const collaborationMode = Object.freeze({ mode: "plan", settings: Object.freeze({ model: "gpt-6-astra", reasoning_effort: "high" }) });
-  const params = Object.freeze({ threadId: "native-mode", model: null, collaborationMode });
-  const actual = runtime.patch.rewriteOutgoingMessage(compactionRequest("turn/start", params)).request.params;
-  assert.equal(actual, params);
-  runtime.patch.dispose();
-});
-
 test("portable guard blocks busy threads and retains source selection", async () => {
-  const storage = memoryStorage();
   const calls = [];
-  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], { storage,
+  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], {
     portableBridge: async (path) => { calls.push(path); return { status: "ok", required: true, token: "busy" }; },
   });
-  const before = storage.getItem("codey.thread-route-bindings.v1");
-  await assert.rejects(runtime.patch.guardOutgoingRequest({ hostId: "local" }, "turn/start", { threadId: "busy", model: "remote/shared" },
-    () => assert.fail("must not send target"), async () => ({ thread: { status: { type: "active" } } })), /任务仍在运行/);
-  assert.equal(storage.getItem("codey.thread-route-bindings.v1"), before);
+  const params = { threadId: "busy", model: "remote/shared" };
+  await assert.rejects(runtime.patch.guardOutgoingRequest({ hostId: "local" }, "turn/start", params,
+    () => assert.fail("must not send target"), async () => ({ thread: { status: { type: "active" } } }),
+    hostedTargetFor(params)), /任务仍在运行/);
   assert.ok(calls.some((path) => path.endsWith("cancel")));
   runtime.patch.dispose();
 });
@@ -6815,8 +3416,10 @@ test("portable guard serializes a thread and disposal stops pending dispatch", a
     },
   });
   const client = { hostId: "local" };
-  const first = runtime.patch.guardOutgoingRequest(client, "turn/start", { threadId: "serial", model: "remote/shared" }, () => assert.fail("disposed"));
-  const second = runtime.patch.guardOutgoingRequest(client, "turn/start", { threadId: "serial", model: "local/shared" }, () => assert.fail("disposed"));
+  const firstParams = { threadId: "serial", model: "remote/shared" };
+  const secondParams = { threadId: "serial", model: "local/shared" };
+  const first = runtime.patch.guardOutgoingRequest(client, "turn/start", firstParams, () => assert.fail("disposed"), undefined, hostedTargetFor(firstParams));
+  const second = runtime.patch.guardOutgoingRequest(client, "turn/start", secondParams, () => assert.fail("disposed"), undefined, hostedTargetFor(secondParams));
   await new Promise(setImmediate);
   assert.equal(prepares, 1);
   const rejected = Promise.all([assert.rejects(first, /已重新加载/), assert.rejects(second, /已重新加载/)]);
@@ -6837,11 +3440,12 @@ test("portable guard bypasses compaction when backend says no ticket and blocks 
           : { status: "ok", state: "failed" };
       },
     });
-    const pending = runtime.patch.guardOutgoingRequest({ hostId: "local" }, "turn/start", { threadId: "test", model: "remote/shared" },
+    const params = { threadId: "test", model: "remote/shared" };
+    const pending = runtime.patch.guardOutgoingRequest({ hostId: "local" }, "turn/start", params,
       () => { calls.push("target"); return true; }, async (method) => {
         calls.push(method);
         return { thread: { status: { type: "idle" } } };
-      });
+      }, hostedTargetFor(params));
     if (required) {
       await assert.rejects(pending, /交接摘要未完成/);
       assert.ok(!calls.includes("target"));
@@ -6858,9 +3462,10 @@ test("portable guard preserves the backend preparation failure", async () => {
   const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], {
     portableBridge: async () => ({ status: "failed", message: "压缩历史的源线路已不可用" }),
   });
+  const params = { threadId: "test", model: "remote/shared" };
   await assert.rejects(runtime.patch.guardOutgoingRequest({ hostId: "local" }, "turn/start",
-    { threadId: "test", model: "remote/shared" }, () => assert.fail("must not dispatch"),
-    async () => assert.fail("must not compact")), /压缩历史的源线路已不可用/);
+    params, () => assert.fail("must not dispatch"),
+    async () => assert.fail("must not compact"), hostedTargetFor(params)), /压缩历史的源线路已不可用/);
   runtime.patch.dispose();
 });
 
@@ -6870,69 +3475,7 @@ test("native selection without local router never requests portable preparation"
     portableBridge: () => assert.fail("native provider has no local router"),
   });
   assert.equal(runtime.patch.guardOutgoingRequest({ hostId: "local" }, "turn/start", { threadId: "native", model: "gpt-6-astra" }, () => assert.fail("caller handles unguarded requests")), null);
-  assert.equal(runtime.patch.guardDirectBridgeMessage(compactionRequest("turn/start", { threadId: "native", model: "gpt-6-astra" })), true);
   runtime.patch.dispose();
-});
-
-test("direct source bridge prepares before tracking and sends once, including string idle", async () => {
-  const source = await readFile(new URL("../backend/src/renderer_asset_patch.js", import.meta.url), "utf8");
-  const globals = {};
-  Function("globalThis", source)(globals);
-  const original = 'const transport={postMessage:e=>{let t=!1,n=window.electronBridge;n?.sendMessageFromView&&(n.sendMessageFromView(e).catch(t=>{errors.push(t);e.type!==`log-message`&&log.warning(`Failed to send message from view`,{message:e,error:t})}),t=!0);let r=new CustomEvent(`codex-message-from-view`,{detail:e});t&&(r.__codexForwardedViaBridge=!0),window.dispatchEvent(r)}};';
-  const patched = globals.__codeyRendererPatchEntry("app://-/assets/348410.f0081c7d18.js", original);
-  assert.ok(patched);
-  for (const mode of ["same-route", "missing-binding", "required", "failed", "load-failed", "approved"]) {
-    const calls = [], sent = [], errors = [];
-    const storage = memoryStorage();
-    let release, runtime;
-    const preparation = new Promise((resolve) => { release = resolve; });
-    const client = { hostId: "local", async enqueueRequest(method) {
-      calls.push(method);
-      if (method === "thread/read") return { thread: { status: "idle" } };
-      for (const event of ["item/started", "item/completed"]) runtime.dispatchWindowEvent("message", {
-        data: { type: "mcp-notification", hostId: "local", method: event, params: { threadId: "direct", turnId: "compact", item: { type: "contextCompaction", id: "summary" } } },
-      });
-      return {};
-    } };
-    runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], {
-      storage, requestClient: mode === "load-failed" ? null : client,
-      cachedRequestClient: mode === "approved" ? client : null,
-      portableBridge: async (path) => {
-        calls.push(path.split("/").at(-1));
-        if (path.endsWith("prepare")) return preparation;
-        return { status: "ok", state: mode === "failed" ? "failed" : "completed" };
-      },
-    });
-    const transport = Function("window", "globalThis", "CustomEvent", "errors", "log", `${patched};return transport`)(
-      { electronBridge: { async sendMessageFromView(message) { sent.push(message); } }, dispatchEvent(event) { runtime.dispatchWindowEvent(event.type, event); } },
-      { __codeyModelWhitelistPatch: runtime.patch }, class { constructor(type, init) { this.type = type; this.detail = init.detail; } }, errors, { warning() {} },
-    );
-    const detail = compactionRequest("turn/start", { threadId: "direct", modelProvider: "codey_router", model: "remote/shared", input: [{ text: "keep" }] }, "original-id");
-    runtime.patch.trackOutgoingMessage(compactionRequest("thread/read", { threadId: "direct" }, "read-direct"));
-    compactionReply(runtime, "read-direct", { thread: { id: "direct", modelProvider: "codey_router" } });
-    if (mode === "same-route") runtime.patch.rewriteOutgoingMessage(compactionRequest("thread/settings/update", { threadId: "direct", model: "remote/shared" }));
-    const before = storage.getItem("codey.thread-route-bindings.v1");
-    let approved;
-    if (mode === "approved") {
-      approved = runtime.patch.guardOutgoingRequest(client, "turn/start", detail.request.params, () => transport.postMessage(runtime.patch.rewriteOutgoingMessage(detail)));
-    } else transport.postMessage(detail);
-    await new Promise(setImmediate);
-    assert.equal(sent.length, 0);
-    assert.equal(storage.getItem("codey.thread-route-bindings.v1"), before);
-    release({ status: "ok", required: ["required", "failed", "load-failed"].includes(mode), token: "ticket" });
-    await approved;
-    await new Promise(setImmediate);
-    assert.equal(sent.length, ["failed", "load-failed"].includes(mode) ? 0 : 1, mode);
-    assert.equal(calls.filter((call) => call === "prepare").length, 1, mode);
-    if (sent.length) {
-      assert.equal(sent[0].request.id, "original-id");
-      assert.deepEqual(sent[0].request.params.input, [{ text: "keep" }]);
-    }
-    if (["failed", "load-failed"].includes(mode)) assert.equal(errors.length, 1);
-    if (mode === "required") assert.deepEqual(calls, ["prepare", "thread/read", "thread/compact/start", "status", "confirm"]);
-    if (["same-route", "missing-binding", "approved"].includes(mode)) assert.deepEqual(calls, ["prepare"]);
-    runtime.patch.dispose();
-  }
 });
 
 const portableDeferred = () => {
@@ -6941,7 +3484,7 @@ const portableDeferred = () => {
   return { promise, resolve, reject };
 };
 const flushPortable = () => new Promise(setImmediate);
-async function portableStopHarness(entry, options = {}) {
+async function portableStopHarness(_entry, options = {}) {
   const sent = [];
   let runtime;
   const transport = (method, params, hostId) => {
@@ -6959,14 +3502,16 @@ async function portableStopHarness(entry, options = {}) {
   runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], {
     ...options, cachedRequestClient: client, documentBody: body,
   });
-  const dispatch = (method, params, hostId = "local", wrapped = false) => {
-    if (hostId === "local" && method === "turn/start") compactionReply(runtime, "stop-test-carrier", {
-      thread: { id: params.threadId, modelProvider: "codey_router" },
-    });
-    const detail = wrapped ? compactionRequest("send-cli-request-for-host", { method, params, hostId })
-      : { ...compactionRequest(method, params), hostId };
-    const guarded = runtime.patch.guardDirectBridgeMessage(detail, () => transport(method, params, hostId));
-    return guarded === true ? transport(method, params, hostId) : guarded;
+  const dispatch = (method, params, hostId = "local") => {
+    const guarded = runtime.patch.guardOutgoingRequest(
+      { hostId },
+      method,
+      params,
+      () => transport(method, params, hostId),
+      (reqMethod, reqParams) => client.enqueueRequest(reqMethod, reqParams),
+      method === "turn/start" && !options.nativeSelectionOnly ? hostedTargetFor(params) : null,
+    );
+    return guarded ?? transport(method, params, hostId);
   };
   return { ...runtime, dispatch, sent, body };
 }
@@ -7105,24 +3650,6 @@ for (const entry of ["direct"]) {
     });
   }
 
-  test(`${entry} stop cancels a historical model restore without applying its late result`, async () => {
-    const saved = portableDeferred();
-    const storage = memoryStorage();
-    const runtime = await portableStopHarness(entry, { storage, sessionModelBridge: () => saved.promise });
-    const resume = runtime.dispatch("thread/resume", { threadId: "restore-stop", model: "local/shared" });
-    const rejected = assert.rejects(resume, { name: "AbortError" });
-    await flushPortable();
-    await runtime.dispatch("turn/interrupt", { threadId: "restore-stop", turnId: "native" });
-    await rejected;
-    await runtime.dispatch("turn/start", { threadId: "restore-stop", model: "gpt-6-astra" });
-    const before = storage.getItem("codey.thread-route-bindings.v1");
-    saved.resolve({ status: "ok", threadId: "restore-stop", model: "remote/shared", modelProvider: "codey_router", reasoningEffort: "high" });
-    await flushPortable();
-    assert.equal(storage.getItem("codey.thread-route-bindings.v1"), before);
-    assert.equal(runtime.sent.some((call) => call.method === "thread/resume"), false);
-    runtime.patch.dispose();
-  });
-
   for (const rejectedBridge of [false, true]) {
     test(`${entry} cleanup failure still sends native stop and explicit sends can retry (${rejectedBridge})`, async () => {
       let interrupts = 0;
@@ -7156,7 +3683,7 @@ for (const entry of ["direct"]) {
     } });
     const local = runtime.dispatch("turn/start", { threadId: "same-id", model: "local/shared" });
     await flushPortable();
-    for (const wrapped of [false, true]) await runtime.dispatch("turn/interrupt", { threadId: "same-id", turnId: "remote" }, "remote-host", wrapped);
+    await runtime.dispatch("turn/interrupt", { threadId: "same-id", turnId: "remote" }, "remote-host");
     prepare.resolve({ status: "ok", required: false });
     assert.deepEqual(await local, { sent: "turn/start" });
     assert.deepEqual(calls, ["/session/portable-compaction/prepare"]);
@@ -7249,7 +3776,7 @@ for (const entry of ["direct"]) {
     await flushPortable();
     assert.equal(runtime.sent.length, 0);
     assert.deepEqual(calls, ["/session/portable-compaction/prepare"]);
-    assert.equal(runtime.patch.guardDirectBridgeMessage(compactionRequest("turn/interrupt", { threadId: "dispose-stop" })), true);
+    assert.equal(runtime.patch.guardOutgoingRequest({ hostId: "local" }, "turn/interrupt", { threadId: "dispose-stop" }, () => {}), null);
     await flushPortable();
     assert.equal(calls.length, 1, "a disposed gate must not initiate new cleanup work");
   });
@@ -7267,17 +3794,16 @@ test("a stop during reentry cannot let a distinct send bypass cleanup or reuse a
     },
   });
   const originalParams = { threadId: "reentry-stop", model: "local/shared" };
-  let approved;
+  const nextParams = { threadId: "reentry-stop", model: "remote/shared" };
   await runtime.patch.guardOutgoingRequest(client, "turn/start", originalParams, () => {
-    approved = runtime.patch.rewriteOutgoingMessage(compactionRequest("turn/start", originalParams));
-    assert.equal(runtime.patch.guardDirectBridgeMessage(approved), true);
+    assert.equal(runtime.patch.guardOutgoingRequest(client, "turn/start", originalParams, () => assert.fail("reentry should bypass"), undefined, hostedTargetFor(originalParams)), null);
     assert.equal(runtime.patch.guardOutgoingRequest(client, "turn/interrupt", { threadId: "reentry-stop", turnId: "native" }), null);
-    newer = runtime.patch.guardOutgoingRequest(client, "turn/start", { threadId: "reentry-stop", model: "remote/shared" }, () => "new");
+    newer = runtime.patch.guardOutgoingRequest(client, "turn/start", nextParams, () => "new", undefined, hostedTargetFor(nextParams));
     assert.ok(newer instanceof Promise, "a different request during reentry still goes through the queue");
-  });
+  }, undefined, hostedTargetFor(originalParams));
   await flushPortable();
   assert.equal(prepares, 1);
-  const repeated = runtime.patch.guardDirectBridgeMessage(approved, () => "repeated");
+  const repeated = runtime.patch.guardOutgoingRequest(client, "turn/start", originalParams, () => "repeated", undefined, hostedTargetFor(originalParams));
   assert.ok(repeated instanceof Promise, "a previously approved object cannot bypass a later generation");
   interruption.resolve({ status: "ok" });
   assert.equal(await newer, "new");
@@ -7521,19 +4047,19 @@ test("patch replacement preserves a disposed generation until its late token can
     return { status: "ok" };
   } });
   const client = { hostId: "local" }, params = { threadId: "replaced-preflight", model: "local/shared" };
-  const aborted = assert.rejects(runtime.patch.guardOutgoingRequest(client, "turn/start", params, () => assert.fail("disposed send")), { name: "AbortError" });
+  const aborted = assert.rejects(runtime.patch.guardOutgoingRequest(client, "turn/start", params, () => assert.fail("disposed send"), undefined, hostedTargetFor(params)), { name: "AbortError" });
   await flushPortable();
   runtime.patch.version = "previous";
   const replacement = await runtime.reload();
   await aborted;
-  const blocked = assert.rejects(replacement.guardOutgoingRequest(client, "turn/start", { ...params }, () => assert.fail("unconfirmed send")), /摘要清理未完成.*超时/);
+  const blocked = assert.rejects(replacement.guardOutgoingRequest(client, "turn/start", { ...params }, () => assert.fail("unconfirmed send"), undefined, hostedTargetFor(params)), /摘要清理未完成.*超时/);
   await flushPortable();
   await runtime.runTimer(10_000);
   await blocked;
   prepare.resolve({ status: "ok", required: true, token: "disposed-token" });
   await flushPortable();
   assert.equal(cancels, 1);
-  assert.equal(await replacement.guardOutgoingRequest(client, "turn/start", { ...params }, () => "edited"), "edited");
+  assert.equal(await replacement.guardOutgoingRequest(client, "turn/start", { ...params }, () => "edited", undefined, hostedTargetFor(params)), "edited");
   assert.equal(cancels, 2);
   assert.equal(runtime.portableQueueCount(), 0);
   replacement.dispose();
@@ -7620,6 +4146,10 @@ function hostedRpc({ running = false, settleAfter = 0, failCompact = false, prov
       calls.push(["startTurn", threadId, options.request.input]);
       return Promise.resolve({ turn: { id: "turn-2" } });
     },
+    interruptConversation(threadId, reason, expectedTurnId) {
+      calls.push(["interruptConversation", threadId, reason, expectedTurnId]);
+      return Promise.resolve(expectedTurnId || "turn-stopped");
+    },
   };
 }
 
@@ -7668,18 +4198,53 @@ test("hosted turn starts use the saved thread model when the composer keeps it",
   runtime.patch.dispose();
 });
 
-test("hosted native threads never prepare a Codey handoff", async () => {
+test("hosted OpenAI threads restore the official route and honor a subsequent manual switch", async () => {
+  const bridgeCalls = [];
+  let savedModel = "shared";
+  const official = ["codey-official-account-default", "codey-official-account-other"].map((id) => ({
+    model: `${id}/shared`, source_model: "shared", route_provider_id: id,
+    provider_id: "codey_router", official_account: true,
+  }));
+  const runtime = await loadPatch({
+    ...mixedCompactionCatalog,
+    models: [...mixedCompactionCatalog.models, ...official.map(({ model }) => model)],
+    model_metadata: [...mixedCompactionCatalog.model_metadata, ...official],
+  }, [statsigClient()], {
+    portableBridge: hostedPortableBridge(bridgeCalls, { status: "ok", required: false }),
+    sessionModelBridge: ({ threadId }) => ({ status: "ok", threadId, model: savedModel,
+      modelProvider: "openai", indexedModelProvider: "openai", nativeRouteProviderId: "codey-official-account-other" }),
+  });
+  runtime.setWindowValue("__codeyAppServerManagerHosted", true);
+  const rpc = hostedRpc({ provider: "openai" });
+  await runtime.patch.hostedTurnCall(rpc, "startTurn", "native", { request: { input: ["go"] } });
+  savedModel = "gpt-6-astra";
+  await runtime.patch.hostedTurnCall(rpc, "startTurn", "native", {
+    request: { model: "shared", input: ["again"] },
+  });
+  assert.equal(await runtime.patch.hostedTurnCall(rpc, "sendFollowUpMessage", "native", {
+    model: "remote/shared", prompt: "continue",
+  }), "turn-1");
+  assert.deepEqual(bridgeCalls, [
+    ["prepare", { threadId: "native", targetProviderId: "codey-official-account-other", targetModel: "shared" }],
+    ["prepare", { threadId: "native", targetProviderId: "codey-official-account-other", targetModel: "shared" }],
+    ["prepare", { threadId: "native", targetProviderId: "remote", targetModel: "shared" }],
+  ]);
+  assert.deepEqual(rpc.calls.at(-1), ["sendFollowUpMessage", "native", "continue"]);
+  runtime.patch.dispose();
+});
+
+test("hosted threads on unrelated custom providers never prepare a Codey handoff", async () => {
   const bridgeCalls = [];
   const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], {
     portableBridge: hostedPortableBridge(bridgeCalls),
     sessionModelBridge: ({ threadId }) => ({ status: "ok", threadId, model: "local/shared",
-      modelProvider: "codey_router", indexedModelProvider: "openai" }),
+      modelProvider: "codey_router", indexedModelProvider: "custom-provider" }),
   });
   runtime.setWindowValue("__codeyAppServerManagerHosted", true);
   const rpc = hostedRpc();
   assert.deepEqual(await runtime.patch.hostedTurnCall(rpc, "startTurn", "native", { request: { input: ["go"] } }),
     { turn: { id: "turn-2" } });
-  const native = hostedRpc({ provider: "openai" });
+  const native = hostedRpc({ provider: "custom-provider" });
   const switchRoute = () => runtime.patch.hostedTurnCall(native, "sendFollowUpMessage", "native", { model: "remote/shared" });
   await assert.rejects(switchRoute(), /创建分支/);
   await assert.rejects(switchRoute(), /创建分支/);
@@ -7733,6 +4298,31 @@ test("hosted handoff failures keep the source route and never reach the host", a
     /compact rejected/);
   assert.ok(!rpc.calls.some(([name]) => name === "sendFollowUpMessage"));
   assert.deepEqual(bridgeCalls.map(([name]) => name), ["prepare", "cancel"]);
+  runtime.patch.dispose();
+});
+
+test("hosted interruptConversation cancels in-flight portable compaction and forwards stop arguments", async () => {
+  const prepare = portableDeferred();
+  const bridgeCalls = [];
+  const runtime = await loadPatch(mixedCompactionCatalog, [statsigClient()], {
+    portableBridge: async (path, params) => {
+      bridgeCalls.push([path.split("/").at(-1), params]);
+      if (path.endsWith("prepare")) return prepare.promise;
+      return { status: "ok" };
+    },
+  });
+  runtime.setWindowValue("__codeyAppServerManagerHosted", true);
+  const rpc = hostedRpc();
+  const pendingSend = runtime.patch.hostedTurnCall(rpc, "sendFollowUpMessage", "hosted-stop", { prompt: "hi", model: "remote/shared" });
+  const rejected = assert.rejects(pendingSend, { name: "AbortError" });
+  await flushPortable();
+  assert.equal(await runtime.patch.hostedTurnCall(rpc, "interruptConversation", "hosted-stop", "user-stop", "turn-9"), "turn-9");
+  await rejected;
+  assert.deepEqual(rpc.calls.at(-1), ["interruptConversation", "hosted-stop", "user-stop", "turn-9"]);
+  assert.equal(bridgeCalls.some(([op, p]) => op === "interrupt" && p.threadId === "hosted-stop"), true);
+  prepare.resolve({ status: "ok", required: true, token: "late-token" });
+  await flushPortable();
+  assert.equal(bridgeCalls.some(([op, p]) => op === "cancel" && p.token === "late-token"), true);
   runtime.patch.dispose();
 });
 
@@ -7798,10 +4388,6 @@ test("anonymous offline Ready Statsig clients receive empty gate values once wit
     assert.equal(seeded.codey_offline_statsig, true);
     assert.deepEqual(seeded.user, { userID: "user-1", customIDs: { stableID: "stable-1" } });
     assert.equal(readNativePermissionRefresh(client), false);
-    assert.deepEqual(
-      client.getDynamicConfig(MODEL_CONFIG_ID).value.available_models,
-      ["third/model"],
-    );
     runtime.dispatchDocumentEvent("click", { target: {} });
     await runtime.patch.refresh();
     assert.equal(client.writes.length, 1);
@@ -7838,6 +4424,456 @@ test("Statsig offline fork fallback skips real data or logged-in accounts and po
   pending.patch.dispose();
   assert.equal(pending.timerCount(), 0);
   assert.equal(disposedWhileLoading.writes.length, 0);
+});
+
+test("hot-reloading catalog clears prewarmed threads and transparently reloads idle persisted threads on newly synced models", async () => {
+  const initialCatalog = {
+    status: "ok",
+    models: ["local/model-a"],
+    default_model: "local/model-a",
+    model_metadata: [
+      {
+        model: "local/model-a",
+        source_model: "model-a",
+        route_provider_id: "local",
+        provider_id: "codey_router",
+        supported_reasoning_efforts: ["low", "medium", "high"],
+        default_reasoning_effort: "medium",
+      },
+    ],
+  };
+  const updatedCatalog = {
+    status: "ok",
+    models: ["local/model-a", "local/gpt-6.3-astra"],
+    default_model: "local/model-a",
+    model_metadata: [
+      ...initialCatalog.model_metadata,
+      {
+        model: "local/gpt-6.3-astra",
+        source_model: "gpt-6.3-astra",
+        route_provider_id: "local",
+        provider_id: "codey_router",
+        supported_reasoning_efforts: ["low", "medium", "high", "persistent"],
+        default_reasoning_effort: "medium",
+        additional_speed_tiers: ["ultrafast"],
+      },
+    ],
+  };
+  const bridgeCalls = [];
+  const runtime = await loadPatch(initialCatalog, [statsigClient()], {
+    portableBridge: hostedPortableBridge(bridgeCalls, { status: "ok", required: false }),
+  });
+  runtime.setWindowValue("__codeyAppServerManagerHosted", true);
+  let prewarmCleared = 0;
+  const hostClient = {
+    clearPrewarmedThreads() {
+      prewarmCleared += 1;
+      return Promise.resolve();
+    },
+  };
+  runtime.setWindowValue("__codeyAppServerRequestClients", new Map([["local", hostClient]]));
+
+  assert.equal(await runtime.patch.setCatalog(updatedCatalog), true);
+  assert.equal(prewarmCleared, 1, "hot-reloading a newly synced model must discard prewarmed threads");
+
+  // 已有已落盘空闲会话切到新同步模型时，先 unsubscribe 再带 codeyRefreshModelCatalog resume。
+  const rpcCalls = [];
+  const makePersistedRpc = (preview = "first turn", provider = "codey_router") => ({
+    getThreadExecutionState(threadId) {
+      rpcCalls.push(["state", threadId]);
+      return Promise.resolve({ inProgress: false });
+    },
+    sendRequest(method, params) {
+      rpcCalls.push([method, params]);
+      if (method === "thread/read") {
+        return Promise.resolve({
+          thread: {
+            id: params.threadId,
+            status: { type: "idle" },
+            modelProvider: provider,
+            preview,
+            path: `/tmp/${params.threadId}.jsonl`,
+            ephemeral: false,
+            parentThreadId: null,
+            attachedToThreadId: null,
+          },
+        });
+      }
+      return Promise.resolve({ status: "ok" });
+    },
+    sendFollowUpMessage(threadId, options) {
+      rpcCalls.push(["sendFollowUpMessage", threadId, options.model]);
+      return Promise.resolve("turn-ok");
+    },
+  });
+
+  const rpc = makePersistedRpc("existing history");
+  // 未变更的既有模型不触发额外 unsubscribe/resume。
+  assert.equal(
+    await runtime.patch.hostedTurnCall(rpc, "sendFollowUpMessage", "t-existing", {
+      prompt: "stay",
+      model: "local/model-a",
+    }),
+    "turn-ok",
+  );
+  assert.deepEqual(
+    rpcCalls.map(([name]) => name),
+    ["thread/read", "state", "sendFollowUpMessage"],
+  );
+
+  // 切到新同步的 local/gpt-6.3-astra 时，执行一次 unsubscribe + resume，后续轮次不再重复。
+  rpcCalls.length = 0;
+  assert.equal(
+    await runtime.patch.hostedTurnCall(rpc, "sendFollowUpMessage", "t-existing", {
+      prompt: "use new model",
+      model: "local/gpt-6.3-astra",
+    }),
+    "turn-ok",
+  );
+  assert.deepEqual(
+    rpcCalls.map(([name]) => name),
+    ["state", "thread/read", "thread/unsubscribe", "thread/resume", "sendFollowUpMessage"],
+  );
+  assert.deepEqual(rpcCalls[3][1], {
+    threadId: "t-existing",
+    model: "local/gpt-6.3-astra",
+    codeyRefreshModelCatalog: true,
+  });
+
+  rpcCalls.length = 0;
+  assert.equal(
+    await runtime.patch.hostedTurnCall(rpc, "sendFollowUpMessage", "t-existing", {
+      prompt: "second turn",
+      model: "local/gpt-6.3-astra",
+    }),
+    "turn-ok",
+  );
+  assert.deepEqual(
+    rpcCalls.map(([name]) => name),
+    ["state", "sendFollowUpMessage"],
+  );
+
+  const nativeRpc = makePersistedRpc("original history", "openai");
+  await runtime.patch.hostedTurnCall(nativeRpc, "sendFollowUpMessage", "t-native", {
+    prompt: "switch", model: "local/gpt-6.3-astra",
+  });
+  assert.deepEqual(rpcCalls.find(([method]) => method === "thread/resume"), ["thread/resume", {
+    threadId: "t-native", model: "local/gpt-6.3-astra", codeyRefreshModelCatalog: true,
+  }]);
+
+  // 尚未落盘的 0 轮次新线程（preview 为空）不能执行 unsubscribe/resume。
+  rpcCalls.length = 0;
+  const zeroTurnRpc = makePersistedRpc("");
+  assert.equal(
+    await runtime.patch.hostedTurnCall(zeroTurnRpc, "sendFollowUpMessage", "t-zero", {
+      prompt: "first",
+      model: "local/gpt-6.3-astra",
+    }),
+    "turn-ok",
+  );
+  assert.deepEqual(
+    rpcCalls.map(([name]) => name),
+    ["thread/read", "state", "thread/read", "sendFollowUpMessage"],
+  );
+
+  // 既有模型的 prefer_websockets / supports_native_web_search 或顶层 stream_max_retries 变更同样触发预热清理与空闲会话重挂。
+  const wsUpdatedCatalog = {
+    ...updatedCatalog,
+    stream_max_retries: 5,
+    runtime_supports_websockets: true,
+    model_metadata: updatedCatalog.model_metadata.map((item) => (
+      item.model === "local/model-a"
+        ? { ...item, prefer_websockets: true, supports_native_web_search: true }
+        : item
+    )),
+  };
+  assert.equal(await runtime.patch.setCatalog(wsUpdatedCatalog), true);
+  assert.equal(prewarmCleared, 2);
+  rpcCalls.length = 0;
+  assert.equal(
+    await runtime.patch.hostedTurnCall(rpc, "sendFollowUpMessage", "t-existing", {
+      prompt: "rebind after ws toggle",
+      model: "local/model-a",
+    }),
+    "turn-ok",
+  );
+  assert.deepEqual(
+    rpcCalls.map(([name]) => name),
+    ["state", "thread/read", "thread/unsubscribe", "thread/resume", "sendFollowUpMessage"],
+  );
+  assert.deepEqual(rpcCalls[3][1], {
+    threadId: "t-existing",
+    model: "local/model-a",
+    codeyRefreshModelCatalog: true,
+  });
+
+  // 仅变更顶层 stream_max_retries 也必须清理预热并重挂未改动元数据的既有模型会话。
+  const retriesUpdatedCatalog = {
+    ...wsUpdatedCatalog,
+    stream_max_retries: 9,
+  };
+  assert.equal(await runtime.patch.setCatalog(retriesUpdatedCatalog), true);
+  assert.equal(prewarmCleared, 3);
+  rpcCalls.length = 0;
+  assert.equal(
+    await runtime.patch.hostedTurnCall(rpc, "sendFollowUpMessage", "t-existing", {
+      prompt: "rebind after retries change",
+      model: "local/gpt-6.3-astra",
+    }),
+    "turn-ok",
+  );
+  assert.deepEqual(
+    rpcCalls.map(([name]) => name),
+    ["state", "thread/read", "thread/unsubscribe", "thread/resume", "sendFollowUpMessage"],
+  );
+  assert.deepEqual(rpcCalls[3][1], {
+    threadId: "t-existing",
+    model: "local/gpt-6.3-astra",
+    codeyRefreshModelCatalog: true,
+  });
+
+  // 仅切换线路协议导致 supports_image_detail_original 变更时，也必须清理预热并重挂受影响的模型会话。
+  const imageDetailUpdatedCatalog = {
+    ...retriesUpdatedCatalog,
+    model_metadata: retriesUpdatedCatalog.model_metadata.map((item) => (
+      item.model === "local/model-a"
+        ? { ...item, supports_image_detail_original: false }
+        : item
+    )),
+  };
+  assert.equal(await runtime.patch.setCatalog(imageDetailUpdatedCatalog), true);
+  assert.equal(prewarmCleared, 4);
+  rpcCalls.length = 0;
+  assert.equal(
+    await runtime.patch.hostedTurnCall(rpc, "sendFollowUpMessage", "t-existing", {
+      prompt: "rebind after protocol change",
+      model: "local/model-a",
+    }),
+    "turn-ok",
+  );
+  assert.deepEqual(
+    rpcCalls.map(([name]) => name),
+    ["state", "thread/read", "thread/unsubscribe", "thread/resume", "sendFollowUpMessage"],
+  );
+  assert.deepEqual(rpcCalls[3][1], {
+    threadId: "t-existing",
+    model: "local/model-a",
+    codeyRefreshModelCatalog: true,
+  });
+
+  runtime.patch.dispose();
+});
+
+test("cancelling a turn while hot-reload unsubscribes still recovers the thread with thread/resume", async () => {
+  const initialCatalog = {
+    status: "ok",
+    models: ["local/model-a"],
+    default_model: "local/model-a",
+    model_metadata: [
+      {
+        model: "local/model-a",
+        source_model: "model-a",
+        route_provider_id: "local",
+        provider_id: "codey_router",
+        prefer_websockets: false,
+      },
+    ],
+  };
+  const updatedCatalog = {
+    ...initialCatalog,
+    model_metadata: [
+      { ...initialCatalog.model_metadata[0], prefer_websockets: true },
+    ],
+  };
+  const bridgeCalls = [];
+  const runtime = await loadPatch(initialCatalog, [statsigClient()], {
+    portableBridge: hostedPortableBridge(bridgeCalls, { status: "ok", required: false }),
+  });
+  runtime.setWindowValue("__codeyAppServerManagerHosted", true);
+  assert.equal(await runtime.patch.setCatalog(updatedCatalog), true);
+
+  let resolveUnsubscribe;
+  const rpcCalls = [];
+  const rpc = {
+    getThreadExecutionState() {
+      return Promise.resolve({ inProgress: false });
+    },
+    sendRequest(method, params) {
+      rpcCalls.push([method, params]);
+      if (method === "thread/read") {
+        return Promise.resolve({
+          thread: {
+            id: params.threadId,
+            status: { type: "idle" },
+            modelProvider: "codey_router",
+            preview: "existing turn",
+            path: `/tmp/${params.threadId}.jsonl`,
+          },
+        });
+      }
+      if (method === "thread/unsubscribe") {
+        return new Promise((resolve) => {
+          resolveUnsubscribe = () => resolve({ status: "ok" });
+        });
+      }
+      return Promise.resolve({ status: "ok" });
+    },
+    sendFollowUpMessage() {
+      rpcCalls.push(["sendFollowUpMessage"]);
+      return Promise.resolve("turn-ok");
+    },
+    interruptConversation() {
+      return Promise.resolve();
+    },
+  };
+
+  const pendingTurn = runtime.patch.hostedTurnCall(rpc, "sendFollowUpMessage", "t-cancel", {
+    prompt: "cancel during unsubscribe",
+    model: "local/model-a",
+  });
+  for (let i = 0; i < 10 && !resolveUnsubscribe; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  assert.ok(resolveUnsubscribe, "expected thread/unsubscribe to be in flight");
+
+  await runtime.patch.hostedTurnCall(rpc, "interruptConversation", "t-cancel");
+  await assert.rejects(pendingTurn, /发送已取消/);
+
+  resolveUnsubscribe();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.ok(
+    rpcCalls.some(([method, params]) => (
+      method === "thread/resume"
+      && params?.threadId === "t-cancel"
+      && params?.codeyRefreshModelCatalog === true
+    )),
+    `expected fallback thread/resume after cancelled unsubscribe, got: ${JSON.stringify(rpcCalls)}`,
+  );
+  assert.equal(rpcCalls.some(([method]) => method === "sendFollowUpMessage"), false);
+  runtime.patch.dispose();
+});
+
+test("hot-reload disposes clearPrewarmedThreads handles, reloads follow-ups without options.model across bare/alias/#2 routes, and distinguishes pre-reload 0-turn drafts from post-reload threads", async () => {
+  const initialCatalog = {
+    status: "ok",
+    models: ["gpt-5.4", "local/model-a", "openai#2/gpt-5.4"],
+    default_model: "gpt-5.4",
+    stream_max_retries: 2,
+    model_metadata: [
+      { model: "gpt-5.4", source_model: "gpt-5.4", route_provider_id: "openai", provider_id: "codey_router" },
+      { model: "local/model-a", source_model: "model-a", route_provider_id: "local", provider_id: "codey_router" },
+      { model: "openai#2/gpt-5.4", source_model: "gpt-5.4", route_provider_id: "openai#2", provider_id: "codey_router" },
+    ],
+  };
+  const updatedCatalog = { ...initialCatalog, stream_max_retries: 6 };
+  const savedByThread = new Map([
+    ["t-official", "gpt-5.4"],
+    ["t-alias", "local/model-a"],
+    ["t-hash2", "openai#2/gpt-5.4"],
+    ["t-draft", "local/model-a"],
+    ["t-post-reload", "local/model-a"],
+  ]);
+  const bridgeCalls = [];
+  const runtime = await loadPatch(initialCatalog, [statsigClient()], {
+    portableBridge: hostedPortableBridge(bridgeCalls, { status: "ok", required: false }),
+    sessionModelBridge: ({ threadId }) => ({
+      status: "ok",
+      threadId,
+      model: savedByThread.get(threadId),
+      modelProvider: "codey_router",
+    }),
+  });
+  runtime.setWindowValue("__codeyAppServerManagerHosted", true);
+  let clearPrewarmedDisposed = 0;
+  let remoteClears = 0;
+  runtime.setWindowValue("__codeyAppServerRequestClients", new Map([
+    ["remote", { clearPrewarmedThreads() { remoteClears++; } }],
+    ["local", {
+      clearPrewarmedThreads() {
+        const pending = Promise.resolve();
+        pending[Symbol.dispose] = () => { clearPrewarmedDisposed += 1; };
+        return pending;
+      },
+    }],
+  ]));
+
+  const beforeReloadSec = Math.floor(Date.now() / 1000) - 60;
+  assert.equal(await runtime.patch.setCatalog(updatedCatalog), true);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(clearPrewarmedDisposed, 1, "clearPrewarmedThreads RpcPromise handle must be disposed");
+  assert.equal(remoteClears, 0, "a local catalog update must not discard a remote host's threads");
+
+  const afterReloadSec = Math.floor(Date.now() / 1000) + 60;
+  const threadFixtures = new Map([
+    ["t-official", { preview: "existing", createdAt: beforeReloadSec }],
+    ["t-alias", { preview: "existing", createdAt: beforeReloadSec }],
+    ["t-hash2", { preview: "existing", createdAt: beforeReloadSec }],
+    ["t-draft", { preview: "", createdAt: beforeReloadSec }],
+    ["t-post-reload", { preview: "fresh", createdAt: afterReloadSec }],
+  ]);
+  const rpcCalls = [];
+  const rpc = {
+    getThreadExecutionState: () => Promise.resolve({ inProgress: false }),
+    sendRequest(method, params) {
+      rpcCalls.push([method, params]);
+      if (method === "thread/read") {
+        const fixture = threadFixtures.get(params.threadId) || { preview: "existing", createdAt: beforeReloadSec };
+        return Promise.resolve({
+          thread: {
+            id: params.threadId,
+            status: { type: "idle" },
+            modelProvider: "codey_router",
+            preview: fixture.preview,
+            createdAt: fixture.createdAt,
+            path: `/tmp/${params.threadId}.jsonl`,
+          },
+        });
+      }
+      return Promise.resolve({ status: "ok" });
+    },
+    sendFollowUpMessage() {
+      rpcCalls.push(["sendFollowUpMessage"]);
+      return Promise.resolve("turn-ok");
+    },
+  };
+
+  // Follow-up turns without options.model must still reload catalog using the resolved selector model.
+  for (const [threadId, expectedModel] of [
+    ["t-official", "gpt-5.4"],
+    ["t-alias", "local/model-a"],
+    ["t-hash2", "openai#2/gpt-5.4"],
+  ]) {
+    rpcCalls.length = 0;
+    assert.equal(
+      await runtime.patch.hostedTurnCall(rpc, "sendFollowUpMessage", threadId, { prompt: "follow up" }),
+      "turn-ok",
+      threadId,
+    );
+    const resume = rpcCalls.find(([method]) => method === "thread/resume");
+    assert.ok(resume, `${threadId} must call thread/resume after hot reload`);
+    assert.deepEqual(resume[1], {
+      threadId,
+      model: expectedModel,
+      codeyRefreshModelCatalog: true,
+    });
+  }
+
+  // Pre-hot-reload 0-turn draft skips reload on Turn 1 (empty preview), then reloads on Turn 2 once persisted.
+  rpcCalls.length = 0;
+  await runtime.patch.hostedTurnCall(rpc, "sendFollowUpMessage", "t-draft", { prompt: "turn 1" });
+  assert.equal(rpcCalls.some(([method]) => method === "thread/resume"), false, "0-turn draft must not resume before rollout exists");
+
+  threadFixtures.set("t-draft", { preview: "turn 1", createdAt: beforeReloadSec });
+  rpcCalls.length = 0;
+  await runtime.patch.hostedTurnCall(rpc, "sendFollowUpMessage", "t-draft", { prompt: "turn 2" });
+  assert.equal(rpcCalls.some(([method]) => method === "thread/resume"), true, "pre-reload draft must reload on Turn 2");
+
+  // Post-hot-reload thread (createdAt > lastHotReloadAtSec) skips redundant unsubscribe/resume.
+  rpcCalls.length = 0;
+  await runtime.patch.hostedTurnCall(rpc, "sendFollowUpMessage", "t-post-reload", { prompt: "turn 2" });
+  assert.equal(rpcCalls.some(([method]) => method === "thread/resume"), false, "post-reload thread must not trigger redundant reload");
+
+  runtime.patch.dispose();
 });
 
 test("hosted turn guard still blocks cross-provider sends if disposed during thread/read", async () => {

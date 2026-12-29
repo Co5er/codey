@@ -35,6 +35,36 @@ test("按官方标准价计算输入、缓存读取、缓存写入与输出", ()
   close(usage.groupCostUsd(group({ model: "gpt-6.1-terra", inputTokens: 2_000_000, outputTokens: 1_000_000 }), NOW), 2 + 5);
 });
 
+test("GPT-6.3 Astra 内置分档可离线使用，同步目录只覆盖标准档", () => {
+  const standard = group({ model: "gpt-6.3-astra", inputTokens: 100_000,
+    cachedInputTokens: 50_000, cacheCreationInputTokens: 25_000, outputTokens: 1_000 });
+  const cost = (props, table) => usage.groupCostUsd({ ...standard, ...props }, NOW, table);
+  close(cost({}), 0.51);
+  close(cost({ longContext: true }), 1);
+  const table = { syncedAt: NOW, models: { "gpt-6.3-astra": { short: [1, 0.1, 1.25, 5] },
+    "gpt-future": { short: [8, 0.4, 10, 40], long: [16, 0.8, 20, 60] } } };
+  close(cost({}, table), 0.06625);
+  close(cost({ longContext: true }, table), 1);
+  close(cost({ serviceTier: "fast" }, table), 1.02);
+  close(cost({ serviceTier: "batch" }, table), 0.255);
+  assert.equal(cost({ serviceTier: "ultrafast" }, table), null);
+  assert.equal(cost({ serviceTier: "flex" }, table), null);
+  close(cost({ model: "gpt-future", longContext: true }, table), 1);
+  assert.equal(cost({ model: "gpt-future", serviceTier: "priority" }, table), null);
+});
+
+test("无价格保留 token，已知免费模型不误标为未计价", () => {
+  const unpriced = group({ model: "unknown", inputTokens: 12, totalTokens: 12 });
+  const summary = usage.summarizeWindowUsage([unpriced], NOW);
+  assert.equal(usage.formatWindowTokens(summary, false), "12");
+  assert.equal(usage.formatWindowCost(summary, false), "未计价");
+  const free = usage.summarizeWindowUsage([{ ...unpriced, model: "codex-auto-review" }], NOW);
+  assert.equal(usage.formatWindowCost(free, false), "$0.00");
+  const mixed = usage.summarizeWindowUsage([unpriced, group({ inputTokens: 100_000, totalTokens: 100_000 })], NOW);
+  assert.equal(usage.formatWindowCost(mixed, false), "≥$0.80");
+  assert.match(usage.windowUsageTitle(mixed, false, 1, NOW), /Codey 路由 1 次，原生会话补充 1 次/);
+});
+
 test("超过 272K 的请求整次使用长上下文价格", () => {
   close(usage.groupCostUsd(group({ model: "gpt-6-astra", longContext: true, inputTokens: 1_000_000 }), NOW), 20);
   close(usage.groupCostUsd(group({ model: "gpt-6-astra", longContext: true, outputTokens: 1_000_000 }), NOW), 75);
@@ -64,6 +94,8 @@ test("公开 API 以响应档位为准，ChatGPT 后端以请求档位为准", (
 
 test("计价模型去掉线路前缀与日期后缀，未知模型不计价，自动审核免费", () => {
   assert.equal(usage.normalizePriceModel(" codey-official-account-a1/GPT-6.2-Astra "), "gpt-6.2-astra");
+  assert.equal(usage.normalizePriceModel("gpt-5.6"), "gpt-5.6-sol");
+  close(usage.groupCostUsd(group({ model: "gpt-5.6", outputTokens: 1_000_000 }), NOW), 30);
   assert.equal(usage.normalizePriceModel("gpt-5.4-2026-03-05"), "gpt-5.4");
   close(usage.groupCostUsd(group({ model: "codey-official-account-a1/gpt-6.2-astra", outputTokens: 1_000_000 }), NOW), 40);
   assert.equal(usage.groupCostUsd(group({ model: "gpt-image-2", inputTokens: 1 }), NOW), null);
@@ -126,7 +158,7 @@ test("金额与 token 的展示格式", () => {
   const title = usage.windowUsageTitle({ ...summary, unpricedCalls: 1, missingUsageCalls: 2 }, true);
   assert.match(title, /5 次请求，共 18,410,000 token/);
   assert.match(title, /仅供参考，不等于订阅额度的实际消耗/);
-  assert.match(title, /1 次请求的模型或档位没有已核对价格/);
+  assert.match(title, /1 次请求缺少模型单价、档位价格或用量明细，未计入费用/);
   assert.match(title, /2 次请求未记录用量/);
   assert.match(title, /数字可能偏低/);
 });
@@ -391,6 +423,46 @@ const snapshot = (shift = 0) => ({
   secondary: { windowMinutes: 10080, usedPercent: 20, resetsAt: NOW / 1000 + 86400 + shift },
 });
 const localResult = tokens => ({ queryable: true, groups: [group({ totalTokens: tokens })] });
+
+test("窗口区分空记录和缺价，未归属用量只在总览中展示", async (t) => {
+  const h = panelHarness(t, [{ id: "a" }]);
+  h.official()[0].resolve(snapshot()); await h.settle();
+  h.windows()[0].resolve({ queryable: true, groups: [] }); await h.settle();
+  const unknown = group({ model: "unlisted", inputTokens: 440, totalTokens: 440 });
+  h.windows()[1].resolve({ queryable: true, groups: [unknown], nativeCalls: 1 });
+  h.calls("query_native_quota_usage")[0].resolve({
+    groups: [unknown], unassignedGroups: [group({ inputTokens: 100_000, totalTokens: 100_000 })], partial: false,
+  });
+  h.calls("query_quota_pricing")[0].resolve({ snapshot: null, stale: true });
+  await h.settle();
+  const [line] = h.find(node => "windowUsages" in node.props);
+  const metrics = collectElements(line.type(line.props), node => "usage" in node.props);
+  assert.deepEqual(metrics.map(node => textContent(node.type(node.props))), ["暂无本地记录", "440未计价"]);
+  const [source] = h.find(node => "native" in node.props && "onSync" in node.props);
+  const overview = textContent(source.type(source.props));
+  assert.match(overview, /未归属 100K Token · \$0\.80/);
+  assert.match(overview, /同步失败 · 内置价/);
+  source.props.onSync();
+  assert.deepEqual(h.calls("query_quota_pricing").map(r => r.args.force), [false, true]);
+});
+
+test("同步新单价时立即重算已显示的原生用量，不重新请求账号或统计窗口", async (t) => {
+  const h = panelHarness(t, [{ id: "a" }]);
+  assert.equal(h.calls("query_native_quota_usage").length, 1);
+  h.official()[0].resolve({ ...snapshot(), secondary: null }); await h.settle();
+  const item = group({ model: "gpt-future", inputTokens: 100_000, totalTokens: 100_000 });
+  h.windows()[0].resolve({ queryable: true, groups: [item], nativeCalls: 1 }); await h.settle();
+  assert.equal(h.usage()["a|300"].summary.unpricedCalls, 1);
+  h.calls("query_quota_pricing")[0].resolve({ snapshot: {
+    syncedAt: NOW, models: { "gpt-future": { short: [8, 0.4, 10, 40] } },
+  }, stale: false }); await h.settle();
+  const next = h.usage()["a|300"];
+  assert.equal(next.nativeCalls, 1);
+  assert.equal(next.summary.costUsd, 0.8);
+  assert.equal(next.summary.unpricedCalls, 0);
+  assert.equal(h.windows().length, 1);
+  assert.equal(h.official().length, 1);
+});
 
 test("window updates batch by account, query in parallel after discovery and reuse fresh results", async (t) => {
   const h = panelHarness(t, [{ id: "a" }, { id: "b" }]);

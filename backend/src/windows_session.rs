@@ -378,18 +378,7 @@ mod native {
         let mut executables = Vec::new();
         if let Ok(current) = std::env::current_exe() {
             if let Ok(canonical) = std::fs::canonicalize(&current) {
-                if let Some(parent) = canonical.parent() {
-                    executables.push(normalize_windows_appcompat_path(
-                        &parent.join("codey-fastctx.exe"),
-                    ));
-                }
                 executables.push(normalize_windows_appcompat_path(&canonical));
-            }
-            if let Some(parent) = current.parent() {
-                let sibling = normalize_windows_appcompat_path(&parent.join("codey-fastctx.exe"));
-                if !executables.contains(&sibling) {
-                    executables.push(sibling);
-                }
             }
             let normalized = normalize_windows_appcompat_path(&current);
             if !executables.contains(&normalized) {
@@ -403,7 +392,7 @@ mod native {
         }
 
         let mut shortcuts = Vec::new();
-        if let Some(user_dirs) = directories::UserDirs::new()
+        if let Some(user_dirs) = crate::directories::UserDirs::new()
             && let Some(desktop) = user_dirs.desktop_dir()
         {
             shortcuts.push(desktop.join("Codey.lnk"));

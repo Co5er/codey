@@ -1,4 +1,3 @@
-#[cfg(all(test, unix))]
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{
@@ -28,7 +27,6 @@ use crate::codex_config::{
 use crate::config::{
     CodeyConfig, GpuLaunchMode, ProviderProfile, RouteRequestLogConfig, RuntimeModelTarget,
 };
-use crate::crashpad_pending_guard::{self, CrashpadPendingStatsHandle};
 use crate::error_log;
 use crate::local_router::{self, LocalRouter, ROUTER_PROVIDER_ID, RuntimeRouterEndpoint};
 use crate::maintenance_lock;
@@ -39,7 +37,6 @@ use crate::pet_slim_patch;
 use crate::route_request_log::{RouteRequestLogClearResult, RouteRequestLogReconfigure};
 use crate::session_index_cleanup::{self, SessionIndexCleanupReport};
 use crate::subagent_policy;
-use crate::trace_log_guard;
 
 mod local_projects;
 mod platform;
@@ -179,6 +176,10 @@ struct RuntimeModelRoute {
     name: String,
     enabled: bool,
     official_account: bool,
+    upstream_protocol: String,
+    supports_remote_compaction: bool,
+    supports_websockets: bool,
+    supports_native_web_search: bool,
     supports_auto_review: bool,
     official_siwc: bool,
 }
@@ -195,6 +196,7 @@ pub struct RuntimeModelConfig {
         String,
         std::collections::BTreeMap<String, crate::config::ModelContextConfig>,
     >,
+    plugin_model_contexts: std::collections::BTreeMap<String, crate::config::ModelContextConfig>,
     manual_third_party_models_by_provider: std::collections::BTreeMap<String, Vec<String>>,
     declared_official_models_by_provider: std::collections::BTreeMap<String, Vec<String>>,
     upstream_models_by_provider: std::collections::BTreeMap<String, Vec<String>>,
@@ -205,6 +207,7 @@ pub struct RuntimeModelConfig {
     model_ultrafast_by_provider:
         std::collections::BTreeMap<String, std::collections::BTreeMap<String, bool>>,
     default_model: String,
+    stream_max_retries: u32,
 }
 
 impl RuntimeModelConfig {
@@ -220,11 +223,16 @@ impl RuntimeModelConfig {
                         && route.name == profile.name
                         && route.enabled == profile.enabled
                         && route.official_account == profile.official_account
+                        && route.upstream_protocol == profile.upstream_protocol
+                        && route.supports_remote_compaction == profile.supports_remote_compaction
+                        && route.supports_websockets == profile.supports_websockets
+                        && route.supports_native_web_search == profile.supports_native_web_search
                         && route.supports_auto_review == profile.supports_auto_review
                         && route.official_siwc == profile.official_siwc
                 })
             && self.selected_models_by_provider == config.selected_models_by_provider
             && self.model_context_by_provider == config.model_context_by_provider
+            && self.plugin_model_contexts == config.runtime_plugin_model_contexts()
             && self.model_reasoning_efforts_by_provider
                 == config.model_reasoning_efforts_by_provider
             && self.manual_third_party_models_by_provider
@@ -235,6 +243,7 @@ impl RuntimeModelConfig {
             && self.upstream_speed_tiers_by_provider == config.upstream_speed_tiers_by_provider
             && self.model_ultrafast_by_provider == config.model_ultrafast_by_provider
             && self.default_model == config.default_model
+            && self.stream_max_retries == config.stream_max_retries
     }
 
     pub fn from_config(config: &CodeyConfig) -> Self {
@@ -247,12 +256,17 @@ impl RuntimeModelConfig {
                     name: profile.name.clone(),
                     enabled: profile.enabled,
                     official_account: profile.official_account,
+                    upstream_protocol: profile.upstream_protocol.clone(),
+                    supports_remote_compaction: profile.supports_remote_compaction,
+                    supports_websockets: profile.supports_websockets,
+                    supports_native_web_search: profile.supports_native_web_search,
                     supports_auto_review: profile.supports_auto_review,
                     official_siwc: profile.official_siwc,
                 })
                 .collect(),
             selected_models_by_provider: config.selected_models_by_provider.clone(),
             model_context_by_provider: config.model_context_by_provider.clone(),
+            plugin_model_contexts: config.runtime_plugin_model_contexts(),
             model_reasoning_efforts_by_provider: config.model_reasoning_efforts_by_provider.clone(),
             manual_third_party_models_by_provider: config
                 .manual_third_party_models_by_provider
@@ -264,6 +278,7 @@ impl RuntimeModelConfig {
             upstream_speed_tiers_by_provider: config.upstream_speed_tiers_by_provider.clone(),
             model_ultrafast_by_provider: config.model_ultrafast_by_provider.clone(),
             default_model: config.default_model.clone(),
+            stream_max_retries: config.stream_max_retries,
         }
     }
 }
@@ -312,6 +327,11 @@ impl RuntimeSubagentConfig {
     }
 }
 
+pub(crate) struct ActiveRuntimeModelCatalogSwap {
+    previous_pointer: crate::codex_startup_patch::RuntimeModelCatalogPointer,
+    previous_active_json: Option<Option<Vec<u8>>>,
+}
+
 /// 可写回的启动选择只包含这三个字段，不含本次启动临时降级的开关。
 pub(crate) type StartupReconciledSubagents = RuntimeSubagentConfig;
 
@@ -319,7 +339,17 @@ pub struct CodeyRuntime {
     pub codex_app_path: PathBuf,
     pub maintenance: MaintenanceStatus,
     pub applied_config: CodeyConfig,
+    /// 本次实际注册了 Codey 管理的 Olem，遇到外部配置或程序缺失时跳过。
+    pub(crate) olem_active: bool,
     context_budgets: model_catalog::RuntimeContextBudgets,
+    global_context_budget: crate::codex_config::GlobalContextBudget,
+    context_budget_lease_active: bool,
+    startup_used_codey_catalog: bool,
+    has_active_model_catalog: AtomicBool,
+    active_model_catalog_pointer: Mutex<crate::codex_startup_patch::RuntimeModelCatalogPointer>,
+    runtime_catalog_sync_enabled: bool,
+    #[cfg(test)]
+    runtime_catalog_test_paths: Option<(PathBuf, PathBuf, PathBuf)>,
     context_budget_restart_required: AtomicBool,
     applied_model_config: RwLock<AppliedModelConfig>,
     applied_subagent_config: RwLock<Arc<RuntimeSubagentConfig>>,
@@ -333,14 +363,11 @@ pub struct CodeyRuntime {
     #[cfg(windows)]
     tracked_process_id: Option<Arc<std::sync::atomic::AtomicU32>>,
     #[cfg(unix)]
-    process_group_id: Option<u32>,
+    unix_processes: UnixCodexProcesses,
     watchdog_shutdown: Mutex<Option<oneshot::Sender<()>>>,
     watchdog_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     exit_watchdog_shutdown: Mutex<Option<oneshot::Sender<()>>>,
     exit_watchdog_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    crashpad_guard_enabled: Arc<AtomicBool>,
-    crashpad_guard_shutdown: Mutex<Option<oneshot::Sender<()>>>,
-    crashpad_guard_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// 运行中 Codex 会话启动时持有的官方账号；会话内的官方额度快照一直按
     /// 这个账号刷新，即使默认账号随后被切换。
     session_official_account_id: Mutex<Option<String>>,
@@ -566,12 +593,6 @@ async fn resolve_configured_codex_app_dir(config: &CodeyConfig) -> Result<PathBu
     let configured_app_path =
         (!configured_app_path_is_empty).then(|| PathBuf::from(configured_app_path));
     tokio::task::spawn_blocking(move || {
-        // A Store update can remove the saved version directory entirely.
-        // Resolve that registered family before requiring the old path to exist.
-        #[cfg(windows)]
-        let configured_app_path = configured_app_path
-            .map(|path| refresh_windows_packaged_app_dir(&path))
-            .transpose()?;
         let app_dir =
             resolve_codex_app_dir_with_saved_checked(configured_app_path.as_deref(), None)
                 .map_err(|error| {
@@ -589,8 +610,6 @@ async fn resolve_configured_codex_app_dir(config: &CodeyConfig) -> Result<PathBu
         }
         let app_dir = app_dir
             .map(|path| -> Result<PathBuf> {
-                #[cfg(windows)]
-                let path = refresh_windows_packaged_app_dir(&path)?;
                 codey_runtime_core::app_paths::validate_codex_app_dir(&path)?;
                 Ok(path)
             })
@@ -685,10 +704,15 @@ fn active_route_selection_state_in_context(
 }
 
 struct PreparedProviderState {
+    olem_active: bool,
     runtime_config: CodeyConfig,
     reconciled_subagents: Option<StartupReconciledSubagents>,
     runtime_config_overrides: Vec<String>,
     context_budgets: model_catalog::RuntimeContextBudgets,
+    startup_model_catalog_path: Option<PathBuf>,
+    startup_used_codey_catalog: bool,
+    global_context_budget: crate::codex_config::GlobalContextBudget,
+    context_budget_lease_active: bool,
 }
 
 fn route_subagent_model(
@@ -1137,7 +1161,7 @@ async fn prepare_codex_startup_state(
         runtime_default_model(config, use_official_catalog, &startup_catalog.model_state);
     let runtime_model_contexts = config.runtime_enabled_model_contexts();
     let remote_compaction_models = config.runtime_remote_compaction_model_aliases();
-    let fast_context_tools = config.fast_context_tools;
+    let olem_enabled = config.olem_enabled;
     let portable_handoff_v2 = config.portable_handoff_v2;
     let scope_guard = config.scope_guard;
     let config_for_blocking = config.clone();
@@ -1167,7 +1191,8 @@ async fn prepare_codex_startup_state(
                 model_contexts: Some(&runtime_model_contexts),
                 required_catalog_models: &required_catalog_models,
                 default_model: runtime_default_model.as_deref(),
-                fast_context_tools,
+                olem_enabled,
+                olem_local: runtime_subagent_config.olem_local.as_ref(),
                 portable_handoff_v2,
                 subagent_optimization,
                 subagent_model: &subagent_model,
@@ -1183,12 +1208,16 @@ async fn prepare_codex_startup_state(
             applied.model_catalog_path.as_deref(),
             applied.global_context_budget,
         )?;
-        runtime_subagent_config.fast_context_tools = applied.fast_context_tools_active;
         Ok::<_, anyhow::Error>(PreparedProviderState {
+            olem_active: applied.olem_active,
             runtime_config: runtime_subagent_config,
             reconciled_subagents,
             runtime_config_overrides: applied.runtime_config_overrides,
             context_budgets,
+            startup_model_catalog_path: applied.model_catalog_path,
+            startup_used_codey_catalog: use_official_catalog,
+            global_context_budget: applied.global_context_budget,
+            context_budget_lease_active: applied.context_budget_lease_active,
         })
     })
     .await
@@ -1201,7 +1230,7 @@ async fn prepare_codex_startup_state(
             serde_json::json!({
                 "profile": current_profile.name,
                 "provider": ROUTER_PROVIDER_ID,
-                "fastContextTools": config.fast_context_tools,
+                "olemEnabled": config.olem_enabled,
                 "subagentOptimization": config.subagent_optimization,
                 "taskJoinFailed": true,
             }),
@@ -1216,7 +1245,7 @@ async fn prepare_codex_startup_state(
             serde_json::json!({
                 "profile": current_profile.name,
                 "provider": ROUTER_PROVIDER_ID,
-                "fastContextTools": config.fast_context_tools,
+                "olemEnabled": config.olem_enabled,
                 "subagentOptimization": config.subagent_optimization,
             }),
         );
@@ -1255,91 +1284,6 @@ fn startup_router_subagent_runtime_config(
     }
 }
 
-async fn await_initial_storage_guards(
-    initial_trace_guard: tokio::task::JoinHandle<Result<trace_log_guard::TraceLogGuardReport>>,
-    disable_trace_log_writes: bool,
-    trace_log_write_protection_active: &AtomicBool,
-    initial_crashpad_guard: tokio::task::JoinHandle<crashpad_pending_guard::CrashpadGuardRun>,
-    protect_crashpad_pending: bool,
-    crashpad_pending_stats: &CrashpadPendingStatsHandle,
-) -> Result<()> {
-    let (trace_result, crashpad_result) = tokio::join!(initial_trace_guard, initial_crashpad_guard);
-    let trace_result = match trace_result {
-        Ok(Ok(report)) => {
-            trace_log_write_protection_active.store(
-                report.protection_active(disable_trace_log_writes),
-                Ordering::Release,
-            );
-            Ok(())
-        }
-        Ok(Err(error)) => {
-            error_log::record_failure(
-                "patch_failed",
-                "configure_trace_log_guard",
-                format!("{error:#}"),
-                serde_json::json!({
-                    "disabled": disable_trace_log_writes,
-                }),
-            );
-            Err(error)
-        }
-        Err(error) => {
-            let error = anyhow::Error::new(error).context("Trace 日志保护切换任务异常退出");
-            error_log::record_failure(
-                "patch_failed",
-                "configure_trace_log_guard",
-                format!("{error:#}"),
-                serde_json::json!({
-                    "disabled": disable_trace_log_writes,
-                }),
-            );
-            Err(error)
-        }
-    };
-
-    match crashpad_result {
-        Ok(run) => {
-            if !run.cleanup.errors.is_empty() || run.cleanup.still_over_limit {
-                error_log::record_failure(
-                    "cleanup_failed",
-                    "enforce_crashpad_pending_limit_at_startup",
-                    if run.cleanup.still_over_limit {
-                        "Crashpad pending 仍超过安全上限".to_string()
-                    } else {
-                        format!(
-                            "{} 个 Crashpad 待处理文件未能完成收敛",
-                            run.cleanup.errors.len()
-                        )
-                    },
-                    serde_json::json!({
-                        "errorCount": run.cleanup.errors.len(),
-                        "stillOverLimit": run.cleanup.still_over_limit,
-                        "bytesReclaimed": run.cleanup.bytes_reclaimed,
-                    }),
-                );
-            }
-            crashpad_pending_stats.replace(run.snapshot);
-        }
-        Err(error) => {
-            let error = format!("Crashpad 磁盘保护任务异常退出：{error}");
-            error_log::record_failure(
-                "cleanup_failed",
-                "enforce_crashpad_pending_limit_at_startup",
-                error.clone(),
-                serde_json::json!({
-                    "taskJoinFailed": true,
-                }),
-            );
-            let mut snapshot = crashpad_pending_guard::CrashpadPendingStatsSnapshot::idle(
-                protect_crashpad_pending,
-            );
-            snapshot.errors.push(error);
-            crashpad_pending_stats.replace(snapshot);
-        }
-    }
-    trace_result
-}
-
 type PetSlimTaskResult =
     std::result::Result<Result<pet_slim_patch::PetSlimReport>, tokio::task::JoinError>;
 
@@ -1369,39 +1313,6 @@ async fn stop_runtime_watcher(
             serde_json::json!({}),
         );
         eprintln!("{failure_message}：{error}");
-    }
-}
-
-async fn stop_codex_processes(
-    app_dir: &std::path::Path,
-    process_id: Option<u32>,
-    #[cfg(windows)] renderer_websocket_url: Option<&str>,
-    #[cfg(unix)] process_group_id: Option<u32>,
-) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        terminate_unix_codex_processes(app_dir, process_id, process_group_id, None)
-            .await
-            .map(|_| ())
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        terminate_unix_codex_processes(app_dir, process_id, process_group_id, None)
-            .await
-            .map(|_| ())
-    }
-    #[cfg(windows)]
-    {
-        if let Some(websocket_url) = renderer_websocket_url {
-            stop_windows_codex_processes(app_dir, process_id, websocket_url).await
-        } else {
-            terminate_windows_codex_processes(app_dir, process_id).await
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (app_dir, process_id);
-        Ok(())
     }
 }
 
@@ -1435,7 +1346,7 @@ pub(crate) struct PendingRuntimeCleanup {
     app_dir: PathBuf,
     process_id: Option<u32>,
     #[cfg(unix)]
-    process_group_id: Option<u32>,
+    unix_processes: UnixCodexProcesses,
     child: Arc<Mutex<Option<Child>>>,
     local_router_enabled: bool,
     local_router: Mutex<Option<LocalRouter>>,
@@ -1472,17 +1383,19 @@ impl PendingRuntimeCleanup {
             .map(|failure| Arc::clone(&failure.cleanup))
     }
 
+    async fn stop_processes(&self) -> Result<()> {
+        #[cfg(unix)]
+        return self.unix_processes.stop().await;
+        #[cfg(windows)]
+        return terminate_windows_codex_processes(&self.app_dir, self.process_id).await;
+        #[cfg(not(any(unix, windows)))]
+        Ok(())
+    }
+
     pub(crate) async fn stop(&self) -> Result<()> {
         let result = self
             .stop_with_cleanup(
-                stop_codex_processes(
-                    &self.app_dir,
-                    self.process_id,
-                    #[cfg(windows)]
-                    None,
-                    #[cfg(unix)]
-                    self.process_group_id,
-                ),
+                self.stop_processes(),
                 restore_runtime_config_for_router_mode(&self.home, self.local_router_enabled),
             )
             .await;
@@ -1603,22 +1516,15 @@ async fn inject_initial_renderer(
         app_dir: app_dir.to_path_buf(),
         process_id: spawned.process_id,
         #[cfg(unix)]
-        process_group_id: spawned.process_group_id,
+        unix_processes: std::mem::take(&mut spawned.unix_processes),
         child: Arc::clone(child),
         local_router_enabled: restore_context.local_router_enabled,
         local_router: Mutex::new(None),
     });
     Err(cleanup_initial_renderer_failure(
-        cleanup,
+        Arc::clone(&cleanup),
         error,
-        stop_codex_processes(
-            app_dir,
-            spawned.process_id,
-            #[cfg(windows)]
-            None,
-            #[cfg(unix)]
-            spawned.process_group_id,
-        ),
+        cleanup.stop_processes(),
         restore_runtime_config_for_router_mode(
             restore_context.home,
             restore_context.local_router_enabled,
@@ -1836,11 +1742,6 @@ fn spawn_injection_watchdog(
     }
 }
 
-struct InitialStorageGuards {
-    trace: tokio::task::JoinHandle<Result<trace_log_guard::TraceLogGuardReport>>,
-    crashpad: tokio::task::JoinHandle<crashpad_pending_guard::CrashpadGuardRun>,
-}
-
 struct StartupStorageState {
     app_dir: PathBuf,
     session_maintenance: SessionMaintenanceSummary,
@@ -1848,6 +1749,7 @@ struct StartupStorageState {
 
 struct StartupPatchState {
     debug_port: u16,
+    native_resume_url: Option<String>,
 }
 
 struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
@@ -1877,9 +1779,6 @@ struct RuntimeWatchers {
     injection_websocket_url: Arc<RwLock<Arc<str>>>,
     watchdog_shutdown: oneshot::Sender<()>,
     watchdog_task: tokio::task::JoinHandle<()>,
-    crashpad_guard_enabled: Arc<AtomicBool>,
-    crashpad_guard_shutdown: oneshot::Sender<()>,
-    crashpad_guard_task: tokio::task::JoinHandle<()>,
     exit_watchdog_shutdown: oneshot::Sender<()>,
     exit_watchdog_task: tokio::task::JoinHandle<()>,
     codex_exit: oneshot::Receiver<CodexExit>,
@@ -1894,8 +1793,6 @@ struct RuntimeWatcherInputs {
     process_id: Option<u32>,
     #[cfg(windows)]
     startup_process: Option<WindowsStartupProcess>,
-    protect_crashpad_pending: bool,
-    crashpad_pending_stats: CrashpadPendingStatsHandle,
 }
 
 /// Accumulates per-stage durations for `CodeyRuntime::start_for_launch`
@@ -1947,30 +1844,6 @@ impl StartupStageTimings {
     }
 }
 
-fn spawn_initial_storage_guards(
-    home: &std::path::Path,
-    config: &CodeyConfig,
-    trace_guard_state: Arc<trace_log_guard::TraceLogGuardState>,
-) -> InitialStorageGuards {
-    let trace_guard_home = home.to_path_buf();
-    let disable_trace_log_writes = config.disable_trace_log_writes;
-    let trace = tokio::task::spawn_blocking(move || {
-        trace_guard_state.configure(&trace_guard_home, disable_trace_log_writes)
-    });
-    let protect_crashpad_pending = config.protect_crashpad_pending;
-    let crashpad = tokio::task::spawn_blocking(move || {
-        if protect_crashpad_pending {
-            crashpad_pending_guard::enforce_system_limit()
-        } else {
-            crashpad_pending_guard::CrashpadGuardRun {
-                cleanup: crashpad_pending_guard::CrashpadCleanupReport::default(),
-                snapshot: crashpad_pending_guard::snapshot_system(false),
-            }
-        }
-    });
-    InitialStorageGuards { trace, crashpad }
-}
-
 fn resolve_startup_profile(config: &CodeyConfig) -> Result<ProviderProfile> {
     let current_profile = config
         .effective_runtime_default_target()
@@ -2008,9 +1881,6 @@ async fn prepare_startup_storage(
     home: &std::path::Path,
     config: &CodeyConfig,
     current_profile: Option<&ProviderProfile>,
-    guards: InitialStorageGuards,
-    trace_log_write_protection_active: &AtomicBool,
-    crashpad_pending_stats: &CrashpadPendingStatsHandle,
     stage_timings: &mut StartupStageTimings,
 ) -> Result<(StartupStorageState, Option<StartupModelCatalog>)> {
     let started = Instant::now();
@@ -2019,7 +1889,6 @@ async fn prepare_startup_storage(
     let mut session_maintenance_done = None;
     let mut model_catalog_done = None;
     let mut pet_slim_done = None;
-    let mut storage_guards_done = None;
     let preparation = async {
         let app_dir = resolve_configured_codex_app_dir(config).await?;
         app_resolved_done = Some(started.elapsed());
@@ -2076,23 +1945,8 @@ async fn prepare_startup_storage(
             },
             startup_catalog?,
         ))
-    };
-    let storage_guards = async {
-        let result = await_initial_storage_guards(
-            guards.trace,
-            config.disable_trace_log_writes,
-            trace_log_write_protection_active,
-            guards.crashpad,
-            config.protect_crashpad_pending,
-            crashpad_pending_stats,
-        )
-        .await;
-        storage_guards_done = Some(started.elapsed());
-        result
-    };
-    // A failed preparation must still finish the already-started blocking
-    // guards and publish their status before the caller can retry or exit.
-    let (preparation, storage_guards) = tokio::join!(preparation, storage_guards);
+    }
+    .await;
     // Offsets from the stage start: the branches overlap.
     for (stage, done) in [
         ("storage.appResolvedMs", app_resolved_done),
@@ -2100,15 +1954,12 @@ async fn prepare_startup_storage(
         ("storage.sessionMaintenanceDoneMs", session_maintenance_done),
         ("storage.modelCatalogDoneMs", model_catalog_done),
         ("storage.petSlimDoneMs", pet_slim_done),
-        ("storage.guardsDoneMs", storage_guards_done),
     ] {
         if let Some(done) = done {
             stage_timings.branch(stage, done);
         }
     }
-    let prepared = preparation?;
-    storage_guards?;
-    Ok(prepared)
+    preparation
 }
 
 fn native_subagent_runtime_config(config: &CodeyConfig) -> CodeyConfig {
@@ -2142,49 +1993,53 @@ async fn prepare_native_runtime_state(
     config: &CodeyConfig,
 ) -> Result<PreparedProviderState> {
     let runtime_config_home = home.to_path_buf();
-    let fast_context_tools = config.fast_context_tools;
+    let olem_enabled = config.olem_enabled;
     let portable_handoff_v2 = config.portable_handoff_v2;
     let subagent_optimization = config.subagent_optimization;
     let scope_guard = config.scope_guard;
     let stream_max_retries = config.stream_max_retries;
     let native_subagent_config = config.clone();
-    let (mut runtime_config, reconciled_subagents, applied) =
-        tokio::task::spawn_blocking(move || {
-            let (native_subagent_config, reconciled) = reconciled_native_subagent_runtime_config(
-                &native_subagent_config,
-                &runtime_config_home,
-            );
-            let applied = apply_runtime_router_config(
-                &runtime_config_home,
-                RuntimeRouterConfigOptions {
-                    local_router: None,
-                    remote_compaction_models: None,
-                    use_official_catalog: false,
-                    model_contexts: None,
-                    required_catalog_models: &Default::default(),
-                    default_model: None,
-                    fast_context_tools,
-                    portable_handoff_v2,
-                    subagent_optimization,
-                    subagent_model: &native_subagent_config.subagent_model,
-                    subagent_reasoning_effort: &native_subagent_config.subagent_reasoning_effort,
-                    subagent_roles: Some(&native_subagent_config.subagent_roles),
-                    scope_guard,
-                    stream_max_retries,
-                },
-            )?;
-            Ok::<_, anyhow::Error>((native_subagent_config, reconciled, applied))
-        })
-        .await
-        .map_err(|error| {
-            anyhow::Error::new(error).context("应用原生 Provider 运行配置任务异常退出")
-        })??;
-    runtime_config.fast_context_tools = applied.fast_context_tools_active;
+    let (runtime_config, reconciled_subagents, applied) = tokio::task::spawn_blocking(move || {
+        let (native_subagent_config, reconciled) = reconciled_native_subagent_runtime_config(
+            &native_subagent_config,
+            &runtime_config_home,
+        );
+        let applied = apply_runtime_router_config(
+            &runtime_config_home,
+            RuntimeRouterConfigOptions {
+                local_router: None,
+                remote_compaction_models: None,
+                use_official_catalog: false,
+                model_contexts: None,
+                required_catalog_models: &Default::default(),
+                default_model: None,
+                olem_enabled,
+                olem_local: native_subagent_config.olem_local.as_ref(),
+                portable_handoff_v2,
+                subagent_optimization,
+                subagent_model: &native_subagent_config.subagent_model,
+                subagent_reasoning_effort: &native_subagent_config.subagent_reasoning_effort,
+                subagent_roles: Some(&native_subagent_config.subagent_roles),
+                scope_guard,
+                stream_max_retries,
+            },
+        )?;
+        Ok::<_, anyhow::Error>((native_subagent_config, reconciled, applied))
+    })
+    .await
+    .map_err(|error| {
+        anyhow::Error::new(error).context("应用原生 Provider 运行配置任务异常退出")
+    })??;
     Ok(PreparedProviderState {
+        olem_active: applied.olem_active,
         runtime_config,
         reconciled_subagents,
         runtime_config_overrides: applied.runtime_config_overrides,
         context_budgets: Default::default(),
+        startup_model_catalog_path: applied.model_catalog_path,
+        startup_used_codey_catalog: false,
+        global_context_budget: applied.global_context_budget,
+        context_budget_lease_active: applied.context_budget_lease_active,
     })
 }
 
@@ -2245,14 +2100,17 @@ fn select_startup_debug_port_with(
 ) -> Result<StartupPatchState> {
     let debug_port = select_debug_port().context("无法为 Codex 分配本地调试端口")?;
     anyhow::ensure!(debug_port != 0, "无法为 Codex 分配有效的本地调试端口");
-    Ok(StartupPatchState { debug_port })
+    Ok(StartupPatchState {
+        debug_port,
+        native_resume_url: None,
+    })
 }
 
 async fn spawn_and_inject_runtime(
     home: &std::path::Path,
     config: &CodeyConfig,
     handler: &codey_runtime_core::bridge::BridgeHandler,
-    injection_scripts: &cdp::PreparedInjectionScripts,
+    injection_scripts: &mut cdp::PreparedInjectionScripts,
     mut storage: StartupStorageState,
     patch: &StartupPatchState,
     runtime_config_overrides: &[String],
@@ -2286,6 +2144,8 @@ async fn spawn_and_inject_runtime(
             local_router_enabled: config.local_router_enabled,
             gpu_launch_mode: config.gpu_launch_mode,
             launch_proxy: launch_proxy.as_ref(),
+            #[cfg(any(windows, target_os = "macos"))]
+            native_resume_url: patch.native_resume_url.as_deref(),
         },
         runtime_config_overrides,
     )
@@ -2313,6 +2173,14 @@ async fn spawn_and_inject_runtime(
         startup_injection_mode: spawned.startup_injection_mode.clone(),
     };
     let child = Arc::new(Mutex::new(spawned.child.take()));
+    #[cfg(windows)]
+    if spawned
+        .startup_process
+        .as_ref()
+        .is_some_and(WindowsStartupProcess::is_unpackaged)
+    {
+        injection_scripts.enable_portable_skydive(&storage.app_dir);
+    }
     let injected_target = inject_initial_renderer(
         patch.debug_port,
         handler.clone(),
@@ -2355,8 +2223,6 @@ fn spawn_runtime_watchers(inputs: RuntimeWatcherInputs) -> RuntimeWatchers {
         process_id,
         #[cfg(windows)]
         startup_process,
-        protect_crashpad_pending,
-        crashpad_pending_stats,
     } = inputs;
     #[cfg(not(windows))]
     let _ = process_id;
@@ -2367,9 +2233,6 @@ fn spawn_runtime_watchers(inputs: RuntimeWatcherInputs) -> RuntimeWatchers {
         task: watchdog_task,
     } = spawn_injection_watchdog(injected_target, debug_port, handler, injection_scripts);
     let codex_exited = Arc::new(AtomicBool::new(false));
-    let crashpad_guard_enabled = Arc::new(AtomicBool::new(protect_crashpad_pending));
-    let (crashpad_guard_shutdown, crashpad_guard_task) =
-        spawn_crashpad_guard_watcher(crashpad_guard_enabled.clone(), crashpad_pending_stats);
     #[cfg(windows)]
     let (exit_watchdog_shutdown, codex_exit, exit_watchdog_task) =
         spawn_codex_exit_watcher(child, process_id, startup_process, codex_exited);
@@ -2381,9 +2244,6 @@ fn spawn_runtime_watchers(inputs: RuntimeWatcherInputs) -> RuntimeWatchers {
         injection_websocket_url,
         watchdog_shutdown,
         watchdog_task,
-        crashpad_guard_enabled,
-        crashpad_guard_shutdown,
-        crashpad_guard_task,
         exit_watchdog_shutdown,
         exit_watchdog_task,
         codex_exit,
@@ -2391,10 +2251,6 @@ fn spawn_runtime_watchers(inputs: RuntimeWatcherInputs) -> RuntimeWatchers {
 }
 
 impl CodeyRuntime {
-    pub(crate) fn router_endpoint(&self) -> Option<crate::local_router::RuntimeRouterEndpoint> {
-        self.local_router.as_ref().map(LocalRouter::endpoint)
-    }
-
     pub async fn renderer_websocket_url(&self) -> Arc<str> {
         self.injection_websocket_url.read().await.clone()
     }
@@ -2407,15 +2263,337 @@ impl CodeyRuntime {
         self.context_budget_restart_required.load(Ordering::Acquire)
     }
 
+    /// `config.toml` 中存在未通过启动租约暂时移除的全局上下文预算时，新增单模型自定义预算需重启建立租约。
+    pub(crate) fn unleased_global_context_blocks_custom_budgets(
+        &self,
+        config: &CodeyConfig,
+    ) -> bool {
+        config.local_router_enabled
+            && self.global_context_budget.is_configured()
+            && !self.context_budget_lease_active
+            && !config.runtime_enabled_model_contexts().is_empty()
+    }
+
+    /// 配置要求运行期模型目录但当前未生成或未挂载任何生效目录时，提示重启以重新构建目录。
+    pub(crate) fn missing_runtime_model_catalog_requires_restart(
+        &self,
+        config: &CodeyConfig,
+    ) -> bool {
+        self.runtime_catalog_sync_enabled
+            && !self.has_active_model_catalog.load(Ordering::Acquire)
+            && crate::commands::config_requires_codey_catalog_on_disk(config)
+    }
+
+    pub(crate) fn has_active_or_launch_model_catalog(&self) -> bool {
+        self.has_active_model_catalog.load(Ordering::Acquire)
+            || !self.applied_config.uses_builtin_official_model_catalog()
+    }
+
+    fn apply_global_context_budget_to_renderer_catalog(
+        &self,
+        catalog: &mut serde_json::Value,
+        config: &CodeyConfig,
+    ) {
+        if !self.global_context_budget.is_configured() {
+            return;
+        }
+        let Some(entries) = catalog["model_metadata"].as_array_mut() else {
+            return;
+        };
+        let explicit_contexts: HashSet<String> = if self.context_budget_lease_active {
+            config
+                .runtime_enabled_model_contexts()
+                .into_keys()
+                .map(|model| model_id::key(&model))
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        for entry in entries {
+            let Some(metadata) = entry.as_object_mut() else {
+                continue;
+            };
+            let model_key = metadata
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .map(model_id::key);
+            if model_key
+                .as_deref()
+                .is_some_and(|key| explicit_contexts.contains(key))
+            {
+                continue;
+            }
+            self.global_context_budget.apply(metadata);
+        }
+    }
+
     /// 仅正向目录应用更新待重启状态；回滚和页面重连不改变预算基线。
-    pub(crate) fn apply_renderer_context_budgets(&self, catalog: &mut serde_json::Value) {
+    pub(crate) fn apply_renderer_context_budgets(
+        &self,
+        catalog: &mut serde_json::Value,
+        config: &CodeyConfig,
+    ) {
+        if self.applied_config.local_router_enabled {
+            self.apply_global_context_budget_to_renderer_catalog(catalog, config);
+            self.context_budget_restart_required
+                .store(false, Ordering::Release);
+            return;
+        }
         let changed = self.context_budgets.pin_renderer_catalog(catalog);
         self.context_budget_restart_required
             .store(changed, Ordering::Release);
     }
 
-    pub(crate) fn pin_renderer_context_budgets(&self, catalog: &mut serde_json::Value) {
+    pub(crate) fn pin_renderer_context_budgets(
+        &self,
+        catalog: &mut serde_json::Value,
+        config: &CodeyConfig,
+    ) {
+        if self.applied_config.local_router_enabled {
+            self.apply_global_context_budget_to_renderer_catalog(catalog, config);
+            return;
+        }
         self.context_budgets.pin_renderer_catalog(catalog);
+    }
+
+    pub(crate) async fn sync_active_runtime_model_catalog(
+        &self,
+        default_home: &std::path::Path,
+        delivered: &CodeyConfig,
+    ) -> Result<Option<ActiveRuntimeModelCatalogSwap>> {
+        if !delivered.local_router_enabled || !self.runtime_catalog_sync_enabled {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        let (home, pointer_file, active_json_path) = match self.runtime_catalog_test_paths.as_ref()
+        {
+            Some((home, pointer, active)) => (home.clone(), pointer.clone(), active.clone()),
+            None => (
+                default_home.to_path_buf(),
+                crate::codex_startup_patch::runtime_model_catalog_file_path(),
+                crate::codex_startup_patch::runtime_active_model_catalog_json_path(),
+            ),
+        };
+        #[cfg(not(test))]
+        let (home, pointer_file, active_json_path) = (
+            default_home.to_path_buf(),
+            crate::codex_startup_patch::runtime_model_catalog_file_path(),
+            crate::codex_startup_patch::runtime_active_model_catalog_json_path(),
+        );
+        let supports_websockets = (delivered.runtime_supports_websockets()
+            != self.applied_config.runtime_supports_websockets())
+        .then_some(delivered.runtime_supports_websockets());
+        let stream_max_retries = (delivered.stream_max_retries
+            != self.applied_config.stream_max_retries)
+            .then_some(delivered.stream_max_retries);
+        let startup_used_codey_catalog = self.startup_used_codey_catalog;
+        let global_context_budget = self.global_context_budget;
+        let context_budget_lease_active = self.context_budget_lease_active;
+        let delivered = delivered.clone();
+        let (next_pointer, previous_active_json) = tokio::task::spawn_blocking(move || {
+            let official_only = delivered.uses_builtin_official_model_catalog();
+            let needs_route_metadata = !delivered.runtime_model_contexts().is_empty()
+                || !delivered.runtime_plugin_model_contexts().is_empty()
+                || delivered.needs_route_speed_catalog()
+                || (official_only && model_catalog::catalog_has_official_context_default(&home));
+            let use_shared = (startup_used_codey_catalog
+                || should_install_codey_model_catalog(official_only, true, needs_route_metadata))
+                && model_catalog::is_available(&home);
+            let has_user_catalog = crate::codex_config::runtime_model_catalog_path(
+                &home,
+                false,
+                None,
+                &Default::default(),
+            )?
+            .is_some();
+            let mut previous_active_json: Option<Option<Vec<u8>>> = None;
+            let resolved_path = if use_shared || has_user_catalog {
+                let required = crate::codex_config::runtime_required_catalog_models(
+                    &delivered, &home, use_shared,
+                );
+                let contexts = delivered.runtime_enabled_model_contexts();
+                if let Some(base_path) = crate::codex_config::runtime_model_catalog_path(
+                    &home,
+                    use_shared,
+                    Some(&contexts),
+                    &required,
+                )? {
+                    let raw_bytes = std::fs::read(&base_path).with_context(|| {
+                        format!("读取运行时模型目录失败：{}", base_path.display())
+                    })?;
+                    let mut projected_catalog: serde_json::Value =
+                        serde_json::from_slice(&raw_bytes).with_context(|| {
+                            format!("解析运行时模型目录失败：{}", base_path.display())
+                        })?;
+                    if let Some(models) = projected_catalog
+                        .get_mut("models")
+                        .and_then(serde_json::Value::as_array_mut)
+                        && !models.is_empty()
+                    {
+                        if use_shared {
+                            model_catalog::reproject_catalog_models_context(models, &delivered)?;
+                            let websocket_keys = delivered
+                                .runtime_websocket_model_aliases()
+                                .into_iter()
+                                .map(|alias| model_id::key(&alias))
+                                .collect::<HashSet<_>>();
+                            for model in models.iter_mut() {
+                                if let Some(slug) =
+                                    model.get("slug").and_then(serde_json::Value::as_str)
+                                {
+                                    model["prefer_websockets"] = serde_json::json!(
+                                        websocket_keys.contains(&model_id::key(slug))
+                                    );
+                                }
+                            }
+                        }
+                        if global_context_budget.is_configured() {
+                            let explicit_contexts: HashSet<String> = if context_budget_lease_active
+                            {
+                                contexts.keys().map(|model| model_id::key(model)).collect()
+                            } else {
+                                HashSet::new()
+                            };
+                            for model in models.iter_mut() {
+                                let Some(slug) = model
+                                    .get("slug")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(model_id::key)
+                                else {
+                                    continue;
+                                };
+                                if explicit_contexts.contains(&slug) {
+                                    continue;
+                                }
+                                if let Some(fields) = model.as_object_mut() {
+                                    global_context_budget.apply(fields);
+                                }
+                            }
+                        }
+                        let mut bytes = serde_json::to_vec_pretty(&projected_catalog)
+                            .context("序列化当前生效的运行时模型目录失败")?;
+                        bytes.push(b'\n');
+                        let old_active = if active_json_path.is_file() {
+                            Some(std::fs::read(&active_json_path).with_context(|| {
+                                format!(
+                                    "备份旧的生效运行时模型目录失败：{}",
+                                    active_json_path.display()
+                                )
+                            })?)
+                        } else {
+                            None
+                        };
+                        if old_active.as_deref() != Some(bytes.as_slice()) {
+                            crate::fs_util::atomic_write_private_with_parent(
+                                &active_json_path,
+                                &bytes,
+                            )?;
+                            previous_active_json = Some(old_active);
+                        }
+                        Some(active_json_path.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let next_pointer = crate::codex_startup_patch::RuntimeModelCatalogPointer {
+                path: resolved_path
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned()),
+                hot_reloaded: resolved_path.is_some(),
+                supports_websockets,
+                stream_max_retries,
+            };
+            if let Err(error) =
+                crate::codex_startup_patch::write_runtime_model_catalog_pointer_value_to(
+                    &pointer_file,
+                    &next_pointer,
+                )
+            {
+                if let Some(old_active) = previous_active_json {
+                    let _ = match old_active {
+                        Some(bytes) => crate::fs_util::atomic_write_private_with_parent(
+                            &active_json_path,
+                            &bytes,
+                        )
+                        .map(|_| ()),
+                        None => crate::fs_util::remove_file_if_exists(&active_json_path)
+                            .map_err(anyhow::Error::from),
+                    };
+                }
+                return Err(error);
+            }
+            Ok::<_, anyhow::Error>((next_pointer, previous_active_json))
+        })
+        .await
+        .context("同步当前生效运行时模型目录任务异常退出")??;
+        self.has_active_model_catalog
+            .store(next_pointer.path.is_some(), Ordering::Release);
+        let mut current = self.active_model_catalog_pointer.lock().await;
+        let previous_pointer = current.clone();
+        *current = next_pointer;
+        Ok(Some(ActiveRuntimeModelCatalogSwap {
+            previous_pointer,
+            previous_active_json,
+        }))
+    }
+
+    pub(crate) async fn restore_active_runtime_model_catalog(
+        &self,
+        swap: ActiveRuntimeModelCatalogSwap,
+    ) {
+        if !self.runtime_catalog_sync_enabled {
+            return;
+        }
+        #[cfg(test)]
+        let (pointer_file, active_json_path) = match self.runtime_catalog_test_paths.as_ref() {
+            Some((_, pointer, active)) => (pointer.clone(), active.clone()),
+            None => (
+                crate::codex_startup_patch::runtime_model_catalog_file_path(),
+                crate::codex_startup_patch::runtime_active_model_catalog_json_path(),
+            ),
+        };
+        #[cfg(not(test))]
+        let (pointer_file, active_json_path) = (
+            crate::codex_startup_patch::runtime_model_catalog_file_path(),
+            crate::codex_startup_patch::runtime_active_model_catalog_json_path(),
+        );
+        let previous_pointer_for_disk = swap.previous_pointer.clone();
+        let previous_active_json = swap.previous_active_json;
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            if let Some(previous_bytes) = previous_active_json {
+                let restore_result = match previous_bytes {
+                    Some(bytes) => {
+                        crate::fs_util::atomic_write_private_with_parent(&active_json_path, &bytes)
+                            .map(|_| ())
+                    }
+                    None => crate::fs_util::remove_file_if_exists(&active_json_path)
+                        .map_err(anyhow::Error::from),
+                };
+                if let Err(error) = restore_result {
+                    eprintln!("Codey 回滚生效运行时模型目录内容失败：{error:#}");
+                }
+            }
+            if let Err(error) =
+                crate::codex_startup_patch::write_runtime_model_catalog_pointer_value_to(
+                    &pointer_file,
+                    &previous_pointer_for_disk,
+                )
+            {
+                eprintln!("Codey 回滚运行时模型目录指针失败：{error:#}");
+            }
+        })
+        .await
+        {
+            eprintln!("Codey 回滚运行时模型目录任务异常退出：{error}");
+        }
+        self.has_active_model_catalog
+            .store(swap.previous_pointer.path.is_some(), Ordering::Release);
+        *self.active_model_catalog_pointer.lock().await = swap.previous_pointer;
     }
 
     pub async fn applied_model_catalog_config(&self) -> CodeyConfig {
@@ -2523,6 +2701,12 @@ impl CodeyRuntime {
         self.local_router.as_ref().map(LocalRouter::endpoint)
     }
 
+    pub(crate) fn session_usage_provider(&self, session_id: &str) -> Option<String> {
+        self.local_router
+            .as_ref()?
+            .session_usage_provider(session_id)
+    }
+
     /// 页面状态条按当前可见会话 id 查询的实时统计；本地路由未启动时返回 None。
     pub(crate) fn conversation_stats_registry(
         &self,
@@ -2553,7 +2737,7 @@ impl CodeyRuntime {
         self.applied_config.subagent_optimization
             && config.subagent_optimization
             && self.applied_config.local_router_enabled == config.local_router_enabled
-            && self.applied_config.fast_context_tools == config.fast_context_tools
+            && self.applied_config.same_olem_runtime(config)
             && (!config.local_router_enabled
                 || self.applied_config.portable_handoff_v2 == config.portable_handoff_v2)
     }
@@ -2569,23 +2753,6 @@ impl CodeyRuntime {
         } else {
             Ok(native_subagent_runtime_config(config))
         }
-    }
-
-    pub fn set_crashpad_pending_protection(&self, enabled: bool) {
-        self.crashpad_guard_enabled
-            .store(enabled, Ordering::Release);
-    }
-
-    pub async fn crashpad_pending_protection_active(&self) -> bool {
-        if !cfg!(target_os = "macos") || !self.crashpad_guard_enabled.load(Ordering::Acquire) {
-            return false;
-        }
-
-        self.crashpad_guard_task
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(|task| !task.is_finished())
     }
 
     pub async fn refresh_injection_statuses(&self) -> Arc<[cdp::InjectionScriptStatus]> {
@@ -2607,29 +2774,17 @@ impl CodeyRuntime {
     pub async fn start(
         config: &CodeyConfig,
         handler: codey_runtime_core::bridge::BridgeHandler,
-        trace_log_write_protection_active: &AtomicBool,
-        trace_guard_state: Arc<trace_log_guard::TraceLogGuardState>,
-        crashpad_pending_stats: CrashpadPendingStatsHandle,
         account_usage_cache: Arc<crate::account_usage::AccountUsageCaches>,
     ) -> Result<(Self, oneshot::Receiver<CodexExit>)> {
-        let (runtime, exit, _) = Self::start_for_launch(
-            config,
-            handler,
-            trace_log_write_protection_active,
-            trace_guard_state,
-            crashpad_pending_stats,
-            account_usage_cache,
-        )
-        .await?;
+        let (runtime, exit, _) =
+            Self::start_for_launch(config, handler, account_usage_cache).await?;
         Ok((runtime, exit))
     }
 
     pub(crate) async fn start_for_launch(
         config: &CodeyConfig,
         handler: codey_runtime_core::bridge::BridgeHandler,
-        trace_log_write_protection_active: &AtomicBool,
-        trace_guard_state: Arc<trace_log_guard::TraceLogGuardState>,
-        crashpad_pending_stats: CrashpadPendingStatsHandle,
+
         account_usage_cache: Arc<crate::account_usage::AccountUsageCaches>,
     ) -> Result<(
         Self,
@@ -2644,7 +2799,6 @@ impl CodeyRuntime {
         }
         let home = codex_home();
         repair_startup_reserved_providers(home).await;
-        trace_log_write_protection_active.store(false, Ordering::Release);
         let startup_profile = config
             .local_router_enabled
             .then(|| resolve_startup_profile(config))
@@ -2662,17 +2816,8 @@ impl CodeyRuntime {
             validate_startup_router_provider(home).await?;
         }
         stage_timings.mark("validateRouterProviderMs");
-        let initial_storage_guards = spawn_initial_storage_guards(home, config, trace_guard_state);
         let (storage_result, local_router_result) = tokio::join!(
-            prepare_startup_storage(
-                home,
-                config,
-                startup_profile.as_ref(),
-                initial_storage_guards,
-                trace_log_write_protection_active,
-                &crashpad_pending_stats,
-                &mut stage_timings,
-            ),
+            prepare_startup_storage(home, config, startup_profile.as_ref(), &mut stage_timings,),
             async {
                 if config.local_router_enabled {
                     LocalRouter::start_with_usage(config, account_usage_cache)
@@ -2695,6 +2840,21 @@ impl CodeyRuntime {
             (Err(storage_error), Err(_)) => return Err(storage_error),
         };
         stage_timings.mark("storageCatalogAndRouterMs");
+        let legacy_home = home.to_path_buf();
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            crate::plugin_marketplace::retire_legacy_computer_use(&legacy_home)
+        })
+        .await
+        .context("清理已退役的旧桌面插件任务异常退出")
+        .and_then(|result| result)
+        {
+            error_log::record_failure(
+                "patch_failed",
+                "retire_legacy_computer_use",
+                format!("{error:#}"),
+                serde_json::json!({ "codexHome": home }),
+            );
+        }
         let prepared_provider_state =
             if let (Some(startup_profile), Some(local_router), Some(startup_catalog)) = (
                 startup_profile.as_ref(),
@@ -2713,10 +2873,15 @@ impl CodeyRuntime {
                 prepare_native_runtime_state(home, config).await
             };
         let PreparedProviderState {
+            olem_active,
             runtime_config,
             reconciled_subagents,
             runtime_config_overrides,
             context_budgets,
+            startup_model_catalog_path,
+            startup_used_codey_catalog,
+            global_context_budget,
+            context_budget_lease_active,
         } = match prepared_provider_state {
             Ok(state) => state,
             Err(error) => {
@@ -2730,7 +2895,7 @@ impl CodeyRuntime {
             }
         };
         stage_timings.mark("providerStateMs");
-        let patch = match select_startup_debug_port() {
+        let mut patch = match select_startup_debug_port() {
             Ok(patch) => patch,
             Err(error) => {
                 stop_local_router_after_failed_start(local_router.as_ref()).await;
@@ -2743,7 +2908,10 @@ impl CodeyRuntime {
                 .await);
             }
         };
-        let injection_scripts = match injection_scripts_task.join().await {
+        patch.native_resume_url = local_router
+            .as_ref()
+            .map(|router| router.native_resume_url.clone());
+        let mut injection_scripts = match injection_scripts_task.join().await {
             Ok(scripts) => scripts,
             Err(error) => {
                 stop_local_router_after_failed_start(local_router.as_ref()).await;
@@ -2770,7 +2938,7 @@ impl CodeyRuntime {
             home,
             config,
             &handler,
-            &injection_scripts,
+            &mut injection_scripts,
             storage,
             &patch,
             &runtime_config_overrides,
@@ -2800,23 +2968,29 @@ impl CodeyRuntime {
         // 会话内的官方额度数据按启动时的登录身份刷新；记下这个身份，之后
         // 切换默认账号时页面可以区分哪些官方线路已经换了凭据。
         let login_home = home.to_path_buf();
-        let session_official_account_id = tokio::task::spawn_blocking(move || {
-            crate::official_accounts::OfficialAccountStore::read_codex_login(&login_home)
-                .ok()
-                .flatten()
-                .map(|record| record.id)
-        })
-        .await
-        .ok()
-        .flatten();
+        let has_startup_catalog = startup_model_catalog_path.is_some();
+        let (session_official_account_id, active_startup_catalog_path) =
+            tokio::task::spawn_blocking(move || {
+                let official_id =
+                    crate::official_accounts::OfficialAccountStore::read_codex_login(&login_home)
+                        .ok()
+                        .flatten()
+                        .map(|record| record.id);
+                let active_path = has_startup_catalog
+                    .then(crate::codex_startup_patch::runtime_active_model_catalog_json_path)
+                    .filter(|path| path.is_file());
+                (official_id, active_path)
+            })
+            .await
+            .ok()
+            .unwrap_or((None, None));
+        let initial_catalog_pointer_path =
+            active_startup_catalog_path.or(startup_model_catalog_path);
         let RuntimeWatchers {
             injection_statuses,
             injection_websocket_url,
             watchdog_shutdown,
             watchdog_task,
-            crashpad_guard_enabled,
-            crashpad_guard_shutdown,
-            crashpad_guard_task,
             exit_watchdog_shutdown,
             exit_watchdog_task,
             codex_exit,
@@ -2829,8 +3003,6 @@ impl CodeyRuntime {
             process_id,
             #[cfg(windows)]
             startup_process: spawned.startup_process,
-            protect_crashpad_pending: config.protect_crashpad_pending,
-            crashpad_pending_stats,
         });
         #[cfg(windows)]
         windows_tray::schedule_startup_refresh(process_id, &app_dir);
@@ -2839,6 +3011,22 @@ impl CodeyRuntime {
                 codex_app_path: app_dir,
                 maintenance,
                 context_budgets,
+                global_context_budget,
+                context_budget_lease_active,
+                startup_used_codey_catalog,
+                has_active_model_catalog: AtomicBool::new(initial_catalog_pointer_path.is_some()),
+                active_model_catalog_pointer: Mutex::new(
+                    crate::codex_startup_patch::RuntimeModelCatalogPointer {
+                        path: initial_catalog_pointer_path
+                            .map(|path| path.to_string_lossy().into_owned()),
+                        hot_reloaded: false,
+                        supports_websockets: None,
+                        stream_max_retries: None,
+                    },
+                ),
+                runtime_catalog_sync_enabled: true,
+                #[cfg(test)]
+                runtime_catalog_test_paths: None,
                 context_budget_restart_required: AtomicBool::new(false),
                 applied_model_config: RwLock::new(AppliedModelConfig::new(runtime_config.clone())),
                 applied_subagent_config: RwLock::new(Arc::new(RuntimeSubagentConfig::from_config(
@@ -2848,6 +3036,7 @@ impl CodeyRuntime {
                 subagent_route_catalog_installed: runtime_config_overrides
                     .iter()
                     .any(|entry| entry.starts_with("model_catalog_json=")),
+                olem_active,
                 applied_config: runtime_config,
                 injection_statuses,
                 injection_scripts,
@@ -2857,14 +3046,11 @@ impl CodeyRuntime {
                 #[cfg(windows)]
                 tracked_process_id,
                 #[cfg(unix)]
-                process_group_id: spawned.process_group_id,
+                unix_processes: spawned.unix_processes,
                 watchdog_shutdown: Mutex::new(Some(watchdog_shutdown)),
                 watchdog_task: Mutex::new(Some(watchdog_task)),
                 exit_watchdog_shutdown: Mutex::new(Some(exit_watchdog_shutdown)),
                 exit_watchdog_task: Mutex::new(Some(exit_watchdog_task)),
-                crashpad_guard_enabled,
-                crashpad_guard_shutdown: Mutex::new(Some(crashpad_guard_shutdown)),
-                crashpad_guard_task: Mutex::new(Some(crashpad_guard_task)),
                 session_official_account_id: Mutex::new(session_official_account_id),
                 local_router,
             },
@@ -2885,14 +3071,18 @@ impl CodeyRuntime {
         #[cfg(windows)]
         let renderer_websocket_url = self.injection_websocket_url.read().await.clone();
         self.stop_with_cleanup(
-            stop_codex_processes(
+            #[cfg(unix)]
+            self.unix_processes.stop(),
+            #[cfg(windows)]
+            stop_windows_codex_processes(
                 &self.codex_app_path,
                 self.current_process_id(),
-                #[cfg(windows)]
-                Some(&renderer_websocket_url),
-                #[cfg(unix)]
-                self.process_group_id,
+                &renderer_websocket_url,
             ),
+            #[cfg(not(any(unix, windows)))]
+            async {
+                Ok(())
+            },
             restore_runtime_config_for_router_mode(
                 codex_home(),
                 self.applied_config.local_router_enabled,
@@ -2934,14 +3124,6 @@ impl CodeyRuntime {
             );
             return Err(error.context("清理 Codex 遗留进程失败"));
         }
-        stop_runtime_watcher(
-            &self.crashpad_guard_shutdown,
-            &self.crashpad_guard_task,
-            "cleanup_failed",
-            "stop_crashpad_pending_guard",
-            "Crashpad 磁盘保护任务关闭失败",
-        )
-        .await;
         stop_runtime_watcher(
             &self.watchdog_shutdown,
             &self.watchdog_task,
@@ -3007,67 +3189,6 @@ async fn stop_local_router_after_failed_start(local_router: Option<&LocalRouter>
             serde_json::json!({}),
         );
     }
-}
-
-fn spawn_crashpad_guard_watcher(
-    enabled: Arc<AtomicBool>,
-    stats: CrashpadPendingStatsHandle,
-) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
-    let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
-    let task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(crashpad_pending_guard::GUARD_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        interval.tick().await;
-        loop {
-            tokio::select! {
-                biased;
-                _ = &mut shutdown_rx => break,
-                _ = interval.tick() => {}
-            }
-            if !enabled.load(Ordering::Acquire) {
-                continue;
-            }
-            let result =
-                tokio::task::spawn_blocking(crashpad_pending_guard::enforce_system_limit).await;
-            match result {
-                Ok(run) => {
-                    if !run.cleanup.errors.is_empty() || run.cleanup.still_over_limit {
-                        error_log::record_failure_async(
-                            "cleanup_failed",
-                            "enforce_crashpad_pending_limit",
-                            if run.cleanup.still_over_limit {
-                                "Crashpad pending 仍超过安全上限".to_string()
-                            } else {
-                                format!(
-                                    "{} 个 Crashpad 待处理文件未能完成收敛",
-                                    run.cleanup.errors.len()
-                                )
-                            },
-                            serde_json::json!({
-                                "errorCount": run.cleanup.errors.len(),
-                                "stillOverLimit": run.cleanup.still_over_limit,
-                                "bytesReclaimed": run.cleanup.bytes_reclaimed,
-                            }),
-                        )
-                        .await;
-                    }
-                    let _ = stats.replace_if_idle(run.snapshot);
-                }
-                Err(error) => {
-                    error_log::record_failure_async(
-                        "cleanup_failed",
-                        "enforce_crashpad_pending_limit",
-                        error.to_string(),
-                        serde_json::json!({
-                            "taskJoinFailed": true,
-                        }),
-                    )
-                    .await;
-                }
-            }
-        }
-    });
-    (shutdown_tx, task)
 }
 
 fn watchdog_should_reinject(

@@ -1,12 +1,32 @@
 import assert from "node:assert/strict";
-import { join } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import {
   cargoProfile,
   codeyExecutablePaths,
+  developmentEnvironment,
   ensureUnlockedCodeyOnWindows,
   forceKillEnabled,
 } from "../scripts/dev.mjs";
+
+test("development strips obsolete Olem build overrides without writing build artifacts", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "codey-dev-"));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const env = await developmentEnvironment({
+    root,
+    args: [],
+    env: {
+      CODEY_OLEM_SOURCE: "../local-olem",
+      CODEY_OLEM_VERSION: "0.1.14",
+      CODEY_OLEM_SHA256: "ab".repeat(32),
+      KEEP_ME: "present",
+    },
+  });
+  assert.deepEqual(env, { KEEP_ME: "present" });
+  assert.equal(existsSync(join(root, "target")), false);
+});
 
 test("dev script derives the exact Cargo output executable", () => {
   const root = "/workspace/codey";
@@ -28,6 +48,11 @@ test("dev script derives the exact Cargo output executable", () => {
     codeyExecutablePaths({ root, args: ["--target", "x86_64-pc-windows-msvc"], env }),
     [join(root, "target", "x86_64-pc-windows-msvc", "debug", "codey.exe").toLowerCase()],
   );
+  assert.deepEqual(
+    codeyExecutablePaths({ root, args: ["--profile=dev", "--target-dir", "custom", "--", "--target", "ignored"], env }),
+    [resolve(root, "custom", "debug", "codey.exe").toLowerCase()],
+  );
+  assert.deepEqual(codeyExecutablePaths({ root, args: ["--target=.."], env }), []);
   assert.deepEqual(codeyExecutablePaths({ root, args: ["--profile", "../other"], env }), []);
 });
 

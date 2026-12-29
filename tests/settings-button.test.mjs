@@ -17,41 +17,9 @@ const runRenderer = (sandbox) => {
 // Boots the renderer with a controllable scan timer. When subscribers are
 // requested, the bridge's dispatcher is replaced so a test can drive the
 // bootstrap handler directly, the way a real MutationObserver would.
-const createRendererSandbox = ({ documentElement, header, rail = null }) => {
-  const timers = new Map();
-  let timerSequence = 0;
-  const document = {
-    body: new FakeElement("body"),
-    documentElement,
-    createElement: (tag) => new FakeElement(tag),
-    getElementById: (id) => documentElement.querySelector(`#${id}`),
-    // document.querySelector only ever returns elements that are still in the
-    // document tree, so a detached rail must not satisfy the lookup.
-    querySelector: (selector) =>
-      rail && rail.isConnected === true && String(selector).includes("data-app-navigation-rail")
-        ? rail
-        : null,
-    querySelectorAll: (selector) => selector === "header" ? [header] : [],
-  };
-  const window = {
-    addEventListener() {},
-    clearTimeout: (id) => timers.delete(id),
-    dispatchEvent() {},
-    getComputedStyle: () => ({ display: "flex", visibility: "visible" }),
-    localStorage: { getItem: () => null, key: () => null, length: 0, setItem() {} },
-    setTimeout: (handler) => {
-      timerSequence += 1;
-      timers.set(timerSequence, handler);
-      return timerSequence;
-    },
-  };
-  window.window = window;
-  return { document, timers, window };
-};
-
-const runRendererInShell = ({ document, subscribers = null, timers, window }) => {
+const runRendererInShell = ({ document, subscribers = null, timers, window, IntersectionObserver }) => {
   const context = vm.createContext({
-    console, document, HTMLElement: FakeElement, location: { pathname: "/", search: "" },
+    console, document, HTMLElement: FakeElement, IntersectionObserver, location: { pathname: "/", search: "" },
     MutationObserver: class { disconnect() {} observe() {} }, URLSearchParams, window,
   });
   vm.runInContext(bridgeSource, context);
@@ -110,167 +78,65 @@ class FakeElement extends FakeElementCore {
 
 }
 
-test("mounts above the native help entry in the navigation rail footer", () => {
+test("floats a working settings button until the sidebar footer is available", () => {
+  const fixture = createSidebarFooterFixture({ withQuota: false });
   const header = new FakeElement("header", { right: 1200 });
   header.appendChild(new FakeElement("button", { right: 1192, width: 28 }));
-  const rail = new FakeElement("nav", { right: 52, width: 52, height: 846, top: 44 });
-  rail.setAttribute("data-app-navigation-rail", "true");
-  const scroller = new FakeElement("div", { right: 46, width: 40, height: 750, top: 50 });
-  const cluster = new FakeElement("div", { right: 44, width: 36, height: 80, top: 806 });
-  const stack = new FakeElement("div", { right: 44, width: 36, height: 80, top: 806 });
-  const helpSlot = new FakeElement("span", { right: 44, width: 36, height: 36, top: 806 });
-  const help = new FakeElement("button", { right: 44, width: 36, height: 36, top: 806 });
-  help.setAttribute("aria-label", "帮助菜单");
-  const profileSlot = new FakeElement("span", { right: 44, width: 36, height: 36, top: 850 });
-  const profile = new FakeElement("button", { right: 44, width: 36, height: 36, top: 850 });
-  profile.setAttribute("aria-label", "打开个人资料菜单");
-  helpSlot.appendChild(help);
-  profileSlot.appendChild(profile);
-  stack.append(helpSlot, profileSlot);
-  cluster.appendChild(stack);
-  rail.append(scroller, cluster);
-  const documentElement = new FakeElement("html");
-  documentElement.append(header, rail);
-  const { document, timers, window } = createRendererSandbox({ documentElement, header, rail });
-  runRendererInShell({ document, timers, window });
+  fixture.documentElement.appendChild(header);
+  fixture.profileButton.visible = false;
+  fixture.window.__codexSessionDeleteBridge = async () => ({ status: "ok" });
+  runRendererInShell(fixture);
 
-  const button = document.getElementById("codey-settings-button");
-  assert.equal(button.parentElement, stack);
-  assert.equal(button.dataset.codeyRailSlot, "true");
-  assert.equal(button.hasAttribute("data-codey-native-slot"), false);
-  assert.equal(stack.children[0], button, "the Codey entry sits above the help entry");
-  assert.equal(button.nextElementSibling, helpSlot);
-  assert.equal(document.getElementById("codey-settings-button-measure"), null);
-  assert.equal(header.querySelector("#codey-settings-button"), null, "the header keeps only native actions");
-
-  const reads = rail.rectReads;
-  window.__codeyRendererScan();
-  assert.equal(rail.rectReads, reads, "stable rail mounts skip geometry reads");
-
-  // React can rebuild the footer stack while keeping the rail element alive.
-  const replacement = new FakeElement("div", { right: 44, width: 36, height: 80, top: 806 });
-  const replacementHelp = new FakeElement("button", { right: 44, width: 36, height: 36, top: 806 });
-  replacementHelp.setAttribute("aria-label", "帮助菜单");
-  replacement.appendChild(replacementHelp);
-  stack.remove();
-  cluster.appendChild(replacement);
-  window.__codeyRendererInvalidateHeaderMount();
-  window.__codeyRendererScan();
-  assert.equal(document.getElementById("codey-settings-button").parentElement, replacement);
-  assert.equal(replacement.children[0], document.getElementById("codey-settings-button"));
-
-  // A rebuilding rail must not move the entry back into the header.
-  rail.remove();
-  window.__codeyRendererInvalidateHeaderMount();
-  window.__codeyRendererScan();
-  assert.equal(document.getElementById("codey-settings-button"), null);
+  const button = fixture.document.getElementById("codey-settings-button");
+  assert.equal(button.parentElement, fixture.document.body);
+  assert.equal(button.dataset.codeySidebarSlot, "false");
+  let toggles = 0;
+  fixture.window.__codeySettingsOverlay = { toggle() { toggles++; } };
+  button.dispatchEvent({ type: "click", preventDefault() {}, stopPropagation() {} });
+  assert.equal(toggles, 1);
   assert.equal(header.querySelector("#codey-settings-button"), null);
-  documentElement.appendChild(rail);
-  window.__codeyRendererScan();
-  assert.equal(document.getElementById("codey-settings-button").parentElement, replacement);
+  fixture.profileButton.visible = true;
+  fixture.window.__codeyRendererScan();
+  assert.equal(button.parentElement, fixture.trailing);
+  assert.equal(button.dataset.codeySidebarSlot, "true");
+  assert.equal(header.querySelector("#codey-settings-button"), null);
 });
 
-const createProfileRailFixture = ({ label = "打开个人资料菜单", attach = true, profileVisible = true } = {}) => {
-  const header = new FakeElement("header", { right: 1200 });
-  header.appendChild(new FakeElement("button", { right: 1192, width: 28 }));
-  const rail = new FakeElement("nav", { right: 52, width: 52, height: 846, top: 44 });
-  rail.setAttribute("data-app-navigation-rail", "true");
-  const cluster = new FakeElement("div", { right: 44, width: 36, height: 36, top: 850 });
-  const stack = new FakeElement("div", { right: 44, width: 36, height: 36, top: 850 });
-  const profileSlot = new FakeElement("span");
-  const profile = new FakeElement("button", { visible: profileVisible });
-  profile.setAttribute("aria-label", label);
-  profileSlot.appendChild(profile);
-  stack.appendChild(profileSlot);
-  cluster.appendChild(stack);
-  rail.appendChild(cluster);
-  const documentElement = new FakeElement("html");
-  documentElement.appendChild(header);
-  if (attach) documentElement.appendChild(rail);
-  const sandbox = createRendererSandbox({ documentElement, header, rail });
-  runRendererInShell(sandbox);
-  return { ...sandbox, documentElement, header, rail, stack, profile, profileSlot };
-};
-
-test("mounts above the profile menu when the navigation rail has no help entry", () => {
-  for (const label of ["打开个人资料菜单", "Open profile menu"]) {
-    const { document, header, stack, profileSlot, window } = createProfileRailFixture({ label });
-    const button = document.getElementById("codey-settings-button");
-    assert.ok(button);
-    assert.equal(button.parentElement, stack);
-    assert.equal(button.nextElementSibling, profileSlot);
-    assert.equal(button.dataset.codeyRailSlot, "true");
-    assert.equal(header.querySelector("#codey-settings-button"), null);
-    window.__codeyRendererScan();
-    assert.equal(document.getElementById("codey-settings-button"), button);
-  }
-});
-
-test("waits for a visible footer entry instead of falling back to the header", () => {
-  const { document, header, profile, stack, window } = createProfileRailFixture({ profileVisible: false });
-  assert.equal(document.getElementById("codey-settings-button"), null);
-  assert.equal(header.querySelector("#codey-settings-button"), null);
-  profile.visible = true;
-  window.__codeyRendererScan();
-  assert.equal(document.getElementById("codey-settings-button").parentElement, stack);
-});
-
-test("keeps the rail entry while Codex marks the rail aria-hidden for a modal", () => {
-  const { document, header, rail, stack, window } = createProfileRailFixture();
-  const button = document.getElementById("codey-settings-button");
-  assert.equal(button.parentElement, stack);
-  // Codex 的模态对话框只给背景内容补 aria-hidden，图标栏布局不变，入口应保持挂载。
-  rail.setAttribute("aria-hidden", "true");
-  window.__codeyRendererScan();
-  assert.equal(document.getElementById("codey-settings-button"), button);
-  assert.equal(button.parentElement, stack);
-  assert.equal(header.querySelector("#codey-settings-button"), null);
-  // 模态期间 React 重建底部堆栈时，入口也能直接挂回新容器。
-  const replacement = new FakeElement("div", { right: 44, width: 36, height: 36, top: 850 });
-  const replacementSlot = new FakeElement("span", { right: 44, width: 36, height: 36, top: 850 });
-  const replacementProfile = new FakeElement("button", { right: 44, width: 36, height: 36, top: 850 });
-  replacementProfile.setAttribute("aria-label", "打开个人资料菜单");
-  replacementSlot.appendChild(replacementProfile);
-  replacement.appendChild(replacementSlot);
-  stack.remove();
-  rail.children.at(-1).appendChild(replacement);
-  window.__codeyRendererScan();
-  const remounted = document.getElementById("codey-settings-button");
-  assert.ok(remounted);
-  assert.equal(remounted.parentElement, replacement);
-  assert.equal(remounted.nextElementSibling, replacementSlot);
-  rail.removeAttribute("aria-hidden");
-  window.__codeyRendererScan();
-  assert.equal(document.getElementById("codey-settings-button"), remounted);
-  // 真实隐藏（hidden）的图标栏仍然不算可用挂载。
-  rail.setAttribute("hidden", "");
-  window.__codeyRendererScan();
-  assert.equal(document.getElementById("codey-settings-button"), null);
-  rail.removeAttribute("hidden");
-  window.__codeyRendererScan();
-  const restored = document.getElementById("codey-settings-button");
-  assert.ok(restored);
-  assert.equal(restored.parentElement, replacement);
+test("moves the same button out of an offscreen sidebar and back when it reappears", () => {
+  const fixture = createSidebarFooterFixture();
+  let observed;
+  let notify;
+  fixture.IntersectionObserver = class {
+    constructor(callback) { notify = callback; }
+    observe(target) { observed = target; }
+    disconnect() { observed = null; }
+  };
+  runRendererInShell(fixture);
+  const button = fixture.document.getElementById("codey-settings-button");
+  const changeVisibility = (target, isIntersecting) => {
+    assert.equal(observed, target);
+    notify([{ target, isIntersecting }]);
+    assert.equal(fixture.timers.size, 1);
+    const [scan] = fixture.timers.values();
+    fixture.timers.clear();
+    scan();
+  };
+  button.right = 0;
+  changeVisibility(button, false);
+  assert.equal(button.parentElement, fixture.document.body);
+  button.right = 100;
+  changeVisibility(fixture.navRoot, true);
+  assert.equal(button.nextElementSibling, fixture.quotaButton);
+  assert.equal(observed, button);
 });
 
 test("renders weekly and optional five-hour usage above the sidebar account", async () => {
-  const rail = new FakeElement("nav", { right: 52, width: 52, height: 800, top: 44 });
-  rail.setAttribute("data-app-navigation-rail", "true");
-  const railCluster = new FakeElement("div", { right: 44, width: 36, height: 36, top: 750 });
-  const railStack = new FakeElement("div", { right: 44, width: 36, height: 36, top: 750 });
-  const railProfileSlot = new FakeElement("span", { right: 44, width: 36, height: 36, top: 750 });
-  const railProfile = new FakeElement("button", { right: 44, width: 36, height: 36, top: 750 });
-  railProfile.setAttribute("aria-label", "打开个人资料菜单");
-  railProfileSlot.appendChild(railProfile);
-  railStack.appendChild(railProfileSlot);
-  railCluster.appendChild(railStack);
-  rail.appendChild(railCluster);
-
   const sidebarRoot = new FakeElement("div", {
     right: 320,
     width: 320,
     height: 800,
   });
+  sidebarRoot.setAttribute("data-sidebar-navigation-root", "");
   const sidebarNavigation = new FakeElement("nav", {
     right: 320,
     width: 320,
@@ -295,12 +161,29 @@ test("renders weekly and optional five-hour usage above the sidebar account", as
     height: 64,
     top: 736,
   });
-  nativeProfileFooter.appendChild(new FakeElement("button", {
+  const footerRow = new FakeElement("div", {
+    right: 320,
+    width: 320,
+    height: 46,
+    top: 748,
+  });
+  footerRow.classList.add("flex", "items-center");
+  const profileBtn = new FakeElement("button", {
     right: 220,
     width: 200,
     height: 40,
     top: 748,
-  }));
+  });
+  profileBtn.setAttribute("aria-label", "打开个人资料菜单");
+  const trailingSlot = new FakeElement("div", {
+    right: 312,
+    width: 36,
+    height: 36,
+    top: 748,
+  });
+  trailingSlot.classList.add("flex", "items-center");
+  footerRow.append(profileBtn, trailingSlot);
+  nativeProfileFooter.appendChild(footerRow);
   sidebarFooterHost.appendChild(nativeProfileFooter);
   sidebarRoot.appendChild(sidebarNavigation);
   sidebarRoot.appendChild(sidebarFooterHost);
@@ -310,7 +193,7 @@ test("renders weekly and optional five-hour usage above the sidebar account", as
     width: 1200,
     height: 800,
   });
-  documentElement.append(rail, sidebarRoot);
+  documentElement.append(sidebarRoot);
   const findById = (id) => {
     let result = null;
     const visit = (element) => {
@@ -331,10 +214,7 @@ test("renders weekly and optional five-hour usage above the sidebar account", as
     visibilityState: "visible",
     createElement: (tagName) => new FakeElement(tagName),
     getElementById: findById,
-    querySelector: (selector) => {
-      if (String(selector).includes("data-app-navigation-rail")) return rail;
-      return document.querySelectorAll(selector)[0] || null;
-    },
+    querySelector: (selector) => document.querySelectorAll(selector)[0] || null,
     querySelectorAll: (selector) => {
       if (selector === "nav") return [sidebarNavigation];
       return documentElement.querySelectorAll(selector);
@@ -482,8 +362,11 @@ test("renders weekly and optional five-hour usage above the sidebar account", as
   assert.ok(usage);
   assert.ok(settingsButton);
   assert.ok(injectedStyle);
-  assert.match(injectedStyle.textContent, /#codey-account-usage \{[^}]*border: 0;[^}]*background: light-dark\(#ffffff/);
-  assert.doesNotMatch(injectedStyle.textContent, /#codey-account-usage \{[^}]*background:[^;}]*Canvas/);
+  const usageStyle = injectedStyle.textContent.match(/#codey-account-usage \{([^}]+)\}/)?.[1];
+  assert.ok(usageStyle);
+  assert.match(usageStyle, /\bborder: 0;/);
+  assert.match(usageStyle, /--codey-usage-surface: light-dark\(#ffffff, #222226\);/);
+  assert.match(usageStyle, /background: linear-gradient\(180deg, var\(--codey-usage-surface\) 0%, var\(--codey-usage-surface\) calc\(100% - 16px\), color-mix\(in srgb, var\(--codey-usage-surface\) 0%, transparent\) 100%\);/);
   assert.doesNotMatch(injectedStyle.textContent, /backdrop-filter/);
   assert.match(injectedStyle.textContent, /\.codey-usage-meter \{ display: block;[^}]*height: 3px;[^}]*max-height: 3px;/);
   assert.match(injectedStyle.textContent, /data-tone="normal"[^}]*--codey-usage-accent: light-dark\(/);
@@ -499,7 +382,6 @@ test("renders weekly and optional five-hour usage above the sidebar account", as
   assert.equal(usage.nextElementSibling, nativeProfileFooter);
   assert.deepEqual(sidebarFooterHost.children, [usage, nativeProfileFooter]);
   assert.equal(sidebarFooterHost.getAttribute("data-codey-usage-host"), "true");
-  assert.equal(rail.getAttribute("data-codey-usage-host"), null);
   assert.match(usage.innerHTML, /class="codey-usage-list"/);
   assert.match(usage.innerHTML, /每周<\/span>\s*<\/span>\s*<span class="codey-usage-value">60<span class="codey-usage-unit">%[\s\S]*?5 小时<\/span>\s*<\/span>\s*<span class="codey-usage-value">85</);
   assert.match(usage.innerHTML, /data-window="weekly" data-tone="normal"/);
@@ -639,7 +521,6 @@ test("renders weekly and optional five-hour usage above the sidebar account", as
   await window.__codeyRefreshAccountUsage();
   assert.equal(findById("codey-account-usage"), null);
   assert.equal(sidebarFooterHost.getAttribute("data-codey-usage-host"), null);
-  assert.equal(rail.getAttribute("data-codey-usage-host"), null);
   assert.equal(
     scheduledDelays.filter((delay) => delay === 60_000).length,
     refreshSchedulesBeforeUnavailable,
@@ -750,19 +631,8 @@ test("renders weekly and optional five-hour usage above the sidebar account", as
 });
 
 const createStartupUpdateFixture = (bridge) => {
-  const rail = new FakeElement("nav", { right: 52, width: 52, height: 846, top: 44 });
-  rail.setAttribute("data-app-navigation-rail", "true");
-  const cluster = new FakeElement("div", { right: 44, width: 36, height: 36, top: 850 });
-  const stack = new FakeElement("div", { right: 44, width: 36, height: 36, top: 850 });
-  const profileSlot = new FakeElement("span", { right: 44, width: 36, height: 36, top: 850 });
-  const profile = new FakeElement("button", { right: 44, width: 36, height: 36, top: 850 });
-  profile.setAttribute("aria-label", "打开个人资料菜单");
-  profileSlot.appendChild(profile);
-  stack.appendChild(profileSlot);
-  cluster.appendChild(stack);
-  rail.appendChild(cluster);
-  const documentElement = new FakeElement("html");
-  documentElement.appendChild(rail);
+  const sidebar = createSidebarFooterFixture({ withQuota: true });
+  const { documentElement } = sidebar;
   const elementsById = new Map();
   let nextTimerId = 1;
   let clock = Date.now();
@@ -817,11 +687,8 @@ const createStartupUpdateFixture = (bridge) => {
         : elementsById.get(id);
       return element?.isConnected ? element : null;
     },
-    querySelector: (selector) =>
-      String(selector).includes("data-app-navigation-rail") && rail.isConnected
-        ? rail
-        : null,
-    querySelectorAll: () => [],
+    querySelector: (selector) => documentElement.querySelector(selector),
+    querySelectorAll: (selector) => documentElement.querySelectorAll(selector),
   };
   const window = {
     __codexSessionDeleteBridge: async (path, payload, options) => {
@@ -1029,7 +896,7 @@ test("disabling renderer automatic checks ignores an in-flight update response",
     throw new Error(`unexpected bridge path: ${path}`);
   });
   await new Promise((resolve) => setImmediate(resolve));
-  const timer = fixture.activeTimers().find((entry) => entry.delay === 30 * 60 * 1000);
+  const timer = fixture.activeTimers().find((entry) => entry.delay === 0);
   assert.ok(timer);
   timer.cleared = true;
   timer.callback();
@@ -1038,6 +905,42 @@ test("disabling renderer automatic checks ignores an in-flight update response",
   resolveUpdate({ updateAvailable: true, latestVersion: "2.0.0" });
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(fixture.window.__codeyUpdateAvailability, null);
+  assert.equal(fixture.activeTimers().some((entry) => entry.delay === 30 * 60 * 1000), false);
+});
+
+test("triggers an immediate update check when startup status has no cached update yet", async () => {
+  const calls = [];
+  const fixture = createStartupUpdateFixture(async (path) => {
+    calls.push(path);
+    if (path === "/backend/status") {
+      return { status: "ok", codeyUpdatePolicy: "stable", availableUpdate: null };
+    }
+    if (path === "/backend/health") return { status: "ok" };
+    if (path === "/api/check_for_updates") {
+      return {
+        status: "ok",
+        currentVersion: "1.6.11",
+        latestVersion: "1.6.12",
+        updateAvailable: true,
+        selectedAsset: { fileName: "Codey-1.6.12.zip" },
+      };
+    }
+    throw new Error(`unexpected bridge path: ${path}`);
+  });
+
+  await new Promise((resolve) => setImmediate(resolve));
+  const initialTimer = fixture.activeTimers().find((entry) => entry.delay === 0);
+  assert.ok(initialTimer);
+  assert.equal(fixture.activeTimers().some((entry) => entry.delay === 30 * 60 * 1000), false);
+
+  initialTimer.cleared = true;
+  initialTimer.callback();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const button = fixture.document.getElementById("codey-settings-button");
+  assert.equal(calls.filter((path) => path === "/api/check_for_updates").length, 1);
+  assert.equal(button.getAttribute("data-codey-update-available"), "true");
+  assert.equal(fixture.window.__codeyUpdateAvailability?.latestVersion, "1.6.12");
   assert.equal(fixture.activeTimers().some((entry) => entry.delay === 30 * 60 * 1000), false);
 });
 
@@ -1181,9 +1084,12 @@ test("pauses Codey health checks while the page is hidden and resumes immediatel
   await fixture.window.__codeyRefreshRuntimeHealth();
   assert.equal(healthCalls, 1);
 
+  const timersBeforeVisible = new Set(fixture.activeTimers());
   fixture.document.visibilityState = "visible";
   fixture.dispatchDocumentEvent("visibilitychange");
-  const immediateTimer = fixture.activeTimers().find((timer) => timer.delay === 0);
+  const immediateTimer = fixture.activeTimers().find(
+    (timer) => timer.delay === 0 && !timersBeforeVisible.has(timer),
+  );
   assert.ok(immediateTimer);
   immediateTimer.cleared = true;
   immediateTimer.callback();
@@ -1257,98 +1163,17 @@ test("widens the health check budget right after the machine resumes from sleep"
   assert.equal(button.getAttribute("data-codey-runtime-state"), "checking");
 });
 
-test("repeated scans fast-path an already mounted rail button without layout reads", () => {
-  const rail = new FakeElement("nav", { right: 52, width: 52, height: 846, top: 44 });
-  rail.setAttribute("data-app-navigation-rail", "true");
-  const cluster = new FakeElement("div", { right: 44, width: 36, height: 80, top: 806 });
-  const stack = new FakeElement("div", { right: 44, width: 36, height: 80, top: 806 });
-  const profileSlot = new FakeElement("span", { right: 44, width: 36, height: 36, top: 850 });
-  const profile = new FakeElement("button", { right: 44, width: 36, height: 36, top: 850 });
-  profile.setAttribute("aria-label", "打开个人资料菜单");
-  profileSlot.appendChild(profile);
-  stack.appendChild(profileSlot);
-  cluster.appendChild(stack);
-  rail.appendChild(cluster);
-  const documentElement = new FakeElement("html");
-  documentElement.appendChild(rail);
-
-  let railQueries = 0;
-  const document = {
-    body: new FakeElement("body"),
-    documentElement,
-    createElement: (tagName) => new FakeElement(tagName),
-    getElementById: (id) => documentElement.querySelector(`#${id}`),
-    querySelector: (selector) => {
-      if (String(selector).includes("data-app-navigation-rail")) {
-        railQueries += 1;
-        return rail.isConnected ? rail : null;
-      }
-      return null;
-    },
-    querySelectorAll: () => [],
-  };
-  const window = {
-    addEventListener() {},
-    alert() {},
-    clearTimeout() {},
-    getComputedStyle: () => ({ display: "flex", visibility: "visible" }),
-    setTimeout: () => 1,
-  };
-  window.window = window;
-
-  runRenderer({
-    console,
-    document,
-    HTMLElement: FakeElement,
-    location: { pathname: "/", search: "" },
-    MutationObserver: class {
-      observe() {}
-      disconnect() {}
-    },
-    URLSearchParams,
-    window,
-  });
-
-  const codeyButton = document.getElementById("codey-settings-button");
-  assert.ok(codeyButton);
-  assert.equal(codeyButton.parentElement, stack);
-  railQueries = 0;
-  for (const element of [rail, cluster, stack, profileSlot, profile, codeyButton]) {
-    element.rectReads = 0;
-  }
-  for (let scan = 0; scan < 10; scan += 1) {
-    window.__codeyRendererScan();
-  }
-  assert.equal(railQueries, 0);
-  assert.equal(rail.rectReads, 0);
-  assert.equal(stack.rectReads, 0);
-  assert.equal(profile.rectReads, 0);
-  assert.equal(codeyButton.rectReads, 0);
-  assert.deepEqual(stack.children, [codeyButton, profileSlot]);
-
-  const helpSlot = new FakeElement("span", { right: 44, width: 36, height: 36, top: 806 });
-  const help = new FakeElement("button", { right: 44, width: 36, height: 36, top: 806 });
-  help.setAttribute("aria-label", "帮助菜单");
-  helpSlot.appendChild(help);
-  stack.insertBefore(helpSlot, profileSlot);
-  window.__codeyRendererInvalidateHeaderMount();
-  window.__codeyRendererScan();
-
-  assert.ok(railQueries > 0);
-  assert.equal(codeyButton.__codeyRailAnchor, helpSlot);
-  assert.equal(codeyButton.dataset.codeyRailSlot, "true");
-  assert.deepEqual(stack.children, [codeyButton, helpSlot, profileSlot]);
-});
-
 test("mounts usage into the sidebar footer container Codex renders itself", async () => {
   const visibleHeader = new FakeElement("header", { right: 1200 });
   const sidebarRoot = new FakeElement("div", { right: 320, width: 320, height: 800 });
+  sidebarRoot.setAttribute("data-sidebar-navigation-root", "");
   const sidebarContents = new FakeElement("div", { right: 320, width: 320, height: 800 });
   const sidebarNavigation = new FakeElement("nav", { right: 320, width: 320, height: 720 });
   const sidebarScroll = new FakeElement("div", { right: 320, width: 320, height: 620 });
   sidebarScroll.setAttribute("data-app-action-sidebar-scroll", "");
   sidebarNavigation.appendChild(sidebarScroll);
   const footerSlot = new FakeElement("div", { right: 320, width: 320, height: 0, top: 800 });
+  footerSlot.setAttribute("class", "shrink-0");
   const codexFooterContent = new FakeElement("div", { right: 320, width: 320, height: 0, top: 800 });
   footerSlot.appendChild(codexFooterContent);
   sidebarContents.append(sidebarNavigation, footerSlot);
@@ -1408,9 +1233,10 @@ test("mounts usage into the sidebar footer container Codex renders itself", asyn
     dispatchEvent() {},
     getComputedStyle: (element) => ({
       display: element.visible ? "flex" : "none",
-      position: element === footerSlot ? "absolute" : "static",
+      flexShrink: element === footerSlot ? "0" : "1",
+      position: "static",
       visibility: element.visible ? "visible" : "hidden",
-      bottom: element === footerSlot ? "0px" : "auto",
+      bottom: "auto",
     }),
     innerHeight: 800,
     innerWidth: 1200,
@@ -1522,3 +1348,295 @@ test("settings overlay preloads on a hover dwell, press, or focus but not a driv
   assert.equal(loads, 3);
   assert.deepEqual(fixture.alerts, []);
 });
+
+const createSidebarFooterFixture = ({
+  profileLabel = "打开个人资料菜单",
+  profileReactId = null,
+  quotaLabel = "用量",
+  quotaDescription = "5 小时用量：剩余 48%。每周用量：剩余 37%",
+  quotaReactId = null,
+  withQuota = true,
+  withQuotaSvg = true,
+  withSuspenseFallback = false,
+  withUpdatePill = false,
+} = {}) => {
+  const navRoot = new FakeElement("div", { right: 320, width: 320, height: 800 });
+  navRoot.setAttribute("data-sidebar-navigation-root", "");
+  const contents = new FakeElement("div", { right: 320, width: 320, height: 800 });
+  contents.classList.add("contents");
+  const sidebarNav = new FakeElement("nav", { right: 320, width: 320, height: 720 });
+  const sidebarScroll = new FakeElement("div", { right: 320, width: 320, height: 620 });
+  sidebarScroll.setAttribute("data-app-action-sidebar-scroll", "");
+  sidebarNav.appendChild(sidebarScroll);
+
+  const footerSlot = new FakeElement("div", { right: 320, width: 320, height: 56, top: 744 });
+  footerSlot.classList.add("relative", "z-20", "shrink-0");
+  const footerCard = new FakeElement("div", { right: 320, width: 320, height: 46, top: 754 });
+  footerCard.classList.add("relative", "shrink-0", "w-full");
+  const divider = new FakeElement("div", { right: 320, width: 320, height: 1, top: 754 });
+  divider.setAttribute("aria-hidden", "true");
+  const row = new FakeElement("div", { right: 320, width: 320, height: 46, top: 754 });
+  row.classList.add("flex", "items-center", "h-toolbar", "gap-2", "px-row-x");
+
+  const leading = new FakeElement("div", { right: 260, width: 240, height: 36, top: 759 });
+  leading.classList.add("min-w-0", "flex-1");
+  const sidebarItem = new FakeElement("div", { right: 260, width: 240, height: 36, top: 759 });
+  sidebarItem.classList.add("flex", "min-w-0", "flex-1", "items-center", "gap-0", "sidebar-item");
+  const profileButton = new FakeElement("button", { right: 240, width: 220, height: 36, top: 759 });
+  if (profileLabel) profileButton.setAttribute("aria-label", profileLabel);
+  if (profileReactId) {
+    profileButton.__reactFiber$test = {
+      memoizedProps: {},
+      return: { memoizedProps: { messageId: profileReactId } },
+    };
+  }
+  sidebarItem.appendChild(profileButton);
+  leading.appendChild(sidebarItem);
+
+  const trailing = new FakeElement("div", { right: 312, width: 36, height: 36, top: 759 });
+  trailing.classList.add("flex", "items-center", "empty:hidden", "gap-1", "pe-row-x");
+
+  let quotaButton = null;
+  if (withSuspenseFallback) {
+    quotaButton = new FakeElement("button", { right: 312, width: 36, height: 36, top: 759 });
+    quotaButton.setAttribute("aria-hidden", "true");
+    quotaButton.setAttribute("data-uniform", "");
+    quotaButton.disabled = true;
+    trailing.appendChild(quotaButton);
+  } else if (withQuota) {
+    quotaButton = new FakeElement("button", { right: 312, width: 36, height: 36, top: 759 });
+    quotaButton.setAttribute("data-uniform", "");
+    if (quotaLabel) quotaButton.setAttribute("aria-label", quotaLabel);
+    if (quotaDescription) quotaButton.setAttribute("aria-description", quotaDescription);
+    if (quotaReactId) {
+      quotaButton.__reactFiber$test = {
+        memoizedProps: {},
+        return: { memoizedProps: { messageId: quotaReactId } },
+      };
+    }
+    if (withQuotaSvg) {
+      const svg = new FakeElement("svg", { right: 306, width: 24, height: 24, top: 765 });
+      svg.setAttribute("viewBox", "2.5 2.5 27 27");
+      quotaButton.appendChild(svg);
+    }
+    trailing.appendChild(quotaButton);
+  }
+
+  let updatePill = null;
+  if (withUpdatePill) {
+    updatePill = new FakeElement("button", { right: 312, width: 20, height: 20, top: 767 });
+    updatePill.classList.add("rounded-full", "bg-accent-solid", "h-5");
+    updatePill.setAttribute("aria-label", "更新可用");
+    trailing.appendChild(updatePill);
+  }
+
+  row.append(leading, trailing);
+  footerCard.append(divider, row);
+  footerSlot.appendChild(footerCard);
+  contents.append(sidebarNav, footerSlot);
+  navRoot.appendChild(contents);
+
+  const documentElement = new FakeElement("html", { right: 1200, width: 1200, height: 800 });
+  const body = documentElement.appendChild(new FakeElement("body"));
+  documentElement.appendChild(navRoot);
+  const timers = new Map();
+  let timerSequence = 0;
+  const document = {
+    body,
+    documentElement,
+    visibilityState: "visible",
+    createElement: (tag) => new FakeElement(tag),
+    getElementById: (id) => documentElement.querySelector(`#${id}`),
+    querySelector: (selector) => documentElement.querySelector(selector),
+    querySelectorAll: (selector) => documentElement.querySelectorAll(selector),
+  };
+  const window = {
+    addEventListener() {},
+    clearTimeout: (id) => timers.delete(id),
+    dispatchEvent() {},
+    getComputedStyle: (element) => ({
+      display: element.visible ? "flex" : "none",
+      visibility: element.visible ? "visible" : "hidden",
+      position: element === footerSlot ? "relative" : "static",
+      bottom: "auto",
+      flexShrink: element === footerSlot ? "0" : "1",
+    }),
+    localStorage: { getItem: () => null, key: () => null, length: 0, setItem() {} },
+    setTimeout: (handler) => {
+      timerSequence += 1;
+      timers.set(timerSequence, handler);
+      return timerSequence;
+    },
+  };
+  window.window = window;
+  return {
+    document,
+    documentElement,
+    footerCard,
+    footerSlot,
+    navRoot,
+    profileButton,
+    quotaButton,
+    row,
+    timers,
+    trailing,
+    updatePill,
+    window,
+  };
+};
+
+test("mounts left of the right-side quota icon in the 26.1204 single-sidebar footer and coexists with account usage", async () => {
+  const fixture = createSidebarFooterFixture({ withUpdatePill: true });
+  const resetsAt = Math.floor(Date.now() / 1000) + 4 * 3600;
+  fixture.window.__codeyReadAccountRateLimits = async () => ({ status: "unavailable" });
+  fixture.window.__codexSessionDeleteBridge = async (path) => (
+    path === "/account/usage"
+      ? {
+          status: "ok",
+          planType: "plus",
+          fetchedAt: Math.floor(Date.now() / 1000),
+          primary: { usedPercent: 52, windowMinutes: 300, resetsAt },
+          secondary: { usedPercent: 63, windowMinutes: 10080, resetsAt },
+        }
+      : { status: "ok" }
+  );
+
+  runRendererInShell(fixture);
+
+  const button = fixture.document.getElementById("codey-settings-button");
+  assert.ok(button, "Codey button should mount in single-sidebar footer");
+  assert.equal(button.parentElement, fixture.trailing);
+  assert.equal(button.nextElementSibling, fixture.quotaButton);
+  assert.deepEqual(fixture.trailing.children, [button, fixture.quotaButton, fixture.updatePill]);
+  assert.equal(button.dataset.codeySidebarSlot, "true");
+  assert.equal(button.dataset.codeyRailSlot, undefined);
+  assert.equal(button.hasAttribute("data-codey-rail-slot"), false);
+
+  const injectedStyle = fixture.document.getElementById("codey-core-injected-style");
+  assert.match(
+    injectedStyle.textContent,
+    /#codey-settings-button\[data-codey-sidebar-slot="true"\] \{[^}]*width: var\(--control-size-lg, 36px\);/,
+  );
+
+  // Stable repeat scans must skip geometry reads.
+  fixture.navRoot.rectReads = 0;
+  fixture.trailing.rectReads = 0;
+  fixture.quotaButton.rectReads = 0;
+  fixture.window.__codeyRendererScan();
+  assert.equal(fixture.navRoot.rectReads, 0);
+  assert.equal(fixture.trailing.rectReads, 0);
+  assert.equal(fixture.quotaButton.rectReads, 0);
+
+  // Account usage mounts in the same footer slot above the profile/quota row without disturbing the button.
+  await fixture.window.__codeyRefreshAccountUsage();
+  const usage = fixture.document.getElementById("codey-account-usage");
+  assert.ok(usage);
+  assert.equal(usage.parentElement, fixture.footerSlot);
+  assert.deepEqual(fixture.footerSlot.children, [usage, fixture.footerCard]);
+  assert.deepEqual(fixture.trailing.children, [button, fixture.quotaButton, fixture.updatePill]);
+
+  // Modal aria-hidden keeps the sidebar slot. Hiding or detaching the sidebar moves the same button.
+  fixture.navRoot.setAttribute("aria-hidden", "true");
+  fixture.window.__codeyRendererScan();
+  assert.equal(fixture.document.getElementById("codey-settings-button"), button);
+  fixture.navRoot.removeAttribute("aria-hidden");
+
+  fixture.navRoot.setAttribute("hidden", "");
+  fixture.window.__codeyRendererScan();
+  assert.equal(button.parentElement, fixture.document.body);
+  fixture.navRoot.removeAttribute("hidden");
+  fixture.window.__codeyRendererScan();
+  assert.equal(button.parentElement, fixture.trailing);
+
+  fixture.navRoot.remove();
+  fixture.window.__codeyRendererScan();
+  assert.equal(button.parentElement, fixture.document.body);
+  fixture.documentElement.appendChild(fixture.navRoot);
+  fixture.window.__codeyRendererScan();
+  assert.equal(button.nextElementSibling, fixture.quotaButton);
+  assert.deepEqual(fixture.document.querySelectorAll("#codey-settings-button"), [button]);
+});
+
+test("detects sidebar footer quota icons locale-independently via React ID, SVG viewBox, Suspense fallback, and empty trailing transitions", () => {
+  // 1. React internal ID with non-EN/zh labels
+  {
+    const fixture = createSidebarFooterFixture({
+      profileLabel: "プロフィールメニューを開く",
+      profileReactId: "codex.profileFooter.openProfileMenu",
+      quotaLabel: "使用状況",
+      quotaDescription: "",
+      quotaReactId: "codex.ambientUsage.railMenu.usage",
+      withQuotaSvg: false,
+      withUpdatePill: true,
+    });
+    runRendererInShell(fixture);
+    const button = fixture.document.getElementById("codey-settings-button");
+    assert.ok(button);
+    assert.deepEqual(fixture.trailing.children, [button, fixture.quotaButton, fixture.updatePill]);
+  }
+
+  // 2. Double-arc gauge SVG viewBox with arbitrary locale label and no React fiber
+  {
+    const fixture = createSidebarFooterFixture({
+      profileLabel: "Profilmenü öffnen",
+      quotaLabel: "Kontingent",
+      quotaDescription: "",
+      withQuotaSvg: true,
+    });
+    runRendererInShell(fixture);
+    const button = fixture.document.getElementById("codey-settings-button");
+    assert.ok(button);
+    assert.equal(button.parentElement, fixture.trailing);
+    assert.equal(button.nextElementSibling, fixture.quotaButton);
+  }
+
+  // 3. Suspense fallback -> resolved AmbientUsageRailMenu button transition
+  {
+    const fixture = createSidebarFooterFixture({
+      withQuota: false,
+      withSuspenseFallback: true,
+    });
+    runRendererInShell(fixture);
+    const button = fixture.document.getElementById("codey-settings-button");
+    assert.ok(button);
+    assert.deepEqual(fixture.trailing.children, [button, fixture.quotaButton]);
+
+    const resolvedQuota = new FakeElement("button", { right: 312, width: 36, height: 36, top: 759 });
+    resolvedQuota.setAttribute("aria-label", "Usage");
+    resolvedQuota.setAttribute("data-uniform", "");
+    fixture.quotaButton.remove();
+    fixture.trailing.appendChild(resolvedQuota);
+    fixture.window.__codeyRendererScan();
+    assert.deepEqual(fixture.trailing.children, [button, resolvedQuota]);
+
+    resolvedQuota.rectReads = 0;
+    fixture.window.__codeyRendererScan();
+    assert.equal(resolvedQuota.rectReads, 0, "re-anchored sidebar button fast-paths subsequent scans");
+  }
+
+  // 4. Initially empty trailing slot -> native quota button prepended or appended later
+  {
+    const fixture = createSidebarFooterFixture({
+      withQuota: false,
+      withSuspenseFallback: false,
+    });
+    runRendererInShell(fixture);
+    const button = fixture.document.getElementById("codey-settings-button");
+    assert.ok(button, "Codey button still mounts in trailing slot when quota icon is absent");
+    assert.deepEqual(fixture.trailing.children, [button]);
+
+    const lateQuota = new FakeElement("button", { right: 312, width: 36, height: 36, top: 759 });
+    lateQuota.setAttribute("aria-label", "用量");
+    lateQuota.setAttribute("data-uniform", "");
+    fixture.trailing.insertBefore(lateQuota, button);
+    assert.deepEqual(fixture.trailing.children, [lateQuota, button]);
+
+    fixture.window.__codeyRendererScan();
+    assert.deepEqual(
+      fixture.trailing.children,
+      [button, lateQuota],
+      "prepended native quota button must re-anchor Codey button back to its left",
+    );
+  }
+});
+

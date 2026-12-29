@@ -283,7 +283,7 @@ for (const outcome of ["success", "error", "interrupt"]) {
     const run = withSampleEnvironment(async ({ dir, state, home, launch, signal }) => {
       directory = dir;
       assert.notEqual(state, home);
-      const source = `require("node:fs").writeFileSync("ready", JSON.stringify([process.env.CODEY_APP_STATE_DIR,process.env.CODEX_HOME]));setInterval(()=>{},10000)`;
+      const source = `const fs=require("node:fs");fs.writeFileSync("pending", JSON.stringify([process.env.CODEY_APP_STATE_DIR,process.env.CODEX_HOME]));fs.renameSync("pending","ready");setInterval(()=>{},10000)`;
       child = launch(process.execPath, ["-e", source]);
       await once(child, "spawn");
       pid = child.pid;

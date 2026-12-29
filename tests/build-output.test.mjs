@@ -114,7 +114,7 @@ describe("embedded production assets", () => {
   });
 
   test("every embedded gzip is deterministic, valid JavaScript and byte-identical after inflation", () => {
-    assert.equal(inject.length, 11);
+    assert.equal(inject.length, 10);
     let embedded = 0;
     for (const name of scripts) {
       const raw = readFileSync(join(dist, name));
@@ -306,7 +306,7 @@ async function sampleOverlayFrames(directory, browser, t) {
       await waitFor(() => root.querySelector(".overview-config .feature-grid"), "overview");
       const overview = root.querySelector(".overview-config .feature-grid");
       const base = [...root.adoptedStyleSheets];
-      if (base.length !== 3 || getComputedStyle(overview).display !== "grid") throw Error("overview base styles");
+      if (base.length !== 3 || (getComputedStyle(overview).display !== "flex" || getComputedStyle(overview).flexDirection !== "column")) throw Error("overview base styles");
       if (getComputedStyle(root.querySelector(".overview-config .subagent-role-help")).cursor !== "help")
         throw Error("overview role help styles");
 
@@ -375,7 +375,7 @@ async function exerciseLogPage() {
   check(getComputedStyle(find("h1")).fontFamily.includes("Microsoft YaHei") && Number(getComputedStyle(document.documentElement).zoom) > 1, "appearance");
   const page = document.documentElement;
   const initialTheme = page.dataset.theme;
-  for (const [theme, green, success, accent] of [["light", "#1e9e4a", "#1e8259", "#2f64c8"], ["dark", "#32d74b", "#46b283", "#5b8ce2"]]) {
+  for (const [theme, green, success, accent] of [["light", "#1f7a34", "#1f7a34", "#0071e3"], ["dark", "#30d158", "#30d158", "#0071e3"]]) {
     page.dataset.theme = theme;
     const style = getComputedStyle(page);
     for (const [name, expected] of [["--codey-green", green], ["--success", success], ["--accent", accent]]) {
@@ -474,3 +474,26 @@ async function exerciseLogPage() {
     && find(".request-log-pagination-summary")?.textContent.startsWith("共 0 条"), "mock deletion completed");
   return "ok";
 }
+
+test("failed asset writes leave the previous build complete", (t) => {
+  const parent = mkdtempSync(join(tmpdir(), "codey-build-failure-"));
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  const directory = join(parent, "dist");
+  writeBuildOutputs(directory, new Map([["ui.js", "old"], ["inject/old.js", "used by old UI"]]));
+  assert.throws(() => writeBuildOutputs(directory, new Map([
+    ["ui.js", "new"],
+    ["x".repeat(300), "exceeds the filesystem name limit"],
+  ])), (error) => error.code === "ENAMETOOLONG" ||
+    (process.platform === "win32" && error.code === "ENOENT" && error.path?.endsWith("x".repeat(300))));
+  assert.equal(readFileSync(join(directory, "ui.js"), "utf8"), "old");
+  assert.equal(readFileSync(join(directory, "inject/old.js"), "utf8"), "used by old UI");
+  assert.deepEqual(readdirSync(parent), ["dist"]);
+});
+
+test("output paths must stay inside the generated directory", (t) => {
+  const parent = mkdtempSync(join(tmpdir(), "codey-build-path-"));
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  const directory = join(parent, "dist");
+  assert.throws(() => writeBuildOutputs(directory, new Map([["../unrelated.js", "wrong"]])), /unrelated\.js/);
+  assert.deepEqual(readdirSync(parent).filter((entry) => entry !== "dist"), []);
+});

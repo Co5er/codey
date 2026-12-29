@@ -1,23 +1,23 @@
 use std::collections::HashSet;
-use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags, params_from_iter};
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::fs_util::{atomic_write_preserving_permissions as atomic_write, timestamp_millis};
+use crate::session_sources::{
+    SESSION_REFERENCE_COLUMNS, codex_database_files, file_session_ids, visit_all_files,
+};
 use crate::sqlite_util::table_columns;
 
-const SESSION_DIRS: [&str; 2] = ["sessions", "archived_sessions"];
 const BACKUP_KEEP_COUNT: usize = 5;
 const MANAGED_BY: &str = "Codey session index cleanup";
 const CLEANUP_MARKER_VERSION: u32 = 1;
 const CLEANUP_MARKER_FILE: &str = "tmp/codey-session-index-cleanup-marker-v1.json";
-const SQLITE_ID_QUERY_CHUNK_SIZE: usize = 900;
 // ponytail: startup cleanup is best-effort; cap lock waiting so a busy Codex
 // database cannot add one long timeout per database to the critical path.
 const STARTUP_SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
@@ -31,34 +31,22 @@ pub struct SessionIndexCleanupReport {
     pub backup_dir: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CleanupCandidate {
     id: String,
     thread_name: String,
     updated_at: String,
+    #[serde(skip)]
     source_line_index: usize,
 }
 
 #[derive(Debug)]
 struct CleanupPlan {
     path: PathBuf,
-    original_bytes: Vec<u8>,
     original_text: String,
-    snapshot_sha256: String,
     scanned_entries: usize,
     candidates: Vec<CleanupCandidate>,
-}
-
-#[derive(Debug, Default)]
-struct LiveThreadScan {
-    ids: HashSet<String>,
-    authoritative_sources: usize,
-}
-
-#[derive(Debug, Default)]
-struct SqliteThreadScan {
-    ids: HashSet<String>,
-    has_reference_schema: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,15 +75,17 @@ impl CleanupLock {
             fs::create_dir_all(parent)?;
         }
         fs::create_dir(&path)
-            .with_context(|| format!("会话索引清理锁已存在：{}", path.display()))?;
-        fs::write(
-            path.join("owner.json"),
-            serde_json::to_vec(&json!({
-                "pid": std::process::id(),
-                "startedAt": timestamp_millis(),
-            }))?,
+            .with_context(|| format!("无法创建会话索引清理锁，{}", path.display()))?;
+        let lock = Self { path };
+        let owner_bytes = serde_json::to_vec(&json!({
+            "pid": std::process::id(),
+            "startedAt": timestamp_millis(),
+        }))?;
+        crate::fs_util::atomic_write_private_with_parent(
+            &lock.path.join("owner.json"),
+            &owner_bytes,
         )?;
-        Ok(Self { path })
+        Ok(lock)
     }
 }
 
@@ -112,15 +102,14 @@ impl Drop for CleanupLock {
 /// source snapshot is checked again immediately before an atomic replacement,
 /// and the original index is backed up first.
 pub fn cleanup(home: &Path) -> Result<SessionIndexCleanupReport> {
-    if !home.exists() {
-        return Ok(SessionIndexCleanupReport::default());
-    }
     let index_path = home.join("session_index.jsonl");
-    // collect_live_thread_ids walks every rollout and runs full-table scans over
-    // each Codex database, so it must not run before we know the index has
-    // entries that could actually be pruned.
-    if !index_path.exists() {
-        return Ok(SessionIndexCleanupReport::default());
+    match fs::symlink_metadata(&index_path) {
+        Ok(meta) if meta.is_file() && !crate::fs_util::is_symlink_or_reparse_point(&meta) => {}
+        Ok(_) => anyhow::bail!("会话索引必须是普通文件，{}", index_path.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SessionIndexCleanupReport::default());
+        }
+        Err(error) => return Err(error).context("读取会话索引属性失败"),
     }
     if cleanup_marker_matches(home, &index_path) {
         return Ok(SessionIndexCleanupReport::default());
@@ -131,9 +120,7 @@ pub fn cleanup(home: &Path) -> Result<SessionIndexCleanupReport> {
     if cleanup_marker_matches(home, &index_path) {
         return Ok(SessionIndexCleanupReport::default());
     }
-    let Some(plan) = plan_cleanup_matching(&index_path, |_| true)? else {
-        return Ok(SessionIndexCleanupReport::default());
-    };
+    let mut plan = plan_cleanup(&index_path)?;
     if plan.candidates.is_empty() {
         record_cleanup_marker_for_unchanged_plan(home, &plan);
         return Ok(SessionIndexCleanupReport {
@@ -141,30 +128,18 @@ pub fn cleanup(home: &Path) -> Result<SessionIndexCleanupReport> {
             ..SessionIndexCleanupReport::default()
         });
     }
-    let candidate_ids = plan
-        .candidates
-        .iter()
-        .map(|candidate| candidate.id.clone())
-        .collect::<HashSet<_>>();
-    let live_thread_scan = collect_live_thread_ids(home, &candidate_ids)?;
+    let live_thread_ids = collect_live_thread_ids(home, &plan.candidates)?;
     // A discoverable schema (including an old empty catalog) is not evidence
     // that every indexed thread was deleted. If no candidate can be confirmed
     // live, keep the whole index and retry discovery on a later startup.
-    if live_thread_scan.authoritative_sources == 0 || live_thread_scan.ids.is_empty() {
+    if live_thread_ids.is_empty() {
         return Ok(SessionIndexCleanupReport {
             scanned_entries: plan.scanned_entries,
             ..SessionIndexCleanupReport::default()
         });
     }
-    let live_thread_ids = live_thread_scan.ids;
-    let plan = CleanupPlan {
-        candidates: plan
-            .candidates
-            .into_iter()
-            .filter(|candidate| !live_thread_ids.contains(&candidate.id))
-            .collect(),
-        ..plan
-    };
+    plan.candidates
+        .retain(|candidate| !live_thread_ids.contains(&candidate.id.to_ascii_lowercase()));
     if plan.candidates.is_empty() {
         record_cleanup_marker_for_unchanged_plan(home, &plan);
         return Ok(SessionIndexCleanupReport {
@@ -173,7 +148,7 @@ pub fn cleanup(home: &Path) -> Result<SessionIndexCleanupReport> {
             ..SessionIndexCleanupReport::default()
         });
     }
-    let report = apply_cleanup_plan(home, plan, live_thread_ids.len(), true)?;
+    let report = apply_cleanup_plan(home, plan, live_thread_ids.len())?;
     record_cleanup_marker(home, &index_path);
     Ok(report)
 }
@@ -182,222 +157,106 @@ fn apply_cleanup_plan(
     home: &Path,
     plan: CleanupPlan,
     live_threads: usize,
-    backup_original: bool,
 ) -> Result<SessionIndexCleanupReport> {
-    if plan.candidates.is_empty() {
-        return Ok(SessionIndexCleanupReport {
-            scanned_entries: plan.scanned_entries,
-            live_threads,
-            ..SessionIndexCleanupReport::default()
-        });
-    }
-
-    let selected_line_indexes = plan
-        .candidates
-        .iter()
-        .map(|candidate| candidate.source_line_index)
-        .collect::<HashSet<_>>();
-    let (next_text, pruned_entries) = filtered_index_text(&plan, &selected_line_indexes);
-    let backup_dir = backup_original
-        .then(|| create_backup(home, &plan, pruned_entries))
-        .transpose()?;
-
+    let next_text = filtered_index_text(&plan);
+    let pruned_entries = plan.candidates.len();
+    let backup_dir = create_backup(home, &plan, pruned_entries)?;
     let current_bytes = fs::read(&plan.path)
         .with_context(|| format!("重新读取会话索引失败：{}", plan.path.display()))?;
-    if current_bytes != plan.original_bytes {
-        if let Some(backup_dir) = &backup_dir {
-            anyhow::bail!(
-                "session_index.jsonl 在扫描后发生变化；为避免覆盖 Codex 新内容，本次清理已中止，备份位于 {}",
-                backup_dir.display()
-            );
-        }
+    if current_bytes != plan.original_text.as_bytes() {
         anyhow::bail!(
-            "session_index.jsonl 在扫描后发生变化；为避免覆盖 Codex 新内容，本次删除已中止"
+            "扫描后会话索引已变化，清理已中止。备份位于 {}",
+            backup_dir.display()
         );
     }
-
     atomic_write(&plan.path, next_text.as_bytes())
         .with_context(|| format!("原子写入会话索引失败：{}", plan.path.display()))?;
-    if backup_original {
-        prune_backups(home)?;
-    }
+    prune_backups(home)?;
     Ok(SessionIndexCleanupReport {
         scanned_entries: plan.scanned_entries,
         live_threads,
         pruned_entries,
-        backup_dir: backup_dir.map(|path| path.to_string_lossy().to_string()),
+        backup_dir: Some(backup_dir.to_string_lossy().into_owned()),
     })
 }
 
-fn collect_live_thread_ids(home: &Path, candidate_ids: &HashSet<String>) -> Result<LiveThreadScan> {
-    let mut scan = LiveThreadScan::default();
-    'rollouts: for path in rollout_files(home)? {
-        scan.authoritative_sources += 1;
-        if let Some(id) = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(rollout_thread_id_from_filename)
+fn collect_live_thread_ids(home: &Path, entries: &[CleanupCandidate]) -> Result<HashSet<String>> {
+    let mut candidates: HashSet<_> = entries
+        .iter()
+        .map(|entry| entry.id.to_ascii_lowercase())
+        .collect();
+    let mut live = HashSet::new();
+    visit_all_files(home, |entry| {
+        let filename = entry.file_name();
+        let name = filename.to_string_lossy();
+        if live.len() == candidates.len()
+            || !name.starts_with("rollout-")
+            || !(name.ends_with(".jsonl") || name.ends_with(".jsonl.zst"))
         {
-            if candidate_ids.contains(&id) {
-                scan.ids.insert(id);
-                if scan.ids.len() == candidate_ids.len() {
-                    break 'rollouts;
+            return Ok(());
+        }
+        live.extend(
+            file_session_ids(entry, &name)?
+                .into_iter()
+                .filter(|id| candidates.contains(id)),
+        );
+        Ok(())
+    })?;
+    let total = candidates.len();
+    if live.len() < total {
+        // 用原值和常见的 UUID 大小写形式查找，以便 SQLite 直接使用列上的索引。
+        candidates.retain(|id| !live.contains(id));
+        for entry in entries {
+            if !live.contains(&entry.id.to_ascii_lowercase()) {
+                candidates.insert(entry.id.clone());
+                candidates.insert(entry.id.to_ascii_uppercase());
+            }
+        }
+        let keys = serde_json::to_string(&candidates)?;
+        let (catalogs, others): (Vec<_>, Vec<_>) = codex_database_files(home)
+            .map_err(anyhow::Error::msg)?
+            .into_iter()
+            .partition(|path| {
+                path.parent() != Some(home)
+                    || path
+                        .file_name()
+                        .is_some_and(|name| name == "state_5.sqlite")
+            });
+        // 其他库中的引用同样能保护会话，但不能单独作为删除其他历史的依据。
+        for databases in [catalogs, others] {
+            for path in databases {
+                collect_sqlite_thread_ids(&path, &keys, &mut live)
+                    .with_context(|| format!("核对会话引用失败，{}", path.display()))?;
+                if live.len() == total {
+                    return Ok(live);
                 }
             }
-            // Standard Codex rollout names already contain the authoritative
-            // thread UUID. Avoid rereading the complete JSONL history merely
-            // to discover the same session_meta id.
-            continue;
-        }
-        let text = fs::read_to_string(&path)
-            .with_context(|| format!("读取 rollout 失败：{}", path.display()))?;
-        for segment in text.split_inclusive('\n') {
-            let (line, _) = split_line_ending(segment);
-            let Ok(record) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            if record.get("type").and_then(Value::as_str) != Some("session_meta") {
-                continue;
-            }
-            if let Some(id) = record
-                .get("payload")
-                .and_then(Value::as_object)
-                .and_then(|payload| payload.get("id"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .filter(|id| candidate_ids.contains(*id))
-            {
-                scan.ids.insert(id.to_string());
-                if scan.ids.len() == candidate_ids.len() {
-                    break 'rollouts;
-                }
+            if live.is_empty() {
+                break;
             }
         }
     }
-    for path in sqlite_paths(home)? {
-        if scan.ids.len() == candidate_ids.len() {
-            break;
-        }
-        let remaining = candidate_ids
-            .difference(&scan.ids)
-            .cloned()
-            .collect::<HashSet<_>>();
-        let sqlite_scan = sqlite_thread_ids(&path, &remaining)?;
-        if sqlite_scan.has_reference_schema {
-            scan.authoritative_sources += 1;
-        }
-        scan.ids.extend(sqlite_scan.ids);
-    }
-    Ok(scan)
+    Ok(live)
 }
 
-fn rollout_files(home: &Path) -> Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    for dirname in SESSION_DIRS {
-        let root = home.join(dirname);
-        if root.exists() {
-            collect_rollout_files(&root, &mut files)?;
-        }
-    }
-    files.sort();
-    Ok(files)
-}
-
-fn collect_rollout_files(root: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
-    for entry in
-        fs::read_dir(root).with_context(|| format!("扫描会话目录失败：{}", root.display()))?
-    {
-        let path = entry?.path();
-        if path.is_dir() {
-            collect_rollout_files(&path, files)?;
-        } else if path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
-        {
-            files.push(path);
-        }
-    }
-    Ok(())
-}
-
-fn rollout_thread_id_from_filename(name: &str) -> Option<String> {
-    crate::message_delete::rollout_thread_id_from_filename(name)
-}
-
-fn sqlite_paths(home: &Path) -> Result<Vec<PathBuf>> {
-    let mut paths = Vec::new();
-    let sqlite_dir = home.join("sqlite");
-    if sqlite_dir.exists() {
-        for entry in fs::read_dir(&sqlite_dir)
-            .with_context(|| format!("扫描 SQLite 目录失败：{}", sqlite_dir.display()))?
-        {
-            let path = entry?.path();
-            if path.is_file()
-                && matches!(
-                    path.extension().and_then(OsStr::to_str),
-                    Some("db" | "sqlite" | "sqlite3")
-                )
-            {
-                paths.push(path);
-            }
-        }
-    }
-    let legacy = home.join("state_5.sqlite");
-    if legacy.is_file() {
-        paths.push(legacy);
-    }
-    paths.sort();
-    paths.dedup();
-    Ok(paths)
-}
-
-fn sqlite_thread_ids(path: &Path, candidate_ids: &HashSet<String>) -> Result<SqliteThreadScan> {
-    if candidate_ids.is_empty() {
-        return Ok(SqliteThreadScan::default());
-    }
+fn collect_sqlite_thread_ids(path: &Path, keys: &str, live: &mut HashSet<String>) -> Result<()> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| format!("只读打开 Codex 数据库失败：{}", path.display()))?;
+        .with_context(|| format!("只读打开 Codex 数据库失败，{}", path.display()))?;
     db.busy_timeout(STARTUP_SQLITE_BUSY_TIMEOUT)?;
-    let mut scan = SqliteThreadScan::default();
-    let mut candidates = candidate_ids.iter().collect::<Vec<_>>();
-    candidates.sort();
-    for (table, column) in [
-        ("threads", "id"),
-        ("local_thread_catalog", "thread_id"),
-        ("automation_runs", "thread_id"),
-        ("inbox_items", "thread_id"),
-        ("sessions", "id"),
-        ("messages", "session_id"),
-        ("thread_dynamic_tools", "thread_id"),
-        ("thread_goals", "thread_id"),
-        ("thread_spawn_edges", "parent_thread_id"),
-        ("thread_spawn_edges", "child_thread_id"),
-        ("stage1_outputs", "thread_id"),
-        ("agent_job_items", "assigned_thread_id"),
-    ] {
+    for &(table, column) in SESSION_REFERENCE_COLUMNS {
         if !table_columns(&db, table)?.contains(column) {
             continue;
         }
-        scan.has_reference_schema = true;
-        for chunk in candidates.chunks(SQLITE_ID_QUERY_CHUNK_SIZE) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
-                .collect::<Vec<_>>()
-                .join(",");
-            let mut statement = db.prepare(&format!(
-                "SELECT DISTINCT {column} FROM {table} WHERE {column} IN ({placeholders})"
-            ))?;
-            scan.ids.extend(
-                statement
-                    .query_map(params_from_iter(chunk.iter().copied()), |row| {
-                        row.get::<_, String>(0)
-                    })?
-                    .collect::<rusqlite::Result<HashSet<_>>>()?,
-            );
+        // 整个集合只绑定一个参数。无索引的引用列也只需扫描一次。
+        let mut statement = db.prepare(&format!(
+            "SELECT DISTINCT {column} FROM {table} WHERE {column} IN (SELECT value FROM json_each(?1))"
+        ))?;
+        let mut rows = statement.query([keys])?;
+        while let Some(row) = rows.next()? {
+            live.insert(row.get_ref(0)?.as_str()?.to_ascii_lowercase());
         }
     }
-    Ok(scan)
+    Ok(())
 }
 
 fn cleanup_marker_path(home: &Path) -> PathBuf {
@@ -452,90 +311,59 @@ fn record_cleanup_marker(home: &Path, index_path: &Path) {
 }
 
 fn record_cleanup_marker_for_unchanged_plan(home: &Path, plan: &CleanupPlan) {
-    if fs::read(&plan.path).is_ok_and(|current| current == plan.original_bytes) {
+    if fs::read(&plan.path).is_ok_and(|current| current == plan.original_text.as_bytes()) {
         record_cleanup_marker(home, &plan.path);
     }
 }
 
-fn plan_cleanup_matching(
-    path: &Path,
-    mut should_remove: impl FnMut(&CleanupCandidate) -> bool,
-) -> Result<Option<CleanupPlan>> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    let original_bytes =
-        fs::read(path).with_context(|| format!("读取会话索引失败：{}", path.display()))?;
-    let original_text = String::from_utf8(original_bytes.clone())
-        .with_context(|| format!("会话索引不是 UTF-8：{}", path.display()))?;
-    let mut candidates = Vec::new();
-    let mut scanned_entries = 0;
-    for (source_line_index, segment) in original_text.split_inclusive('\n').enumerate() {
-        let (line, _) = split_line_ending(segment);
-        if let Some(candidate) = known_candidate(line, source_line_index) {
-            scanned_entries += 1;
-            if should_remove(&candidate) {
-                candidates.push(candidate);
+fn plan_cleanup(path: &Path) -> Result<CleanupPlan> {
+    let original_text = fs::read_to_string(path)
+        .with_context(|| format!("读取会话索引失败，{}", path.display()))?;
+    let candidates: Vec<_> = original_text
+        .lines()
+        .enumerate()
+        .filter_map(|(index, line)| {
+            // 未知格式、重复键及未写完的行全部保留。
+            let mut candidate = serde_json::from_str::<CleanupCandidate>(line).ok()?;
+            candidate.id = candidate.id.trim().to_owned();
+            if candidate.id.is_empty() || candidate.updated_at.trim().is_empty() {
+                return None;
             }
-        }
-    }
-    Ok(Some(CleanupPlan {
+            candidate.source_line_index = index;
+            Some(candidate)
+        })
+        .collect();
+    Ok(CleanupPlan {
         path: path.to_path_buf(),
-        snapshot_sha256: crate::fs_util::sha256_hex(&original_bytes),
-        original_bytes,
         original_text,
-        scanned_entries,
+        scanned_entries: candidates.len(),
         candidates,
-    }))
-}
-
-fn known_candidate(line: &str, source_line_index: usize) -> Option<CleanupCandidate> {
-    let record = serde_json::from_str::<Value>(line).ok()?;
-    let object = record.as_object()?;
-    if object.len() != 3
-        || !["id", "thread_name", "updated_at"]
-            .iter()
-            .all(|key| object.contains_key(*key))
-    {
-        return None;
-    }
-    let id = object.get("id")?.as_str()?.trim();
-    let thread_name = object.get("thread_name")?.as_str()?;
-    let updated_at = object.get("updated_at")?.as_str()?;
-    if id.is_empty() || updated_at.trim().is_empty() {
-        return None;
-    }
-    Some(CleanupCandidate {
-        id: id.to_string(),
-        thread_name: thread_name.to_string(),
-        updated_at: updated_at.to_string(),
-        source_line_index,
     })
 }
 
-fn filtered_index_text(
-    plan: &CleanupPlan,
-    selected_line_indexes: &HashSet<usize>,
-) -> (String, usize) {
+fn filtered_index_text(plan: &CleanupPlan) -> String {
     let mut next = String::with_capacity(plan.original_text.len());
-    let mut removed = 0;
-    for (source_line_index, segment) in plan.original_text.split_inclusive('\n').enumerate() {
-        let (line, line_ending) = split_line_ending(segment);
-        if selected_line_indexes.contains(&source_line_index) {
-            removed += 1;
-        } else {
-            next.push_str(line);
-            next.push_str(line_ending);
+    let mut remove = plan
+        .candidates
+        .iter()
+        .map(|candidate| candidate.source_line_index)
+        .peekable();
+    for (index, segment) in plan.original_text.split_inclusive('\n').enumerate() {
+        if remove.next_if_eq(&index).is_none() {
+            next.push_str(segment);
         }
     }
-    (next, removed)
+    next
 }
 
 fn create_backup(home: &Path, plan: &CleanupPlan, removed_entries: usize) -> Result<PathBuf> {
     let backup_root = home.join("backups_state/provider-sync");
     let backup_dir = crate::fs_util::unique_timestamp_dir(&backup_root);
     fs::create_dir_all(&backup_dir)?;
-    fs::write(backup_dir.join("session_index.jsonl"), &plan.original_bytes)?;
+    fs::write(
+        backup_dir.join("session_index.jsonl"),
+        plan.original_text.as_bytes(),
+    )?;
     fs::write(
         backup_dir.join("metadata.json"),
         serde_json::to_vec_pretty(&json!({
@@ -543,7 +371,7 @@ fn create_backup(home: &Path, plan: &CleanupPlan, removed_entries: usize) -> Res
             "namespace": "codey-provider-sync-session-index-cleanup",
             "codexHome": home.to_string_lossy(),
             "createdAtMs": timestamp_millis(),
-            "snapshotSha256": plan.snapshot_sha256,
+            "snapshotSha256": crate::fs_util::sha256_hex(plan.original_text.as_bytes()),
             "prunedSessionIndexEntries": removed_entries,
             "candidates": plan.candidates.iter().map(|candidate| json!({
                 "id": candidate.id,
@@ -574,16 +402,6 @@ fn prune_backups(home: &Path) -> Result<()> {
         digits.parse::<u128>().ok()
     });
     Ok(())
-}
-
-fn split_line_ending(segment: &str) -> (&str, &str) {
-    if let Some(line) = segment.strip_suffix("\r\n") {
-        (line, "\r\n")
-    } else if let Some(line) = segment.strip_suffix('\n') {
-        (line, "\n")
-    } else {
-        (segment, "")
-    }
 }
 
 #[cfg(test)]
@@ -683,16 +501,11 @@ mod tests {
         let original = format!("{removable}\r\n{retained}\n{unknown_shape}\nnot-json");
         fs::write(&path, &original).unwrap();
 
-        let plan = plan_cleanup_matching(&path, |candidate| candidate.thread_name == "remove")
-            .unwrap()
-            .unwrap();
-        let selected_line_indexes = plan
-            .candidates
-            .iter()
-            .map(|candidate| candidate.source_line_index)
-            .collect::<HashSet<_>>();
-        let (filtered, removed) = filtered_index_text(&plan, &selected_line_indexes);
-
+        let mut plan = plan_cleanup(&path).unwrap();
+        plan.candidates
+            .retain(|candidate| candidate.thread_name == "remove");
+        let filtered = filtered_index_text(&plan);
+        let removed = plan.candidates.len();
         assert_eq!(removed, 1);
         assert_eq!(filtered, format!("{retained}\n{unknown_shape}\nnot-json"));
     }
@@ -765,14 +578,38 @@ mod tests {
     }
 
     #[test]
-    fn explicit_delete_aborts_if_another_writer_appends_after_planning() {
+    fn a_known_catalog_hit_must_not_erase_threads_referenced_by_another_database() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        for (database, id) in [
+            ("state_5.sqlite", "known"),
+            (".codex-global-state.sqlite", "restored"),
+        ] {
+            let db = Connection::open(home.join(database)).unwrap();
+            db.execute("CREATE TABLE threads(id TEXT PRIMARY KEY)", [])
+                .unwrap();
+            db.execute("INSERT INTO threads VALUES (?1)", [id]).unwrap();
+        }
+        let path = home.join("session_index.jsonl");
+        let live = format!(
+            "{}\n{}\n",
+            index_line("known", "first"),
+            index_line("restored", "second")
+        );
+        fs::write(&path, format!("{live}{}\n", index_line("gone", "third"))).unwrap();
+        let report = cleanup(home).unwrap();
+        assert_eq!(report.live_threads, 2);
+        assert_eq!(report.pruned_entries, 1);
+        assert_eq!(fs::read_to_string(path).unwrap(), live);
+    }
+
+    #[test]
+    fn cleanup_aborts_if_another_writer_appends_after_planning() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
         let path = home.join("session_index.jsonl");
         fs::write(&path, format!("{}\n", index_line("target", "remove"))).unwrap();
-        let plan = plan_cleanup_matching(&path, |candidate| candidate.id == "target")
-            .unwrap()
-            .unwrap();
+        let plan = plan_cleanup(&path).unwrap();
         let appended = format!(
             "{}{}\n",
             plan.original_text,
@@ -780,8 +617,82 @@ mod tests {
         );
         fs::write(&path, &appended).unwrap();
 
-        assert!(apply_cleanup_plan(home, plan, 0, false).is_err());
+        assert!(apply_cleanup_plan(home, plan, 0).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), appended);
+    }
+
+    #[test]
+    fn restored_rollout_with_nonstandard_suffix_keeps_its_header_identity() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("sessions");
+        fs::create_dir(&dir).unwrap();
+        let copy = "019eacb3-52e5-7b92-bf68-1108f0b4154d";
+        let live = "019eacb3-52e5-7b92-bf68-1108f0b4154e";
+        fs::write(
+            dir.join(format!("rollout-{copy}_backup.jsonl")),
+            json!({"type":"session_meta","payload":{"id":"real"}}).to_string(),
+        )
+        .unwrap();
+        fs::write(dir.join(format!("rollout-{live}.jsonl")), "{}").unwrap();
+        let index = home.path().join("session_index.jsonl");
+        let text = format!(
+            "{}\n{}\n",
+            index_line(live, "known"),
+            index_line("real", "restored")
+        );
+        fs::write(&index, &text).unwrap();
+        assert_eq!(cleanup(home.path()).unwrap().pruned_entries, 0);
+        assert_eq!(fs::read_to_string(index).unwrap(), text);
+    }
+
+    #[test]
+    fn startup_preserves_parent_segment_and_compressed_sessions() {
+        let home = tempfile::tempdir().unwrap();
+        let parent = "019eacb3-52e5-7b92-bf68-1108f0b4154c";
+        let part = "019eacb3-52e5-7b92-bf68-1108f0b4154d";
+        let archive = "019eacb3-52e5-7b92-bf68-1108f0b4154e";
+        let database = "019eacb3-52e5-7b92-bf68-1108f0b4154f";
+        let db = Connection::open(home.path().join("state_5.sqlite")).unwrap();
+        db.execute("CREATE TABLE threads(id TEXT PRIMARY KEY)", [])
+            .unwrap();
+        db.execute(
+            "INSERT INTO threads VALUES(?1)",
+            [database.to_ascii_uppercase()],
+        )
+        .unwrap();
+        db.execute("INSERT INTO threads VALUES('Restored-ID')", [])
+            .unwrap();
+        let active = home.path().join("sessions");
+        let archived = home.path().join("archived_sessions");
+        fs::create_dir(&active).unwrap();
+        fs::create_dir(&archived).unwrap();
+        fs::write(
+            active.join(format!("rollout-2026-{parent}_{part}.jsonl")),
+            "{}\n",
+        )
+        .unwrap();
+        fs::write(
+            archived.join(format!("rollout-2026-{archive}.jsonl.zst")),
+            [1, 2, 3],
+        )
+        .unwrap();
+        let index = home.path().join("session_index.jsonl");
+        let keep = [
+            index_line(&parent.to_ascii_uppercase(), "parent"),
+            index_line(part, "part"),
+            index_line(archive, "archive"),
+            index_line(database, "database"),
+            index_line("Restored-ID", "saved"),
+        ]
+        .join("\n");
+        fs::write(
+            &index,
+            format!("{keep}\n{}\n", index_line("unused", "deleted")),
+        )
+        .unwrap();
+        let report = cleanup(home.path()).unwrap();
+        assert_eq!(report.pruned_entries, 1);
+        assert_eq!(fs::read_to_string(index).unwrap(), format!("{keep}\n"));
     }
 
     #[test]
@@ -847,7 +758,7 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_candidate_probe_chunks_large_id_sets() {
+    fn sqlite_candidate_probe_accepts_large_id_sets() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("state_5.sqlite");
         let db = Connection::open(&path).unwrap();
@@ -859,13 +770,14 @@ mod tests {
         )
         .unwrap();
         drop(db);
+        let index = temp.path().join("session_index.jsonl");
         let candidates = (0..=1_001)
-            .map(|index| format!("candidate-{index}"))
-            .collect::<HashSet<_>>();
-
-        let scan = sqlite_thread_ids(&path, &candidates).unwrap();
-
-        assert!(scan.has_reference_schema);
-        assert_eq!(scan.ids, HashSet::from(["candidate-1001".to_string()]));
+            .map(|n| index_line(&format!("candidate-{n}"), "entry"))
+            .collect::<Vec<_>>();
+        fs::write(&index, candidates.join("\n")).unwrap();
+        let report = cleanup(temp.path()).unwrap();
+        assert_eq!(report.live_threads, 1);
+        assert_eq!(report.pruned_entries, 1_001);
+        assert_eq!(fs::read_to_string(index).unwrap(), candidates[1_001]);
     }
 }
