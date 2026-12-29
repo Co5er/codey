@@ -356,13 +356,6 @@ fn read_delete_tombstones_unlocked(home: &Path) -> Result<PendingDeleteTombstone
     Ok(pending)
 }
 
-/// A history reader must not create the deletion lock file or replay any intent.
-pub(crate) fn has_pending_delete_tombstones(home: &Path, thread: &str) -> Result<bool> {
-    visit_delete_tombstones(home, 64 * 1024, |tombstone, _| {
-        tombstone.session_id.eq_ignore_ascii_case(thread)
-    })
-}
-
 fn visit_delete_tombstones(
     home: &Path,
     max_record_bytes: u64,

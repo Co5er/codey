@@ -1040,10 +1040,6 @@ pub(crate) async fn finish_chunked_response(stream: &mut TcpStream) -> Result<()
 }
 
 pub(crate) fn responses_event_sequence(response: &Value) -> Result<Vec<Value>> {
-    responses_event_sequence_for(response, false)
-}
-
-fn responses_event_sequence_for(response: &Value, handoff: bool) -> Result<Vec<Value>> {
     let response_id = response
         .get("id")
         .and_then(Value::as_str)
@@ -1065,16 +1061,12 @@ fn responses_event_sequence_for(response: &Value, handoff: bool) -> Result<Vec<V
         .flatten()
         .enumerate()
     {
-        let item_id = match item["id"].as_str() {
-            Some(id) => id,
-            None if handoff => anyhow::bail!("本地交接输出缺少稳定的 item_id"),
-            None => "item_codey",
-        };
+        let item_id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("item_codey");
         let mut added_item = item.clone();
-        // A handoff tool declaration arrives complete. It has no streaming status or deltas.
-        if !(handoff && item["type"] == "additional_tools")
-            && let Some(added_item) = added_item.as_object_mut()
-        {
+        if let Some(added_item) = added_item.as_object_mut() {
             added_item.insert(
                 "status".to_string(),
                 Value::String("in_progress".to_string()),
@@ -1105,7 +1097,7 @@ fn responses_event_sequence_for(response: &Value, handoff: bool) -> Result<Vec<V
             "item": added_item,
         }));
         match item.get("type").and_then(Value::as_str) {
-            Some("message") if !handoff || item["role"] == "assistant" => {
+            Some("message") => {
                 append_message_sse_events(&mut events, response_id, item_id, output_index, item)
             }
             Some("function_call") => {
@@ -1182,21 +1174,6 @@ pub(crate) fn build_responses_event_sequence(response: &Value) -> Result<Vec<Val
     run_responses_event_sequence(should_offload_responses_event_sequence(response), || {
         responses_event_sequence(response)
     })
-}
-
-pub(super) async fn write_local_handoff_as_events<D: ResponsesDownstream + ?Sized>(
-    downstream: &mut D,
-    response: &Value,
-) -> Result<()> {
-    downstream.start_event_stream().await?;
-    for event in
-        run_responses_event_sequence(should_offload_responses_event_sequence(response), || {
-            responses_event_sequence_for(response, true)
-        })?
-    {
-        downstream.write_event(&event).await?;
-    }
-    finish_compaction_response_events(downstream).await
 }
 
 pub(crate) async fn write_responses_response_as_events<D>(

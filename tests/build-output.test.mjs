@@ -114,7 +114,11 @@ describe("embedded production assets", () => {
   });
 
   test("every embedded gzip is deterministic, valid JavaScript and byte-identical after inflation", () => {
-    assert.equal(inject.length, 10);
+    // 脱离上游后保留的注入脚本。增删脚本时在此同步，并核对 cdp.rs 的嵌入清单。
+    assert.deepEqual([...inject].sort(), [
+      "codey-bridge.js", "codey-inject.js", "conversation-stats-inject.js", "model-whitelist-inject.js",
+      "prompt-optimize.js", "quota-notice-dismiss.js", "quota-unlock.js", "renderer-inject.js",
+    ].map(name => "inject/" + name));
     let embedded = 0;
     for (const name of scripts) {
       const raw = readFileSync(join(dist, name));
@@ -557,6 +561,69 @@ async function exerciseConsolePage() {
   const padding = getComputedStyle(pane);
   const sides = ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"].map(side => parseFloat(padding[side]));
   check(sides.every(value => value > 0) && sides[1] === sides[3], "accounts pane padding: " + padding.padding);
+
+  // The route table keeps a gap below its last row: the generic pane reset must not zero it.
+  root.querySelector("#route-tab-routes").click();
+  const routesPane = await wait(() => {
+    const element = root.querySelector("#route-panel-routes");
+    return element && !element.hidden ? element : null;
+  }, "routes tab");
+  const routesPadding = getComputedStyle(routesPane);
+  check(parseFloat(routesPadding.paddingBottom) > 0 && parseFloat(routesPadding.paddingTop) === 0,
+    "routes pane padding: " + routesPadding.padding);
+
+  // Peripheral pages can be hidden from the sidebar as a local preference; core pages always stay.
+  const hiddenNavKey = "codey-console-hidden-nav-v1";
+  const navTitles = () => [...root.querySelectorAll(".settings-nav-item")].map(element => element.textContent);
+  const navItem = title => [...root.querySelectorAll(".settings-nav-item")].find(element => element.textContent === title);
+  const open = async (title, selector) => {
+    navItem(title).click();
+    return wait(() => navItem(title)?.getAttribute("aria-current") === "page" && root.querySelector(page + selector), title);
+  };
+  const allPages = ["基础功能", "线路与模型", "提示词优化", "子代理优化", "Codey 插件", "MCP 管理", "Skill 管理", "存储清理", "系统设置"];
+  check(navTitles().join() === allPages.join(), "every page is listed by default: " + navTitles());
+  const hideGroup = await open("系统设置", ".system-settings-nav-group");
+  const hideBoxes = () => [...hideGroup.querySelectorAll(".checkbox")];
+  check(hideBoxes().map(element => element.textContent.trim()).join() === "提示词优化,子代理优化,Codey 插件,存储清理",
+    "hideable pages: " + hideBoxes().map(element => element.textContent.trim()));
+  hideBoxes()[2].querySelector("input").click();
+  await wait(() => !navItem("Codey 插件"), "the hidden page leaves the sidebar");
+  check(localStorage.getItem(hiddenNavKey) === '["plugins"]', "hidden pages are saved: " + localStorage.getItem(hiddenNavKey));
+  check(navTitles().join() === allPages.filter(title => title !== "Codey 插件").join(), "only that page is hidden: " + navTitles());
+  check(navItem("系统设置").getAttribute("aria-current") === "page", "hiding another page keeps the current one");
+  check(root.querySelector(page + ".system-settings-footnote").textContent.includes("已自动保存"), "the preference reports as saved");
+
+  // Another window hides the page being viewed: the console falls back to the overview at once.
+  await open("提示词优化", ".prompt-optimization-body");
+  localStorage.setItem(hiddenNavKey, '["prompt","plugins"]');
+  window.dispatchEvent(new StorageEvent("storage", { key: hiddenNavKey }));
+  await wait(() => !navItem("提示词优化") && navItem("基础功能").getAttribute("aria-current") === "page"
+    && root.querySelector(page + ".overview-config .feature-grid"), "fall back to the overview");
+  check(navTitles().join() === allPages.filter(title => title !== "Codey 插件" && title !== "提示词优化").join(),
+    "pages hidden from another window: " + navTitles());
+
+  // Restoring the defaults brings every page back without jumping away from the current one.
+  const restoreGroup = await open("系统设置", ".system-settings-nav-group");
+  check([...restoreGroup.querySelectorAll('.checkbox[data-selected="true"]')].length === 2, "both hidden pages are ticked");
+  [...root.querySelectorAll(page + ".system-settings-card button")].find(element => element.textContent.trim() === "恢复默认").click();
+  await wait(() => navTitles().join() === allPages.join(), "every page is back");
+  check(localStorage.getItem(hiddenNavKey) === "[]" && navItem("系统设置").getAttribute("aria-current") === "page",
+    "defaults restored: " + localStorage.getItem(hiddenNavKey));
+
+  // Read-only mode (local routing off) renders no accounts panel: its empty pane must not leave a
+  // padded gap above the routes card.
+  await open("线路与模型", ".route-studio-panel");
+  root.querySelector(page + '[aria-label="启用本地路由"]').click();
+  const readonlyPanel = await wait(() => root.querySelector(page + ".route-studio-panel.is-readonly"), "read-only route panel");
+  const emptyAccounts = readonlyPanel.querySelector(".route-tab-pane-accounts");
+  const routesCard = readonlyPanel.querySelector(".route-tab-pane-routes");
+  check(emptyAccounts && emptyAccounts.childNodes.length === 0 && routesCard, "read-only panes");
+  check(getComputedStyle(emptyAccounts).display === "none", "the empty accounts pane still takes part in the layout");
+  // The pane may still be settling from its enter animation, so poll the measured offset.
+  const gap = () => routesCard.getBoundingClientRect().top - readonlyPanel.querySelector(".route-catalog-pane").getBoundingClientRect().top;
+  await wait(() => Math.abs(gap()) < 0.5, "no blank space above the read-only routes card, got " + gap() + "px");
+  const cardPadding = getComputedStyle(routesCard);
+  check(parseFloat(cardPadding.paddingTop) > 0 && parseFloat(cardPadding.paddingLeft) > 0, "read-only card padding: " + cardPadding.padding);
   return "ok";
 }
 

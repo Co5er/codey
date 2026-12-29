@@ -221,8 +221,6 @@ mod concurrency;
 mod downstream;
 mod errors;
 mod execution;
-pub(crate) mod handoff_selection;
-mod history_mcp;
 mod http;
 mod lifecycle;
 mod native_history;

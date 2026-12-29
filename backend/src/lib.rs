@@ -32,7 +32,6 @@ mod notifications;
 mod official_accounts;
 mod olem_manager;
 mod pending_approval;
-mod pet_slim_patch;
 mod plugin_log_terminal;
 mod plugin_marketplace;
 mod plugin_routes;
@@ -313,10 +312,11 @@ fn run_desktop_application_inner(lifecycle: Arc<DesktopLifecycle>) -> Result<()>
 
 fn build_async_runtime() -> Result<tokio::runtime::Runtime> {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
-    // Codey is an I/O coordinator. Blocking filesystem/SQLite work already
-    // runs on Tokio's blocking pool, so two async workers avoid creating a
-    // CPU-count-sized thread team for every helper instance.
-    builder.worker_threads(2);
+    builder.worker_threads(
+        std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(4),
+    );
     builder.enable_all().build().map_err(anyhow::Error::from)
 }
 

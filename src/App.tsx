@@ -341,6 +341,7 @@ export function App({
     setModelPickerVisible,
     beginModelPickerLoad,
     completeModelPickerLoad,
+    discardModelPickerLoad,
     awaitModelPickerLoad,
     customModelInput,
     modelInputError,
@@ -370,7 +371,7 @@ export function App({
     officialAccountAvailable: status.officialAccountAvailable === true,
     runOperation,
     applyConfigResult: (result) => applyCommandResult(result, adoptRouteConfig),
-    withRevisionRetry: (run) => (config ? withLatestRevision(config, run) : run()),
+    withRevisionRetry: config ? (run) => withLatestRevision(config, run) : undefined,
     setNotice: handleModelSelectionNotice,
   });
   const mountModelPicker = useRetainedDialog(modelPickerVisible);
@@ -696,7 +697,10 @@ export function App({
           return;
         }
         const result = settled.value;
-        applyRouteResult(result);
+        if (!applyRouteResult(result)) {
+          dismissStaleModelSync(nativeMode ? session : null);
+          return;
+        }
         if (nativeMode) {
           completeModelPickerLoad(
             session,
@@ -765,6 +769,14 @@ export function App({
   // 其配置，让修订号保持同步；它的失败属于已取消的操作，不再提示。
   function settleAbandonedSync(request: Promise<ConfigCommandResult>) {
     void request.then(applyRouteResult, () => undefined);
+  }
+
+  // 同步结果的配置修订号落后于已接纳的配置时，随附的模型列表可能与最新配置不符：
+  // 不填进模型弹窗，结束这次等待并提示重新同步。session 为 null 表示这次同步没有打开弹窗。
+  function dismissStaleModelSync(session: number | null) {
+    // 弹窗已被关闭或被新的同步取代时，这份过期结果与当前界面无关，不再提示。
+    if (session !== null && !discardModelPickerLoad(session)) return;
+    setNotice({ tone: "info", text: "设置已被其他操作更新，本次同步结果已失效，请重新同步" });
   }
 
   async function saveRoute(route: Profile) {
@@ -986,7 +998,10 @@ export function App({
           return;
         }
         const result = settled.value;
-        applyRouteResult(result);
+        if (!applyRouteResult(result)) {
+          dismissStaleModelSync(session);
+          return;
+        }
         completeModelPickerLoad(
           session,
           savedRoute.authMode === "officialAccount"
@@ -1056,7 +1071,7 @@ export function App({
     }
     let saved = false;
     await runOperation("save-official-route-settings", async () => {
-      const modelResult = await withLatestRevision(config, () => invoke<{
+      const modelResult = await withLatestRevision(config, (latest) => invoke<{
         config: Config;
         modelState: ModelState;
         configApply?: import("./App.types").ConfigApplyStatus | null;
@@ -1066,6 +1081,7 @@ export function App({
       } & import("./App.types").OfficialAccountsResult>("save_official_route_models", {
         routeId,
         models,
+        expectedRevision: latest.settingsRevision,
         ...(modelContexts === undefined ? {} : { modelContexts }),
         enabled,
         showAccountUsageInHeader,
@@ -1114,7 +1130,7 @@ export function App({
       return;
     }
     await runOperation("save-default-model", async () => {
-      const result = await withLatestRevision(config, () => invoke<{
+      const result = await withLatestRevision(config, (latest) => invoke<{
         config: Config;
         modelState: ModelState;
         configApply?: import("./App.types").ConfigApplyStatus | null;
@@ -1122,6 +1138,7 @@ export function App({
       }>("save_default_model", {
         routeId,
         model,
+        expectedRevision: latest.settingsRevision,
       }));
       applyRouteResult(result);
       if (result.configApply) {
@@ -1773,7 +1790,7 @@ export function App({
               <Button
                 aria-label="打开 Codey GitHub 仓库"
                 className="sidebar-footer-icon-btn"
-                onClick={() => window.open("https://github.com/SuperGness/codey", "_blank", "noopener,noreferrer")}
+                onClick={() => window.open("https://github.com/Co5er/codey", "_blank", "noopener,noreferrer")}
                 size="icon-sm"
                 variant="ghost"
               >

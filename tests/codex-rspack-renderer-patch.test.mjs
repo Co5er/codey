@@ -23,7 +23,6 @@ async function installPatch({ disablePet = false } = {}) {
 test.afterEach(() => {
   delete globalThis.__codeyPatchLog;
   delete globalThis.__codeyModelWhitelistPatch;
-  delete globalThis.__codeySecurityWarningShield;
 });
 
 test("rspack hosted manager marker registers/cleans up RPC clients and follows reversed null checks", async () => {
@@ -1033,7 +1032,7 @@ test("hosted composer sends pass through the portable handoff gate", async () =>
   assert.deepEqual(logs, []);
 });
 
-test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff telemetry, customAvatars slimming, paste cap, project sort, Bluetooth dictation, browser sidebar disposal, and question auto-resolve", async () => {
+test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff telemetry, paste cap, project sort, Bluetooth dictation, browser sidebar disposal, and question auto-resolve", async () => {
   const { logs, patch } = await installPatch();
   const mainChunkUrl = "app://-/assets/async/400187.b2bf646938.js";
 
@@ -1094,30 +1093,6 @@ test("rspack 26.1123.91003 patches fix breadcrumb ResizeObserver loop, turn-diff
     size: 1,
   });
   assert.deepEqual(await runTurnDiff(patchedTurnDiff), { calls: [review], size: 0 });
-
-  // (d) Slim pet customAvatars.load() short-circuit (#61498)
-  const avatarsSource =
-    'function buildQuery(r,i,a,s){let o=["custom-avatars"];return r(a,()=>({queryKey:o,queryFn:()=>i.appServices.customAvatars.load(),enabled:!0,networkMode:"always",refetchOnMount:!1,refetchOnWindowFocus:!1,staleTime:s}))}';
-  const patchedAvatars = patch(avatarsSource, mainChunkUrl);
-  assert.ok(patchedAvatars?.includes("/*codey-custom-avatars-slim-skip*/"));
-  assert.equal(patch(patchedAvatars, mainChunkUrl), null);
-  let rpcLoads = 0;
-  const queryDef = Function(`${patchedAvatars};return buildQuery`)()(
-    (_atom, factory) => factory(),
-    { appServices: { customAvatars: { load: async () => { rpcLoads += 1; return { avatarDirectory: "/avatars", avatars: [{ id: "custom:1" }] }; } } } },
-    null,
-    Infinity,
-  );
-  try {
-    globalThis.__codeyPetControlShield = { enabled: true };
-    assert.deepEqual(await queryDef.queryFn(), { avatarDirectory: null, avatars: [] });
-    assert.equal(rpcLoads, 0);
-    globalThis.__codeyPetControlShield = { enabled: false };
-    assert.deepEqual(await queryDef.queryFn(), { avatarDirectory: "/avatars", avatars: [{ id: "custom:1" }] });
-    assert.equal(rpcLoads, 1);
-  } finally {
-    delete globalThis.__codeyPetControlShield;
-  }
 
   // (e) Paste attachment threshold 5,000 -> 500,000 chars (#25144)
   const pasteUrl = "app://-/assets/async/317556.a14ce6ed3d.js";
@@ -1811,16 +1786,17 @@ test("rspack Git live-query storm guard applies exponential backoff and invalida
   assert.equal(invalidations.length, 3, "second consecutive git-live-query-failed invalidates git metadata root via stored QueryClient");
   assert.deepEqual(logs, []);
 
-  // Partial sub-gate drift stays idempotent across passes instead of duplicating sibling gates.
+  // A drifted sub-gate reverts the whole asset: the #67317 gates depend on each other, so the page
+  // never receives a half-rewritten guard. The mismatch is reported once and then served from cache.
   const drifted = source.replace("1e3),", "2e3),");
-  const partial = patch(drifted, "app://-/assets/async/448563.deadbeef1234.js");
-  assert.ok(partial?.includes("/*codey-git-live-query-updated*/"));
-  assert.ok(partial?.includes("/*codey-git-live-query-failed*/"));
-  assert.equal(
-    patch(partial, "app://-/assets/async/448563.deadbeef1234.js"),
-    null,
-    "partial #67317 drift must remain idempotent on subsequent passes",
+  const driftedUrl = "app://-/assets/async/448563.deadbeef1234.js";
+  assert.equal(patch(drifted, driftedUrl), null, "a drifted #67317 sub-gate leaves the asset untouched");
+  assert.deepEqual(
+    logs.map((record) => [record.operation, record.context.matchCount]),
+    [["renderer_patch:git live query retry backoff", 0]],
   );
+  assert.equal(patch(drifted, driftedUrl), null, "and it stays untouched on later passes");
+  assert.equal(logs.length, 1, "a cached mismatch is not reported again");
 });
 
 test("file contents copy keeps the native cache, remote hosts and cloud workspaces separate", async () => {
@@ -1908,210 +1884,6 @@ test("native project labels and scroll measurements pass through untouched", asy
   assert.equal(patch(labels), null);
   assert.equal(patch(restore), null);
   assert.deepEqual(logs, []);
-});
-
-test("startup_player mounts custom video on restoreLastRoute primary URLs and skips auxiliary windows", async () => {
-  const fs = await import("node:fs/promises");
-  const script = await fs.readFile(
-    new URL("../backend/src/renderer_asset_patch/startup_player.js", import.meta.url),
-    "utf8",
-  );
-  const runFor = (href, { desktopSwitchStatus } = {}) => {
-    const url = new URL(href);
-    const appended = [];
-    const storage = new Map();
-    const loader = {
-      dataset: {},
-      matches: () => false,
-      querySelector: (sel) => (
-        sel === ":scope > .startup-loader__logo" || sel === ":scope > .startup-loader__status[hidden]"
-          ? {}
-          : null
-      ),
-      append(...nodes) { appended.push(...nodes); },
-    };
-    const root = { id: "root" };
-    const documentElement = {
-      dataset: desktopSwitchStatus != null ? { desktopSwitchStatus } : {},
-    };
-    const makeEl = (tag) => ({
-      tagName: tag.toUpperCase(),
-      className: "",
-      style: {},
-      isConnected: true,
-      children: [],
-      setAttribute() {},
-      removeAttribute() {},
-      addEventListener() {},
-      removeEventListener() {},
-      append(...nodes) { this.children.push(...nodes); },
-      remove() {},
-      pause() {},
-      load() {},
-    });
-    const ctx = {
-      URL,
-      URLSearchParams,
-      location: {
-        href: url.href,
-        protocol: url.protocol,
-        host: url.host,
-        pathname: url.pathname,
-        search: url.search,
-      },
-      performance: { getEntriesByType: () => [{ type: "navigate" }] },
-      sessionStorage: {
-        getItem: (k) => storage.get(k) ?? null,
-        setItem: (k, v) => storage.set(k, String(v)),
-      },
-      matchMedia: () => ({ matches: false }),
-      MutationObserver: class { observe() {} disconnect() {} },
-      HTMLMediaElement: { HAVE_CURRENT_DATA: 2 },
-      requestAnimationFrame: () => 1,
-      cancelAnimationFrame() {},
-      document: {
-        readyState: "interactive",
-        hidden: false,
-        documentElement,
-        body: {},
-        getElementById: (id) => (id === "root" ? root : null),
-        querySelector: (sel) => (sel.includes(".startup-loader") ? loader : null),
-        createElement: makeEl,
-        addEventListener() {},
-        removeEventListener() {},
-      },
-      addEventListener() {},
-      removeEventListener() {},
-    };
-    ctx.window = ctx;
-    ctx.top = ctx;
-    vm.runInNewContext(script, ctx);
-    const stage = appended.find((node) => node.className === "codey-startup-video");
-    return {
-      mounted: Boolean(stage),
-      srcs: stage ? stage.children.map((v) => v.src) : [],
-    };
-  };
-
-  for (const href of [
-    "app://-/index.html",
-    "app://-/index.html?restoreLastRoute=1",
-    "app://-/index.html?restoreLastRoute=on-focus",
-  ]) {
-    const res = runFor(href);
-    assert.equal(res.mounted, true, `expected startup video for ${href}`);
-    assert.deepEqual(res.srcs, [
-      "app://-/__codey-startup/intro.mp4",
-      "app://-/__codey-startup/loop.mp4",
-    ]);
-  }
-  for (const [href, opts] of [
-    ["app://-/index.html?initialRoute=%2Fspotlight", {}],
-    ["app://-/index.html?desktopSwitch=1", {}],
-    ["app://-/index.html?restoreLastRoute=1", { desktopSwitchStatus: "Switching..." }],
-    ["app://-/detached-window.html", {}],
-  ]) {
-    const res = runFor(href, opts);
-    assert.equal(res.mounted, false, `expected startup video skip for ${href}`);
-  }
-});
-
-test("rspack ultra full-access confirmation gate short-circuits only when security shield is enabled", async () => {
-  const { logs, patch } = await installPatch();
-  const url = "app://-/assets/async/440541.547c4916e6.js";
-  const source = [
-    'function sU9s({agentMode:F,currentEffort:V,permissionProfileId:U,getNonFullAccessFallbackMode:W,setAgentMode:$,setModelAndReasoningEffort:_,openModal:qf,scope:R,Modal:x}){',
-    'let G="full-access"===F,z=()=>!0,N=!1;',
-    'return{selectComposerModelAndReasoningEffort:function(e,l,n,o){',
-    'let i=async function(t){n();return _(e,l,t)},s=t=>{if(t)$(t);return i(o)};',
-    'return "ultra"===l&&("ultra"!==V||N)?async function(){let a,t=null==U?G:(await R.getPermissions(U)).fullAccess;',
-    'if(o?.current?.()===!1)return!1;if(!t)return s();',
-    'let r=await (a=W(),new Promise(t=>{let b=()=>t(null);qf(R,x,{canContinue:null!=a&&z(),onClose:b,onContinueWithFullAccess:()=>t("full-access"),onContinueWithFallback:()=>t(z()?a:null)},{onDispose:b})}));',
-    'return null!=r&&o?.current?.()!==!1&&("full-access"===r?i(o):s(r))}():i(o)}}}',
-  ].join("");
-
-  const patched = patch(source, url);
-  assert.ok(patched?.includes("/*codey-ultra-full-access-confirm-skip*/"));
-  assert.equal(patch(patched, url), null, "ultra full-access confirm patch is idempotent");
-  assert.deepEqual(logs, []);
-
-  const factory = Function(`${patched};return sU9s`)();
-  const runCase = async ({ agentMode = "full-access", currentEffort = "high", targetEffort = "ultra", shield, getPermissions, current }) => {
-    if (shield === undefined) delete globalThis.__codeySecurityWarningShield;
-    else globalThis.__codeySecurityWarningShield = shield;
-    const applied = [];
-    const agentModeChanges = [];
-    const modalCalls = [];
-    let pickerClosed = 0;
-    const hook = factory({
-      agentMode,
-      currentEffort,
-      permissionProfileId: getPermissions ? "thread" : null,
-      getNonFullAccessFallbackMode: () => "auto",
-      setAgentMode: (mode) => agentModeChanges.push(mode),
-      setModelAndReasoningEffort: async (model, effort) => {
-        applied.push([model, effort]);
-        return true;
-      },
-      openModal: (_scope, _Modal, props) => {
-        modalCalls.push(props);
-      },
-      scope: { getPermissions },
-      Modal: {},
-    });
-    const promise = hook.selectComposerModelAndReasoningEffort(
-      "gpt-6-astra",
-      targetEffort,
-      () => {
-        pickerClosed += 1;
-      },
-      { current },
-    );
-    return { applied, agentModeChanges, modalCalls, get pickerClosed() { return pickerClosed; }, promise };
-  };
-
-  // 开启「屏蔽完全访问安全提示」时直接保持完整访问权限切到 ultra，不打开弹窗。
-  const skipped = await runCase({ shield: { enabled: true } });
-  assert.equal(await skipped.promise, true);
-  assert.deepEqual(skipped.applied, [["gpt-6-astra", "ultra"]]);
-  assert.deepEqual(skipped.agentModeChanges, []);
-  assert.equal(skipped.modalCalls.length, 0);
-  assert.equal(skipped.pickerClosed, 1);
-  let queries = 0;
-  const stale = await runCase({
-    shield: { enabled: true },
-    getPermissions: async () => { queries++; return { fullAccess: true }; },
-    current: () => false,
-  });
-  assert.equal(await stale.promise, false);
-  assert.equal(queries, 1);
-  assert.equal(stale.applied.length, 0);
-  const fallback = await runCase({ shield: { enabled: false } });
-  fallback.modalCalls[0].onContinueWithFallback();
-  assert.equal(await fallback.promise, true);
-  assert.deepEqual(fallback.agentModeChanges, ["auto"]);
-
-  // 开关关闭或控制器未就绪时保留原生确认弹窗。
-  for (const shield of [{ enabled: false }, undefined]) {
-    const prompted = await runCase({ shield });
-    assert.equal(prompted.modalCalls.length, 1);
-    assert.deepEqual(prompted.applied, []);
-    prompted.modalCalls[0].onContinueWithFullAccess();
-    assert.equal(await prompted.promise, true);
-    assert.deepEqual(prompted.applied, [["gpt-6-astra", "ultra"]]);
-    assert.deepEqual(prompted.agentModeChanges, []);
-  }
-
-  // 非 ultra 目标或已在 ultra 档位或非 full-access 模式保持直接应用。
-  for (const params of [
-    { targetEffort: "high", shield: { enabled: false } },
-    { currentEffort: "ultra", targetEffort: "ultra", shield: { enabled: false } },
-    { agentMode: "auto", targetEffort: "ultra", shield: { enabled: false } },
-  ]) {
-    const direct = await runCase(params);
-    assert.equal(await direct.promise, true);
-    assert.equal(direct.modalCalls.length, 0);
-  }
 });
 
 test("rspack 26.1212 bootstrap setAppServices export exposes desktop appServices early", async () => {

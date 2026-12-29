@@ -489,21 +489,13 @@ pub(super) struct CodexLaunchOptions<'a> {
 pub(super) async fn spawn_codex(
     app_dir: &mut PathBuf,
     debug_port: u16,
-    disable_codex_pet: bool,
     subagent_gate_active: bool,
     misc_model: Option<String>,
     options: CodexLaunchOptions<'_>,
     runtime_config_overrides: &[String],
 ) -> Result<SpawnedCodex> {
     #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = (
-        disable_codex_pet,
-        subagent_gate_active,
-        misc_model,
-        runtime_config_overrides,
-    );
-    #[cfg(any(windows, target_os = "macos"))]
-    let _ = disable_codex_pet;
+    let _ = (subagent_gate_active, misc_model, runtime_config_overrides);
     let mut runtime_arguments = codex_runtime_arguments(
         options.gpu_launch_mode,
         !cfg!(target_os = "macos"),
@@ -705,6 +697,7 @@ pub(super) async fn spawn_codex(
                                 child: Arc::new(Mutex::new(spawned.child.take())),
                                 local_router_enabled: options.local_router_enabled,
                                 local_router: Mutex::new(None),
+                                proxy_relay: Mutex::new(options.launch_proxy.and_then(|proxy| proxy.relay.clone())),
                             }),
                             message: format!(
                                 "Codex 启动兼容方案未能安装，且无法安全清理启动进程：{startup_error}；{cleanup_error:#}"

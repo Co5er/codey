@@ -72,6 +72,7 @@
 @source not "./RequestLogDialog.tsx";
 @source not "./RequestLogRouteDiagnostics.tsx";
 @source not "./request-logs-entry.tsx";
+@source not "./components/request-log-ui";
 @source not "./tailwind-request-logs.css";
 @source not "./dev";
 @source "../node_modules/@heroui/react/dist/utils";

@@ -1256,6 +1256,7 @@ async fn failed_renderer_injection_retains_cleanup_until_process_tree_stop_succe
             child: Arc::new(Mutex::new(Some(child))),
             local_router_enabled: true,
             local_router: Mutex::new(None),
+            proxy_relay: Mutex::new(None),
         });
         let restore = || async {
             std::fs::write(&config_path, "restored config").map_err(anyhow::Error::from)
@@ -1385,6 +1386,7 @@ async fn completed_renderer_failure_cleanup_preserves_native_fallback_cause() {
         child: Arc::new(Mutex::new(None)),
         local_router_enabled: false,
         local_router: Mutex::new(None),
+        proxy_relay: Mutex::new(None),
     });
     let restored = AtomicBool::new(false);
     let error = cleanup_initial_renderer_failure(
@@ -1456,8 +1458,9 @@ async fn runtime_stop_preserves_resources_on_failure_and_allows_retry() {
         subagent_restart_config: RwLock::new(None),
         olem_active: config.olem_enabled,
         applied_config: config,
+        proxy_relay: Mutex::new(None),
         injection_statuses: Arc::new(RwLock::new(Arc::from([]))),
-        injection_scripts: cdp::prepare_injection_scripts(false, false, false, &[]),
+        injection_scripts: cdp::prepare_injection_scripts(false, &[]),
         injection_websocket_url: Arc::new(RwLock::new(Arc::from(""))),
         child,
         process_id,

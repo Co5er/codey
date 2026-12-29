@@ -145,6 +145,31 @@ pub(super) fn save(path: &Path, entries: Vec<Cooldown>) -> anyhow::Result<()> {
     crate::fs_util::atomic_write_private_with_parent(path, &bytes)
 }
 
+// One writer per burst. A mutation during I/O either gets the next iteration
+// or starts a fresh worker after the flag is cleared under the table lock.
+pub(super) fn schedule_flush() {
+    fn drain() {
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            flush();
+            let mut table = lock_table();
+            if !table.dirty || table.path.is_none() {
+                table.flush_scheduled = false;
+                return;
+            }
+        }
+    }
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn_blocking(drain);
+    } else if let Err(error) = std::thread::Builder::new()
+        .name("codey-cooldowns".into())
+        .spawn(drain)
+    {
+        lock_table().flush_scheduled = false;
+        report("schedule_cooldowns", error.into());
+    }
+}
+
 // Take the latest state *after* serializing writers. Never hold the router's
 // shared table lock across filesystem operations or write a stale snapshot last.
 pub(super) fn flush() {

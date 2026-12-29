@@ -641,14 +641,6 @@ pub struct CodeyConfig {
     /// keep their current behavior after upgrading.
     #[serde(default = "default_true")]
     pub local_router_enabled: bool,
-    #[serde(default)]
-    pub portable_handoff_v2: bool,
-    #[serde(default = "default_portable_handoff_threshold_tokens")]
-    #[serde(deserialize_with = "deserialize_handoff_threshold")]
-    pub portable_handoff_threshold_tokens: u64,
-    #[serde(default = "default_portable_handoff_budget_tokens")]
-    #[serde(deserialize_with = "deserialize_handoff_budget")]
-    pub portable_handoff_budget_tokens: u64,
     /// Structured, best-effort request observations for the built-in router.
     /// Disabled by default so existing installations pay no producer cost.
     #[serde(default)]
@@ -711,8 +703,6 @@ pub struct CodeyConfig {
     /// unambiguous across suppliers.
     #[serde(default)]
     pub default_model: String,
-    #[serde(default = "default_true")]
-    pub slim_codex_pet: bool,
     /// Selects at most one Chromium GPU diagnostic argument for the next
     /// Codey-managed Codex launch. Disabled by default and ignored on macOS.
     #[serde(default)]
@@ -760,10 +750,6 @@ pub struct CodeyConfig {
     /// from the ambient Codex configuration.
     #[serde(default)]
     pub initial_route_import_completed: bool,
-    /// Automatically dismisses Codex's full-access safety notice in the
-    /// renderer. Opt-in so the native warning remains visible by default.
-    #[serde(default)]
-    pub hide_full_access_warning: bool,
     /// Shows the current ChatGPT account rate-limit windows in the Codex
     /// header. The renderer only activates this for an official login route.
     #[serde(default = "default_true")]
@@ -786,14 +772,6 @@ pub struct CodeyConfig {
         skip_deserializing
     )]
     pub update_manifest_url: String,
-    /// Optional release-admin Worker endpoint for device-aware publishing.
-    /// This is build-time configuration, never a user setting.
-    #[serde(
-        default = "default_release_admin_url",
-        skip_serializing,
-        skip_deserializing
-    )]
-    pub release_admin_url: String,
 }
 
 /// User-declared operating budget, never proof of upstream model capacity.
@@ -872,9 +850,6 @@ impl Default for CodeyConfig {
             settings_revision: 0,
             codey_update_policy: CodeyUpdatePolicy::Off,
             local_router_enabled: true,
-            portable_handoff_v2: false,
-            portable_handoff_threshold_tokens: default_portable_handoff_threshold_tokens(),
-            portable_handoff_budget_tokens: default_portable_handoff_budget_tokens(),
             route_request_log: RouteRequestLogConfig::default(),
             stream_max_retries: default_stream_max_retries(),
             active_profile_id: profile.id.clone(),
@@ -893,7 +868,6 @@ impl Default for CodeyConfig {
             model_ultrafast_by_provider: BTreeMap::new(),
             model_alias_history: BTreeMap::new(),
             default_model: String::new(),
-            slim_codex_pet: true,
             gpu_launch_mode: GpuLaunchMode::Off,
             codex_launch_proxy: String::new(),
             olem_enabled: false,
@@ -905,46 +879,16 @@ impl Default for CodeyConfig {
             subagent_roles: default_subagent_roles(),
             misc_model: String::new(),
             initial_route_import_completed: false,
-            hide_full_access_warning: false,
             show_account_usage_in_header: true,
             official_account_available_this_launch: false,
             official_account_status_this_launch: LaunchOfficialAccountStatus::Unauthenticated,
             update_manifest_url: default_update_manifest_url(),
-            release_admin_url: default_release_admin_url(),
         }
     }
 }
 
 pub(super) fn default_stream_max_retries() -> u32 {
     5
-}
-
-fn default_portable_handoff_threshold_tokens() -> u64 {
-    32_768
-}
-
-fn default_portable_handoff_budget_tokens() -> u64 {
-    16_384
-}
-
-pub(crate) fn handoff_threshold_tokens(value: u64) -> u64 {
-    value.clamp(4_096, 262_144)
-}
-
-pub(crate) fn handoff_budget_tokens(value: u64) -> u64 {
-    value.clamp(1_024, 65_536)
-}
-
-fn deserialize_handoff_threshold<'de, D: serde::Deserializer<'de>>(
-    de: D,
-) -> std::result::Result<u64, D::Error> {
-    u64::deserialize(de).map(handoff_threshold_tokens)
-}
-
-fn deserialize_handoff_budget<'de, D: serde::Deserializer<'de>>(
-    de: D,
-) -> std::result::Result<u64, D::Error> {
-    u64::deserialize(de).map(handoff_budget_tokens)
 }
 
 pub(super) fn default_true() -> bool {
@@ -1015,37 +959,4 @@ pub(super) fn update_manifest_url_from_base(configured_base_url: Option<&str>) -
 
 pub fn default_update_manifest_url() -> String {
     update_manifest_url_from_base(option_env!("CODEY_UPDATE_BASE_URL"))
-}
-
-/// 只有发布流水线注入构建标识的正式分发构建才带发布构建身份。
-pub fn release_build_id() -> Option<&'static str> {
-    if cfg!(any(test, debug_assertions)) {
-        return None;
-    }
-    option_env!("CODEY_RELEASE_BUILD_ID")
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-}
-
-pub fn release_admin_url_for(
-    release_build: bool,
-    build_id: Option<&str>,
-    url: Option<&str>,
-) -> String {
-    let build_id = build_id.map(str::trim).filter(|id| !id.is_empty());
-    let url = url.map(str::trim).filter(|url| !url.is_empty());
-    if release_build && build_id.is_some() {
-        url.unwrap_or_default().trim_end_matches('/').to_string()
-    } else {
-        String::new()
-    }
-}
-
-// 非正式构建不得向生产发布管理服务登记设备，更新清单地址须由构建时显式指定。
-pub fn default_release_admin_url() -> String {
-    release_admin_url_for(
-        !cfg!(any(test, debug_assertions)),
-        release_build_id(),
-        option_env!("CODEY_RELEASE_ADMIN_URL"),
-    )
 }

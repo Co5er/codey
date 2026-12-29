@@ -314,6 +314,7 @@ fn classify_for_channel(
 struct CooldownTable {
     path: Option<std::path::PathBuf>,
     dirty: bool,
+    flush_scheduled: bool,
     mode: FailoverMode,
     disabled_accounts: BTreeSet<String>,
     entries: Vec<Cooldown>,
@@ -602,10 +603,13 @@ fn with_table<R>(f: impl FnOnce(&mut CooldownTable, u64) -> R) -> R {
         activity |= HAS_ENTRIES;
     }
     ACTIVITY.store(activity, Ordering::Release);
-    let flush = table.dirty && table.path.is_some();
+    let schedule = table.dirty && table.path.is_some() && !table.flush_scheduled;
+    if schedule {
+        table.flush_scheduled = true;
+    }
     drop(table);
-    if flush {
-        storage::flush();
+    if schedule {
+        storage::schedule_flush();
     }
     result
 }
@@ -1011,6 +1015,7 @@ pub(super) static MODE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::c
 
 #[cfg(test)]
 pub(super) fn simulate_restart() {
+    storage::flush();
     with_table(|table, _| *table = CooldownTable::default());
 }
 

@@ -2254,6 +2254,14 @@ button,
   flex-shrink: 0;
 }
 
+.system-settings-nav-group {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+
 .system-settings-version-code {
   font-family: var(--codey-font-mono);
   font-size: 12.5px;
@@ -2308,7 +2316,8 @@ button,
     gap: 10px;
   }
 
-  .system-settings-option-control {
+  .system-settings-option-control,
+  .system-settings-nav-group {
     justify-content: flex-start;
   }
 }

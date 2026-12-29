@@ -19,6 +19,7 @@ pub(crate) struct CodexLaunchProxy {
     url: String,
     /// Chromium `--proxy-server=` 的值；socks5h 已转写为 socks5。
     chromium_server: String,
+    pub(crate) relay: Option<std::sync::Arc<crate::launch_proxy_relay::RelayLease>>,
 }
 
 /// `resolve` 的产物：无凭据地址直连上游，带凭据地址经本地认证中继。
@@ -42,8 +43,10 @@ impl LaunchProxyPlan {
                 Ok(proxy)
             }
             Self::Relayed(upstream) => {
-                let port = crate::launch_proxy_relay::ensure_running(&upstream).await?;
-                Ok(CodexLaunchProxy::relayed(port))
+                let lease = crate::launch_proxy_relay::ensure_running(&upstream).await?;
+                let mut proxy = CodexLaunchProxy::relayed(lease.port());
+                proxy.relay = Some(std::sync::Arc::new(lease));
+                Ok(proxy)
             }
         }
     }
@@ -79,6 +82,7 @@ impl CodexLaunchProxy {
             .port_or_known_default()
             .expect("启动代理协议具有默认端口");
         Self {
+            relay: None,
             url: raw.to_string(),
             chromium_server: format!("{scheme}://{host}:{port}"),
         }
@@ -89,6 +93,7 @@ impl CodexLaunchProxy {
     fn relayed(port: u16) -> Self {
         let url = format!("http://127.0.0.1:{port}");
         Self {
+            relay: None,
             url: url.clone(),
             chromium_server: url,
         }

@@ -18,6 +18,7 @@ function officialPicker(localRouterEnabled = true) {
   const calls = [];
   const notices = [];
   const config = {
+    settingsRevision: 12,
     activeProfileId: "official",
     localRouterEnabled,
     profiles: [{ id: "official", sourceProviderId: "account-provider", authMode: "officialAccount" }],
@@ -55,7 +56,8 @@ test("官方模型选择器提交预算，并过滤不属于该线路的模型",
   await render().saveModelSelection();
   assert.deepEqual(calls, [{
     command: "save_official_route_models",
-    args: { routeId: "official", models: [model], modelContexts: { [model.toUpperCase()]: updated } },
+    // 保存携带所依据的配置修订号，后端据此拒绝基于旧配置的写入。
+    args: { routeId: "official", models: [model], expectedRevision: 12, modelContexts: { [model.toUpperCase()]: updated } },
   }]);
   assert.deepEqual(config.modelContextByProvider["account-provider"], { [model]: policy });
 });

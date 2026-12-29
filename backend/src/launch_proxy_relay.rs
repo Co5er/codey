@@ -18,7 +18,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OnceCell, Semaphore};
+use tokio::sync::OnceCell;
 
 /// 直连与认证中继共用上游解析和探活；原始地址仅用作中继复用键，
 /// 凭据由中继发给上游，不写入 Codex 或共享 app-server 的环境变量。
@@ -126,8 +126,7 @@ const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 const MAX_CONNECTIONS: usize = 128;
 
-/// 同一上游复用仍在运行的监听任务；配置变化本来就要求重启，旧中继不主动
-/// 关闭，避免正在运行的 Codex 断网。
+/// 注册表仅在初始化或仍有 Codex 进程使用时持有中继。不同上游可以并行探活。
 static RELAYS: Mutex<BTreeMap<String, Arc<OnceCell<RunningRelay>>>> = Mutex::new(BTreeMap::new());
 
 struct RunningRelay {
@@ -135,38 +134,56 @@ struct RunningRelay {
     task: tokio::task::JoinHandle<()>,
 }
 
-struct RelayRegistration<'a> {
-    key: &'a str,
+pub(crate) struct RelayLease {
+    key: String,
     relay: Option<Arc<OnceCell<RunningRelay>>>,
 }
 
-impl Drop for RelayRegistration<'_> {
+impl RelayLease {
+    pub(crate) fn port(&self) -> u16 {
+        self.relay
+            .as_ref()
+            .and_then(|relay| relay.get())
+            .expect("中继已初始化")
+            .port
+    }
+}
+
+impl std::fmt::Debug for RelayLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayLease")
+            .field("port", &self.port())
+            .finish()
+    }
+}
+
+impl Drop for RelayLease {
     fn drop(&mut self) {
         let Some(relay) = self.relay.take() else {
             return;
         };
-        if relay.get().is_some() {
-            return;
-        }
         let mut relays = RELAYS.lock().unwrap_or_else(|error| error.into_inner());
         // 同一把锁保护查找与移除，保证其他调用拿到的初始化状态仍在注册表中。
-        if relay.get().is_none()
-            && Arc::strong_count(&relay) == 2
+        if Arc::strong_count(&relay) == 2
             && relays
-                .get(self.key)
+                .get(&self.key)
                 .is_some_and(|registered| Arc::ptr_eq(registered, &relay))
         {
-            relays.remove(self.key);
+            relays.remove(&self.key);
+            if let Some(running) = relay.get() {
+                // 取消 accept 循环时，其 JoinSet 也会关闭仍在传输的隧道。
+                running.task.abort();
+            }
         }
         // 在锁内释放本次引用，让最后一个同时退出的调用能清理空条目。
         drop(relay);
     }
 }
 
-/// 确保上游的回环认证中继在运行，返回其监听端口。
-pub(crate) async fn ensure_running(upstream: &UpstreamProxy) -> anyhow::Result<u16> {
-    let relay = RelayRegistration {
-        key: &upstream.raw,
+/// 同一上游复用监听任务，最后一个使用者释放后取消监听与所有连接。
+pub(crate) async fn ensure_running(upstream: &UpstreamProxy) -> anyhow::Result<RelayLease> {
+    let relay = RelayLease {
+        key: upstream.raw.clone(),
         relay: Some({
             let mut relays = RELAYS.lock().unwrap_or_else(|error| error.into_inner());
             if let Some(relay) = relays.get(&upstream.raw).filter(|relay| {
@@ -183,7 +200,7 @@ pub(crate) async fn ensure_running(upstream: &UpstreamProxy) -> anyhow::Result<u
         }),
     };
     // 仅同一上游等待初始化；探活失败或调用被取消后，后续调用可重试。
-    let running = relay
+    relay
         .relay
         .as_ref()
         .expect("中继注册引用仅在退出时释放")
@@ -195,7 +212,7 @@ pub(crate) async fn ensure_running(upstream: &UpstreamProxy) -> anyhow::Result<u
             spawn_relay(listener, Arc::new(upstream.clone()))
         })
         .await?;
-    Ok(running.port)
+    Ok(relay)
 }
 
 fn spawn_relay(
@@ -312,19 +329,21 @@ fn tls_connector() -> tokio_rustls::TlsConnector {
 }
 
 async fn accept_loop(listener: TcpListener, upstream: Arc<UpstreamProxy>) {
-    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let mut connections = tokio::task::JoinSet::new();
     loop {
-        let Ok((client, _)) = listener.accept().await else {
-            return;
-        };
-        let Ok(permit) = permits.clone().try_acquire_owned() else {
-            continue;
-        };
-        let upstream = Arc::clone(&upstream);
-        tokio::spawn(async move {
-            let _permit = permit;
-            let _ = serve(client, upstream).await;
-        });
+        tokio::select! {
+            _ = connections.join_next(), if !connections.is_empty() => {}
+            accepted = listener.accept() => {
+                let Ok((client, _)) = accepted else { return; };
+                if connections.len() >= MAX_CONNECTIONS {
+                    continue;
+                }
+                let upstream = Arc::clone(&upstream);
+                connections.spawn(async move {
+                    let _ = serve(client, upstream).await;
+                });
+            }
+        }
     }
 }
 
@@ -871,13 +890,14 @@ mod tests {
             fast_listener.local_addr().unwrap()
         ));
         let port = test_deadline(ensure_running(&fast)).await.unwrap();
-        assert!(port > 0);
+        assert!(port.port() > 0);
         assert!(!pending.is_finished());
         pending.abort();
         assert!(pending.await.unwrap_err().is_cancelled());
-        let mut relays = RELAYS.lock().unwrap();
+        drop(port);
+        let relays = RELAYS.lock().unwrap();
         assert!(!relays.contains_key(&slow.raw));
-        relays.remove(&fast.raw);
+        assert!(!relays.contains_key(&fast.raw));
     }
 
     #[tokio::test]
@@ -897,9 +917,29 @@ mod tests {
             tokio::join!(ensure_running(&upstream), ensure_running(&upstream))
         })
         .await;
-        assert_eq!(first.unwrap(), second.unwrap());
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert_eq!(first.port(), second.port());
+        let addr = (Ipv4Addr::LOCALHOST, first.port());
+        drop(first);
+        let mut client = test_deadline(TcpStream::connect(addr)).await.unwrap();
+        let task = RELAYS.lock().unwrap()[&upstream.raw]
+            .get()
+            .unwrap()
+            .task
+            .abort_handle();
+        drop(second);
+        assert!(!RELAYS.lock().unwrap().contains_key(&upstream.raw));
+        test_deadline(async {
+            while !task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let read = test_deadline(client.read(&mut [0; 1])).await;
+        assert!(matches!(read, Ok(0) | Err(_)));
+        assert!(TcpStream::connect(addr).await.is_err());
         server.await.unwrap();
-        RELAYS.lock().unwrap().remove(&upstream.raw);
     }
 
     #[tokio::test]
@@ -919,11 +959,12 @@ mod tests {
         assert!(test_deadline(ensure_running(&upstream)).await.is_err());
         assert!(!RELAYS.lock().unwrap().contains_key(&upstream.raw));
         let port = test_deadline(ensure_running(&upstream)).await.unwrap();
-        test_deadline(TcpStream::connect((Ipv4Addr::LOCALHOST, port)))
+        test_deadline(TcpStream::connect((Ipv4Addr::LOCALHOST, port.port())))
             .await
             .unwrap();
         server.await.unwrap();
-        RELAYS.lock().unwrap().remove(&upstream.raw);
+        drop(port);
+        assert!(!RELAYS.lock().unwrap().contains_key(&upstream.raw));
     }
 
     #[tokio::test]
@@ -962,8 +1003,8 @@ mod tests {
             .await
             .unwrap();
         second_stream.write_all(&[0x05, 0x00]).await.unwrap();
-        assert!(test_deadline(second).await.unwrap().unwrap() > 0);
-        RELAYS.lock().unwrap().remove(&upstream.raw);
+        assert!(test_deadline(second).await.unwrap().unwrap().port() > 0);
+        assert!(!RELAYS.lock().unwrap().contains_key(&upstream.raw));
     }
 
     #[tokio::test]
@@ -973,7 +1014,8 @@ mod tests {
             "http://user:pass@{}",
             listener.local_addr().unwrap()
         ));
-        let old_port = test_deadline(ensure_running(&upstream)).await.unwrap();
+        let old_lease = test_deadline(ensure_running(&upstream)).await.unwrap();
+        let old_port = old_lease.port();
         let task = RELAYS.lock().unwrap()[&upstream.raw]
             .get()
             .unwrap()
@@ -990,12 +1032,15 @@ mod tests {
         let _old_port_guard = TcpListener::bind((Ipv4Addr::LOCALHOST, old_port))
             .await
             .unwrap();
-        let new_port = test_deadline(ensure_running(&upstream)).await.unwrap();
+        let new_lease = test_deadline(ensure_running(&upstream)).await.unwrap();
+        let new_port = new_lease.port();
+        drop(old_lease);
         assert_ne!(old_port, new_port);
         test_deadline(TcpStream::connect((Ipv4Addr::LOCALHOST, new_port)))
             .await
             .unwrap();
-        RELAYS.lock().unwrap().remove(&upstream.raw);
+        drop(new_lease);
+        assert!(!RELAYS.lock().unwrap().contains_key(&upstream.raw));
     }
 
     #[tokio::test]

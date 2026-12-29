@@ -927,6 +927,44 @@ fn deleted_route_aliases_survive_native_catalog_and_model_conversion() {
     );
 }
 
+#[tokio::test]
+async fn model_commands_reject_stale_or_invalid_revisions_before_any_write() {
+    let state = Arc::new(AppState::default());
+    for local in [true, false] {
+        let config = CodeyConfig {
+            settings_revision: 9,
+            local_router_enabled: local,
+            ..Default::default()
+        };
+        *state.config.write().await = config.clone();
+        for (command, mut args) in [
+            (
+                "save_selected_models",
+                json!({"officialModels":[], "thirdPartyModels":[]}),
+            ),
+            ("save_default_model", json!({"model":"test"})),
+            (
+                "save_official_route_models",
+                json!({"routeId":"official", "models":[]}),
+            ),
+        ] {
+            args["expectedRevision"] = json!(8);
+            let conflict = invoke(&state, command, &args).await.unwrap_err();
+            assert_eq!(conflict, ensure_route_revision(&config, 8).unwrap_err());
+            args["expectedRevision"] = json!("9");
+            assert!(
+                invoke(&state, command, &args)
+                    .await
+                    .unwrap_err()
+                    .contains("expectedRevision")
+            );
+            assert_eq!(*state.config.read().await, config);
+        }
+        assert!(ensure_model_revision(&config, Some(9)).is_ok());
+        assert!(ensure_model_revision(&config, None).is_ok());
+    }
+}
+
 #[test]
 fn route_mutations_reject_a_stale_settings_revision() {
     let config = CodeyConfig {

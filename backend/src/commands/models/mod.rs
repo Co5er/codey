@@ -138,6 +138,7 @@ pub(super) async fn invoke(
                     model_contexts: optional_argument(args, "modelContexts")?,
                     model_ultrafast: optional_argument(args, "modelUltrafast")?,
                 },
+                optional_argument(args, "expectedRevision")?,
             )
             .await
         }
@@ -146,6 +147,7 @@ pub(super) async fn invoke(
                 state,
                 string_argument(args, "model")?,
                 optional_argument(args, "routeId")?.flatten(),
+                optional_argument(args, "expectedRevision")?,
             )
             .await
         }
@@ -174,6 +176,7 @@ pub(super) async fn invoke(
                     base_url: optional_argument(args, "baseUrl")?,
                     max_concurrency: optional_argument(args, "maxConcurrency")?,
                 },
+                optional_argument(args, "expectedRevision")?,
             )
             .await
         }

@@ -1385,7 +1385,6 @@ async fn invoke_command(
             .await
         }
         "check_for_updates"
-        | "get_device_machine_no"
         | "download_update"
         | "update_install_report"
         | "install_downloaded_update" => updates::invoke(state, command, &args).await,
@@ -2161,7 +2160,6 @@ async fn save_codey_config_locked(
     config.prompt_optimization = config_input.prompt_optimization;
     config.codex_app_path = config_input.codex_app_path;
     // Legacy userScripts are inert. Preserve existing data on disk and ignore renderer edits.
-    config.slim_codex_pet = config_input.slim_codex_pet;
     config.scope_guard = config_input.scope_guard;
     config.gpu_launch_mode = config_input.gpu_launch_mode;
     let codex_launch_proxy = config_input.codex_launch_proxy.trim();
@@ -2230,7 +2228,6 @@ async fn save_codey_config_locked(
     if misc_model_present {
         config.misc_model = config_input.misc_model;
     }
-    config.hide_full_access_warning = config_input.hide_full_access_warning;
     config.show_account_usage_in_header = config_input.show_account_usage_in_header;
     let mut config = config.normalize();
     validate_official_account_config_change(&previous, &config)?;
@@ -2530,9 +2527,35 @@ async fn finish_codey_config_save(
     state: &Arc<AppState>,
     saved: SavedCodeyConfig,
 ) -> Result<Value, String> {
-    let model_state = current_model_state_async(&saved.config).await?;
-    let restart_required = runtime_config_requires_restart(state, &saved.config).await;
-    let provider_status = current_provider_status_async(&saved.config).await?;
+    let (models, provider, restart_required) = tokio::join!(
+        current_model_state_async(&saved.config),
+        current_provider_status_async(&saved.config),
+        runtime_config_requires_restart(state, &saved.config),
+    );
+    Ok(config_save_response(
+        saved,
+        models,
+        provider,
+        restart_required,
+    ))
+}
+
+fn config_save_response(
+    saved: SavedCodeyConfig,
+    models: Result<model_catalog::ModelSelectionState, String>,
+    provider: Result<codex_provider::ProviderStatus, String>,
+    restart_required: bool,
+) -> Value {
+    // 提交已经完成，刷新失败只能提示重新读取，不能让客户端重放写入。
+    let mut failures = Vec::new();
+    if let Err(error) = &models {
+        failures.push(format!("模型列表刷新失败（{error}）"));
+    }
+    if let Err(error) = &provider {
+        failures.push(format!("服务状态刷新失败（{error}）"));
+    }
+    let warning = (!failures.is_empty())
+        .then(|| format!("设置已保存，{}。请重新加载设置页面", failures.join("，")));
     let model_hot_reload = models::ModelHotReloadOutcome {
         config_apply: Some(saved.config_apply),
         ..Default::default()
@@ -2545,11 +2568,12 @@ async fn finish_codey_config_save(
     let subagent_config_repair_reasons = subagent_hot_reload.repair_reasons();
     let subagent_config_hot_reload_error = subagent_hot_reload.error();
     let public_config = redacted_config(&saved.config);
-    Ok(model_hot_reload.add_to_response(json!({
+    model_hot_reload.add_to_response(json!({
         "status":"ok",
         "config":public_config,
-        "providerStatus":provider_status,
-        "modelState":model_state,
+        "providerStatus":provider.ok(),
+        "modelState":models.ok(),
+        "refreshWarning":warning,
         "olemStatus":saved.olem_status,
         "restartRequired":restart_required,
         "routeRequestLogHotReloaded":route_request_log_hot_reload.reloaded(),
@@ -2560,7 +2584,7 @@ async fn finish_codey_config_save(
         "subagentConfigHealth":subagent_config_health,
         "subagentConfigRepairReasons":subagent_config_repair_reasons,
         "subagentConfigHotReloadError":subagent_config_hot_reload_error,
-    })))
+    }))
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -3402,12 +3426,9 @@ fn config_requires_restart_with_catalog_status(
         || applied.codex_app_path != current.codex_app_path
         || (applied.stream_max_retries != current.stream_max_retries
             && (!applied.local_router_enabled || !current.local_router_enabled))
-        || applied.slim_codex_pet != current.slim_codex_pet
         || applied.gpu_launch_mode != current.gpu_launch_mode
         || applied.codex_launch_proxy != current.codex_launch_proxy
         || !applied.same_olem_runtime(current)
-        || (current.local_router_enabled
-            && applied.portable_handoff_v2 != current.portable_handoff_v2)
         || applied.subagent_optimization != current.subagent_optimization
         || applied.scope_guard != current.scope_guard
         || route_speed_change_requires_restart(applied, current)

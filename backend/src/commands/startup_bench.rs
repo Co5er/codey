@@ -53,7 +53,7 @@ async fn startup_local_model_plan_latency() {
 #[test]
 #[ignore = "opt-in first assembly and warm builtin injection cache measurement"]
 fn startup_injection_script_assembly_latency() {
-    let prepare = || std::hint::black_box(cdp::prepare_injection_scripts(true, false, false, &[]));
+    let prepare = || std::hint::black_box(cdp::prepare_injection_scripts(true, &[]));
     let started = std::time::Instant::now();
     drop(prepare());
     let first = started.elapsed();

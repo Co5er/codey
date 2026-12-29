@@ -140,3 +140,47 @@ test("the official accounts pane keeps its padding over the generic pane reset",
     assert.equal(outranks(selector, resetSelector), true, `${selector} must outrank the reset`);
   }
 });
+
+const READONLY_CARD_SELECTOR =
+  ".settings-page .route-studio-panel.is-readonly .route-catalog-pane > div:not([hidden]):not(:empty)";
+
+test("the routes pane keeps its bottom gap over the generic pane reset, while read-only cards keep theirs", () => {
+  const rules = cssRules(modelStyles).filter((rule) => rule.parents.length === 0);
+  const resetSelector = ".settings-page .route-catalog-pane > div:not([hidden]):not(:empty)";
+  const routes = rules.filter((rule) =>
+    rule.selector.includes(".route-tab-pane-routes") && declarationsOf(rule).has("padding"));
+  assert.equal(routes.length, 1, "exactly one rule owns the routes pane padding");
+  assert.equal(declarationsOf(routes[0]).get("padding"), "0 0 6px");
+  for (const selector of selectorsOf(routes[0])) {
+    assert.equal(outranks(selector, resetSelector), true, `${selector} must outrank the reset`);
+    // 只读模式下每个面板是一张带内边距的卡片，那条规则必须继续盖过这里的底部间距。
+    assert.equal(outranks(READONLY_CARD_SELECTOR, selector), true, `${selector} must yield to the read-only card padding`);
+  }
+  const readonlyCard = rules.find((rule) => selectorsOf(rule).includes(READONLY_CARD_SELECTOR));
+  assert.equal(declarationsOf(readonlyCard).get("padding"), "16px 18px");
+  // 低特异性的旧写法会被重置规则盖掉，等于没写。
+  assert.equal(outranks(".settings-page .route-tab-pane-routes", resetSelector), false);
+});
+
+test("an empty tab pane is taken out of the layout instead of leaving padded blank space", async () => {
+  const rules = cssRules(modelStyles).filter((rule) => rule.parents.length === 0);
+  const empty = rules.filter((rule) => selectorsOf(rule).some((selector) => selector.endsWith(".route-tab-pane:empty")));
+  assert.equal(empty.length, 1);
+  assert.deepEqual(selectorsOf(empty[0]), [".settings-page .route-catalog-pane > .route-tab-pane:empty"]);
+  assert.deepEqual([...declarationsOf(empty[0])], [["display", "none"]]);
+
+  // 这条规则存在的原因：只读模式不渲染账号面板，而账号页的内边距规则并不排除空容器。
+  const accounts = rules.find((rule) =>
+    rule.selector.includes(".route-tab-pane-accounts") && declarationsOf(rule).has("padding"));
+  assert.ok(selectorsOf(accounts).every((selector) => !selector.includes(":empty")));
+  const modelSection = await readSource("src/ModelSection.tsx");
+  assert.match(
+    modelSection,
+    /className="route-tab-pane route-tab-pane-accounts">\s*\{\/\*[^*]*\*\/\}\s*\{!routeConfigReadOnly && \(\s*<OfficialAccountsPanel/,
+    "the accounts pane has no children in read-only mode",
+  );
+  // 两个页签容器都带 route-tab-pane 类，隐藏规则才对得上。
+  for (const pane of ["accounts", "routes"]) {
+    assert.match(modelSection, new RegExp(`routePanelProps\\("${pane}"\\)\\} className="route-tab-pane route-tab-pane-${pane}"`));
+  }
+});

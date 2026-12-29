@@ -1034,29 +1034,21 @@ pub(super) fn rewrite_title_generation_request(
         params.insert("model".into(), model.into());
         changed = true;
     }
-    // Desktop 禁用 MCP 时仍需一个有效传输。标题配置只需要 command 或 url。
-    if let Some(servers) = params
+    // Desktop 禁用 MCP 时仍需一个有效传输，保留 Olem 的命令。
+    if let Some(server) = params
         .get_mut("config")
         .and_then(|config| config.get_mut("mcp_servers"))
+        .and_then(|servers| servers.get_mut("olem"))
         .and_then(serde_json::Value::as_object_mut)
-    {
-        for (name, field) in [("olem", "command"), ("codey_history", "url")] {
-            if let Some(server) = servers
-                .get_mut(name)
-                .and_then(serde_json::Value::as_object_mut)
-                && server.get("enabled").and_then(serde_json::Value::as_bool) == Some(false)
-                && !server.contains_key("command")
-                && !server.contains_key("url")
-                && let Some(value) = super::runtime_override_string(
-                    runtime_overrides,
-                    &format!("mcp_servers.{name}.{field}"),
-                )
+        && server.get("enabled").and_then(serde_json::Value::as_bool) == Some(false)
+        && !server.contains_key("command")
+        && !server.contains_key("url")
+        && let Some(value) =
+            super::runtime_override_string(runtime_overrides, "mcp_servers.olem.command")
                 .filter(|value| !value.trim().is_empty())
-            {
-                server.insert(field.into(), value.into());
-                changed = true;
-            }
-        }
+    {
+        server.insert("command".into(), value.into());
+        changed = true;
     }
     changed
 }
@@ -1474,41 +1466,6 @@ fn catalog_resume_slug<'a>(
 mod tests {
     use super::*;
     use std::io::{Read, Write};
-
-    #[test]
-    fn title_generation_restores_only_the_disabled_history_transport() {
-        use serde_json::json;
-        let url = "http://127.0.0.1:4321/mcp/history";
-        let overrides = [
-            format!("mcp_servers.codey_history.url=\"{url}\""),
-            r#"mcp_servers.codey_history.http_headers.Authorization="Bearer title-test""#.into(),
-        ];
-        for method in ["thread/start", "thread/fork"] {
-            for (server, expected) in [
-                (json!({"enabled":false}), json!({"enabled":false,"url":url})),
-                (json!({"enabled":true}), json!({"enabled":true})),
-                (
-                    json!({"enabled":false,"url":"custom"}),
-                    json!({"enabled":false,"url":"custom"}),
-                ),
-                (
-                    json!({"enabled":false,"command":"custom"}),
-                    json!({"enabled":false,"command":"custom"}),
-                ),
-            ] {
-                let mut request = json!({"method":method,"params":{"threadSource":"thread_title",
-                    "ephemeral":true,"config":{"mcp_servers":{"codey_history":server}}}});
-                assert_eq!(
-                    rewrite_title_generation_request(&mut request, &overrides, None),
-                    server != expected
-                );
-                assert_eq!(
-                    request["params"]["config"]["mcp_servers"]["codey_history"],
-                    expected
-                );
-            }
-        }
-    }
 
     #[test]
     fn native_resume_keeps_openai_and_maps_only_available_models() {

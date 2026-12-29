@@ -59,12 +59,13 @@ type UseModelSelectionOptions = {
   officialAccountAvailable: boolean;
   runOperation: (name: string, action: () => Promise<void>) => Promise<void>;
   applyConfigResult: (result: ConfigCommandResult) => boolean;
-  /** 包装模型写操作：修订号冲突时由调用方重载配置并重试一次。 */
-  withRevisionRetry?: <T>(run: () => Promise<T>) => Promise<T>;
+  /**
+   * 包装模型写操作：以调用方给出的最新配置执行，修订号冲突时由调用方重载配置并重试一次。
+   * 未提供时直接按当前配置执行一次。
+   */
+  withRevisionRetry?: <T>(run: (latest: Config) => Promise<T>) => Promise<T>;
   setNotice: Dispatch<SetStateAction<Notice>>;
 };
-
-const runOnce = <T,>(run: () => Promise<T>) => run();
 
 export function useModelSelection({
   config,
@@ -72,7 +73,7 @@ export function useModelSelection({
   officialAccountAvailable,
   runOperation,
   applyConfigResult,
-  withRevisionRetry = runOnce,
+  withRevisionRetry,
   setNotice,
 }: UseModelSelectionOptions) {
   const [modelState, setModelState] = useState<ModelState>({
@@ -361,6 +362,16 @@ export function useModelSelection({
     setModelPickerVisible(open);
   }, [notifyModelPickerLoadAbandoned]);
 
+  /**
+   * 该次加载的结果不可采用（例如响应的配置修订号已过期）时结束等待并关闭弹窗；
+   * 弹窗仍在等待这次加载时返回 true，已被关闭或取代的加载返回 false。
+   */
+  const discardModelPickerLoad = useCallback((session: number) => {
+    if (modelPickerSession.current !== session) return false;
+    setModelPickerOpen(false);
+    return true;
+  }, [setModelPickerOpen]);
+
   const toggleDraftModel = useCallback((model: string | readonly string[], checked: boolean) => {
     const models = typeof model === "string" ? [model] : model;
     const keys = new Set(models.map(modelKey));
@@ -525,10 +536,13 @@ export function useModelSelection({
       .filter((model) => canConfigureUltrafast(model) && draftModelUltrafast[modelKey(model)] !== undefined)
       .map((model) => [model, draftModelUltrafast[modelKey(model)]]));
     type SelectionResult = { config: Config; modelState: ModelState } & ModelRuntimeUpdate;
-    const result = await withRevisionRetry(() => officialRoutePicker
+    if (!config) throw new Error("Codey 设置尚未加载，无法保存模型");
+    // 写操作携带提交时所依据的修订号，后端据此拒绝基于旧配置的保存；冲突后的重试改用重载得到的修订号。
+    const submit = (latest: Config) => officialRoutePicker
       ? invoke<SelectionResult>("save_official_route_models", {
           routeId: modelPickerRouteId,
           models: officialModels,
+          expectedRevision: latest.settingsRevision,
           ...contextUpdate,
         })
       : invoke<SelectionResult>("save_selected_models", {
@@ -537,12 +551,14 @@ export function useModelSelection({
           manualThirdPartyModels,
           deletedThirdPartyModels: deletedModels,
           supportsAutoReview,
+          expectedRevision: latest.settingsRevision,
           ...contextUpdate,
-          ...(config?.localRouterEnabled === true && !officialOnly
+          ...(config.localRouterEnabled === true && !officialOnly
             ? { reasoningEfforts: declaredReasoningEfforts, modelUltrafast }
             : {}),
           ...(modelPickerRouteId == null ? {} : { routeId: modelPickerRouteId }),
-        }));
+        });
+    const result = await (withRevisionRetry ? withRevisionRetry(submit) : submit(config));
     if (!applyConfigResult(result)) return;
     if (closePicker) {
       setModelPickerVisible(false);
@@ -610,6 +626,7 @@ export function useModelSelection({
     setModelPickerVisible: setModelPickerOpen,
     beginModelPickerLoad,
     completeModelPickerLoad,
+    discardModelPickerLoad,
     awaitModelPickerLoad,
     customModelInput,
     modelInputError,

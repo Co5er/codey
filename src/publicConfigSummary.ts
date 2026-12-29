@@ -8,7 +8,6 @@ export function publicConfigSummary(config: Config) {
   return {
     settingsRevision: config.settingsRevision,
     codeyUpdatePolicy: config.codeyUpdatePolicy,
-    hideFullAccessWarning: config.hideFullAccessWarning,
     promptOptimization: {
       enabled: config.promptOptimization.enabled,
       mode: config.promptOptimization.mode,

@@ -1,7 +1,6 @@
 import type React from "react";
 import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import { Alert, Card, Chip, CloseButton, Pagination, Spinner, Table, Tabs } from "@heroui/react";
 import {
   IconActivity,
   IconArchive,
@@ -40,8 +39,13 @@ import { formatRouteName } from "./routeShortNames";
 import type { LogAnalytics } from "./usageAnalysis";
 import { maskEmail } from "./sensitiveText";
 import { RequestLogRouteDiagnostics, type RouteDiagnostics } from "./RequestLogRouteDiagnostics";
+// 日志页单独打包、不加载 HeroUI：控件一律来自这份原生实现。
 import {
+  Alert,
   Button,
+  Card,
+  Chip,
+  CloseButton,
   Dialog,
   DialogContent,
   DialogDescription,
@@ -56,9 +60,13 @@ import {
   DrawerHeader,
   DrawerTitle,
   Input,
+  Pagination,
   Select,
+  Spinner,
+  Table,
+  Tabs,
   Tooltip,
-} from "./components/ui";
+} from "./components/request-log-ui";
 
 const fallbackReasonLabels: Record<string, string> = {
   websocket_not_supported: "当前线路不支持上游 WebSocket，使用 HTTP/SSE",
@@ -186,9 +194,6 @@ export type RequestLogCatalog = {
 
 type RequestLogDialogProps = {
   catalog: RequestLogCatalog;
-  container: HTMLElement | null;
-  opened: boolean;
-  standalone?: boolean;
 };
 
 // 分段筛选的状态选项：色点与列表里判定 pill 的语义一致，「全部」不带色点——它表示没有判定。
@@ -1255,10 +1260,9 @@ function cellDetailContent(item: RouteRequestLogItem, kind: DetailKind) {
   }
 }
 
-function CellDetailPopover({ anchor, item, container, id }: {
+function CellDetailPopover({ anchor, item, id }: {
   anchor: HTMLElement;
   item: RouteRequestLogItem;
-  container: HTMLElement | null;
   id: string;
 }) {
   const popoverRef = useRef<HTMLDivElement>(null);
@@ -1281,7 +1285,7 @@ function CellDetailPopover({ anchor, item, container, id }: {
     >
       {cellDetailContent(item, anchor.dataset.detailKind as DetailKind)}
     </div>,
-    container ?? anchor.ownerDocument.body,
+    anchor.ownerDocument.body,
   );
 }
 
@@ -1319,12 +1323,11 @@ function streamRowIndex(target: EventTarget | null) {
 }
 
 const VirtualizedRequestLogBody = memo(function VirtualizedRequestLogBody({
-  className, items, scrollContainerRef, container, onOpen, children,
+  className, items, scrollContainerRef, onOpen, children,
 }: {
   className: string;
   items: StreamItem[];
   scrollContainerRef: React.RefObject<HTMLDivElement | null>;
-  container: HTMLElement | null;
   onOpen: (item: RouteRequestLogItem) => void;
   children: (entry: StreamItem, openRow: (item: RouteRequestLogItem) => void) => React.ReactElement;
 }) {
@@ -1516,24 +1519,24 @@ const VirtualizedRequestLogBody = memo(function VirtualizedRequestLogBody({
     >
       {rows}
       {anchor && detailItem && (
-        <CellDetailPopover anchor={anchor} item={detailItem} container={container} id={detailId} />
+        <CellDetailPopover anchor={anchor} item={detailItem} id={detailId} />
       )}
     </tbody>
   );
 });
 
 type LogOptions = Array<{ label: string; value: string }>;
-type LogFilterControl = { value: string; onChange: (value: string | number | null) => void };
+type LogFilterControl = { value: string; onChange: (value: string | number) => void };
 
 function useLogFilter(initial: string, resetPagination: () => void): readonly [string, LogFilterControl] {
   const [value, setValue] = useState(initial);
   const control = useMemo(() => ({
     value,
-    onChange(next: string | number | null) {
-      setValue(String(next ?? initial));
+    onChange(next: string | number) {
+      setValue(String(next));
       resetPagination();
     },
-  }), [value, initial, resetPagination]);
+  }), [value, resetPagination]);
   return [value, control];
 }
 
@@ -1567,12 +1570,7 @@ const streamHeader = (
   </thead>
 );
 
-export function RequestLogDialog({
-  catalog,
-  container,
-  opened,
-  standalone = false,
-}: RequestLogDialogProps) {
+export function RequestLogDialog({ catalog }: RequestLogDialogProps) {
   const [searchInput, setSearchInput] = useState("");
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
@@ -1652,7 +1650,7 @@ export function RequestLogDialog({
     );
   }, [copyToastStore]);
 
-  const rangeEnd = useMemo(() => Date.now(), [opened, refreshRevision, timeRange, customTo]);
+  const rangeEnd = useMemo(() => Date.now(), [refreshRevision, timeRange, customTo]);
   const toUnixMs = timeRange === "custom" ? new Date(customTo).getTime() : rangeEnd;
   const fromUnixMs = timeRange === "custom" ? new Date(customFrom).getTime()
     : toUnixMs - ({ "24h": 1, "7d": 7, "30d": 30 }[timeRange] ?? 1) * 86_400_000;
@@ -1695,14 +1693,14 @@ export function RequestLogDialog({
 
   // 官方账号只用于区分同一供应商下的多条官方线路，标签优先取邮箱。
   useEffect(() => {
-    if (!opened || !officialRoutesPresent) return;
+    if (!officialRoutesPresent) return;
     let active = true;
     void listOfficialAccounts().then(
       (result) => { if (active) setOfficialAccounts(result.accounts ?? []); },
       () => { if (active) setOfficialAccounts([]); },
     );
     return () => { active = false; };
-  }, [opened, officialRoutesPresent]);
+  }, [officialRoutesPresent]);
 
   // 请求日志页可能被截图或分享，账号标签只显示脱敏后的邮箱。
   const officialAccountLabels = useMemo(() => new Map(officialAccounts.map((account) => {
@@ -1742,7 +1740,7 @@ export function RequestLogDialog({
   const shouldLoadModels = modelsCatalogNeeded || model !== "all";
 
   useEffect(() => {
-    if (!opened || !validRange || !shouldLoadModels) return;
+    if (!validRange || !shouldLoadModels) return;
     let active = true;
     setUsedModels([]);
     modelsTask.current = modelsTask.current.then(async () => {
@@ -1763,7 +1761,7 @@ export function RequestLogDialog({
     return () => {
       active = false;
     };
-  }, [opened, fromUnixMs, toUnixMs, provider, officialAccount, validRange, refreshRevision, shouldLoadModels]);
+  }, [fromUnixMs, toUnixMs, provider, officialAccount, validRange, refreshRevision, shouldLoadModels]);
 
   // 搜索内容未变时保留分页，避免挂载时清空首页查询刚写入的下一页游标。
   useEffect(() => {
@@ -1777,7 +1775,6 @@ export function RequestLogDialog({
   }, [searchInput, search, resetPagination]);
 
   useEffect(() => {
-    if (!opened) return;
     const revision = ++requestRevision.current;
     let active = true;
     if (!validRange) {
@@ -1821,10 +1818,9 @@ export function RequestLogDialog({
       }
     });
     return () => { active = false; };
-  }, [opened, filters, requestScopeKey, page, pageSize, cursor, validRange, refreshRevision]);
+  }, [filters, requestScopeKey, page, pageSize, cursor, validRange, refreshRevision]);
 
   useEffect(() => {
-    if (!opened) return;
     let active = true;
     // 刷新期间保留上一次统计：统计卡片若先卸载再出现，表格上方高度来回变化会让页面滚动位置跳动。
     setStatsError("");
@@ -1858,7 +1854,7 @@ export function RequestLogDialog({
       }
     });
     return () => { active = false; };
-  }, [opened, filters, requestScopeKey, groupBy, validRange, refreshRevision]);
+  }, [filters, requestScopeKey, groupBy, validRange, refreshRevision]);
 
   const clearRequestLogs = useCallback(async () => {
     if (clearInFlight.current) return;
@@ -2027,7 +2023,7 @@ export function RequestLogDialog({
             >
               {streamHeader}
               <VirtualizedRequestLogBody
-                className="request-log-stream-body" items={streamItems} scrollContainerRef={streamScrollRef} container={container}
+                className="request-log-stream-body" items={streamItems} scrollContainerRef={streamScrollRef}
                 onOpen={setSelectedItem}
               >
                 {renderStreamRow}
@@ -2037,9 +2033,7 @@ export function RequestLogDialog({
         </div>
       )}
     </div>
-  ), [result, loading, error, hasFilters, streamItems, container, renderStreamRow]);
-
-  if (!opened) return null;
+  ), [result, loading, error, hasFilters, streamItems, renderStreamRow]);
 
   return (
     <div className="request-log-workspace flex h-full min-h-0 flex-1 flex-col">
@@ -2096,7 +2090,7 @@ export function RequestLogDialog({
                     leftSection={<IconSearch size={15} className="text-muted" aria-hidden="true" />}
                     rightSection={
                       searchInput ? (
-                        <CloseButton aria-label="清空搜索" onPress={() => setSearchInput("")} />
+                        <CloseButton aria-label="清空搜索" onClick={() => setSearchInput("")} />
                       ) : undefined
                     }
                     onChange={(event) => setSearchInput(event.currentTarget.value)}
@@ -2123,12 +2117,12 @@ export function RequestLogDialog({
       </div>
       <RequestLogClearDialog
         clearConfirmationOpened={clearConfirmationOpened} clearing={clearing} setClearConfirmationOpened={setClearConfirmationOpened}
-        clearRequestLogs={clearRequestLogs} container={container} standalone={standalone}
+        clearRequestLogs={clearRequestLogs}
       />
       <RequestLogDetailDrawer
         selectedItem={selectedItem} setSelectedItem={setSelectedItem} profiles={catalog.profiles}
         providerIndex={providerIndex} officialAccountLabel={officialAccountLabel}
-        handleCopyId={handleCopyId} container={container} standalone={standalone}
+        handleCopyId={handleCopyId}
       />
       <RequestLogCopyToast store={copyToastStore} />
     </div>
@@ -2246,7 +2240,7 @@ const RequestLogHeader = memo(function RequestLogHeader({
             </Alert.Title>
             <Alert.Description>{actionNotice.text}</Alert.Description>
           </Alert.Content>
-          <CloseButton aria-label="关闭提示" onPress={onDismissNotice} />
+          <CloseButton aria-label="关闭提示" onClick={onDismissNotice} />
         </Alert>
       ) : null}
       {statsError ? (
@@ -2440,11 +2434,11 @@ const RequestLogStatsCard = memo(function RequestLogStatsCard({
                   <Table.ScrollContainer>
                     <Table.Content aria-label={stats.bucketMs === 3_600_000 ? "每小时趋势" : "每天趋势"}>
                       <Table.Header>
-                        <Table.Column id="time" isRowHeader>时间</Table.Column>
-                        <Table.Column id="requests" className="text-right">请求数</Table.Column>
-                        <Table.Column id="tokens" className="text-right">Token</Table.Column>
-                        <Table.Column id="duration" className="text-right">平均耗时</Table.Column>
-                        <Table.Column id="firstContent" className="text-right">首段内容</Table.Column>
+                        <Table.Column>时间</Table.Column>
+                        <Table.Column className="text-right">请求数</Table.Column>
+                        <Table.Column className="text-right">Token</Table.Column>
+                        <Table.Column className="text-right">平均耗时</Table.Column>
+                        <Table.Column className="text-right">首段内容</Table.Column>
                       </Table.Header>
                       <Table.Body
                         items={stats.trend}
@@ -2493,10 +2487,10 @@ const RequestLogStatsCard = memo(function RequestLogStatsCard({
                   <Table.ScrollContainer>
                     <Table.Content aria-label={`${groupByLabels[groupBy] || "所选维度"}统计`}>
                       <Table.Header>
-                        <Table.Column id="group" isRowHeader>分组</Table.Column>
-                        <Table.Column id="requests" className="text-right">请求数</Table.Column>
-                        <Table.Column id="tokens" className="text-right">Token</Table.Column>
-                        <Table.Column id="successRate" className="text-right">成功率</Table.Column>
+                        <Table.Column>分组</Table.Column>
+                        <Table.Column className="text-right">请求数</Table.Column>
+                        <Table.Column className="text-right">Token</Table.Column>
+                        <Table.Column className="text-right">成功率</Table.Column>
                       </Table.Header>
                       <Table.Body
                         items={stats.groups}
@@ -2560,7 +2554,6 @@ const RequestLogStatusTabs = memo(function RequestLogStatusTabs({ filter }: {
                   {option.tone ? <i className={`request-log-result-dot ${option.tone}`} aria-hidden="true" /> : null}
                   {option.label}
                 </span>
-                <Tabs.Indicator />
               </Tabs.Tab>
             ))}
           </Tabs.List>
@@ -2656,9 +2649,9 @@ const RequestLogPagination = memo(function RequestLogPagination({
             <Pagination.Content>
               <Pagination.Item>
                 <Pagination.Previous
-                  isDisabled={!pagination.canGoPrevious}
+                  disabled={!pagination.canGoPrevious}
                   aria-label="上一页"
-                  onPress={() => goToPage(page - 1)}
+                  onClick={() => goToPage(page - 1)}
                 >
                   <Pagination.PreviousIcon />
                 </Pagination.Previous>
@@ -2671,10 +2664,10 @@ const RequestLogPagination = memo(function RequestLogPagination({
                 ) : (
                   <Pagination.Item key={entry}>
                     <Pagination.Link
-                      isActive={entry === page}
-                      isDisabled={loading}
+                      aria-current={entry === page ? "page" : undefined}
+                      disabled={loading}
                       aria-label={`第 ${entry} 页`}
-                      onPress={() => goToPage(entry)}
+                      onClick={() => goToPage(entry)}
                     >
                       {entry}
                     </Pagination.Link>
@@ -2683,9 +2676,9 @@ const RequestLogPagination = memo(function RequestLogPagination({
               )}
               <Pagination.Item>
                 <Pagination.Next
-                  isDisabled={!pagination.canGoNext}
+                  disabled={!pagination.canGoNext}
                   aria-label="下一页"
-                  onPress={() => goToPage(page + 1)}
+                  onClick={() => goToPage(page + 1)}
                 >
                   <Pagination.NextIcon />
                 </Pagination.Next>
@@ -2734,13 +2727,11 @@ const RequestLogPagination = memo(function RequestLogPagination({
   );
 });
 
-const RequestLogClearDialog = memo(function RequestLogClearDialog({ clearConfirmationOpened, clearing, setClearConfirmationOpened, clearRequestLogs, container, standalone }: {
+const RequestLogClearDialog = memo(function RequestLogClearDialog({ clearConfirmationOpened, clearing, setClearConfirmationOpened, clearRequestLogs }: {
   clearConfirmationOpened: boolean;
   clearing: boolean;
   setClearConfirmationOpened: (open: boolean) => void;
   clearRequestLogs: () => Promise<void>;
-  container: HTMLElement | null;
-  standalone: boolean;
 }) {
   return (
     <Dialog
@@ -2752,7 +2743,6 @@ const RequestLogClearDialog = memo(function RequestLogClearDialog({ clearConfirm
       {clearConfirmationOpened ? (
         <DialogContent
           className="w-[min(460px,calc(100vw-32px))]"
-          container={standalone ? document.body : container}
           onEscapeKeyDown={(event) => {
             if (clearing) event.preventDefault();
           }}
@@ -2801,12 +2791,10 @@ const RequestLogClearDialog = memo(function RequestLogClearDialog({ clearConfirm
 });
 
 const RequestLogDetailDrawer = memo(function RequestLogDetailDrawer({
-  selectedItem, setSelectedItem, container, standalone, profiles, providerIndex, officialAccountLabel, handleCopyId,
+  selectedItem, setSelectedItem, profiles, providerIndex, officialAccountLabel, handleCopyId,
 }: {
   selectedItem: RouteRequestLogItem | null;
   setSelectedItem: (item: RouteRequestLogItem | null) => void;
-  container: HTMLElement | null;
-  standalone: boolean;
   profiles: RequestLogCatalog["profiles"];
   providerIndex: RequestLogProviderIndex;
   officialAccountLabel: (id?: string | null) => string;
@@ -2815,7 +2803,7 @@ const RequestLogDetailDrawer = memo(function RequestLogDetailDrawer({
   return (
     <Drawer open={selectedItem != null} onOpenChange={(open) => { if (!open) setSelectedItem(null); }}>
       {selectedItem ? (
-        <DrawerContent className="request-log-drawer w-[640px]" container={standalone ? null : container}>
+        <DrawerContent className="request-log-drawer w-[640px]">
           <DrawerHeader>
             <div className="request-log-detail-title">
               <DrawerTitle>请求详情</DrawerTitle>

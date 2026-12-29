@@ -16,6 +16,7 @@ pub(super) struct ModelSelectionInput {
 pub(super) async fn save_selected_models(
     state: &Arc<AppState>,
     input: ModelSelectionInput,
+    expected_revision: Option<u64>,
 ) -> Result<Value, String> {
     let mut timings = ModelOperationTimings::new("save_selected_models");
     for (label, models) in [
@@ -27,15 +28,21 @@ pub(super) async fn save_selected_models(
         validate_requested_model_list_bounds(label, models)?;
         validate_regular_route_model_list(label, models)?;
     }
-    if !state.config.read().await.local_router_enabled {
+    let local_router_enabled = {
+        let config = state.config.read().await;
+        ensure_model_revision(&config, expected_revision)?;
+        config.local_router_enabled
+    };
+    if !local_router_enabled {
         if input.model_ultrafast.is_some() {
             return Err("配置 Ultrafast 需要启用本地路由".into());
         }
-        return save_native_selected_models(state, input).await;
+        return save_native_selected_models(state, input, expected_revision).await;
     }
     let _config_write_guard = state.config_write_lock.lock().await;
     timings.mark("validationAndLockMs");
     let mut config = state.config.read().await.clone();
+    ensure_model_revision(&config, expected_revision)?;
     ensure_local_route_config_writable(&config)?;
     let target_route_id = input
         .route_id
@@ -201,8 +208,10 @@ pub(super) async fn save_selected_models(
 async fn save_native_selected_models(
     state: &Arc<AppState>,
     input: ModelSelectionInput,
+    expected_revision: Option<u64>,
 ) -> Result<Value, String> {
     let previous = state.config.read().await.clone();
+    ensure_model_revision(&previous, expected_revision)?;
     if previous.local_router_enabled {
         return Err("本地路由已启用，请使用线路模型配置".to_string());
     }
@@ -235,11 +244,9 @@ async fn save_native_selected_models(
 
     let _config_write_guard = state.config_write_lock.lock().await;
     let latest = state.config.read().await.clone();
+    ensure_route_revision(&latest, previous.settings_revision)?;
     if latest.local_router_enabled {
         return Err("保存模型期间本地路由已启用，请重试".to_string());
-    }
-    if latest.settings_revision != previous.settings_revision {
-        return Err("Codey 设置在保存模型期间已更新，请重新载入后再操作".to_string());
     }
     let mut next = config_with_native_selected_models(
         &latest,

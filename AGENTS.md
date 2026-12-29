@@ -35,7 +35,7 @@
   - `target/`
   - `.build-tools/updater/checkout/target/debug/`
 - 若单次任务包含连续多步编译与测试，在该任务全部编译、测试及交付验证完成后统一执行一次检查与清理即可，避免中间反复全量重编，但结束前不得遗漏。
-- 清理 `target/` 前，先确认本次所需的最终产物（如 `codey.exe`、`codey-fastctx.exe`、安装包等）已验证并复制/交付到目标输出目录（如 `.build-tools/updater/releases/<版本目录>/` 或用户指定目录）；若构建产物仅存于 `target/release/` 且尚未另行交付，需先完成交付或向用户确认后再清理。
+- 清理 `target/` 前，先确认本次所需的最终产物（如 `codey.exe`、安装包等）已验证并复制/交付到目标输出目录（如 `.build-tools/updater/releases/<版本目录>/` 或用户指定目录）；若构建产物仅存于 `target/release/` 且尚未另行交付，需先完成交付或向用户确认后再清理。
 - 清理前确认无正在运行的 `cargo` / `rustc` 构建任务，并检查是否有进程正从待清理目录运行（如 `codey.exe`）；严禁强行终止正在运行的程序，遇文件占用时跳过占用项并如实告知用户。
 - 严格限定清理范围：仅清理上述三个目录，严禁删除 `.build-tools/codey-skill-links-tools-20261004/` 下的编译工具链与依赖缓存（`rustup/`、`w64devkit/`、`nsis-3.11/`、`cargo/registry/`、`cargo/bin/` 及构建脚本），未经用户明确要求也不得删除 `.build-tools/updater/releases/` 中的已交付版本。
 - 清理结束后，在最终回复中简明说明上述三个目录的检查与清理结果（已清理、原本不存在或因占用跳过）。

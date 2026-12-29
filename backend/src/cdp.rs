@@ -95,10 +95,6 @@ static RENDERER_INJECT_SCRIPT: LazyLock<String> =
     embedded_script!("../../dist-overlay/inject/renderer-inject.js.gz");
 const CODEY_SESSION_TOOLS_SCRIPT_GZ: &[u8] =
     include_bytes!("../../dist-overlay/inject/codey-inject.js.gz");
-static PET_CONTROL_SHIELD_SCRIPT: LazyLock<String> =
-    embedded_script!("../../dist-overlay/inject/pet-control-shield.js.gz");
-static SECURITY_WARNING_SHIELD_SCRIPT: LazyLock<String> =
-    embedded_script!("../../dist-overlay/inject/security-warning-shield.js.gz");
 static QUOTA_NOTICE_DISMISS_SCRIPT: LazyLock<String> =
     embedded_script!("../../dist-overlay/inject/quota-notice-dismiss.js.gz");
 static QUOTA_UNLOCK_SCRIPT: LazyLock<String> =
@@ -223,20 +219,14 @@ pub struct InjectionScriptStatus {
     pub error: Option<String>,
 }
 
-#[cfg(windows)]
-mod skydive;
-
 #[derive(Clone)]
 pub struct PreparedInjectionScripts {
-    #[cfg(windows)]
-    portable_skydive: Option<std::path::PathBuf>,
     scripts: Arc<[String]>,
     descriptors: Arc<[InjectionScriptDescriptor]>,
-    disable_pet: bool,
 }
 
-static BUILTIN_INJECTION_SCRIPTS: [OnceLock<PreparedInjectionScripts>; 8] =
-    [const { OnceLock::new() }; 8];
+static BUILTIN_INJECTION_SCRIPTS: [OnceLock<PreparedInjectionScripts>; 2] =
+    [const { OnceLock::new() }; 2];
 
 pub struct InjectedTarget {
     websocket_url: Arc<str>,
@@ -332,44 +322,21 @@ impl InjectedTarget {
 
 pub fn prepare_injection_scripts(
     local_router_enabled: bool,
-    slim_codex_pet: bool,
-    hide_full_access_warning: bool,
     _legacy_user_scripts: &[String],
 ) -> PreparedInjectionScripts {
-    let index = (usize::from(local_router_enabled) << 2)
-        | (usize::from(slim_codex_pet) << 1)
-        | usize::from(hide_full_access_warning);
-    let cached = BUILTIN_INJECTION_SCRIPTS[index].get_or_init(|| {
-        build_builtin_injection_scripts(
-            local_router_enabled,
-            slim_codex_pet,
-            hide_full_access_warning,
-        )
-    });
+    let cached = BUILTIN_INJECTION_SCRIPTS[usize::from(local_router_enabled)]
+        .get_or_init(|| build_builtin_injection_scripts(local_router_enabled));
     // Legacy configurations may contain scripts. Only bundled code may enter CDP.
     cached.clone()
 }
 
 pub fn spawn_prepare_injection_scripts(
     local_router_enabled: bool,
-    slim_codex_pet: bool,
-    hide_full_access_warning: bool,
 ) -> tokio::task::JoinHandle<PreparedInjectionScripts> {
-    tokio::task::spawn_blocking(move || {
-        prepare_injection_scripts(
-            local_router_enabled,
-            slim_codex_pet,
-            hide_full_access_warning,
-            &[],
-        )
-    })
+    tokio::task::spawn_blocking(move || prepare_injection_scripts(local_router_enabled, &[]))
 }
 
-fn build_builtin_injection_scripts(
-    local_router_enabled: bool,
-    slim_codex_pet: bool,
-    hide_full_access_warning: bool,
-) -> PreparedInjectionScripts {
+fn build_builtin_injection_scripts(local_router_enabled: bool) -> PreparedInjectionScripts {
     use InjectionScriptVisibility::{Feature, Internal};
 
     let mut builtin_scripts = vec![
@@ -383,7 +350,6 @@ fn build_builtin_injection_scripts(
                 .to_string(),
             Internal,
         ),
-
         (
             "model-whitelist",
             "模型白名单",
@@ -398,49 +364,6 @@ fn build_builtin_injection_scripts(
             })()"#
                 .to_string(),
             Internal,
-        ),
-        (
-            "pet-control-shield",
-            "宠物控制精简",
-            PET_CONTROL_SHIELD_SCRIPT.as_str(),
-            format!(
-                r#"window.__codeyPetControlShield?.enabled === {slim_codex_pet}
-                  && typeof window.__codeyPetControlShield?.block === "function"
-                  ? {} : """#,
-                if slim_codex_pet {
-                    serde_json::to_string("宠物控制精简已启用")
-                        .expect("pet probe detail should serialize")
-                } else {
-                    format!(
-                        "{{ effective: false, inactive: true, detail: {} }}",
-                        serde_json::to_string("控制器已就绪，当前精简策略关闭")
-                            .expect("pet inactive detail should serialize")
-                    )
-                }
-            ),
-            Feature,
-        ),
-        (
-            "security-warning-shield",
-            "安全提示控制",
-            SECURITY_WARNING_SHIELD_SCRIPT.as_str(),
-            format!(
-                r#"window.__codeySecurityWarningShieldInstalled === true
-                  && window.__codeySecurityWarningShield?.enabled === {hide_full_access_warning}
-                  && typeof window.__codeySecurityWarningShield?.dismissWarnings === "function"
-                  ? {} : """#,
-                if hide_full_access_warning {
-                    serde_json::to_string("安全提示屏蔽已启用")
-                        .expect("security probe detail should serialize")
-                } else {
-                    format!(
-                        "{{ effective: false, inactive: true, detail: {} }}",
-                        serde_json::to_string("控制器已就绪，当前屏蔽策略关闭")
-                            .expect("security inactive detail should serialize")
-                    )
-                }
-            ),
-            Feature,
         ),
         (
             "quota-notice-dismiss",
@@ -551,7 +474,7 @@ fn build_builtin_injection_scripts(
                 !local_router_enabled,
             ))
         } else {
-            prepare_script(script, slim_codex_pet)
+            Cow::Borrowed(script)
         };
         append_guarded_script(&mut core_bundle, &descriptor, prepared.as_ref());
         descriptors.push(descriptor);
@@ -559,22 +482,9 @@ fn build_builtin_injection_scripts(
 
     core_bundle.push_str("\n//# sourceURL=codey/inject/core-bundle.js");
     PreparedInjectionScripts {
-        #[cfg(windows)]
-        portable_skydive: None,
         scripts: Arc::new([core_bundle]),
         descriptors: Arc::from(descriptors),
-        disable_pet: slim_codex_pet,
     }
-}
-
-fn prepare_script(script: &str, slim_codex_pet: bool) -> Cow<'_, str> {
-    if !script.contains("__CODEY_SLIM_PET__") {
-        return Cow::Borrowed(script);
-    }
-    Cow::Owned(script.replace(
-        "__CODEY_SLIM_PET__",
-        if slim_codex_pet { "true" } else { "false" },
-    ))
 }
 
 fn append_guarded_script(
@@ -1530,7 +1440,7 @@ async fn establish_injection(
 ) -> Result<EstablishedInjection> {
     // 补丁服务通常在 Codex 启动前已拉起；看门狗重注入或 Codex 自行重启后
     // 由这里补上。服务独立于桥接，失败不阻断注入。
-    crate::renderer_asset_patch::ensure_service(debug_port, scripts.disable_pet);
+    crate::renderer_asset_patch::ensure_service(debug_port);
     let wait = stats.wait_target.measure();
     let phase = &stats.phase;
     phase.store(InjectionPhase::DiscoverTargets as u8, Ordering::Release);
@@ -1561,11 +1471,6 @@ async fn establish_injection(
     );
     drop(wait);
     let handler = with_lazy_loaders(handler, websocket_url.clone());
-    #[cfg(windows)]
-    let handler = match &scripts.portable_skydive {
-        Some(app) => skydive::bridge(handler, websocket_url.clone(), app.clone()),
-        None => handler,
-    };
     phase.store(InjectionPhase::InstallBridge as u8, Ordering::Release);
     let (pump, install_probe) = install_bridge_with_timings(
         &websocket_url,
@@ -1650,16 +1555,6 @@ async fn probe_readiness(
 }
 
 impl PreparedInjectionScripts {
-    #[cfg(windows)]
-    pub(crate) fn enable_portable_skydive(&mut self, app: &std::path::Path) {
-        if self.portable_skydive.is_none() && app.join(skydive::EXE).is_file() {
-            self.portable_skydive = Some(app.to_owned());
-            let mut scripts = self.scripts.to_vec();
-            scripts.push(include_str!("cdp/skydive.js").to_owned());
-            self.scripts = Arc::from(scripts);
-        }
-    }
-
     pub fn statuses_with_error(&self, error: impl Into<String>) -> Arc<[InjectionScriptStatus]> {
         let error: String = error.into();
         let error = truncate_chars(&error, MAX_INJECTION_ERROR_CHARS);
@@ -2449,7 +2344,7 @@ mod tests {
             decompress_embedded_asset("codey-overlay.js.gz", SETTINGS_OVERLAY_SCRIPT_GZ).unwrap();
         let session_tools =
             decompress_embedded_asset("codey-inject.js.gz", CODEY_SESSION_TOOLS_SCRIPT_GZ).unwrap();
-        let scripts: [(&str, &str); 11] = [
+        let scripts: [(&str, &str); 9] = [
             ("codey-overlay.js", &overlay),
             ("inject/codey-bridge.js", &CODEY_BRIDGE_SCRIPT),
             (
@@ -2458,11 +2353,6 @@ mod tests {
             ),
             ("inject/renderer-inject.js", &RENDERER_INJECT_SCRIPT),
             ("inject/codey-inject.js", &session_tools),
-            ("inject/pet-control-shield.js", &PET_CONTROL_SHIELD_SCRIPT),
-            (
-                "inject/security-warning-shield.js",
-                &SECURITY_WARNING_SHIELD_SCRIPT,
-            ),
             (
                 "inject/quota-notice-dismiss.js",
                 &QUOTA_NOTICE_DISMISS_SCRIPT,
@@ -2594,7 +2484,7 @@ mod tests {
     fn legacy_user_scripts_are_accepted_but_never_injected() {
         let config: crate::config::CodeyConfig =
             serde_json::from_str(r#"{"userScripts":["window.legacyScriptRan = true"]}"#).unwrap();
-        let prepared = prepare_injection_scripts(false, false, false, &config.user_scripts);
+        let prepared = prepare_injection_scripts(false, &config.user_scripts);
         assert_eq!(prepared.scripts.len(), 1);
         assert!(!prepared.scripts[0].contains("legacyScriptRan"));
         assert!(prepared.descriptors.iter().all(|d| d.source == "builtin"));
@@ -3573,37 +3463,29 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
     #[test]
     fn builtin_script_cache_matches_uncached_assembly_for_every_flag_combination() {
         for router in [false, true] {
-            for pet in [false, true] {
-                for warning in [false, true] {
-                    let reference = build_builtin_injection_scripts(router, pet, warning);
-                    let empty = prepare_injection_scripts(router, pet, warning, &[]);
-                    assert_eq!(empty.scripts, reference.scripts);
-                    assert_eq!(empty.descriptors, reference.descriptors);
-                    assert_eq!(empty.disable_pet, pet);
-                    let blank = prepare_injection_scripts(router, pet, warning, &[" \n\t".into()]);
-                    assert!(Arc::ptr_eq(&empty.scripts, &blank.scripts));
-                    assert!(Arc::ptr_eq(&empty.descriptors, &blank.descriptors));
+            let reference = build_builtin_injection_scripts(router);
+            let empty = prepare_injection_scripts(router, &[]);
+            assert_eq!(empty.scripts, reference.scripts);
+            assert_eq!(empty.descriptors, reference.descriptors);
+            let blank = prepare_injection_scripts(router, &[" \n\t".into()]);
+            assert!(Arc::ptr_eq(&empty.scripts, &blank.scripts));
+            assert!(Arc::ptr_eq(&empty.descriptors, &blank.descriptors));
 
-                    let inputs = ["", "  first() ", "\t", "second()"].map(str::to_owned);
-                    let custom = prepare_injection_scripts(router, pet, warning, &inputs);
-                    assert!(Arc::ptr_eq(&custom.scripts, &empty.scripts));
-                    assert!(Arc::ptr_eq(&custom.descriptors, &empty.descriptors));
-                    assert_eq!(empty.scripts.len(), 1);
-                }
-            }
+            let inputs = ["", "  first() ", "\t", "second()"].map(str::to_owned);
+            let custom = prepare_injection_scripts(router, &inputs);
+            assert!(Arc::ptr_eq(&custom.scripts, &empty.scripts));
+            assert!(Arc::ptr_eq(&custom.descriptors, &empty.descriptors));
+            assert_eq!(empty.scripts.len(), 1);
         }
     }
 
     #[tokio::test]
     async fn blocking_script_preparation_matches_the_synchronous_entry_point() {
         for inputs in [Vec::new(), vec!["window.custom = true".into()]] {
-            let expected = prepare_injection_scripts(true, false, true, &inputs);
-            let actual = spawn_prepare_injection_scripts(true, false, true)
-                .await
-                .unwrap();
+            let expected = prepare_injection_scripts(true, &inputs);
+            let actual = spawn_prepare_injection_scripts(true).await.unwrap();
             assert_eq!(actual.scripts, expected.scripts);
             assert_eq!(actual.descriptors, expected.descriptors);
-            assert_eq!(actual.disable_pet, expected.disable_pet);
         }
     }
 
@@ -3611,8 +3493,6 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
     fn core_scripts_share_one_cdp_document_script_and_ignore_user_scripts() {
         let prepared = prepare_injection_scripts(
             true,
-            false,
-            false,
             &["".to_string(), "window.userScriptRan = true;".to_string()],
         );
 
@@ -3633,7 +3513,6 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
             .expect("renderer bootstrap must be part of renderer-controls");
         assert!(shared_runtime_offset < renderer_offset);
         assert!(core.contains("window.__codeyRendererCoreLoaded"));
-        assert!(core.contains(r#"["false"][0]==="true""#));
         assert!(core.contains(SETTINGS_OVERLAY_LOAD_PATH));
         assert!(core.contains(SESSION_TOOLS_LOAD_PATH));
         assert!(core.contains("__codeyLazyLoader"));
@@ -3646,16 +3525,16 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
         assert!(!core.contains("plugin-marketplace-compatibility"));
         assert!(core.contains("window.__codeyInjectionStatus"));
         assert!(!core.contains("window.userScriptRan"));
-        assert_eq!(prepared.descriptors.len(), 10);
+        assert_eq!(prepared.descriptors.len(), 8);
         assert_eq!(
             prepared.descriptors[0].visibility,
             InjectionScriptVisibility::Internal
         );
-        assert_eq!(prepared.descriptors[4].id, "quota-notice-dismiss");
+        assert_eq!(prepared.descriptors[2].id, "quota-notice-dismiss");
         assert!(core.contains("window.__codeyQuotaNoticeDismissInstalled"));
-        assert_eq!(prepared.descriptors[6].id, "renderer-controls");
+        assert_eq!(prepared.descriptors[4].id, "renderer-controls");
         assert_eq!(
-            prepared.descriptors[6].visibility,
+            prepared.descriptors[4].visibility,
             InjectionScriptVisibility::Internal
         );
         assert!(
@@ -3696,7 +3575,7 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
 
     #[test]
     fn disabled_local_router_installs_only_native_model_selection_mode() {
-        let prepared = prepare_injection_scripts(false, false, false, &[]);
+        let prepared = prepare_injection_scripts(false, &[]);
         assert_eq!(prepared.scripts[0].matches("//# sourceURL=").count(), 1);
         assert!(prepared.scripts[0].ends_with("\n//# sourceURL=codey/inject/core-bundle.js"));
 
@@ -3724,7 +3603,7 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
 
     #[test]
     fn injection_status_requires_live_rpc_and_an_executed_composer_gate() {
-        let prepared = prepare_injection_scripts(true, false, false, &[]);
+        let prepared = prepare_injection_scripts(true, &[]);
         let script = injection_status_snapshot_script(&prepared.descriptors);
         let harness = r#"
 const assert = require('node:assert/strict');
@@ -3772,12 +3651,8 @@ const check = () => vm.runInNewContext(process.argv[1], { window, setTimeout: fn
 
     #[test]
     fn injection_statuses_preserve_script_order_and_report_missing_entries() {
-        let prepared = prepare_injection_scripts(
-            true,
-            false,
-            false,
-            &["window.userScriptRan = true;".to_string()],
-        );
+        let prepared =
+            prepare_injection_scripts(true, &["window.userScriptRan = true;".to_string()]);
         let reported = vec![
             RuntimeInjectionStatus {
                 id: prepared.descriptors.last().unwrap().id.clone(),
@@ -3792,9 +3667,9 @@ const check = () => vm.runInNewContext(process.argv[1], { window, setTimeout: fn
                 error: None,
             },
             RuntimeInjectionStatus {
-                id: "security-warning-shield".to_string(),
+                id: "quota-notice-dismiss".to_string(),
                 status: "inactive".to_string(),
-                detail: Some("控制器已就绪，当前屏蔽策略关闭".to_string()),
+                detail: Some("额度提示关闭按钮暂未启用".to_string()),
                 error: None,
             },
         ];
@@ -3807,8 +3682,8 @@ const check = () => vm.runInNewContext(process.argv[1], { window, setTimeout: fn
         assert_eq!(statuses[0].detail.as_deref(), Some("桥接函数可调用"));
         assert_eq!(statuses[1].id, "model-whitelist");
         assert_eq!(statuses[1].status, "unknown");
-        assert_eq!(statuses[3].id, "security-warning-shield");
-        assert_eq!(statuses[3].status, "inactive");
+        assert_eq!(statuses[2].id, "quota-notice-dismiss");
+        assert_eq!(statuses[2].status, "inactive");
         assert_eq!(
             statuses.last().map(|status| status.id.as_str()),
             prepared

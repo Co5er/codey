@@ -311,7 +311,7 @@ test("banner patch tolerates renamed bindings and is applied exactly once", () =
   assert.deepEqual(h.failures, []);
 });
 
-test("ambiguous and drifted banner anchors preserve source and other patches", () => {
+test("ambiguous and drifted banner anchors preserve the whole asset source", () => {
   for (const [source, count] of [[bannerFixture + bannerFixture, 2], [bannerFixture.replace("if(!n)return c;", "if(!n)return changedFallback;"), 0]]) {
     const h = harness(independentRouteHelper);
     assert.equal(h.patch(source), source);
@@ -319,10 +319,19 @@ test("ambiguous and drifted banner anchors preserve source and other patches", (
     assert.equal(h.failures[0].operation, "renderer_patch:local independent route quota banner");
     assert.equal(h.failures[0].context.matchCount, count);
   }
+  // 同一份资源里发送门禁完好、横幅锚点漂移：两处补丁共同构成额度隔离，任一失配就整份放行原文，
+  // 不向页面下发只解除了发送限制、却仍显示账号额度横幅的半成品。
   const h = harness(independentRouteHelper);
-  const combined = h.patch(composerFixture + bannerFixture.replace("p=r===void 0?wc:r", "p=unknownHost"));
-  assert.equal(combined.split(marker).length - 1, 1, "send gate still patches independently");
+  const mixed = composerFixture + bannerFixture.replace("p=r===void 0?wc:r", "p=unknownHost");
+  const combined = h.patch(mixed);
+  assert.equal(combined, mixed, "a drifted banner gate reverts the send gate in the same asset too");
+  assert.equal(combined.includes(marker), false);
   assert.equal(combined.includes(bannerMarker), false);
+  assert.deepEqual(h.failures.map((failure) => failure.operation), ["renderer_patch:local independent route quota banner"]);
+  // 发送门禁本身仍然可用：同一段源码单独成一份资源时照常打上补丁。
+  const alone = harness(independentRouteHelper);
+  assert.equal(alone.patch(composerFixture).split(marker).length - 1, 1);
+  assert.deepEqual(alone.failures, []);
 });
 
 async function shellHarness(helper) {

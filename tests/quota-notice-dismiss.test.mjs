@@ -1659,7 +1659,6 @@ test("CDP preparation registers the script after bridge and status dependencies"
     /__codeyQuotaNoticeDismissInstalled === true[\s\S]*__codeyQuotaNoticeDismiss\?\.scan[\s\S]*__codeyQuotaNoticeDismiss\?\.dismiss/,
   );
   assert.ok(cdpSource.indexOf('"bridge-helpers"') < cdpSource.indexOf('"quota-notice-dismiss"'));
-  assert.ok(cdpSource.indexOf('"security-warning-shield"') < cdpSource.indexOf('"quota-notice-dismiss"'));
 });
 
 test("covers 26.1120.50957 localConversation.usageLimit, enterprise upsellBanner, and chatgptConversations.rateLimitBanner variants", () => {

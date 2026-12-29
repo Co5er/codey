@@ -71,8 +71,16 @@ const updateAvailable = (
   check: UpdateCheck | null | undefined,
 ): check is UpdateCheck => check?.updateAvailable === true;
 
+/**
+ * 按 Semver 判定预发布版本：`+` 之后是构建元数据，其中的连字符不代表预发布，
+ * 须先剥离再看核心版本号后是否带 `-prerelease` 段。
+ */
+export function isPrereleaseVersion(version: string): boolean {
+  return version.split("+", 1)[0].includes("-");
+}
+
 function updateVersionAllowed(version: string, policy: Config["codeyUpdatePolicy"]): boolean {
-  return policy === "experimental" || !version.includes("-");
+  return policy === "experimental" || !isPrereleaseVersion(version);
 }
 
 function updatePromptKey(result: Pick<UpdateCheck, "latestVersion" | "rollback">): string {
@@ -230,7 +238,7 @@ export function useAppUpdates({
     const applyDetectedUpdate = (
       result: UpdateCheck | null | undefined,
     ) => {
-      if (policyRef.current === "off" || !updateAvailable(result) || (policyRef.current === "stable" && result.latestVersion.includes("-"))) return;
+      if (policyRef.current === "off" || !updateAvailable(result) || !updateVersionAllowed(result.latestVersion, policyRef.current)) return;
       setUpdateCheck(result);
       setDownloadedUpdate(null);
       setUpdateResult({

@@ -7,9 +7,11 @@ pub async fn save_default_model(
     state: &Arc<AppState>,
     requested_model: String,
     route_id: Option<String>,
+    expected_revision: Option<u64>,
 ) -> Result<Value, String> {
     let _config_write_guard = state.config_write_lock.lock().await;
     let mut config = state.config.read().await.clone();
+    ensure_model_revision(&config, expected_revision)?;
     ensure_local_route_config_writable(&config)?;
     let requested_model = requested_model.trim();
     if requested_model.is_empty() {
@@ -71,6 +73,7 @@ pub struct OfficialRouteModelSave {
 pub async fn save_official_route_models(
     state: &Arc<AppState>,
     input: OfficialRouteModelSave,
+    expected_revision: Option<u64>,
 ) -> Result<Value, String> {
     let OfficialRouteModelSave {
         route_id,
@@ -96,6 +99,7 @@ pub async fn save_official_route_models(
     let _config_write_guard = state.config_write_lock.lock().await;
     timings.mark("validationAndLockMs");
     let previous = state.config.read().await.clone();
+    ensure_model_revision(&previous, expected_revision)?;
     let mut config = previous.clone();
     ensure_local_route_config_writable(&config)?;
     let route_id = route_id.trim();

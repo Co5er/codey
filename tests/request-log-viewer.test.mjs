@@ -133,8 +133,12 @@ test("request log viewer is split into its own standalone browser entry", async 
   ]);
   assert.match(entry, /sessionStorage\.setItem\(REQUEST_LOG_TOKEN_KEY, hashToken\)/);
   assert.match(entry, /fetch\(`\/codey\/api\/\$\{command\}`/);
-  assert.match(entry, /<RequestLogDialog[\s\S]*standalone/);
+  // 日志查看器只有独立页面这一个挂载点，不再区分内嵌与独立两种形态。
+  assert.match(entry, /<RequestLogDialog catalog=\{catalog\} \/>/);
   assert.doesNotMatch(overlay, /RequestLogDialog/);
+  const viewer = await readSource("src/RequestLogDialog.tsx");
+  assert.match(viewer, /^type RequestLogDialogProps = \{\n  catalog: RequestLogCatalog;\n\};$/m);
+  assert.doesNotMatch(viewer, /\bstandalone\b|\bopened\b|container[=:?]/);
 });
 
 test("conversation statistics open the standalone request log after cache usage", async () => {
@@ -246,8 +250,8 @@ async function mountViewer(t) {
   const compound = new Proxy(empty, { get: (fn, key) =>
     typeof key === "string" && /^[A-Z]/.test(key) ? empty : Reflect.get(fn, key) });
   const components = entries => new Proxy(entries, { get: (obj, key) => obj[key] ?? compound });
-  const hero = { Card, Chip: ({ children, color, size, variant, ...props }) => el("span", props, children) };
   const ui = {
+    Card, Chip: ({ children, color, size, variant, ...props }) => el("span", props, children),
     Input(props) {
       controls.set(props["aria-label"], props);
       return el("input", { "aria-label": props["aria-label"], value: props.value, readOnly: true });
@@ -273,8 +277,8 @@ async function mountViewer(t) {
         return component(props);
       }, equal) },
       "react/jsx-runtime": jsxRuntime, "react-dom": { createPortal },
-      "@heroui/react": components(hero), "@tabler/icons-react": components({}),
-      "./components/ui": components(ui),
+      "@tabler/icons-react": components({}),
+      "./components/request-log-ui": components(ui),
       "./api": { invoke: async (command, { pageSize }) => command === "query_route_request_logs"
         ? { status: "ok", queryable: true, total: items.length, items: items.slice(0, pageSize), hasMore: pageSize < items.length }
         : { queryable: true, total: 100, succeededCount: 0, failedCount: 100, totalTokensKnownCount: 100, groups: [], trend: [] } },
@@ -283,7 +287,7 @@ async function mountViewer(t) {
   const catalog = { profiles: [], selectedModelsByProvider: {}, upstreamModelsByProvider: {}, declaredOfficialModelsByProvider: {} };
   function Viewer() {
     count("RequestLogDialog");
-    return graph.exports.RequestLogDialog({ catalog, opened: true, container: null });
+    return graph.exports.RequestLogDialog({ catalog });
   }
   await act(async () => root.render(el(Viewer)));
   await act(async () => controls.get("每页条数").onChange(100));

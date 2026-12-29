@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 #[cfg(target_os = "macos")]
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,69 +14,16 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::AppState;
 use crate::config::ConfigStore;
-use crate::system_proxy_client::SystemProxyClient;
 
 const UPDATE_CHECK_CACHE_TTL: Duration = Duration::from_secs(30);
 const UPDATE_DOWNLOAD_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_UPDATE_MANIFEST_BYTES: usize = 1024 * 1024;
-static DEVICE_IDENTITY_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static INSTALL_REPORT_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-const MAX_REJECTED_REGISTRATIONS: usize = 64;
-static REJECTED_REGISTRATIONS: std::sync::Mutex<VecDeque<String>> =
-    std::sync::Mutex::new(VecDeque::new());
-
-fn remember_rejection(rejected: &mut VecDeque<String>, url: &str) {
-    if rejected.iter().any(|entry| entry == url) {
-        return;
-    }
-    if rejected.len() == MAX_REJECTED_REGISTRATIONS {
-        rejected.pop_front();
-    }
-    rejected.push_back(url.to_owned());
-}
-
-fn device_http_client_builder() -> reqwest::ClientBuilder {
-    // 注册请求体和检查、上报请求头都包含密钥，禁止转发到重定向目标。
-    let builder = reqwest::Client::builder()
-        .user_agent(format!("Codey/{}", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            attempt.error("设备身份请求不允许重定向")
-        }));
-    #[cfg(test)]
-    let builder = builder.no_proxy();
-    builder
-}
-
-/// 返回访问 `url` 的设备身份客户端，随系统代理变化重建。
-async fn device_http_client(url: &str) -> Result<reqwest::Client, String> {
-    static CLIENT: tokio::sync::OnceCell<SystemProxyClient> = tokio::sync::OnceCell::const_new();
-    let client = CLIENT
-        .get_or_try_init(|| async {
-            SystemProxyClient::new(device_http_client_builder)
-                .await
-                .map_err(|error| format!("创建设备更新客户端失败：{error:#}"))
-        })
-        .await?;
-    Ok(client.current(url).await)
-}
 
 #[derive(Clone, Copy)]
 enum UpdateRequestMode {
     Automatic,
     Manual,
-}
-
-#[cfg(test)]
-struct TestDeviceVersions {
-    codex: Option<String>,
-    os: Option<String>,
-}
-
-#[cfg(test)]
-tokio::task_local! {
-    // 仅替换当前测试任务的环境探测，不改动其他并行测试使用的版本缓存。
-    static TEST_DEVICE_VERSIONS: TestDeviceVersions;
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -110,12 +56,6 @@ pub(crate) struct UpdateCheck {
     pub(crate) selected_asset: Option<UpdateAssetInfo>,
     #[serde(default)]
     pub(crate) release_notes: Option<String>,
-    #[serde(default)]
-    pub(crate) publish_id: Option<String>,
-    #[serde(default)]
-    pub(crate) policy_id: Option<String>,
-    #[serde(default)]
-    pub(crate) rollback: Option<RollbackDirective>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -139,60 +79,6 @@ pub(crate) struct UpdateDownload {
     pub(crate) size: u64,
     pub(crate) sha256: String,
     pub(crate) asset: UpdateAssetInfo,
-    #[serde(default)]
-    pub(crate) publish_id: Option<String>,
-    #[serde(default)]
-    pub(crate) policy_id: Option<String>,
-    #[serde(default)]
-    pub(crate) rollback: Option<RollbackDirective>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DeviceIdentity {
-    install_key: String,
-    #[serde(default)]
-    machine_no: String,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pending: bool,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct RollbackDirective {
-    pub(crate) id: String,
-    pub(crate) source_version: String,
-    pub(crate) target_version: String,
-    pub(crate) reason: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-struct DeviceUpdateResponse {
-    #[serde(default)]
-    rollback: Option<RollbackDirective>,
-    #[serde(rename = "trackDelivery", default)]
-    track_delivery: Option<bool>,
-    #[serde(rename = "updateAvailable", default)]
-    update_available: bool,
-    #[serde(rename = "currentVersion", default)]
-    current_version: Option<String>,
-    #[serde(alias = "publishId", default)]
-    publish_id: Option<String>,
-    #[serde(alias = "releaseNotes", default)]
-    release_notes: Option<String>,
-    #[serde(alias = "manifestUrl", default)]
-    manifest_url: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PendingDeviceUpdate {
-    publish_id: String,
-    version: String,
-    #[serde(default)]
-    status: Option<String>,
-    #[serde(default)]
-    message: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -226,7 +112,6 @@ pub(super) async fn invoke(
             let manual = args.get("manual").and_then(Value::as_bool).unwrap_or(false);
             check_for_updates(state, force_refresh, manual).await
         }
-        "get_device_machine_no" => get_device_machine_no(state).await,
         "download_update" => download_update(state, args).await,
         "update_install_report" => {
             let consume = match args.get("consume") {
@@ -262,31 +147,12 @@ pub async fn check_for_updates(
     serde_json::to_value(candidate.check).map_err(|error| error.to_string())
 }
 
-async fn get_device_machine_no(state: &AppState) -> Result<Value, String> {
-    {
-        let _guard = DEVICE_IDENTITY_LOCK.lock().await;
-        if let Some(identity) = read_device_identity(&state.store).await?
-            && !identity.pending
-        {
-            return Ok(json!(identity.machine_no));
-        }
-    }
-    let Some(base_url) = configured_release_admin_url(state)? else {
-        return Ok(Value::Null);
-    };
-    let identity = load_or_register_device(state, &base_url).await?;
-    // 页面只需要机器号，注册密钥始终留在后端。
-    Ok(json!(identity.machine_no))
-}
-
 pub async fn download_update(state: &Arc<AppState>, args: &Value) -> Result<Value, String> {
     let candidate =
         update_candidate_with_ttl(state, UPDATE_DOWNLOAD_CACHE_TTL, UpdateRequestMode::Manual)
             .await?;
     if args.get("expectedVersion").and_then(Value::as_str)
         != Some(candidate.check.latest_version.as_str())
-        || args.get("expectedPolicyId").and_then(Value::as_str)
-            != candidate.check.policy_id.as_deref()
     {
         return Err("更新目标已变化，请重新检查并确认更新".to_string());
     }
@@ -315,29 +181,6 @@ pub async fn update_install_report(state: &Arc<AppState>, consume: bool) -> Resu
         }
         report
     };
-    if consume && let Some(pending) = read_pending_device_update(state).await {
-        let final_status = match report.status.as_str() {
-            "installed" => Some("installed"),
-            "failed" | "unverified" => Some("failed"),
-            "started" => None,
-            _ => None,
-        };
-        if let Some(status) = final_status {
-            let message = (!report.message.is_empty()).then_some(report.message.as_str());
-            let mut pending = pending;
-            pending.status = Some(status.to_string());
-            pending.message = message.map(str::to_string);
-            let reported = report_publish_event(state, &pending.publish_id, status, message)
-                .await
-                .is_ok();
-            if reported {
-                let _ =
-                    tokio::fs::remove_file(pending_device_update_path(&state.store).await?).await;
-            } else {
-                let _ = write_pending_device_update(state, &pending).await;
-            }
-        }
-    }
     serde_json::to_value(report).map_err(|error| error.to_string())
 }
 
@@ -353,12 +196,7 @@ async fn update_candidate_with_ttl(
     mode: UpdateRequestMode,
 ) -> Result<UpdateCandidate, String> {
     let policy = update_policy(state, mode).await?;
-    let release_admin_url = configured_release_admin_url(state)?;
-    let manifest_url = if let Some(base) = &release_admin_url {
-        format!("release-admin:{base}")
-    } else {
-        configured_update_manifest_url(state).await?
-    };
+    let manifest_url = configured_update_manifest_url(state).await?;
     let cache_key = format!("{}:{manifest_url}", policy.as_str());
     let mut cache = state.update_candidate_cache.lock().await;
     if update_policy(state, mode).await? != policy {
@@ -369,12 +207,8 @@ async fn update_candidate_with_ttl(
         return Ok(candidate);
     }
 
-    let check = if release_admin_url.is_some() {
-        fetch_release_admin_update(state, release_admin_url.as_deref().unwrap(), mode).await?
-    } else {
-        let manifest = fetch_configured_update_manifest(state, &manifest_url).await?;
-        assess_update_manifest(env!("CARGO_PKG_VERSION"), &manifest)?
-    };
+    let manifest = fetch_configured_update_manifest(state, &manifest_url).await?;
+    let check = assess_update_manifest(env!("CARGO_PKG_VERSION"), &manifest)?;
     let check = filter_update_policy(check, policy)?;
     if update_policy(state, mode).await? != policy {
         return Err("更新策略已变化，请重新检查更新".to_string());
@@ -417,366 +251,8 @@ fn filter_update_policy(
         check.latest_version = check.current_version.clone();
         check.selected_asset = None;
         check.release_notes = None;
-        check.publish_id = None;
-        check.policy_id = None;
-        check.rollback = None;
     }
     Ok(check)
-}
-
-fn configured_release_admin_url(_state: &AppState) -> Result<Option<String>, String> {
-    // 本地版本永久关闭设备登记、身份上报和定向发布入口。
-    // 即使旧配置或构建环境带有管理地址，也只走不携带设备身份的公开更新清单。
-    // 保留旧身份文件及只读查询，避免删除已有凭据；不影响模型/OAuth 网络。
-    Ok(None)
-}
-
-async fn device_identity_path(store: &ConfigStore) -> Result<PathBuf, String> {
-    let parent = store.path().parent().ok_or_else(|| {
-        device_identity_failure("path", "Codey 配置路径无父目录，无法保存设备身份")
-    })?;
-    Ok(parent.join("release-device.json"))
-}
-
-async fn pending_device_update_path(store: &ConfigStore) -> Result<PathBuf, String> {
-    let parent = store
-        .path()
-        .parent()
-        .ok_or_else(|| "Codey 配置路径无父目录，无法保存更新状态".to_string())?;
-    Ok(parent.join("release-pending-update.json"))
-}
-
-async fn read_pending_device_update(state: &AppState) -> Option<PendingDeviceUpdate> {
-    let path = pending_device_update_path(&state.store).await.ok()?;
-    let bytes = tokio::fs::read(path).await.ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
-async fn write_pending_device_update(
-    state: &AppState,
-    pending: &PendingDeviceUpdate,
-) -> Result<(), String> {
-    let path = pending_device_update_path(&state.store).await?;
-    let bytes = serde_json::to_vec(pending).map_err(|error| error.to_string())?;
-    tokio::fs::write(path, bytes)
-        .await
-        .map_err(|error| format!("保存更新回报失败：{error}"))
-}
-
-async fn retry_pending_device_event(state: &AppState) {
-    let Some(pending) = read_pending_device_update(state).await else {
-        return;
-    };
-    let Some(status) = pending.status.as_deref() else {
-        return;
-    };
-    if report_publish_event(
-        state,
-        &pending.publish_id,
-        status,
-        pending.message.as_deref(),
-    )
-    .await
-    .is_ok()
-        && let Ok(path) = pending_device_update_path(&state.store).await
-    {
-        let _ = tokio::fs::remove_file(path).await;
-    }
-}
-
-async fn read_device_identity(store: &ConfigStore) -> Result<Option<DeviceIdentity>, String> {
-    let path = device_identity_path(store).await?;
-    let bytes = match tokio::fs::read(&path).await {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(device_identity_failure(
-                "read",
-                format!("读取设备身份失败：{error}"),
-            ));
-        }
-    };
-    let identity: DeviceIdentity = serde_json::from_slice(&bytes).map_err(|error| {
-        // 解析错误可能包含文件内容，只记录位置，避免把密钥带入日志或前端。
-        device_identity_failure(
-            "parse",
-            format!(
-                "设备身份文件格式无效（第 {} 行，第 {} 列），原文件已保留",
-                error.line(),
-                error.column()
-            ),
-        )
-    })?;
-    if identity.install_key.trim().is_empty()
-        || (identity.pending && !identity.machine_no.is_empty())
-        || (!identity.pending && identity.machine_no.trim().is_empty())
-    {
-        return Err(device_identity_failure(
-            "validate",
-            "设备身份文件字段不完整或状态无效，原文件已保留",
-        ));
-    }
-    Ok(Some(identity))
-}
-
-fn device_identity_failure(stage: &'static str, error: impl Into<String>) -> String {
-    let error = error.into();
-    crate::error_log::enqueue_failure(
-        "device_identity_failed",
-        stage,
-        error.clone(),
-        json!({ "stage": stage }),
-    );
-    error
-}
-
-async fn write_device_identity(path: &Path, identity: &DeviceIdentity) -> Result<(), String> {
-    let stage = if identity.pending {
-        "save_pending"
-    } else {
-        "save_registered"
-    };
-    let bytes = serde_json::to_vec(identity)
-        .map_err(|_| device_identity_failure(stage, "设备身份序列化失败"))?;
-    let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        crate::fs_util::atomic_write_private_with_parent(&path, &bytes)
-    })
-    .await
-    .map_err(|error| device_identity_failure(stage, format!("保存设备身份任务失败：{error}")))?
-    .map_err(|error| {
-        device_identity_failure(
-            stage,
-            format!("保存设备身份失败，请检查配置目录的写入权限和磁盘空间：{error}"),
-        )
-    })
-}
-
-async fn load_or_register_device(
-    state: &AppState,
-    base_url: &str,
-) -> Result<DeviceIdentity, String> {
-    // 设置弹窗和自动更新可能同时首次登记，必须共用同一份设备身份。
-    let _guard = DEVICE_IDENTITY_LOCK.lock().await;
-    if REJECTED_REGISTRATIONS
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|rejected| rejected == base_url)
-    {
-        return Err(device_identity_failure(
-            "register",
-            "注册设备失败：发布管理服务已拒绝登记",
-        ));
-    }
-    let path = device_identity_path(&state.store).await?;
-    let mut identity = match read_device_identity(&state.store).await? {
-        Some(identity) if !identity.pending => return Ok(identity),
-        Some(identity) => identity,
-        None => {
-            let identity = DeviceIdentity {
-                install_key: format!(
-                    "{}:{}",
-                    crate::uuid::Uuid::new_v4(),
-                    crate::uuid::Uuid::new_v4()
-                ),
-                machine_no: String::new(),
-                pending: true,
-            };
-            // 先保存密钥；请求响应丢失或最终保存失败后，重试仍使用同一份身份。
-            write_device_identity(&path, &identity).await?;
-            identity
-        }
-    };
-    let body = json!({
-        "installKey": identity.install_key,
-        "rollbackProtocol": 1,
-        "platform": current_update_platform(),
-        "arch": current_update_arch(),
-        "currentVersion": env!("CARGO_PKG_VERSION"),
-        "buildId": crate::config::release_build_id(),
-        // 设备管理需要一眼看到客户端环境，登记时一并带上。
-        "codexVersion": current_codex_version().await,
-        "osName": current_os_name(),
-        "osVersion": current_os_version().await,
-    });
-    let register_url = format!("{base_url}/api/devices/register");
-    let response = device_http_client(&register_url)
-        .await
-        .map_err(|error| device_identity_failure("client", error))?
-        .post(register_url)
-        .json(&body)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|error| {
-            device_identity_failure("register", format!("注册设备失败：{}", error.without_url()))
-        })?;
-    // 记住最近被拒绝登记的服务地址，避免对同一发布服务重复登记。
-    if response.status() == reqwest::StatusCode::FORBIDDEN {
-        remember_rejection(&mut REJECTED_REGISTRATIONS.lock().unwrap(), base_url);
-        return Err(device_identity_failure(
-            "register",
-            "注册设备失败：发布管理服务拒绝登记",
-        ));
-    }
-    let response = response.error_for_status().map_err(|error| {
-        device_identity_failure("register", format!("注册设备失败：{}", error.without_url()))
-    })?;
-    let registered = response
-        .json::<DeviceIdentityResponse>()
-        .await
-        .map_err(|error| {
-            device_identity_failure(
-                "response",
-                format!("设备注册响应无效：{}", error.without_url()),
-            )
-        })?;
-    if registered.machine_no.trim().is_empty() {
-        return Err(device_identity_failure(
-            "response",
-            "设备注册响应缺少机器号",
-        ));
-    }
-    identity.machine_no = registered.machine_no;
-    identity.pending = false;
-    write_device_identity(&path, &identity).await?;
-    Ok(identity)
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DeviceIdentityResponse {
-    machine_no: String,
-}
-
-async fn fetch_release_admin_update(
-    state: &AppState,
-    base_url: &str,
-    mode: UpdateRequestMode,
-) -> Result<UpdateCheck, String> {
-    let policy = update_policy(state, mode).await?;
-    retry_pending_device_event(state).await;
-    // 注册失败仍可检查公开版本，定向推送必须验证设备身份。
-    let identity = load_or_register_device(state, base_url).await.ok();
-    let endpoint = reqwest::Url::parse(&format!("{base_url}/api/updates/check"))
-        .map_err(|_| "发布管理服务地址无效".to_string())?;
-    // Codex 与系统版本随每次检查更新上报，服务端据此判断版本是否适配本机。
-    let mut query = vec![
-        ("currentVersion", env!("CARGO_PKG_VERSION").to_string()),
-        ("rollbackProtocol", "1".to_string()),
-        ("updatePolicy", policy.as_str().to_string()),
-        ("osName", current_os_name().to_string()),
-    ];
-    if let Some(codex_version) = current_codex_version().await {
-        query.push(("codexVersion", codex_version));
-    }
-    if let Some(os_version) = current_os_version().await {
-        query.push(("osVersion", os_version));
-    }
-    let client = if identity.is_some() {
-        device_http_client(endpoint.as_str()).await?
-    } else {
-        state.http_client().await?.current(endpoint.as_str()).await
-    };
-    let mut request = client.get(endpoint).query(&query);
-    if let Some(identity) = &identity {
-        request = request
-            .header("x-machine-no", &identity.machine_no)
-            .header("x-device-key", &identity.install_key);
-    }
-    if update_policy(state, mode).await? != policy {
-        return Err("更新策略已变化，请重新检查更新".to_string());
-    }
-    let response = request
-        .header(
-            USER_AGENT,
-            format!("Codey/{} release-admin-check", env!("CARGO_PKG_VERSION")),
-        )
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|error| format!("检查发布更新失败：{error}"))?
-        .error_for_status()
-        .map_err(|error| format!("发布管理服务返回异常：{error}"))?;
-    let candidate = response
-        .json::<DeviceUpdateResponse>()
-        .await
-        .map_err(|error| format!("发布更新响应无效：{error}"))?;
-    if !candidate.update_available {
-        let current = candidate
-            .current_version
-            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
-        return Ok(UpdateCheck {
-            current_version: current.clone(),
-            latest_version: current,
-            update_available: false,
-            selected_asset: None,
-            release_notes: None,
-            publish_id: None,
-            policy_id: None,
-            rollback: None,
-        });
-    }
-    let manifest_url = candidate
-        .manifest_url
-        .ok_or_else(|| "发布版本缺少更新清单地址".to_string())?;
-    let manifest = fetch_configured_update_manifest(state, &manifest_url).await?;
-    let mut check = assess_update_manifest(env!("CARGO_PKG_VERSION"), &manifest)?;
-    check.release_notes = candidate.release_notes.or(manifest.release_notes);
-    check.policy_id = candidate.publish_id.clone();
-    if let Some(directive) = candidate.rollback {
-        authorize_rollback(
-            &mut check,
-            directive,
-            candidate.publish_id.as_deref(),
-            identity.is_some(),
-        )?;
-    }
-    check.publish_id = if candidate.track_delivery == Some(false) {
-        None
-    } else {
-        candidate.publish_id
-    };
-    if update_policy(state, mode).await? != policy {
-        return Err("更新策略已变化，请重新检查更新".to_string());
-    }
-    filter_update_policy(check, policy)
-}
-
-// 只有管理服务明确授权的源版本客户端才允许降级。
-fn authorize_rollback(
-    check: &mut UpdateCheck,
-    directive: RollbackDirective,
-    publish_id: Option<&str>,
-    authenticated: bool,
-) -> Result<(), String> {
-    let source = Version::parse(&check.current_version).map_err(|e| e.to_string())?;
-    let target = Version::parse(&check.latest_version).map_err(|e| e.to_string())?;
-    if !authenticated
-        || directive.id.is_empty()
-        || Some(directive.id.as_str()) != publish_id
-        || directive.source_version != check.current_version
-        || directive.target_version != check.latest_version
-        || target >= source
-    {
-        return Err("回退授权与当前客户端或目标版本不一致，请重新检查更新".to_string());
-    }
-    check.update_available = true;
-    check.rollback = Some(directive);
-    Ok(())
-}
-
-fn validate_same_update(approved: &UpdateCheck, current: &UpdateCheck) -> Result<(), String> {
-    if !current.update_available
-        || approved.latest_version != current.latest_version
-        || approved.policy_id != current.policy_id
-        || approved.rollback != current.rollback
-        || approved.selected_asset != current.selected_asset
-    {
-        return Err("发布策略已变化或回退授权已失效，请重新检查并确认更新".to_string());
-    }
-    Ok(())
 }
 
 fn reusable_update_candidate(
@@ -807,10 +283,6 @@ async fn download_update_candidate_with_mode(
     if !filter_update_policy(candidate.check.clone(), policy)?.update_available {
         return Err("更新目标不符合当前更新策略".to_string());
     }
-    if let Some(base_url) = configured_release_admin_url(state)? {
-        let fresh = fetch_release_admin_update(state, &base_url, mode).await?;
-        validate_same_update(&candidate.check, &fresh)?;
-    }
     if !candidate.check.update_available {
         return Err(format!(
             "当前已是最新版本 v{}",
@@ -826,35 +298,13 @@ async fn download_update_candidate_with_mode(
     let directory =
         update_download_dir(&state.store)?.join(format!("v{}", candidate.check.latest_version));
     let file_path = directory.join(&asset.file_name);
-    // Keep ownership through approval publication. Another caller must not replace
-    // the verified file between its rename and the accompanying approval write.
     let _download = ActiveUpdateDownloadGuard::enter(&file_path)?;
-    if let Err(error) = download_update_asset(
+    download_update_asset(
         &state.http_client().await?.current(&asset.url).await,
         &file_path,
         asset,
     )
-    .await
-    {
-        if let Some(publish_id) = candidate.check.publish_id.as_deref() {
-            let _ = report_publish_event(state, publish_id, "failed", Some(&error)).await;
-        }
-        return Err(error);
-    }
-    // 保存用户确认的批次，进程重启后也要检查同一份授权。
-    let approval = serde_json::to_vec(&candidate.check).map_err(|e| e.to_string())?;
-    crate::fs_util::atomic_write(&file_path.with_extension("approval.json"), &approval)
-        .map_err(|e| format!("保存更新确认信息失败：{e}"))?;
-    if let Some(publish_id) = candidate.check.publish_id.as_deref() {
-        let _ = report_publish_event(state, publish_id, "downloaded", None).await;
-        let pending = PendingDeviceUpdate {
-            publish_id: publish_id.to_string(),
-            version: candidate.check.latest_version.clone(),
-            status: None,
-            message: None,
-        };
-        let _ = write_pending_device_update(state, &pending).await;
-    }
+    .await?;
     Ok(UpdateDownload {
         latest_version: candidate.check.latest_version.clone(),
         file_path: file_path.to_string_lossy().to_string(),
@@ -862,52 +312,7 @@ async fn download_update_candidate_with_mode(
         size: asset.size,
         sha256: asset.sha256.clone(),
         asset: asset.clone(),
-        publish_id: candidate.check.publish_id.clone(),
-        policy_id: candidate.check.policy_id.clone(),
-        rollback: candidate.check.rollback.clone(),
     })
-}
-
-async fn report_publish_event(
-    state: &AppState,
-    publish_id: &str,
-    status: &str,
-    error_message: Option<&str>,
-) -> Result<(), String> {
-    let Some(base_url) = configured_release_admin_url(state)? else {
-        return Ok(());
-    };
-    let identity = load_or_register_device(state, &base_url).await?;
-    let body = json!({
-        "machineNo": identity.machine_no,
-        "status": status,
-        "currentVersion": env!("CARGO_PKG_VERSION"),
-        "errorMessage": error_message,
-    });
-    let mut last_error = String::from("上报更新状态失败");
-    let client =
-        device_http_client(&format!("{base_url}/api/publishes/{publish_id}/report")).await?;
-    for attempt in 0..3 {
-        match client
-            .post(format!("{base_url}/api/publishes/{publish_id}/report"))
-            .header("x-machine-no", &identity.machine_no)
-            .header("x-device-key", &identity.install_key)
-            .json(&body)
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await
-        {
-            Ok(response) => match response.error_for_status() {
-                Ok(_) => return Ok(()),
-                Err(error) => last_error = format!("上报更新状态失败：{error}"),
-            },
-            Err(error) => last_error = format!("上报更新状态失败：{error}"),
-        }
-        if attempt < 2 {
-            tokio::time::sleep(Duration::from_millis(150 * (attempt + 1) as u64)).await;
-        }
-    }
-    Err(last_error)
 }
 
 pub async fn install_downloaded_update(
@@ -916,23 +321,7 @@ pub async fn install_downloaded_update(
 ) -> Result<Value, String> {
     // 旧一轮的报告先清掉，否则下面的启动握手会把残留文件误认为助手已接手。
     crate::update_helper::clear_update_install_report(state.store.path());
-    if let Err(error) =
-        start_downloaded_update_with_mode(state, &file_path, UpdateRequestMode::Manual).await
-    {
-        if let Some(mut pending) = read_pending_device_update(state).await {
-            pending.status = Some("failed".to_string());
-            pending.message = Some(error.clone());
-            let _ = write_pending_device_update(state, &pending).await;
-            if report_publish_event(state, &pending.publish_id, "failed", Some(&error))
-                .await
-                .is_ok()
-                && let Ok(path) = pending_device_update_path(&state.store).await
-            {
-                let _ = tokio::fs::remove_file(path).await;
-            }
-        }
-        return Err(error);
-    }
+    start_downloaded_update_with_mode(state, &file_path, UpdateRequestMode::Manual).await?;
 
     #[cfg(target_os = "windows")]
     {
@@ -980,44 +369,19 @@ async fn start_downloaded_update_with_mode(
 ) -> Result<(), String> {
     let expected_update = resolve_expected_update(state, mode).await?;
     let verified = verify_downloaded_update(&state.store, file_path, &expected_update).await?;
-    if configured_release_admin_url(state)?.is_some() {
-        let bytes = tokio::fs::read(verified.path.with_extension("approval.json"))
-            .await
-            .map_err(|_| "缺少更新确认信息，请重新下载并确认更新".to_string())?;
-        let approved: UpdateCheck = serde_json::from_slice(&bytes)
-            .map_err(|_| "更新确认信息无效，请重新下载".to_string())?;
-        validate_same_update(&approved, &expected_update)?;
-        // 哈希校验可能耗时，启动安装器前再确认当前策略。
-        let fresh = resolve_expected_update(state, mode).await?;
-        validate_same_update(&approved, &fresh)?;
-    }
     if !filter_update_policy(expected_update, update_policy(state, mode).await?)?.update_available {
         return Err("更新目标不符合当前更新策略".to_string());
     }
     spawn_update_installer(&verified.path, &verified.asset)
 }
 
-/// 管理端更新每次安装前重新校验，连接失败时停止安装。
 async fn resolve_expected_update(
     state: &AppState,
     mode: UpdateRequestMode,
 ) -> Result<UpdateCheck, String> {
     let policy = update_policy(state, mode).await?;
-    if let Some(base_url) = configured_release_admin_url(state)? {
-        let check = fetch_release_admin_update(state, &base_url, mode).await?;
-        if !check.update_available {
-            return Err("当前发布或回退授权已失效，请重新检查更新".to_string());
-        }
-        let check = filter_update_policy(check, policy)?;
-        if !check.update_available {
-            return Err("更新目标不符合当前更新策略".to_string());
-        }
-        return Ok(check);
-    }
     if let Some(check) = state.available_update.read().await.clone()
         && check.update_available
-        && check.rollback.is_none()
-        && check.policy_id.is_none()
         && check.selected_asset.is_some()
     {
         let check = filter_update_policy(check, policy)?;
@@ -1121,9 +485,6 @@ pub(super) fn assess_update_manifest(
         update_available: latest > current,
         selected_asset: selected_update_asset(&manifest.assets).map(|asset| asset_info(&asset)),
         release_notes: manifest.release_notes.clone(),
-        publish_id: None,
-        policy_id: None,
-        rollback: None,
     })
 }
 
@@ -1157,93 +518,6 @@ pub(super) fn current_update_arch() -> &'static str {
     } else {
         std::env::consts::ARCH
     }
-}
-
-fn current_os_name() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "Windows"
-    } else if cfg!(target_os = "macos") {
-        "macOS"
-    } else if cfg!(target_os = "linux") {
-        "Linux"
-    } else {
-        std::env::consts::OS
-    }
-}
-
-/// 系统版本只用于发布管理展示，探测一次后缓存，失败时返回 None 而不是阻断检查更新。
-async fn current_os_version() -> Option<String> {
-    #[cfg(test)]
-    if let Ok(version) = TEST_DEVICE_VERSIONS.try_with(|versions| versions.os.clone()) {
-        return version;
-    }
-    static CACHE: tokio::sync::OnceCell<Option<String>> = tokio::sync::OnceCell::const_new();
-    CACHE
-        .get_or_init(|| async {
-            tokio::task::spawn_blocking(platform_os_version)
-                .await
-                .ok()
-                .flatten()
-        })
-        .await
-        .clone()
-}
-
-#[cfg(target_os = "macos")]
-fn platform_os_version() -> Option<String> {
-    let text = std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist").ok()?;
-    let marker = "<key>ProductVersion</key>";
-    let rest = &text[text.find(marker)? + marker.len()..];
-    let start = rest.find("<string>")? + "<string>".len();
-    let end = rest[start..].find("</string>")? + start;
-    Some(rest[start..end].trim().to_string())
-}
-
-#[cfg(target_os = "windows")]
-fn platform_os_version() -> Option<String> {
-    use windows::Wdk::System::SystemServices::RtlGetVersion;
-    use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
-
-    let mut version = OSVERSIONINFOW {
-        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
-        ..Default::default()
-    };
-    // 直接读取系统版本，避免外部命令受自动启动配置或安全软件影响而阻塞。
-    unsafe { RtlGetVersion(&mut version) }.ok().ok()?;
-    let build = version.dwBuildNumber;
-    // 系统名称已由 osName 上报，这里只补世代与 build，渲染成「Windows 11 26100」。
-    let generation = if build >= 22000 { "11" } else { "10" };
-    Some(format!("{generation} {build}"))
-}
-
-#[cfg(target_os = "linux")]
-fn platform_os_version() -> Option<String> {
-    let text = std::fs::read_to_string("/etc/os-release").ok()?;
-    for key in ["PRETTY_NAME=", "NAME="] {
-        if let Some(value) = text
-            .lines()
-            .find_map(|line| line.strip_prefix(key))
-            .map(|value| value.trim().trim_matches('"').trim().to_string())
-            .filter(|value| !value.is_empty())
-        {
-            return Some(value);
-        }
-    }
-    Some("Linux".to_string())
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-fn platform_os_version() -> Option<String> {
-    None
-}
-
-/// 只读取启动阶段缓存，展示用的版本信息缺失时不阻塞设备登记。
-async fn current_codex_version() -> Option<String> {
-    #[cfg(test)]
-    if let Ok(version) = TEST_DEVICE_VERSIONS.try_with(|versions| versions.codex.clone()) {
-        return version;
-    }
-    crate::error_log::cached_codex_version()
 }
 
 fn installable_package_priority(asset: &UpdateManifestAsset) -> Option<u8> {
@@ -1642,715 +916,6 @@ fn spawn_update_installer(_update_path: &Path, _asset: &UpdateAssetInfo) -> Resu
 mod tests {
     use super::*;
 
-    #[test]
-    fn rejected_registrations_are_unique_and_evict_in_fifo_order() {
-        let mut rejected = VecDeque::new();
-        for i in 0..MAX_REJECTED_REGISTRATIONS {
-            remember_rejection(&mut rejected, &i.to_string());
-        }
-        remember_rejection(&mut rejected, "0");
-        remember_rejection(&mut rejected, "new");
-        assert_eq!(rejected.len(), MAX_REJECTED_REGISTRATIONS);
-        assert_eq!(rejected.front().unwrap(), "1");
-        assert_eq!(rejected.back().unwrap(), "new");
-    }
-
-    #[tokio::test]
-    async fn device_requests_reject_redirects_but_public_requests_still_follow_them() {
-        let destination = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let destination_url = format!("http://{}/target", destination.local_addr().unwrap());
-        let received = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-        let captured = received.clone();
-        let destination_server = tokio::spawn(async move {
-            loop {
-                let (mut stream, _) = destination.accept().await.unwrap();
-                let mut buffer = [0; 4096];
-                let count = stream.read(&mut buffer).await.unwrap();
-                captured
-                    .lock()
-                    .await
-                    .push(String::from_utf8_lossy(&buffer[..count]).into_owned());
-                stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await
-                    .unwrap();
-            }
-        });
-        let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let source_url = format!("http://{}", source.local_addr().unwrap());
-        let source_server = tokio::spawn(async move {
-            loop {
-                let (mut stream, _) = source.accept().await.unwrap();
-                let mut buffer = [0; 4096];
-                let _ = stream.read(&mut buffer).await.unwrap();
-                let response = format!(
-                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {destination_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                );
-                stream.write_all(response.as_bytes()).await.unwrap();
-            }
-        });
-        let result = tokio::time::timeout(Duration::from_secs(5), async {
-            for method in [reqwest::Method::GET, reqwest::Method::POST] {
-                let error = device_http_client(&source_url)
-                    .await
-                    .unwrap()
-                    .request(method, &source_url)
-                    .header("x-device-key", "test-install-key")
-                    .send()
-                    .await
-                    .unwrap_err();
-                assert!(error.is_redirect());
-            }
-            // Registration carries the same secret in its body and must also stop.
-            let directory = tempfile::tempdir().unwrap();
-            let state = AppState {
-                store: ConfigStore::new(directory.path().join("config.json")),
-                http_client: crate::system_proxy_client::SystemProxyClient::fixed(
-                    reqwest::Client::builder().no_proxy().build().unwrap(),
-                )
-                .into(),
-                ..AppState::default()
-            };
-            TEST_DEVICE_VERSIONS
-                .scope(
-                    TestDeviceVersions {
-                        codex: None,
-                        os: None,
-                    },
-                    async {
-                        assert!(load_or_register_device(&state, &source_url).await.is_err());
-                        let identity = DeviceIdentity {
-                            install_key: "test-install-key".into(),
-                            machine_no: "test-machine".into(),
-                            pending: false,
-                        };
-                        tokio::fs::write(
-                            device_identity_path(&state.store).await.unwrap(),
-                            serde_json::to_vec(&identity).unwrap(),
-                        )
-                        .await
-                        .unwrap();
-                        state.config.write().await.codey_update_policy =
-                            crate::config::CodeyUpdatePolicy::Stable;
-                        assert!(
-                            fetch_release_admin_update(
-                                &state,
-                                &source_url,
-                                UpdateRequestMode::Manual
-                            )
-                            .await
-                            .is_err()
-                        );
-                    },
-                )
-                .await;
-            assert!(received.lock().await.is_empty());
-            // Manifest/download requests continue to use the ordinary shared client.
-            assert!(
-                state
-                    .http_client
-                    .get()
-                    .unwrap()
-                    .cached()
-                    .get(&source_url)
-                    .send()
-                    .await
-                    .unwrap()
-                    .status()
-                    .is_success()
-            );
-            let requests = received.lock().await;
-            assert_eq!(requests.len(), 1);
-            assert!(!requests[0].contains("test-install-key"));
-            assert!(!requests[0].to_ascii_lowercase().contains("x-device-key"));
-        })
-        .await;
-        source_server.abort();
-        destination_server.abort();
-        result.unwrap();
-    }
-
-    #[tokio::test]
-    async fn local_build_disables_device_network_even_with_saved_admin_and_identity() {
-        let directory = tempfile::tempdir().unwrap();
-        let state = Arc::new(AppState {
-            store: ConfigStore::new(directory.path().join("config.json")),
-            ..AppState::default()
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let manifest_url = "https://updates.example.test/manifest.json";
-        {
-            let mut config = state.config.write().await;
-            config.release_admin_url = format!("https://{}", listener.local_addr().unwrap());
-            config.update_manifest_url = manifest_url.to_string();
-            config.codey_update_policy = crate::config::CodeyUpdatePolicy::Stable;
-        }
-        assert_eq!(configured_release_admin_url(&state).unwrap(), None);
-        assert_eq!(get_device_machine_no(&state).await.unwrap(), Value::Null);
-        let identity_path = device_identity_path(&state.store).await.unwrap();
-        assert!(
-            !identity_path.exists(),
-            "must not create a registration key"
-        );
-        let identity = r#"{"installKey":"keep-private-key","machineNo":"m_keep"}"#;
-        tokio::fs::write(&identity_path, identity).await.unwrap();
-        assert_eq!(
-            get_device_machine_no(&state).await.unwrap(),
-            json!("m_keep")
-        );
-        report_publish_event(&state, "old-publish", "installed", None)
-            .await
-            .unwrap();
-        assert_eq!(
-            tokio::fs::read_to_string(&identity_path).await.unwrap(),
-            identity
-        );
-
-        // 已有管理地址不能覆盖公开清单，也不能使客户端携带旧设备身份去检查更新。
-        let check = assess_update_manifest("1.0.0", &valid_manifest("2.0.0")).unwrap();
-        *state.update_candidate_cache.lock().await = Some(CachedUpdateCandidate {
-            manifest_url: format!("stable:{manifest_url}"),
-            candidate: UpdateCandidate {
-                check: check.clone(),
-            },
-            checked_at: Instant::now(),
-        });
-        assert_eq!(
-            check_for_update_candidate(&state).await.unwrap().check,
-            check
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), listener.accept())
-                .await
-                .is_err()
-        );
-    }
-
-    #[tokio::test]
-    async fn device_machine_no_reads_registered_identity_without_exposing_key() {
-        let directory = tempfile::tempdir().unwrap();
-        let state = Arc::new(AppState {
-            store: ConfigStore::new(directory.path().join("config.json")),
-            ..AppState::default()
-        });
-        state.config.write().await.release_admin_url = "invalid-offline-url".into();
-        let identity =
-            json!({ "installKey": "private-install-key", "machineNo": "m_Existing-AbC_123" });
-        tokio::fs::write(
-            device_identity_path(&state.store).await.unwrap(),
-            identity.to_string(),
-        )
-        .await
-        .unwrap();
-        let result = invoke(&state, "get_device_machine_no", &Value::Null)
-            .await
-            .unwrap();
-        assert_eq!(result, json!("m_Existing-AbC_123"));
-        assert!(!result.to_string().contains("private-install-key"));
-    }
-
-    #[tokio::test]
-    async fn device_machine_no_is_absent_without_registration_or_service() {
-        let directory = tempfile::tempdir().unwrap();
-        let state = AppState {
-            store: ConfigStore::new(directory.path().join("config.json")),
-            ..AppState::default()
-        };
-        state.config.write().await.release_admin_url.clear();
-        assert_eq!(get_device_machine_no(&state).await.unwrap(), Value::Null);
-        assert!(!device_identity_path(&state.store).await.unwrap().exists());
-    }
-
-    async fn read_registration_request(stream: &mut tokio::net::TcpStream) -> Value {
-        let mut request = Vec::new();
-        let mut buffer = [0; 4096];
-        let header_end = loop {
-            let read = stream.read(&mut buffer).await.unwrap();
-            assert!(read > 0, "request ended before headers");
-            request.extend_from_slice(&buffer[..read]);
-            if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
-                break end + 4;
-            }
-        };
-        let headers = std::str::from_utf8(&request[..header_end]).unwrap();
-        assert!(headers.starts_with("POST /api/devices/register "));
-        let content_length = headers
-            .lines()
-            .filter_map(|line| line.split_once(':'))
-            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-            .unwrap()
-            .1
-            .trim()
-            .parse::<usize>()
-            .unwrap();
-        while request.len() < header_end + content_length {
-            let read = stream.read(&mut buffer).await.unwrap();
-            assert!(read > 0, "request ended before body");
-            request.extend_from_slice(&buffer[..read]);
-        }
-        serde_json::from_slice(&request[header_end..header_end + content_length]).unwrap()
-    }
-
-    async fn respond_to_registration(stream: &mut tokio::net::TcpStream, status: &str, body: &str) {
-        let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream.write_all(response.as_bytes()).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn failed_registration_reuses_persisted_key_after_restart_without_metadata() {
-        for first_response in [
-            None,
-            Some(("200 OK", "invalid-json")),
-            Some(("200 OK", r#"{"machineNo":" "}"#)),
-            Some(("503 Service Unavailable", "{}")),
-        ] {
-            let directory = tempfile::tempdir().unwrap();
-            let state = AppState {
-                store: ConfigStore::new(directory.path().join("config.json")),
-                ..AppState::default()
-            };
-            let identity_path = device_identity_path(&state.store).await.unwrap();
-            let server_path = identity_path.clone();
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let base_url = format!("http://{}", listener.local_addr().unwrap());
-            let server = tokio::spawn(async move {
-                let mut install_key = None;
-                for attempt in 0..2 {
-                    let (mut stream, _) = listener.accept().await.unwrap();
-                    let request = read_registration_request(&mut stream).await;
-                    assert_eq!(request["codexVersion"], Value::Null);
-                    assert_eq!(request["osVersion"], Value::Null);
-                    assert_eq!(request["buildId"], Value::Null);
-                    let pending: DeviceIdentity =
-                        serde_json::from_slice(&tokio::fs::read(&server_path).await.unwrap())
-                            .unwrap();
-                    assert!(pending.pending);
-                    assert_eq!(request["installKey"], pending.install_key);
-                    if let Some(key) = &install_key {
-                        assert_eq!(&request["installKey"], key);
-                    } else {
-                        // 模拟服务端已接受首个请求，但客户端未取得有效响应。
-                        install_key = Some(request["installKey"].clone());
-                    }
-                    if attempt == 0 {
-                        if let Some((status, body)) = first_response {
-                            respond_to_registration(&mut stream, status, body).await;
-                        }
-                    } else {
-                        respond_to_registration(
-                            &mut stream,
-                            "200 OK",
-                            r#"{"machineNo":"m_retried"}"#,
-                        )
-                        .await;
-                    }
-                }
-                install_key.unwrap()
-            });
-            let result = tokio::time::timeout(
-                Duration::from_secs(5),
-                TEST_DEVICE_VERSIONS.scope(
-                    TestDeviceVersions {
-                        codex: None,
-                        os: None,
-                    },
-                    async {
-                        assert!(load_or_register_device(&state, &base_url).await.is_err());
-                        let pending = read_device_identity(&state.store).await.unwrap().unwrap();
-                        assert!(pending.pending);
-                        assert!(pending.machine_no.is_empty());
-                        // 新建状态模拟重启，确保恢复不依赖进程内缓存。
-                        let restarted = AppState {
-                            store: ConfigStore::new(state.store.path().to_path_buf()),
-                            ..AppState::default()
-                        };
-                        restarted.config.write().await.release_admin_url.clear();
-                        assert_eq!(
-                            get_device_machine_no(&restarted).await.unwrap(),
-                            Value::Null
-                        );
-                        let registered = load_or_register_device(&restarted, &base_url)
-                            .await
-                            .unwrap();
-                        assert_eq!(registered.install_key, pending.install_key);
-                        assert_eq!(registered.machine_no, "m_retried");
-                        assert!(!registered.pending);
-                        let saved = read_device_identity(&restarted.store)
-                            .await
-                            .unwrap()
-                            .unwrap();
-                        assert_eq!(saved.install_key, registered.install_key);
-                        assert_eq!(saved.machine_no, registered.machine_no);
-                        assert!(!saved.pending);
-                        registered
-                    },
-                ),
-            )
-            .await;
-            if result.is_err() {
-                server.abort();
-            }
-            let registered = result.unwrap();
-            assert_eq!(server.await.unwrap(), registered.install_key);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                assert_eq!(
-                    std::fs::metadata(identity_path)
-                        .unwrap()
-                        .permissions()
-                        .mode()
-                        & 0o777,
-                    0o600
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn invalid_or_unreadable_identity_is_preserved_without_registration() {
-        let directory = tempfile::tempdir().unwrap();
-        let state = AppState {
-            store: ConfigStore::new(directory.path().join("config.json")),
-            ..AppState::default()
-        };
-        let path = device_identity_path(&state.store).await.unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
-        for contents in [
-            r#"{"installKey":"private-key","machineNo": "#,
-            r#"{"installKey":"private-key"}"#,
-            r#"{"machineNo":"existing"}"#,
-            r#"{"installKey":"private-key","machineNo":" "}"#,
-            r#"{"installKey":" ","pending":true}"#,
-            r#"{"installKey":"private-key","machineNo":"existing","pending":true}"#,
-            r#"{"installKey":"private-key","pending":"private-key"}"#,
-        ] {
-            tokio::fs::write(&path, contents).await.unwrap();
-            let error = load_or_register_device(&state, &base_url)
-                .await
-                .unwrap_err();
-            assert!(error.contains("设备身份文件"));
-            assert!(!error.contains("private-key"));
-            assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), contents);
-            assert!(get_device_machine_no(&state).await.is_err());
-        }
-        tokio::fs::remove_file(&path).await.unwrap();
-        tokio::fs::create_dir(&path).await.unwrap();
-        let error = load_or_register_device(&state, &base_url)
-            .await
-            .unwrap_err();
-        assert!(error.contains("读取设备身份失败"));
-        assert!(path.is_dir());
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), listener.accept())
-                .await
-                .is_err()
-        );
-    }
-
-    #[cfg(unix)]
-    struct RestoreDirectoryPermissions(PathBuf, std::fs::Permissions);
-
-    #[cfg(unix)]
-    impl RestoreDirectoryPermissions {
-        fn make_read_only(path: &Path) -> Self {
-            use std::os::unix::fs::PermissionsExt;
-            let original = std::fs::metadata(path).unwrap().permissions();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o500)).unwrap();
-            Self(path.to_path_buf(), original)
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for RestoreDirectoryPermissions {
-        fn drop(&mut self) {
-            std::fs::set_permissions(&self.0, self.1.clone()).unwrap();
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn registration_is_not_sent_when_pending_identity_cannot_be_saved() {
-        let directory = tempfile::tempdir().unwrap();
-        let state = AppState {
-            store: ConfigStore::new(directory.path().join("config.json")),
-            ..AppState::default()
-        };
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
-        let permissions = RestoreDirectoryPermissions::make_read_only(directory.path());
-        let result = load_or_register_device(&state, &base_url).await;
-        drop(permissions);
-        assert!(result.unwrap_err().contains("保存设备身份失败"));
-        assert!(!device_identity_path(&state.store).await.unwrap().exists());
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), listener.accept())
-                .await
-                .is_err()
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn failed_final_save_preserves_pending_identity_and_retries_with_same_key() {
-        let directory = tempfile::tempdir().unwrap();
-        let state = AppState {
-            store: ConfigStore::new(directory.path().join("config.json")),
-            ..AppState::default()
-        };
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
-        let server_directory = directory.path().to_path_buf();
-        let (blocked_tx, blocked_rx) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let first = read_registration_request(&mut stream).await;
-            let permissions = RestoreDirectoryPermissions::make_read_only(&server_directory);
-            blocked_tx.send(permissions).ok().unwrap();
-            respond_to_registration(&mut stream, "200 OK", r#"{"machineNo":"m_saved"}"#).await;
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let second = read_registration_request(&mut stream).await;
-            assert_eq!(first["installKey"], second["installKey"]);
-            respond_to_registration(&mut stream, "200 OK", r#"{"machineNo":"m_saved"}"#).await;
-            first["installKey"].clone()
-        });
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            TEST_DEVICE_VERSIONS.scope(
-                TestDeviceVersions {
-                    codex: None,
-                    os: None,
-                },
-                async {
-                    let error = load_or_register_device(&state, &base_url)
-                        .await
-                        .unwrap_err();
-                    drop(blocked_rx.await.unwrap());
-                    assert!(error.contains("保存设备身份失败"));
-                    let pending = read_device_identity(&state.store).await.unwrap().unwrap();
-                    assert!(pending.pending);
-                    assert!(pending.machine_no.is_empty());
-                    let registered = load_or_register_device(&state, &base_url).await.unwrap();
-                    assert_eq!(registered.install_key, pending.install_key);
-                    assert_eq!(registered.machine_no, "m_saved");
-                    registered
-                },
-            ),
-        )
-        .await;
-        if result.is_err() {
-            server.abort();
-        }
-        assert_eq!(server.await.unwrap(), result.unwrap().install_key);
-    }
-
-    #[tokio::test]
-    async fn concurrent_device_registration_matches_display_and_update_report() {
-        let directory = tempfile::tempdir().unwrap();
-        let state = AppState {
-            store: ConfigStore::new(directory.path().join("config.json")),
-            http_client: crate::system_proxy_client::SystemProxyClient::fixed(
-                reqwest::Client::builder().no_proxy().build().unwrap(),
-            )
-            .into(),
-            ..AppState::default()
-        };
-        // AppState::default() 会读取真实用户配置，更新策略必须显式固定。
-        state.config.write().await.codey_update_policy = crate::config::CodeyUpdatePolicy::Stable;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
-        let requests = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-        let captured = requests.clone();
-        let server = tokio::spawn(async move {
-            loop {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                let mut buffer = [0; 4096];
-                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
-                    let read = stream.read(&mut buffer).await.unwrap();
-                    assert!(read > 0);
-                    request.extend_from_slice(&buffer[..read]);
-                }
-                let header_end = request
-                    .windows(4)
-                    .position(|bytes| bytes == b"\r\n\r\n")
-                    .unwrap()
-                    + 4;
-                let content_length = std::str::from_utf8(&request[..header_end])
-                    .unwrap()
-                    .lines()
-                    .filter_map(|line| line.split_once(':'))
-                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-                    .map(|(_, value)| value.trim().parse::<usize>().unwrap())
-                    .unwrap_or(0);
-                while request.len() < header_end + content_length {
-                    let read = stream.read(&mut buffer).await.unwrap();
-                    assert!(read > 0, "request body ended before Content-Length");
-                    request.extend_from_slice(&buffer[..read]);
-                }
-                let request = String::from_utf8(request).unwrap();
-                let body = if request.starts_with("POST /api/devices/register ") {
-                    r#"{"machineNo":"m_registered-AbC_123"}"#
-                } else {
-                    r#"{"updateAvailable":false}"#
-                };
-                captured.lock().await.push(request);
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(response.as_bytes()).await.unwrap();
-            }
-        });
-        let registration = async {
-            let (first, second) = tokio::join!(
-                load_or_register_device(&state, &base_url),
-                load_or_register_device(&state, &base_url),
-            );
-            let first = first.unwrap();
-            let second = second.unwrap();
-            assert_eq!(first.machine_no, second.machine_no);
-            assert_eq!(first.install_key, second.install_key);
-            let displayed = get_device_machine_no(&state).await.unwrap();
-            assert_eq!(displayed, json!(first.machine_no));
-            fetch_release_admin_update(&state, &base_url, UpdateRequestMode::Automatic)
-                .await
-                .unwrap();
-            state.config.write().await.codey_update_policy = crate::config::CodeyUpdatePolicy::Off;
-            assert!(
-                fetch_release_admin_update(&state, &base_url, UpdateRequestMode::Automatic)
-                    .await
-                    .unwrap_err()
-                    .contains("自动检查")
-            );
-            fetch_release_admin_update(&state, &base_url, UpdateRequestMode::Manual)
-                .await
-                .unwrap();
-            first
-        };
-        let result = tokio::time::timeout(
-            Duration::from_secs(15),
-            TEST_DEVICE_VERSIONS.scope(
-                TestDeviceVersions {
-                    codex: Some("1.2.3-test".into()),
-                    os: Some("test-os-version".into()),
-                },
-                registration,
-            ),
-        )
-        .await;
-        server.abort();
-        let identity = result.unwrap();
-        let requests = requests.lock().await;
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|request| request.starts_with("POST /api/devices/register "))
-                .count(),
-            1
-        );
-        let registration = requests
-            .iter()
-            .find(|request| request.starts_with("POST /api/devices/register "))
-            .unwrap();
-        let (_, body) = registration.split_once("\r\n\r\n").unwrap();
-        let body: Value = serde_json::from_str(body).unwrap();
-        assert_eq!(body["installKey"], identity.install_key);
-        assert_eq!(body["codexVersion"], "1.2.3-test");
-        assert_eq!(body["osVersion"], "test-os-version");
-        assert_eq!(body["buildId"], Value::Null);
-        let report = requests
-            .iter()
-            .find(|request| request.starts_with("GET /api/updates/check?"))
-            .unwrap();
-        assert!(report.contains(&format!("x-machine-no: {}\r\n", identity.machine_no)));
-        assert!(report.contains(&format!("x-device-key: {}\r\n", identity.install_key)));
-        assert!(report.contains("codexVersion=1.2.3-test"));
-        assert!(report.contains("osVersion=test-os-version"));
-        let checks: Vec<_> = requests
-            .iter()
-            .filter(|request| request.starts_with("GET /api/updates/check?"))
-            .collect();
-        assert_eq!(checks.len(), 2);
-        assert!(
-            checks
-                .iter()
-                .all(|request| request.contains("updatePolicy=stable"))
-        );
-    }
-
-    #[tokio::test]
-    async fn rejected_registration_is_not_retried_and_public_check_still_works() {
-        let directory = tempfile::tempdir().unwrap();
-        let state = AppState {
-            store: ConfigStore::new(directory.path().join("config.json")),
-            http_client: crate::system_proxy_client::SystemProxyClient::fixed(
-                reqwest::Client::builder().no_proxy().build().unwrap(),
-            )
-            .into(),
-            ..AppState::default()
-        };
-        state.config.write().await.codey_update_policy = crate::config::CodeyUpdatePolicy::Stable;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
-        let registrations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counted = registrations.clone();
-        let server = tokio::spawn(async move {
-            loop {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                let mut buffer = [0; 4096];
-                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
-                    let read = stream.read(&mut buffer).await.unwrap();
-                    assert!(read > 0);
-                    request.extend_from_slice(&buffer[..read]);
-                }
-                let request = String::from_utf8_lossy(&request).into_owned();
-                let (status, body) = if request.starts_with("POST /api/devices/register ") {
-                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    ("403 Forbidden", r#"{"error":"denied"}"#)
-                } else {
-                    ("200 OK", r#"{"updateAvailable":false}"#)
-                };
-                let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(response.as_bytes()).await.unwrap();
-            }
-        });
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            TEST_DEVICE_VERSIONS.scope(
-                TestDeviceVersions {
-                    codex: None,
-                    os: None,
-                },
-                async {
-                    assert!(load_or_register_device(&state, &base_url).await.is_err());
-                    for _ in 0..2 {
-                        let check = fetch_release_admin_update(
-                            &state,
-                            &base_url,
-                            UpdateRequestMode::Manual,
-                        )
-                        .await
-                        .unwrap();
-                        assert!(!check.update_available);
-                    }
-                },
-            ),
-        )
-        .await;
-        server.abort();
-        result.unwrap();
-        assert_eq!(registrations.load(std::sync::atomic::Ordering::SeqCst), 1);
-    }
-
     fn valid_asset() -> UpdateManifestAsset {
         UpdateManifestAsset {
             platform: current_update_platform().to_string(),
@@ -2441,81 +1006,7 @@ mod tests {
             update_available: true,
             selected_asset: Some(asset),
             release_notes: None,
-            publish_id: None,
-            policy_id: None,
-            rollback: None,
         }
-    }
-
-    #[test]
-    fn rollback_requires_exact_source_target_batch_and_identity() {
-        let manifest = valid_manifest("1.0.0");
-        let base = assess_update_manifest("2.0.0", &manifest).unwrap();
-        assert!(!base.update_available);
-        let directive = RollbackDirective {
-            id: "rollback-1".into(),
-            source_version: "2.0.0".into(),
-            target_version: "1.0.0".into(),
-            reason: "启动故障".into(),
-        };
-        let mut authorized = base.clone();
-        authorize_rollback(&mut authorized, directive.clone(), Some("rollback-1"), true).unwrap();
-        assert!(authorized.update_available);
-        assert!(authorized.rollback.is_some());
-        assert!(
-            authorize_rollback(
-                &mut base.clone(),
-                directive.clone(),
-                Some("rollback-2"),
-                true
-            )
-            .is_err()
-        );
-        assert!(
-            authorize_rollback(
-                &mut base.clone(),
-                directive.clone(),
-                Some("rollback-1"),
-                false
-            )
-            .is_err()
-        );
-        let mut wrong = directive.clone();
-        wrong.source_version = "3.0.0".into();
-        assert!(authorize_rollback(&mut base.clone(), wrong, Some("rollback-1"), true).is_err());
-        let mut wrong = directive;
-        wrong.target_version = "0.9.0".into();
-        assert!(authorize_rollback(&mut base.clone(), wrong, Some("rollback-1"), true).is_err());
-    }
-
-    #[test]
-    fn install_approval_rejects_superseded_or_revoked_policy() {
-        let mut approved = install_check("1.0.0", "Codey.zip", b"package");
-        approved.current_version = "2.0.0".into();
-        approved.policy_id = Some("rollback-1".into());
-        approved.rollback = Some(RollbackDirective {
-            id: "rollback-1".into(),
-            source_version: "2.0.0".into(),
-            target_version: "1.0.0".into(),
-            reason: "故障".into(),
-        });
-        assert!(validate_same_update(&approved, &approved).is_ok());
-        let mut changed = approved.clone();
-        changed.update_available = false;
-        assert!(validate_same_update(&approved, &changed).is_err());
-        let mut changed = approved.clone();
-        changed.policy_id = Some("publish-next".into());
-        assert!(validate_same_update(&approved, &changed).is_err());
-        let mut changed = approved.clone();
-        changed.rollback = None;
-        assert!(validate_same_update(&approved, &changed).is_err());
-        let next = install_check("3.0.0", "Codey.zip", b"next");
-        assert!(validate_same_update(&approved, &next).is_err());
-        assert!(
-            assess_update_manifest("2.0.0", &valid_manifest("3.0.0"))
-                .unwrap()
-                .update_available
-        );
     }
 
     #[test]
@@ -2624,7 +1115,6 @@ mod tests {
         {
             let mut config = state.config.write().await;
             config.codey_update_policy = crate::config::CodeyUpdatePolicy::Stable;
-            config.release_admin_url.clear();
             config.update_manifest_url = manifest_url.to_string();
         }
         let check = assess_update_manifest("1.0.0", &valid_manifest("2.0.0")).unwrap();
@@ -2704,7 +1194,6 @@ mod tests {
         {
             let mut config = state.config.write().await;
             config.codey_update_policy = crate::config::CodeyUpdatePolicy::Off;
-            config.release_admin_url.clear();
             config.update_manifest_url = manifest_url.to_string();
         }
         let check = install_check("2.0.0", "codey-update.pkg", b"verified");
@@ -2760,7 +1249,6 @@ mod tests {
         {
             let mut config = state.config.write().await;
             config.codey_update_policy = crate::config::CodeyUpdatePolicy::Off;
-            config.release_admin_url.clear();
         }
         let candidate = UpdateCandidate {
             check: install_check("2.0.0-beta.1", "codey-update.pkg", b"verified"),
@@ -2950,19 +1438,6 @@ mod tests {
             store: ConfigStore::new(config_path.clone()),
             ..AppState::default()
         });
-        state.config.write().await.release_admin_url.clear();
-
-        write_pending_device_update(
-            &state,
-            &PendingDeviceUpdate {
-                publish_id: "publish-1".to_string(),
-                version: "1.2.0".to_string(),
-                status: None,
-                message: None,
-            },
-        )
-        .await
-        .unwrap();
         let report = crate::update_helper::UpdateInstallReport {
             version: "1.2.0".to_string(),
             status: "failed".to_string(),
@@ -2971,7 +1446,6 @@ mod tests {
         };
         crate::update_helper::write_update_install_report(&config_path, &report);
 
-        // 非破坏读取：保留磁盘文件，且不提前消费或清理挂起的设备回报记录。
         for _ in 0..2 {
             let peeked = invoke(
                 &state,
@@ -2985,15 +1459,12 @@ mod tests {
             assert_eq!(peeked["message"], "磁盘空间不足");
         }
         assert!(crate::update_helper::update_install_report_path(&config_path).is_file());
-        assert!(read_pending_device_update(&state).await.is_some());
 
-        // 显式消费（及默认空参数兼容语义）：清除磁盘报告并结清挂起状态。
         let consumed = invoke(&state, "update_install_report", &json!({ "consume": true }))
             .await
             .unwrap();
         assert_eq!(consumed["version"], "1.2.0");
         assert!(!crate::update_helper::update_install_report_path(&config_path).is_file());
-        assert!(read_pending_device_update(&state).await.is_none());
 
         let after_consume = invoke(&state, "update_install_report", &json!({}))
             .await

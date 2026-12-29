@@ -109,13 +109,12 @@ impl MockCdp {
             }
         });
         let ws_state = state.clone();
-        let ws_task =
-            tokio::spawn(async move {
-                let mut connections = tokio::task::JoinSet::new();
-                loop {
-                    let (socket, _) = ws_listener.accept().await.unwrap();
-                    let state = ws_state.clone();
-                    connections.spawn(async move {
+        let ws_task = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                let (socket, _) = ws_listener.accept().await.unwrap();
+                let state = ws_state.clone();
+                connections.spawn(async move {
                     let mut path = String::new();
                     #[allow(
                         clippy::result_large_err,
@@ -128,10 +127,12 @@ impl MockCdp {
                             let generation = state.generation.load(Ordering::SeqCst);
                             if path != format!("/devtools/page/{generation}") {
                                 state.rejected_upgrades.fetch_add(1, Ordering::SeqCst);
-                                return Err(tokio_tungstenite::tungstenite::http::Response::builder()
-                                    .status(404)
-                                    .body(None)
-                                    .unwrap());
+                                return Err(
+                                    tokio_tungstenite::tungstenite::http::Response::builder()
+                                        .status(404)
+                                        .body(None)
+                                        .unwrap(),
+                                );
                             }
                             Ok(response)
                         },
@@ -165,7 +166,8 @@ impl MockCdp {
                             && let Some(source) = command["params"]["expression"].as_str()
                             && let Some((_, suffix)) = source.split_once("const bridgeSession = ")
                         {
-                            bridge_session = serde_json::from_str(suffix.split_once(';').unwrap().0).unwrap();
+                            bridge_session =
+                                serde_json::from_str(suffix.split_once(';').unwrap().0).unwrap();
                         }
                         let is_health_check = command["method"] == "Runtime.evaluate"
                             && command["params"]["expression"]
@@ -256,9 +258,9 @@ impl MockCdp {
                         }
                     }
                 });
-                    while connections.try_join_next().is_some() {}
-                }
-            });
+                while connections.try_join_next().is_some() {}
+            }
+        });
         Self {
             port,
             state,
@@ -290,12 +292,12 @@ impl MockCdp {
             cdp::InjectedTarget::new(url.into(), pump, Arc::from([])),
             self.port,
             handler,
-            cdp::prepare_injection_scripts(false, false, false, &[]),
+            cdp::prepare_injection_scripts(false, &[]),
         )
     }
 
     async fn watchdog(&self) -> InjectionWatchdog {
-        let scripts = cdp::prepare_injection_scripts(false, false, false, &[]);
+        let scripts = cdp::prepare_injection_scripts(false, &[]);
         let handler = cdp::bridge_handler(|_, _| async { serde_json::Value::Null });
         let initial = cdp::retry_inject_with_scripts(
             self.port,
@@ -327,7 +329,10 @@ async fn complete_nested_binding(
             "name":codey_runtime_core::bridge::BRIDGE_BINDING_NAME, "executionContextId":9,
             "payload":payload.to_string()
         }});
-        socket.send(Message::Text(event.to_string().into())).await.unwrap();
+        socket
+            .send(Message::Text(event.to_string().into()))
+            .await
+            .unwrap();
     }
     let frame = socket.next().await.unwrap().unwrap();
     let reply: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();

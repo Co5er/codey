@@ -33,7 +33,6 @@ use crate::maintenance_lock;
 use crate::message_delete;
 use crate::model_catalog;
 use crate::model_id;
-use crate::pet_slim_patch;
 use crate::route_request_log::{RouteRequestLogClearResult, RouteRequestLogReconfigure};
 use crate::session_index_cleanup::{self, SessionIndexCleanupReport};
 use crate::subagent_policy;
@@ -339,6 +338,8 @@ pub struct CodeyRuntime {
     pub codex_app_path: PathBuf,
     pub maintenance: MaintenanceStatus,
     pub applied_config: CodeyConfig,
+    // 代理设置在重启时切换，旧进程成功停止前必须保留它的中继。
+    proxy_relay: Mutex<Option<Arc<crate::launch_proxy_relay::RelayLease>>>,
     /// 本次实际注册了 Codey 管理的 Olem，遇到外部配置或程序缺失时跳过。
     pub(crate) olem_active: bool,
     context_budgets: model_catalog::RuntimeContextBudgets,
@@ -1162,7 +1163,6 @@ async fn prepare_codex_startup_state(
     let runtime_model_contexts = config.runtime_enabled_model_contexts();
     let remote_compaction_models = config.runtime_remote_compaction_model_aliases();
     let olem_enabled = config.olem_enabled;
-    let portable_handoff_v2 = config.portable_handoff_v2;
     let scope_guard = config.scope_guard;
     let config_for_blocking = config.clone();
     let mut runtime_subagent_config = config.clone();
@@ -1193,7 +1193,6 @@ async fn prepare_codex_startup_state(
                 default_model: runtime_default_model.as_deref(),
                 olem_enabled,
                 olem_local: runtime_subagent_config.olem_local.as_ref(),
-                portable_handoff_v2,
                 subagent_optimization,
                 subagent_model: &subagent_model,
                 subagent_reasoning_effort: &subagent_reasoning_effort,
@@ -1284,14 +1283,6 @@ fn startup_router_subagent_runtime_config(
     }
 }
 
-type PetSlimTaskResult =
-    std::result::Result<Result<pet_slim_patch::PetSlimReport>, tokio::task::JoinError>;
-
-async fn configure_startup_pet(home: &std::path::Path, slim_codex_pet: bool) -> PetSlimTaskResult {
-    let pet_home = home.to_path_buf();
-    tokio::task::spawn_blocking(move || pet_slim_patch::configure(&pet_home, slim_codex_pet)).await
-}
-
 async fn stop_runtime_watcher(
     shutdown: &Mutex<Option<oneshot::Sender<()>>>,
     task: &Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -1338,6 +1329,7 @@ fn injection_failure_cleanup_operation() -> &'static str {
 struct RuntimeConfigRestoreContext<'a> {
     home: &'a std::path::Path,
     local_router_enabled: bool,
+    proxy_relay: Option<Arc<crate::launch_proxy_relay::RelayLease>>,
 }
 
 /// 启动尚未完成时也要保留整个进程树的清理责任，直到 stop 确认成功。
@@ -1350,6 +1342,7 @@ pub(crate) struct PendingRuntimeCleanup {
     child: Arc<Mutex<Option<Child>>>,
     local_router_enabled: bool,
     local_router: Mutex<Option<LocalRouter>>,
+    proxy_relay: Mutex<Option<Arc<crate::launch_proxy_relay::RelayLease>>>,
 }
 
 #[derive(Debug)]
@@ -1416,6 +1409,7 @@ impl PendingRuntimeCleanup {
         config_restore: impl std::future::Future<Output = Result<()>>,
     ) -> Result<()> {
         process_stop.await.context("清理 Codex 遗留进程失败")?;
+        self.proxy_relay.lock().await.take();
         if let Some(child) = self.child.lock().await.take() {
             reap_child_after_cleanup(child, "reap_child_after_failed_start_cleanup").await;
         }
@@ -1520,6 +1514,7 @@ async fn inject_initial_renderer(
         child: Arc::clone(child),
         local_router_enabled: restore_context.local_router_enabled,
         local_router: Mutex::new(None),
+        proxy_relay: Mutex::new(restore_context.proxy_relay),
     });
     Err(cleanup_initial_renderer_failure(
         Arc::clone(&cleanup),
@@ -1772,6 +1767,7 @@ struct SpawnedRenderer {
     child: Arc<Mutex<Option<Child>>>,
     maintenance: MaintenanceStatus,
     injected_target: cdp::InjectedTarget,
+    proxy_relay: Option<Arc<crate::launch_proxy_relay::RelayLease>>,
 }
 
 struct RuntimeWatchers {
@@ -1888,7 +1884,6 @@ async fn prepare_startup_storage(
     let mut stop_codex_done = None;
     let mut session_maintenance_done = None;
     let mut model_catalog_done = None;
-    let mut pet_slim_done = None;
     let preparation = async {
         let app_dir = resolve_configured_codex_app_dir(config).await?;
         app_resolved_done = Some(started.elapsed());
@@ -1915,9 +1910,9 @@ async fn prepare_startup_storage(
             );
         }
 
-        // Session repair, catalog prep, and pet slim patch touch disjoint files.
+        // Session repair and catalog prep touch disjoint files.
         // Run them together once the old Codex writer has stopped.
-        let (session_maintenance, startup_catalog, ()) = tokio::join!(
+        let (session_maintenance, startup_catalog) = tokio::join!(
             async {
                 let result = run_startup_session_maintenance(home).await;
                 session_maintenance_done = Some(started.elapsed());
@@ -1933,10 +1928,6 @@ async fn prepare_startup_storage(
                 model_catalog_done = Some(started.elapsed());
                 result
             },
-            async {
-                apply_startup_pet_slim(home, config.slim_codex_pet).await;
-                pet_slim_done = Some(started.elapsed());
-            }
         );
         Ok::<_, anyhow::Error>((
             StartupStorageState {
@@ -1953,7 +1944,6 @@ async fn prepare_startup_storage(
         ("storage.stopCodexDoneMs", stop_codex_done),
         ("storage.sessionMaintenanceDoneMs", session_maintenance_done),
         ("storage.modelCatalogDoneMs", model_catalog_done),
-        ("storage.petSlimDoneMs", pet_slim_done),
     ] {
         if let Some(done) = done {
             stage_timings.branch(stage, done);
@@ -1994,7 +1984,6 @@ async fn prepare_native_runtime_state(
 ) -> Result<PreparedProviderState> {
     let runtime_config_home = home.to_path_buf();
     let olem_enabled = config.olem_enabled;
-    let portable_handoff_v2 = config.portable_handoff_v2;
     let subagent_optimization = config.subagent_optimization;
     let scope_guard = config.scope_guard;
     let stream_max_retries = config.stream_max_retries;
@@ -2015,7 +2004,6 @@ async fn prepare_native_runtime_state(
                 default_model: None,
                 olem_enabled,
                 olem_local: native_subagent_config.olem_local.as_ref(),
-                portable_handoff_v2,
                 subagent_optimization,
                 subagent_model: &native_subagent_config.subagent_model,
                 subagent_reasoning_effort: &native_subagent_config.subagent_reasoning_effort,
@@ -2041,44 +2029,6 @@ async fn prepare_native_runtime_state(
         global_context_budget: applied.global_context_budget,
         context_budget_lease_active: applied.context_budget_lease_active,
     })
-}
-
-async fn apply_startup_pet_slim(home: &std::path::Path, slim_codex_pet: bool) {
-    let pet_result = configure_startup_pet(home, slim_codex_pet).await;
-    match pet_result {
-        Ok(Ok(_)) => {}
-        Ok(Err(error)) => {
-            error_log::record_failure_with_metadata(
-                "patch_failed",
-                "configure_codex_pet_slim",
-                format!("{error:#}"),
-                error_log::FailureMetadata {
-                    stage: Some("startup.pet_slim".to_string()),
-                    recoverable: Some(true),
-                },
-                serde_json::json!({
-                    "enabled": slim_codex_pet,
-                    "fallback": "continue_startup",
-                }),
-            );
-        }
-        Err(error) => {
-            error_log::record_failure_with_metadata(
-                "patch_failed",
-                "configure_codex_pet_slim",
-                error.to_string(),
-                error_log::FailureMetadata {
-                    stage: Some("startup.pet_slim".to_string()),
-                    recoverable: Some(true),
-                },
-                serde_json::json!({
-                    "enabled": slim_codex_pet,
-                    "taskJoinFailed": true,
-                    "fallback": "continue_startup",
-                }),
-            );
-        }
-    }
 }
 
 fn select_startup_debug_port() -> Result<StartupPatchState> {
@@ -2110,7 +2060,7 @@ async fn spawn_and_inject_runtime(
     home: &std::path::Path,
     config: &CodeyConfig,
     handler: &codey_runtime_core::bridge::BridgeHandler,
-    injection_scripts: &mut cdp::PreparedInjectionScripts,
+    injection_scripts: &cdp::PreparedInjectionScripts,
     mut storage: StartupStorageState,
     patch: &StartupPatchState,
     runtime_config_overrides: &[String],
@@ -2124,19 +2074,11 @@ async fn spawn_and_inject_runtime(
     // 资产补丁服务先于 Codex 拉起：端点一出现就挂上页面，Fetch 拦截赶在主窗口
     // 首次导航之前落位。调试端口在 Chromium 主进程就绪后先于 CLI 包装器握手
     // 可用，与其并行预取页面目标；spawn 失败时直接放弃即可。
-    crate::renderer_asset_patch::start_service(
-        patch.debug_port,
-        config.slim_codex_pet,
-        Some(crate::renderer_asset_patch::CodexPaths {
-            app_dir: storage.app_dir.clone(),
-            codex_home: home.to_path_buf(),
-        }),
-    );
+    crate::renderer_asset_patch::start_service(patch.debug_port, Some(storage.app_dir.clone()));
     let target_prefetch = cdp::spawn_injectable_target_prefetch(patch.debug_port);
     let mut spawned = match spawn_codex(
         &mut storage.app_dir,
         patch.debug_port,
-        config.slim_codex_pet,
         config.subagent_optimization,
         config.misc_model_catalog_id(),
         CodexLaunchOptions {
@@ -2173,14 +2115,6 @@ async fn spawn_and_inject_runtime(
         startup_injection_mode: spawned.startup_injection_mode.clone(),
     };
     let child = Arc::new(Mutex::new(spawned.child.take()));
-    #[cfg(windows)]
-    if spawned
-        .startup_process
-        .as_ref()
-        .is_some_and(WindowsStartupProcess::is_unpackaged)
-    {
-        injection_scripts.enable_portable_skydive(&storage.app_dir);
-    }
     let injected_target = inject_initial_renderer(
         patch.debug_port,
         handler.clone(),
@@ -2191,6 +2125,7 @@ async fn spawn_and_inject_runtime(
         RuntimeConfigRestoreContext {
             home,
             local_router_enabled: config.local_router_enabled,
+            proxy_relay: launch_proxy.as_ref().and_then(|proxy| proxy.relay.clone()),
         },
         Some(target_prefetch),
     )
@@ -2210,6 +2145,7 @@ async fn spawn_and_inject_runtime(
         child,
         maintenance,
         injected_target,
+        proxy_relay: launch_proxy.and_then(|proxy| proxy.relay),
     })
 }
 
@@ -2738,8 +2674,6 @@ impl CodeyRuntime {
             && config.subagent_optimization
             && self.applied_config.local_router_enabled == config.local_router_enabled
             && self.applied_config.same_olem_runtime(config)
-            && (!config.local_router_enabled
-                || self.applied_config.portable_handoff_v2 == config.portable_handoff_v2)
     }
 
     pub(crate) fn subagent_reconcile_config(&self, config: &CodeyConfig) -> Result<CodeyConfig> {
@@ -2805,8 +2739,6 @@ impl CodeyRuntime {
             .transpose()?;
         let injection_scripts_task = AbortOnDrop(cdp::spawn_prepare_injection_scripts(
             config.local_router_enabled,
-            config.slim_codex_pet,
-            config.hide_full_access_warning,
         ));
         stage_timings.mark("startupPreparationMs");
         // apply_runtime_router_config installs the live loopback table before
@@ -2910,7 +2842,7 @@ impl CodeyRuntime {
         patch.native_resume_url = local_router
             .as_ref()
             .map(|router| router.native_resume_url.clone());
-        let mut injection_scripts = match injection_scripts_task.join().await {
+        let injection_scripts = match injection_scripts_task.join().await {
             Ok(scripts) => scripts,
             Err(error) => {
                 stop_local_router_after_failed_start(local_router.as_ref()).await;
@@ -2933,11 +2865,12 @@ impl CodeyRuntime {
             child,
             maintenance,
             injected_target,
+            proxy_relay,
         } = match spawn_and_inject_runtime(
             home,
             config,
             &handler,
-            &mut injection_scripts,
+            &injection_scripts,
             storage,
             &patch,
             &runtime_config_overrides,
@@ -3037,6 +2970,7 @@ impl CodeyRuntime {
                     .any(|entry| entry.starts_with("model_catalog_json=")),
                 olem_active,
                 applied_config: runtime_config,
+                proxy_relay: Mutex::new(proxy_relay),
                 injection_statuses,
                 injection_scripts,
                 injection_websocket_url,
@@ -3123,6 +3057,7 @@ impl CodeyRuntime {
             );
             return Err(error.context("清理 Codex 遗留进程失败"));
         }
+        self.proxy_relay.lock().await.take();
         stop_runtime_watcher(
             &self.watchdog_shutdown,
             &self.watchdog_task,

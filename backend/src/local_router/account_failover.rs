@@ -991,7 +991,6 @@ struct Plan {
     refresh_session_binding: bool,
     binding: Option<PendingNativeCompactionBinding>,
     checkpoint: Option<PortableHistoryCheckpoint>,
-    switched: bool,
     /// Classification of the 429 being handled, for the diagnostic log.
     hit: Option<RejectionHit>,
 }
@@ -1087,10 +1086,6 @@ impl AccountFailover {
     /// manual account-switch path that keeps ciphertext for upstream validation.
     pub(super) fn is_auto(&self) -> bool {
         self.0.as_ref().is_some_and(|plan| plan.auto)
-    }
-
-    pub(super) fn switched(&self) -> bool {
-        self.0.as_ref().is_some_and(|plan| plan.switched)
     }
 
     pub(super) fn take_compaction_checkpoint(&mut self) -> Option<PortableHistoryCheckpoint> {
@@ -1203,8 +1198,6 @@ impl AccountFailover {
         resolved: &RouteSelection,
         native_compaction: bool,
         portable: Option<bool>,
-        observed: Option<(u64, bool)>,
-        incremental: bool,
         bindings: &Mutex<RouteBindings>,
         keys: &[String],
     ) {
@@ -1230,7 +1223,7 @@ impl AccountFailover {
         if native_compaction {
             binding.complete_on(self.0.as_mut().and_then(|plan| plan.target.take()));
         } else {
-            binding.commit(false, portable, observed, incremental);
+            binding.commit(false, portable);
         }
         // A key that did not exist when the binding was prepared is skipped once any other
         // thread writes a binding. This response decides where a new thread continues, so a
@@ -1243,14 +1236,12 @@ impl AccountFailover {
                 .cloned()
                 .collect();
             if !missing.is_empty() {
-                stored.remember_with_handoff_size(
+                stored.remember_resolved(
                     &missing,
                     &selection,
                     refresh_session_binding,
                     false,
                     portable,
-                    observed,
-                    incremental,
                 );
             }
         }
@@ -1816,7 +1807,6 @@ impl Plan {
             }
             downstream.select_route(&target.route);
             self.tried.push(to);
-            self.switched = true;
             if !execution.compacting {
                 account_ciphertext::reissue(&target.route);
             }

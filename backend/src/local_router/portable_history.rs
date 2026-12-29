@@ -916,10 +916,6 @@ mod tests {
                     .capture("thread:one", &route, "model", &body)
                     .is_none()
             );
-            assert!(!handoff_selection::selectable_history(
-                input_items(&body),
-                false
-            ));
 
             let checkpoint = cache
                 .capture("thread:one", &route, "model", &source)

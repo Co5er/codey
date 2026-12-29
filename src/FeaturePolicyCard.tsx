@@ -1,12 +1,10 @@
 import { memo, type CSSProperties } from "react";
 import {
   IconAdjustments,
-  IconBellOff,
   IconCpu2,
   IconHelpCircle,
   IconInfoCircle,
   IconNetwork,
-  IconPaw,
   IconPhotoSearch,
   IconShieldCode,
   IconTerminal2,
@@ -592,7 +590,7 @@ function FeaturePolicyCardComponent({
             </span>
             <h3 id="runtime-title" className="settings-section-heading">Codex 功能策略</h3>
           </div>
-          <p>按需精简客户端模块和界面行为。</p>
+          <p>按需启用文件工具、代理规则等客户端增强。</p>
         </div>
         <div className="runtime-settings">
           <div className="feature-grid">
@@ -650,32 +648,6 @@ function FeaturePolicyCardComponent({
               </div>
             )}
 
-            <div
-              className={`feature-card ${config.slimCodexPet ? "active" : ""}`}
-            >
-              <span className="feature-card-icon" aria-hidden="true">
-                <IconPaw size={15} />
-              </span>
-              <div className="feature-card-header">
-                <strong>精简 Codex 宠物模块</strong>
-                <Switch
-                  checked={config.slimCodexPet}
-                  disabled={configEditingDisabled}
-                  onCheckedChange={(checked) =>
-                    onConfigChange({ ...config, slimCodexPet: checked })
-                  }
-                  aria-label="精简 Codex 宠物模块"
-                />
-              </div>
-              <div className="feature-card-body">
-                <small>
-                  {config.slimCodexPet
-                    ? "已收起宠物并取消隐藏窗口预热；语音功能仍按需启用"
-                    : "保留 Codex 宠物的完整功能"}
-                </small>
-              </div>
-            </div>
-
             <OlemFileTools
               active={active}
               status={olemStatus}
@@ -714,32 +686,6 @@ function FeaturePolicyCardComponent({
                   {config.scopeGuard
                     ? "新会话和压缩后向代理注入防护尺度规则，减少不必要的兼容层、兜底和重复检查"
                     : "不注入额外规则，保持 Codex 默认行为"}
-                </small>
-              </div>
-            </div>
-
-            <div
-              className={`feature-card ${config.hideFullAccessWarning ? "active" : ""}`}
-            >
-              <span className="feature-card-icon" aria-hidden="true">
-                <IconBellOff size={15} />
-              </span>
-              <div className="feature-card-header">
-                <strong>屏蔽完全访问安全提示</strong>
-                <Switch
-                  checked={config.hideFullAccessWarning}
-                  disabled={configEditingDisabled}
-                  onCheckedChange={(checked) =>
-                    onConfigChange({ ...config, hideFullAccessWarning: checked })
-                  }
-                  aria-label="屏蔽完全访问安全提示"
-                />
-              </div>
-              <div className="feature-card-body">
-                <small>
-                  {config.hideFullAccessWarning
-                    ? "自动隐藏完全访问模式和 Ultra 的原生安全提示"
-                    : "保留 Codex 原生安全提示"}
                 </small>
               </div>
             </div>

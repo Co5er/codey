@@ -4,8 +4,8 @@ import { join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 
 const execute = promisify(execFile);
-import { validateReleaseVersion } from "./release-policy.mjs";
-export { validateReleaseVersion } from "./release-policy.mjs";
+import { validateReleaseVersion } from "./release-semver.mjs";
+export { validateReleaseVersion } from "./release-semver.mjs";
 
 function section(text, name) {
   const headers = [...text.matchAll(/^\s*(\[\[?[^\]\r\n]+\]\]?)\s*(?:#[^\r\n]*)?$/gm)];

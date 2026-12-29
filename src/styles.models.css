@@ -158,12 +158,14 @@
   padding: 16px 20px 14px;
 }
 
-.settings-page .route-tab-pane-routes {
+/* 同样须盖过通用面板的 padding: 0，线路表底部才留得出间距；只读模式仍由上方的卡片内边距规则接管。 */
+.settings-page .route-catalog-pane > .route-tab-pane.route-tab-pane-routes:not([hidden]) {
   padding: 0 0 6px;
 }
 
-.settings-page .route-studio-panel.is-readonly .route-tab-pane-routes {
-  padding: 0;
+/* 只读模式不渲染账号面板：空的页签容器不参与布局，否则会留下一段内边距与分栏间距的空白。 */
+.settings-page .route-catalog-pane > .route-tab-pane:empty {
+  display: none;
 }
 
 .settings-page .route-manager:not(:has(.route-catalog-pane > div:not([hidden]):not(:empty))) {

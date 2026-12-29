@@ -961,27 +961,6 @@ fn official_account_route_lifecycle_and_siwc_toggle_hot_reload_in_router_mode() 
 }
 
 #[test]
-fn config_requires_restart_for_history_toggle_on_a_local_router() {
-    for router in [false, true] {
-        let off = CodeyConfig {
-            local_router_enabled: router,
-            ..Default::default()
-        };
-        let on = CodeyConfig {
-            portable_handoff_v2: true,
-            ..off.clone()
-        };
-        for (applied, current) in [(&off, &on), (&on, &off)] {
-            assert_eq!(
-                config_requires_restart_with_route_status(false, applied, current),
-                router
-            );
-        }
-        assert!(!config_requires_restart_with_route_status(false, &on, &on));
-    }
-}
-
-#[test]
 fn restart_sensitive_config_changes_are_detected() {
     let applied = CodeyConfig::default();
 
@@ -1205,9 +1184,6 @@ async fn runtime_status_exposes_cached_available_update() {
         update_available: true,
         selected_asset: None,
         release_notes: None,
-        publish_id: None,
-        policy_id: None,
-        rollback: None,
     });
 
     let status = runtime_status(&state).await.unwrap();

@@ -606,12 +606,44 @@ async fn session_metadata_cache_operations_are_serialized_in_blocking_workers() 
     assert!(second_started.load(Ordering::Acquire));
 }
 
+#[tokio::test]
+async fn post_commit_refresh_failure_returns_the_persisted_revision_and_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(AppState {
+        store: ConfigStore::new(dir.path().join("config.json")),
+        ..Default::default()
+    });
+    let mut config = state.config.read().await.clone();
+    config.show_account_usage_in_header = !config.show_account_usage_in_header;
+    config.profiles[0].api_key = "private-test-secret".into();
+    let revision = config.settings_revision;
+    let _guard = state.config_write_lock.lock().await;
+    let saved = save_codey_config_locked(&state, CodeyConfigSaveInput::complete(config))
+        .await
+        .unwrap();
+    let response = config_save_response(
+        saved,
+        Err("models unavailable".into()),
+        Err("provider unavailable".into()),
+        false,
+    );
+    assert_eq!(response["status"], "ok");
+    assert_eq!(state.store.load().unwrap().settings_revision, revision + 1);
+    assert_eq!(response["config"]["settingsRevision"], revision + 1);
+    assert!(!response.to_string().contains("private-test-secret"));
+    let warning = response["refreshWarning"].as_str().unwrap();
+    assert!(
+        warning.contains("设置已保存")
+            && warning.contains("模型列表")
+            && warning.contains("服务状态")
+    );
+}
+
 #[test]
 fn renderer_settings_redact_secrets_and_preserve_them_on_round_trip() {
     let mut config = CodeyConfig::default();
     config.profiles[0].api_key = "renderer-secret".to_string();
     config.prompt_optimization.api_key = "optimizer-secret".to_string();
-    config.hide_full_access_warning = true;
     config.webhook.channels.push(NotificationChannelConfig {
         id: "feishu-1".to_string(),
         url: "https://open.feishu.cn/open-apis/bot/v2/hook/feishu-secret".to_string(),
@@ -660,7 +692,6 @@ fn renderer_settings_redact_secrets_and_preserve_them_on_round_trip() {
     assert_eq!(public["promptOptimization"]["apiKey"], "");
     assert_eq!(public["promptOptimization"]["apiKeyConfigured"], true);
     assert!(public["profiles"][0].get("clearApiKey").is_none());
-    assert_eq!(public["hideFullAccessWarning"], true);
     for (index, saved) in config.webhook.channels.iter().enumerate() {
         let channel = &public["webhook"]["channels"][index];
         assert_eq!(channel["url"], "");
@@ -754,7 +785,7 @@ async fn redacted_settings_save_preserves_disk_secrets_and_honors_explicit_edits
         ..AppState::default()
     });
     let mut form = serde_json::to_value(redacted_config(&initial)).unwrap();
-    form["slimCodexPet"] = json!(!initial.slim_codex_pet);
+    form["showAccountUsageInHeader"] = json!(!initial.show_account_usage_in_header);
     form["userScripts"] = json!(["window.injected = true"]);
     let reply = invoke_api(&state, "save_codey_config", json!({"config": form})).await;
     assert_eq!(reply["status"], "ok", "{reply}");
@@ -2367,13 +2398,13 @@ async fn disabled_local_router_keeps_route_config_read_only_without_blocking_oth
     });
 
     let mut unrelated = initial;
-    unrelated.slim_codex_pet = !unrelated.slim_codex_pet;
+    unrelated.show_account_usage_in_header = !unrelated.show_account_usage_in_header;
     save_codey_config_locked(&state, CodeyConfigSaveInput::complete(unrelated))
         .await
         .unwrap();
     let saved = state.config.read().await.clone();
     assert!(!saved.local_router_enabled);
-    assert!(!saved.slim_codex_pet);
+    assert!(!saved.show_account_usage_in_header);
     assert_eq!(state.store.load().unwrap(), saved);
 
     let mut route_edit = saved.clone();
@@ -2442,7 +2473,7 @@ async fn native_model_cache_without_saved_route_does_not_block_settings_or_reena
             ..AppState::default()
         });
         let mut unrelated = initial.clone();
-        unrelated.slim_codex_pet = !unrelated.slim_codex_pet;
+        unrelated.show_account_usage_in_header = !unrelated.show_account_usage_in_header;
         save_codey_config_locked(&state, CodeyConfigSaveInput::complete(unrelated))
             .await
             .unwrap();
@@ -2492,12 +2523,12 @@ async fn codey_update_policy_save_persists_explicit_values() {
 
         let mut legacy = serde_json::to_value(state.config.read().await.clone()).unwrap();
         legacy.as_object_mut().unwrap().remove("codeyUpdatePolicy");
-        legacy["slimCodexPet"] = json!(false);
+        legacy["showAccountUsageInHeader"] = json!(false);
         let input = codey_config_save_input(&json!({ "config": legacy })).unwrap();
         save_codey_config_locked(&state, input).await.unwrap();
         let saved = state.config.read().await.clone();
         assert_eq!(saved.codey_update_policy, policy);
-        assert!(!saved.slim_codex_pet);
+        assert!(!saved.show_account_usage_in_header);
         assert_eq!(state.store.load().unwrap(), saved);
     }
 }
@@ -2519,14 +2550,14 @@ async fn legacy_save_without_local_router_field_preserves_disabled_state() {
         .as_object_mut()
         .unwrap()
         .remove("localRouterEnabled");
-    payload["slimCodexPet"] = json!(false);
+    payload["showAccountUsageInHeader"] = json!(false);
 
     let result = invoke_api(&state, "save_codey_config", json!({ "config": payload })).await;
 
     assert_eq!(result["status"], "ok");
     let saved = state.config.read().await;
     assert!(!saved.local_router_enabled);
-    assert!(!saved.slim_codex_pet);
+    assert!(!saved.show_account_usage_in_header);
 }
 
 #[tokio::test]
@@ -2551,14 +2582,14 @@ async fn legacy_save_without_subagent_roles_preserves_differentiated_roles() {
     });
     let mut payload = serde_json::to_value(initial).unwrap();
     payload.as_object_mut().unwrap().remove("subagentRoles");
-    payload["slimCodexPet"] = json!(false);
+    payload["showAccountUsageInHeader"] = json!(false);
 
     let result = invoke_api(&state, "save_codey_config", json!({ "config": payload })).await;
 
     assert_eq!(result["status"], "ok");
     let saved = state.config.read().await;
     assert_eq!(saved.subagent_roles, expected_roles);
-    assert!(!saved.slim_codex_pet);
+    assert!(!saved.show_account_usage_in_header);
 }
 
 #[tokio::test]
@@ -2761,7 +2792,7 @@ async fn watcher_join_does_not_hold_the_config_write_lock() {
     *state.waiting_watcher_task.lock().await = Some(watcher_task);
 
     let mut input = initial;
-    input.slim_codex_pet = !input.slim_codex_pet;
+    input.show_account_usage_in_header = !input.show_account_usage_in_header;
     let save_state = Arc::clone(&state);
     let save_task = tokio::spawn(async move { save_codey_config(&save_state, input).await });
     tokio::time::timeout(Duration::from_secs(1), shutdown_seen_rx)
@@ -2804,7 +2835,7 @@ async fn provider_sync_does_not_block_config_writes_or_commit_a_stale_result() {
     started_rx.await.unwrap();
 
     let mut settings = initial;
-    settings.slim_codex_pet = !settings.slim_codex_pet;
+    settings.show_account_usage_in_header = !settings.show_account_usage_in_header;
     let config_guard =
         tokio::time::timeout(Duration::from_millis(500), state.config_write_lock.lock())
             .await

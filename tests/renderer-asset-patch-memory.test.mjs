@@ -101,6 +101,20 @@ test("failed gate deduplication is isolated by source and repeated patches stay 
   assert.equal(harness.logs.length, 2);
 });
 
+test("a missing retry gate rolls back both matching Git live-query handlers", () => {
+  const harness = loadPatch();
+  const source = [
+    'o.request({method:"subscribe-live-query"});',
+    'o.subscribe("git-live-query-updated",t=>{let n=c.get(t.subscriptionId);if(null!=n&&n.metadata.query.method===t.method&&!(t.generation<n.generation)){n.phase=t.phase}});',
+    'o.subscribe("git-live-query-failed",e=>{let t=c.get(e.subscriptionId);if(null==t||e.generation<t.generation)return;t.generation=e.generation,"complete"!==t.phase&&(t.phase="failed");let{query:n}=t;if(n.invalidate(),!n.isActive()||n.isStatic())return;let r=n.fetch();return r});',
+  ].join("");
+  assert.equal(harness.patch(source), source);
+  assert.equal(harness.patch(source), source);
+  assert.deepEqual(harness.logs.map(({ operation }) => operation), [
+    "renderer_patch:git live query retry backoff",
+  ]);
+});
+
 test("CDP distinguishes deduplicated failures from clean patches without hashing clean assets", async () => {
   const service = await readFile(new URL("../backend/src/renderer_asset_patch.rs", import.meta.url), "utf8");
   const [, call] = service.match(/const PATCH_CALL_FUNCTION: &str = r#"([\s\S]*?)"#;/);
@@ -121,7 +135,8 @@ test("CDP distinguishes deduplicated failures from clean patches without hashing
   assert.equal(first.cachedFailures, 0);
   assert.ok(multiplications > 0);
   const repeated = evaluate(assetUrl, broken);
-  assert.match(repeated.patched, /codey-local-quota-gate/);
+  assert.equal(first.patched, null);
+  assert.equal(repeated.patched, null);
   assert.equal(repeated.patched, first.patched);
   assert.equal(repeated.logs.length, 0);
   assert.equal(repeated.cachedFailures, 1);

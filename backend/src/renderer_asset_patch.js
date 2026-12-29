@@ -34,19 +34,13 @@
     return `${source.length}:${hash >>> 0}`;
   };
   let activeRendererPatchFailures = null;
-  // Each renderer gate is optional and independent. Codex bundles are minified
-  // and reshape between releases, so a single drifted anchor must skip only its
-  // own gate — never discard the sibling gates that are still compatible. That
-  // is what previously hid the whole Fast/service-tier control on the builds
-  // where one unrelated anchor moved: an exception here aborted every gate on
-  // the asset. Log and return the source unchanged so the rest still apply.
+  // 继续检查其余门禁以收集诊断。任何必需门禁失配时，整份资源放行原文。
   // 只截取传入的静态资产源码，不读取输入框、会话状态或凭据。
   const rendererGateDiagnosticAnchors = [
     ".tierUnavailable(",
     "serviceTierAccess:",
     "supportsIndependentSpeedModes",
     "includeUltraReasoningEffort",
-    "onContinueWithFullAccess:",
     "chatGptConversationQueryById$",
     "renderer_workload_snapshot",
     "submitDisabledReasons:",
@@ -69,7 +63,6 @@
     "data-pierre-editor-surface",
     "workspace-file-copy-contents",
     "operationSource:\"turn_diff_analytics\"",
-    ".appServices.customAvatars.load()",
     "KO:()=>5e3",
     "chatgpt-work-flat-project-sidebar-mode-v2",
     "bluetooth_signal_ready",
@@ -216,7 +209,6 @@
     { "allOf": ["onRequestDispatched:", ".startTurn("] },
     { "allOf": ["sourceWorkspaceRoot:", ".getThreadExecutionState(", "reasoningEffort:", "?.latestReasoningEffort??null", "forkConversationActions."] },
     { "allOf": ["includeUltraReasoningEffort:", "teamCatalog:", "1186680773"] },
-    { "allOf": ["onContinueWithFullAccess:", "onContinueWithFallback:", "selectComposerModelAndReasoningEffort:"] },
     { "allOf": ["supportsIndependentSpeedModes", "ultrafast_mode", "\"default-service-tier\""] },
     { "allOf": [".tierUnavailable(", ".serviceTiers?.find("] },
     { "allOf": ["={serviceTierAccess:", ",isLoading:", "isPending:"] },
@@ -245,7 +237,6 @@
     { "allOf": ["\"data-pierre-editor-surface\"", "disableWorkerPool:!0", ".fileOptions,diffStyle:", "useTokenTransformer:!"] },
     { "allOf": ["workspace-file-copy-contents", ".getQueryData(", ".FIVE_SECONDS", ".contents)"] },
     { "allOf": ["operationSource:\"turn_diff_analytics\"", "turn-diff-capture-start", "turn-diff-capture-complete", "visualizationSnapshot:"] },
-    { "allOf": [".appServices.customAvatars.load()", "\"custom-avatars\""] },
     { "allOf": ["KO:()=>5e3", "tR:()=>25e3", "I2:()=>\"wsl\""] },
     { "allOf": ["chatgpt-work-flat-project-sidebar-mode-v2", "SIDEBAR_PROJECT_THREAD_ORDERS", "manualThreadIds:"] },
     { "allOf": ["bluetooth_signal_ready", "hands_free", "Microphone input ended"] },
@@ -709,20 +700,6 @@
         /(\.getTurnDiffContext,(?<active>[$\w]+)=!0,[$\w]+=new Map,[^;{}]{0,120}?=\(\)=>\{if\()!\k<active>(?=\|\|![$\w]+\(\)\|\|"last-turn-only"===[^;]{1,100}return null;let [$\w]+=[^;]{1,120},"turn_diff"\);[^{}]{1,140}\},[\s\S]{1,600}?method:"turn-diff-capture-complete",params:\{[^{}]*operationSource:"turn_diff_analytics")/g,
         (_match, head) => `${head}/*codey-turn-diff-analytics-skip*/!0`,
         "turn diff analytics eligibility",
-      );
-    }
-    if (
-      !source.includes("/*codey-custom-avatars-slim-skip*/")
-      && source.includes(".appServices.customAvatars.load()")
-      && source.includes("\"custom-avatars\"")
-    ) {
-      // 宠物精简开启时短路 customAvatars.load()，避免解码超大自定义精灵图导致开屏 512MiB RPC 卡死（#61498）。
-      patched = replaceUniqueRendererGate(
-        patched,
-        /(\{queryKey:[$A-Z_a-z][$\w]*,queryFn:\(\)=>)(?<call>[$A-Z_a-z][$\w]*\.appServices\.customAvatars\.load\(\))(?=,enabled:!0,networkMode:"always")/g,
-        (_match, prefix, call) =>
-          `${prefix}/*codey-custom-avatars-slim-skip*/(globalThis.__codeyPetControlShield?.enabled?Promise.resolve({avatarDirectory:null,avatars:[]}):${call})`,
-        "custom avatars slim short-circuit",
       );
     }
     if (
@@ -1211,20 +1188,6 @@
       );
     }
     if (
-      !source.includes("/*codey-ultra-full-access-confirm-skip*/") &&
-      source.includes("onContinueWithFullAccess:") &&
-      source.includes("onContinueWithFallback:") &&
-      source.includes("selectComposerModelAndReasoningEffort:")
-    ) {
-      // 只替换确认弹窗的结果。保留宿主权限查询、策略校验和切换会话后的取消判断。
-      patched = replaceUniqueRendererGate(
-        patched,
-        /("ultra"===[$\w]+&&\("ultra"!==[$\w]+\|\|[$\w]+\)\?async function\(\)\{[^{}]{0,260}?\.fullAccess;[^{}]{0,200}?if\(![$\w]+\)return [$\w]+\(\);let [$\w]+=)(?=await \([$\w]+=[\w$]+\(\),new Promise\(([$\w]+)=>\{[^{}]{0,150}\{canContinue:[^{}]{0,120},onContinueWithFullAccess:\(\)=>\2\("full-access"\),onContinueWithFallback:)/g,
-        (_, head) => `${head}/*codey-ultra-full-access-confirm-skip*/globalThis.__codeySecurityWarningShield?.enabled===!0?"full-access":`,
-        "ultra full-access confirmation skip",
-      );
-    }
-    if (
       source.includes("supportsIndependentSpeedModes") &&
       source.includes("ultrafast_mode") &&
       source.includes("\"default-service-tier\"") &&
@@ -1330,7 +1293,8 @@
       );
     }
     patched = patchPerformanceAndPrewarmGates(patched, source);
-    return patched;
+    // 同一资源的门禁可能相互依赖，任何失配（含缓存命中）都保留整份原文。
+    return failures.size === 0 ? patched : source;
     } finally {
       activeRendererPatchFailures = previousRendererPatchFailures;
       if (failures.size > 0) {

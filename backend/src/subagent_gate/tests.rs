@@ -3192,8 +3192,6 @@ fn root_reads_stay_open_while_children_run_but_other_tools_wait() {
         "mcp__olem__olem_explore",
         "read_file",
         "grep",
-        "mcp__codey_history__list_turns",
-        "mcp__codey_history__read_turn",
         "functions.view_image",
     ] {
         assert_eq!(

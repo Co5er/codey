@@ -138,7 +138,6 @@ export type Config = {
   }>>;
   modelAliasHistory?: Record<string, string>;
   defaultModel: string;
-  slimCodexPet: boolean;
   gpuLaunchMode: "off" | "disableGpu" | "disableGpuRasterization";
   codexLaunchProxy: string;
   /** 留空时使用 Codey 管理的 Olem。 */
@@ -150,7 +149,6 @@ export type Config = {
   subagentReasoningEffort: string;
   subagentRoles: Record<SubagentRoleId, SubagentRoleConfig>;
   miscModel: string;
-  hideFullAccessWarning: boolean;
   showAccountUsageInHeader: boolean;
 };
 

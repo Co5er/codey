@@ -480,15 +480,14 @@ pub async fn fetch_route_models(
     expected_revision: u64,
 ) -> Result<Value, String> {
     let mut timings = ModelOperationTimings::new("fetch_route_models");
-    let _provider_model_sync_guard = state.provider_model_sync_lock.lock().await;
-    timings.mark("syncLockMs");
     let config = state.config.read().await.clone();
+    ensure_route_revision(&config, expected_revision)?;
     if !config.local_router_enabled {
+        let _provider_model_sync_guard = state.provider_model_sync_lock.lock().await;
         return sync_native_current_provider_models(state, Some((route_id, expected_revision)))
             .await;
     }
     ensure_local_route_config_writable(&config)?;
-    ensure_route_revision(&config, expected_revision)?;
     let route_id = route_id.trim();
     let profile = config
         .profiles
@@ -500,68 +499,31 @@ pub async fn fetch_route_models(
         return Err("线路已禁用，不能同步模型".to_string());
     }
     profile.validate()?;
-    let provider_id = profile.provider_id().to_string();
-    let fetched_catalog = if profile.official_account {
+    let (catalog, official_entries) = if profile.official_account {
         let entries = fetch_official_route_models(state, &profile).await?;
         let catalog = provider_models::ProviderModelCatalog::from_official_models(&entries)?;
-        model_catalog::merge_account_runtime_models(codex_home(), &entries, &config.codex_app_path)
-            .map_err(|error| format!("保存官方模型目录快照失败：{error:#}"))?;
-        catalog
+        (catalog, Some(Arc::new(entries)))
     } else {
-        fetch_provider_model_catalog(profile.clone())
+        let catalog = fetch_provider_model_catalog(profile.clone())
             .await
-            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+        (catalog, None)
     };
-    let visible_fetched_models = regular_route_models(fetched_catalog.models.clone());
     timings.mark("fetchModelsMs");
-    let _config_write_guard = state.config_write_lock.lock().await;
-    timings.mark("configLockMs");
-    let mut latest = state.config.read().await.clone();
-    ensure_local_route_config_writable(&latest)?;
-    ensure_route_revision(&latest, expected_revision)?;
-    let latest_profile = latest
-        .profiles
-        .iter()
-        .find(|profile| profile.id == route_id)
-        .ok_or_else(|| "同步模型期间线路已被删除，请重试".to_string())?;
-    if latest_profile.provider_id() != provider_id {
-        return Err("同步模型期间线路接入配置已变化，请重试".to_string());
-    }
-    latest = config_with_route_catalog_sync(&latest, &profile, fetched_catalog, codex_home());
-    latest.settings_revision = latest.settings_revision.saturating_add(1);
-    let RefreshedModelState {
-        refresh: catalog_refresh,
-        model_state,
-        custom_contexts_restored,
-    } = refreshed_model_state_with_context_recovery(
-        &mut latest,
-        true,
-        crate::native_update_ui::confirm_context_recovery,
-    )
-    .await?;
-    let route_model_state = if latest.active_profile_id == route_id {
-        model_state.clone()
-    } else {
-        match model_state_for_route_async(&latest, route_id).await {
-            Ok(route_state) => route_state,
-            Err(error) => {
-                return Err(
-                    rollback_model_catalog_after_config_save_async(catalog_refresh, error).await,
-                );
-            }
-        }
+    let fetched = FetchedRouteModels {
+        profile,
+        expected_revision,
+        catalog,
+        official_entries,
     };
-    timings.mark("prepareModelsMs");
-    let latest = match save_config_to_store(state, latest).await {
-        Ok(latest) => latest,
-        Err(error) => {
-            return Err(
-                rollback_model_catalog_after_config_save_async(catalog_refresh, error).await,
-            );
-        }
-    };
-    *state.config.write().await = latest.clone();
-    drop(_config_write_guard);
+    let (latest, model_state, route_model_state, custom_contexts_restored) = fetched
+        .commit(
+            state,
+            codex_home(),
+            crate::native_update_ui::confirm_context_recovery,
+        )
+        .await?;
+    let visible_fetched_models = regular_route_models(fetched.catalog.models);
     timings.mark("saveConfigMs");
     let hot_reload = hot_reload_runtime_models(state).await;
     timings.mark("modelDeliveryMs");
@@ -581,6 +543,138 @@ pub async fn fetch_route_models(
         })),
         subagent_hot_reload,
     ))
+}
+
+struct FetchedRouteModels {
+    profile: ProviderProfile,
+    expected_revision: u64,
+    catalog: provider_models::ProviderModelCatalog,
+    official_entries: Option<Arc<Vec<Value>>>,
+}
+
+type CommittedModels = (
+    CodeyConfig,
+    model_catalog::ModelSelectionState,
+    model_catalog::ModelSelectionState,
+    bool,
+);
+
+impl FetchedRouteModels {
+    async fn commit<F, Fut>(
+        &self,
+        state: &Arc<AppState>,
+        home: &std::path::Path,
+        confirm: F,
+    ) -> Result<CommittedModels, String>
+    where
+        F: FnOnce(crate::native_update_ui::ContextRecoveryPurpose) -> Fut,
+        Fut: std::future::Future<Output = Result<bool, String>>,
+    {
+        // 失败的尝试先回滚两份目录并释放锁，再询问用户。确认后重新验证线路和修订号。
+        match self.try_commit(state, home, false).await {
+            Err(error) if error == model_catalog::CUSTOM_CONTEXT_CATALOG_UNAVAILABLE => {
+                if !confirm(crate::native_update_ui::ContextRecoveryPurpose::ModelSync).await? {
+                    return Err(error);
+                }
+                let committed = self.try_commit(state, home, true).await?;
+                error_log::record_failure(
+                    "context_recovery",
+                    "restore_custom_context_budgets_for_model_save",
+                    error,
+                    json!({"reason":"runtime_catalog_unavailable"}),
+                );
+                Ok(committed)
+            }
+            result => result,
+        }
+    }
+
+    async fn try_commit(
+        &self,
+        state: &Arc<AppState>,
+        home: &std::path::Path,
+        restore_contexts: bool,
+    ) -> Result<CommittedModels, String> {
+        let _sync = state.provider_model_sync_lock.lock().await;
+        let _write = state.config_write_lock.lock().await;
+        let latest = state.config.read().await.clone();
+        ensure_route_revision(&latest, self.expected_revision)?;
+        ensure_local_route_config_writable(&latest)?;
+        let profile = latest
+            .profiles
+            .iter()
+            .find(|profile| profile.id == self.profile.id)
+            .ok_or_else(|| "同步模型期间线路已被删除，请重试".to_string())?;
+        if profile != &self.profile || !profile.enabled {
+            return Err("同步模型期间线路接入配置已变化，请重试".to_string());
+        }
+        let mut next = config_with_route_catalog_sync(&latest, profile, self.catalog.clone(), home);
+        if restore_contexts {
+            next.model_context_by_provider.clear();
+        }
+        next.settings_revision = latest.settings_revision.saturating_add(1);
+
+        let snapshot = if let Some(entries) = &self.official_entries {
+            let entries = Arc::clone(entries);
+            let app = latest.codex_app_path.clone();
+            let home = home.to_owned();
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    let snapshot = model_catalog::account_snapshot(&home)?;
+                    model_catalog::merge_account_runtime_models(&home, &entries, &app)?;
+                    Ok::<_, anyhow::Error>(snapshot)
+                })
+                .await
+                .map_err(|error| format!("合并官方模型目录任务异常退出：{error}"))?
+                .map_err(|error| format!("保存官方模型目录快照失败：{error:#}"))?,
+            )
+        } else {
+            None
+        };
+
+        let result = async {
+            let (refresh, model_state) = refreshed_model_state_at_async(&next, home, true).await?;
+            let save = async {
+                let route_state = if next.active_profile_id == profile.id {
+                    model_state.clone()
+                } else {
+                    model_state_for_route_async(&next, &profile.id, home).await?
+                };
+                let saved = save_config_to_store(state, next).await?;
+                *state.config.write().await = saved.clone();
+                Ok((saved, model_state, route_state, restore_contexts))
+            }
+            .await;
+            match save {
+                Ok(committed) => Ok(committed),
+                Err(error) => {
+                    Err(rollback_model_catalog_after_config_save_async(refresh, error).await)
+                }
+            }
+        }
+        .await;
+        match (result, snapshot) {
+            (Err(error), Some(snapshot)) => {
+                let original = error.clone();
+                Err(tokio::task::spawn_blocking(move || {
+                    rollback_model_catalog_snapshot(snapshot, error)
+                })
+                .await
+                .unwrap_or_else(|join| format!("{original}；回滚官方模型目录任务异常退出：{join}")))
+            }
+            (result, _) => result,
+        }
+    }
+}
+
+pub(super) fn ensure_model_revision(
+    config: &CodeyConfig,
+    expected: Option<u64>,
+) -> Result<(), String> {
+    if let Some(revision) = expected {
+        ensure_route_revision(config, revision)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn ensure_route_revision(
@@ -659,6 +753,101 @@ pub(crate) fn config_with_provider_model_sync(
 mod tests {
     use super::*;
     use crate::config::{AUTH_MODE_OFFICIAL_ACCOUNT, ProviderProfile, official_profile_id};
+
+    #[tokio::test]
+    async fn stale_or_replaced_route_cannot_touch_the_shared_runtime_catalog() {
+        let home = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::with_test_store(home.path()));
+        let initial = state.config.read().await.clone();
+        let fetched = FetchedRouteModels {
+            expected_revision: initial.settings_revision,
+            profile: initial.profiles[0].clone(),
+            catalog: Default::default(),
+            official_entries: Some(Arc::new(vec![json!({"slug":"unexpected"})])),
+        };
+        for change in ["revision", "replace", "delete"] {
+            let mut next = initial.clone();
+            match change {
+                "revision" => next.settings_revision += 1,
+                "replace" => next.profiles[0].base_url = "https://new.invalid".into(),
+                _ => next.profiles.clear(),
+            }
+            *state.config.write().await = next.clone();
+            let result = fetched.try_commit(&state, home.path(), false).await;
+            assert!(result.is_err(), "{change}");
+            assert_eq!(*state.config.read().await, next);
+            assert!(!home.path().join("model-catalogs").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_route_sync_restores_shared_catalog_before_returning() {
+        let home = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::with_test_store(home.path()));
+        let mut initial = super::super::catalog_refresh::tests::config_with_custom_context();
+        initial.model_context_by_provider.clear();
+        *state.config.write().await = initial.clone();
+        let entries = vec![json!({
+            "slug":"gpt-5.6-sol", "description":"Sol", "base_instructions":"template"
+        })];
+        let fetched = FetchedRouteModels {
+            expected_revision: initial.settings_revision,
+            profile: initial.profiles[0].clone(),
+            catalog: provider_models::ProviderModelCatalog::from_official_models(&entries).unwrap(),
+            official_entries: Some(Arc::new(entries)),
+        };
+        // 将配置路径占为目录，使最终替换失败，先前写入的两份目录均须回滚。
+        std::fs::create_dir(state.store.path()).unwrap();
+        let error = fetched
+            .try_commit(&state, home.path(), false)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.contains("替换 Codey 配置失败"), "{error}");
+        assert_eq!(*state.config.read().await, initial);
+        assert!(
+            !home
+                .path()
+                .join("model-catalogs/codey-runtime-catalog.json")
+                .exists()
+        );
+        assert!(!home.path().join(model_catalog::relative_path()).exists());
+    }
+
+    #[tokio::test]
+    async fn context_confirmation_runs_unlocked_and_rechecks_revision_on_retry() {
+        let home = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::with_test_store(home.path()));
+        let initial = super::super::catalog_refresh::tests::config_with_custom_context();
+        *state.config.write().await = initial.clone();
+        let fetched = FetchedRouteModels {
+            expected_revision: initial.settings_revision,
+            profile: initial.profiles[0].clone(),
+            catalog: provider_models::ProviderModelCatalog {
+                models: vec!["gpt-5.6-sol".into()],
+                ..Default::default()
+            },
+            official_entries: None,
+        };
+        let result = fetched
+            .commit(&state, home.path(), |_| async {
+                let _sync = state.provider_model_sync_lock.try_lock().unwrap();
+                let _write = state.config_write_lock.try_lock().unwrap();
+                state.config.write().await.settings_revision += 1;
+                Ok(true)
+            })
+            .await;
+        assert!(
+            result
+                .err()
+                .is_some_and(|error| error.contains("设置已被其他操作更新"))
+        );
+        assert_eq!(
+            state.config.read().await.model_context_by_provider,
+            initial.model_context_by_provider
+        );
+        assert!(!state.store.path().exists());
+    }
 
     #[test]
     fn syncing_one_account_cannot_hide_a_model_on_another_route() {

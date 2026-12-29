@@ -115,7 +115,7 @@ async fn background_apply_skips_renderer_for_unchanged_catalog() {
     let state = state_with_runtime(&initial, &renderer).await;
     {
         let _commit = state.config_write_lock.lock().await;
-        state.config.write().await.slim_codex_pet = !initial.slim_codex_pet;
+        state.config.write().await.scope_guard = !initial.scope_guard;
         config_apply::enqueue(&state, false);
     }
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -937,7 +937,7 @@ async fn hot_reload_if_changed_skips_unrelated_config_and_reprojects_unapplied_b
 
     // 1) 无关设置变化走 hot_reload_runtime_models_locked(skip_unchanged=true) 时，不得改写指针或把 hot_reloaded 置为 true。
     let mut unrelated = initial.clone();
-    unrelated.hide_full_access_warning = !initial.hide_full_access_warning;
+    unrelated.show_account_usage_in_header = !initial.show_account_usage_in_header;
     *state.config.write().await = unrelated.clone();
     let outcome = hot_reload_runtime_models_locked(&state, true).await;
     assert!(!outcome.reloaded);

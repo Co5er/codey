@@ -62,7 +62,7 @@ function createListHarness(invoke, statsInvoke = async () => ({ queryable: true,
     const requestScopeKey = scopeKeyOf();
     const cursor = state.page === 1 ? null : state.cursors[state.page] ?? null;
     const listContext = {
-      opened: true, validRange: true, refreshRevision: state.refreshRevision,
+      validRange: true, refreshRevision: state.refreshRevision,
       filters: state.filters, requestScopeKey,
       page: state.page, pageSize: state.pageSize, cursor,
       requestRevision, listTask,
@@ -84,7 +84,7 @@ function createListHarness(invoke, statsInvoke = async () => ({ queryable: true,
       },
     };
     const statsContext = {
-      opened: true, validRange: true, refreshRevision: state.refreshRevision,
+      validRange: true, refreshRevision: state.refreshRevision,
       filters: state.filters, requestScopeKey, groupBy: state.groupBy,
       statsTask,
       setStats: (value) => { state.stats = value; },

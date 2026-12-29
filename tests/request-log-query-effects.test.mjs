@@ -63,7 +63,7 @@ test("consecutive search edits commit only the last trimmed filter and reset pag
 
 function createEffectsHarness(invoke, initial = {}) {
   const state = {
-    opened: true, validRange: true, fromUnixMs: 1, toUnixMs: 2000,
+    validRange: true, fromUnixMs: 1, toUnixMs: 2000,
     provider: "provider-a", officialAccount: "account-a", refreshRevision: 0,
     modelsCatalogNeeded: false, model: "all",
     filters: { fromUnixMs: 1, toUnixMs: 2000 }, groupBy: "model",
@@ -78,7 +78,7 @@ function createEffectsHarness(invoke, initial = {}) {
     let slot = 0;
     const requestScopeKey = `${JSON.stringify(state.filters)}:${state.refreshRevision}`;
     const context = {
-      opened: state.opened, validRange: state.validRange,
+      validRange: state.validRange,
       fromUnixMs: state.fromUnixMs, toUnixMs: state.toUnixMs,
       provider: state.provider, officialAccount: state.officialAccount,
       refreshRevision: state.refreshRevision,

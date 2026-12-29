@@ -368,6 +368,45 @@ fn usage_refresh_cools_exhausted_periods_without_a_request_and_ignores_rounding(
     assert_eq!(table.cleared[0].cleared_by, "usage");
 }
 
+#[tokio::test]
+async fn cooldown_background_writer_persists_the_latest_state_and_rearms() {
+    let _guard = MODE_TEST_LOCK.lock().await;
+    simulate_restart();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cooldown.json");
+    for expected in [true, false] {
+        with_table(|table, now| {
+            table.path = Some(path.clone());
+            if expected {
+                let mut cause = cause(quota(NOW + 60));
+                cause.until = now + 60;
+                table.record(
+                    key("kept", Channel::Codex, "default"),
+                    cause,
+                    "m",
+                    None,
+                    now,
+                );
+            } else {
+                table.clear_matching(now, "manual", |_| true);
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while lock_table().flush_scheduled {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["entries"].as_array().unwrap().len(),
+            usize::from(expected)
+        );
+    }
+    simulate_restart();
+}
+
 #[test]
 fn cooldown_file_keeps_both_deadlines_and_discards_missing_expired_and_corrupt_data() {
     let dir = tempfile::tempdir().unwrap();

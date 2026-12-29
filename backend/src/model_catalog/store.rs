@@ -106,7 +106,14 @@ pub(crate) struct CatalogSnapshot {
 }
 
 pub(crate) fn snapshot(home: &Path) -> Result<CatalogSnapshot> {
-    let path = home.join(relative_path());
+    snapshot_path(home.join(relative_path()))
+}
+
+pub(crate) fn account_snapshot(home: &Path) -> Result<CatalogSnapshot> {
+    snapshot_path(home.join(DEBUG_CATALOG_RELATIVE_PATH))
+}
+
+fn snapshot_path(path: PathBuf) -> Result<CatalogSnapshot> {
     let contents = match fs::read(&path) {
         Ok(contents) => Some(contents),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,

@@ -65,8 +65,6 @@ const INSPECT_NATIVE_HISTORY: &str = "inspect Responses history with Value";
 #[derive(Default)]
 struct NativeChecks {
     switched: bool,
-    history_text_bytes: u64,
-    handoff_unsupported: bool,
     third_party: bool,
     official: bool,
     has_reasoning: bool,
@@ -127,12 +125,6 @@ enum ToolPairingItem {
 }
 
 struct NativeField<'a> {
-    text_bytes: u64,
-    handoff_unsupported: bool,
-    contains_encrypted: bool,
-    valid_tool_shape: bool,
-    valid_text_part: bool,
-    legacy_agent_text: bool,
     state: RequestInputState,
     items: u64,
     text: Option<Cow<'a, str>>,
@@ -143,12 +135,6 @@ struct NativeField<'a> {
 impl NativeField<'_> {
     fn new(state: RequestInputState) -> Self {
         Self {
-            text_bytes: 0,
-            handoff_unsupported: false,
-            contains_encrypted: false,
-            valid_tool_shape: false,
-            valid_text_part: false,
-            legacy_agent_text: false,
             state,
             items: u64::from(matches!(
                 state,
@@ -164,8 +150,6 @@ impl NativeField<'_> {
 #[derive(Default)]
 struct NativeFieldVisitor<'a> {
     depth: u8,
-    history_item: bool,
-    message_content: bool,
     keep_text: bool,
     check_arguments: bool,
     switched: bool,
@@ -216,9 +200,6 @@ impl<'de> Visitor<'de> for NativeFieldVisitor<'_> {
             return Err(E::custom(INSPECT_NATIVE_HISTORY));
         }
         let mut field = NativeField::new(RequestInputState::String);
-        field.legacy_agent_text =
-            self.message_content && rollout_recovery::legacy_agent_instruction(text);
-        field.text_bytes = text.len() as u64;
         field.text = self.keep_text.then_some(Cow::Borrowed(text));
         Ok(field)
     }
@@ -229,9 +210,6 @@ impl<'de> Visitor<'de> for NativeFieldVisitor<'_> {
             return Err(E::custom(INSPECT_NATIVE_HISTORY));
         }
         let mut field = NativeField::new(RequestInputState::String);
-        field.legacy_agent_text =
-            self.message_content && rollout_recovery::legacy_agent_instruction(text);
-        field.text_bytes = text.len() as u64;
         field.text = self.keep_text.then(|| Cow::Owned(text.into()));
         Ok(field)
     }
@@ -240,25 +218,13 @@ impl<'de> Visitor<'de> for NativeFieldVisitor<'_> {
         mut seq: A,
     ) -> std::result::Result<Self::Value, A::Error> {
         let mut field = NativeField::new(RequestInputState::Array);
-        field.valid_tool_shape = true;
-        field.valid_text_part = true;
         let (mut saw_output, mut gap) = (false, false);
         while let Some(item) = seq.next_element_seed(NativeFieldVisitor {
             depth: self.depth + 1,
-            history_item: self.history_item && self.depth == 0,
-            message_content: self.message_content,
             checks: self.checks.as_deref_mut(),
             ..Default::default()
         })? {
             field.items += 1;
-            field.text_bytes += item.text_bytes;
-            field.handoff_unsupported |= item.handoff_unsupported;
-            field.contains_encrypted |= item.contains_encrypted;
-            field.valid_tool_shape &=
-                item.state == RequestInputState::Object && item.valid_tool_shape;
-            field.valid_text_part &=
-                item.state == RequestInputState::Object && item.valid_text_part;
-            field.legacy_agent_text |= item.legacy_agent_text;
             match item.pairing {
                 ToolPairingItem::Assistant => {
                     saw_output = false;
@@ -282,10 +248,6 @@ impl<'de> Visitor<'de> for NativeFieldVisitor<'_> {
         let mut field = NativeField::new(RequestInputState::Object);
         let (mut kind, mut role, mut id) = (None, None, None);
         let mut complex_schema = false;
-        let mut valid_tools = false;
-        let mut incomplete = false;
-        let mut invalid_declaration_field = false;
-        let (mut plain_content, mut text, mut refusal) = (false, false, false);
         while let Some(BorrowedJsonKey(key)) = map.next_key()? {
             if key.starts_with("$serde_json::private::") {
                 return Err(serde::de::Error::custom("use serde_json Value semantics"));
@@ -295,38 +257,12 @@ impl<'de> Visitor<'de> for NativeFieldVisitor<'_> {
             }
             let child = map.next_value_seed(NativeFieldVisitor {
                 depth: self.depth + 1,
-                history_item: false,
-                message_content: (self.history_item && key == "content")
-                    || (self.message_content && key == "text"),
-                keep_text: matches!(key.as_ref(), "type" | "role" | "id" | "name" | "namespace")
-                    || (self.history_item && key == "status"),
+                keep_text: matches!(key.as_ref(), "type" | "role" | "id" | "name" | "namespace"),
                 check_arguments: self.checks.is_some() && key == "arguments",
                 switched: key == "encrypted_content"
                     && self.checks.as_ref().is_some_and(|checks| checks.switched),
                 checks: self.checks.as_deref_mut(),
             })?;
-            if handoff_selection::counts_history_field(&key) {
-                field.text_bytes += child.text_bytes;
-            }
-            field.handoff_unsupported |= child.handoff_unsupported;
-            field.contains_encrypted |= key == "encrypted_content" || child.contains_encrypted;
-            field.legacy_agent_text |= child.legacy_agent_text;
-            if self.history_item {
-                invalid_declaration_field |= !portable_history::ADDITIONAL_TOOLS_FIELDS
-                    .contains(&key.as_ref())
-                    || (key == "id"
-                        && !matches!(
-                            child.state,
-                            RequestInputState::Null | RequestInputState::String
-                        ));
-            }
-            if self.history_item
-                && key == "status"
-                && child.state != RequestInputState::Null
-                && child.text.as_deref() != Some("completed")
-            {
-                incomplete = true;
-            }
             if self.checks.is_some()
                 && matches!(
                     (key.as_ref(), child.text.as_deref()),
@@ -347,15 +283,6 @@ impl<'de> Visitor<'de> for NativeFieldVisitor<'_> {
                 "type" => kind = child.text,
                 "role" => role = child.text,
                 "id" => id = child.text,
-                "text" => text = child.state == RequestInputState::String,
-                "refusal" => refusal = child.state == RequestInputState::String,
-                "content" => {
-                    plain_content = child.state == RequestInputState::String
-                        || (child.state == RequestInputState::Array && child.valid_text_part)
-                }
-                "tools" => {
-                    valid_tools = child.state == RequestInputState::Array && child.valid_tool_shape
-                }
                 "parameters" | "input_schema" => {
                     if let Some(checks) = &mut self.checks {
                         checks.third_party |= !child.plain_schema;
@@ -373,29 +300,6 @@ impl<'de> Visitor<'de> for NativeFieldVisitor<'_> {
             }
         }
         let kind = kind.as_deref();
-        field.valid_tool_shape = kind.is_some_and(|t| !t.trim().is_empty());
-        field.valid_text_part = handoff_selection::plain_text_part(kind, text, refusal);
-        if self.history_item && kind == Some("additional_tools") {
-            // Tool schemas are data, not nested Responses history items.
-            field.handoff_unsupported = invalid_declaration_field
-                || role.as_deref() != Some("developer")
-                || !valid_tools
-                || field.contains_encrypted;
-        } else if self.history_item && matches!(kind, None | Some("message")) {
-            field.handoff_unsupported |= !plain_content
-                || !matches!(
-                    role.as_deref(),
-                    Some("assistant" | "user" | "developer" | "system")
-                )
-                || (role.as_deref() == Some("assistant") && field.legacy_agent_text);
-        }
-        field.handoff_unsupported |= incomplete;
-        field.handoff_unsupported |= self.history_item
-            && kind.is_some_and(|kind| !handoff_selection::selectable_item_kind(kind));
-        field.handoff_unsupported |= matches!(
-            kind,
-            Some("input_image" | "input_audio" | "input_file" | "item_reference")
-        );
         field.plain_schema = kind == Some("object") && !complex_schema;
         if let Some(checks) = self.checks {
             let prefix = match kind {
@@ -477,15 +381,10 @@ impl<'de> Deserialize<'de> for NativeMetadata {
                         }
                         name => {
                             let field = map.next_value_seed(NativeFieldVisitor {
-                                history_item: name == "input",
                                 checks: matches!(name, "input" | "tools").then_some(&mut checks),
                                 ..Default::default()
                             })?;
                             if name == "input" {
-                                checks.history_text_bytes = field.text_bytes;
-                                checks.handoff_unsupported = field.handoff_unsupported
-                                    || field.items
-                                        > portable_history::PORTABLE_HISTORY_ITEMS as u64;
                                 summary.input_state = field.state;
                                 summary.input_items = field.items;
                             }
@@ -753,9 +652,6 @@ impl RouterServer {
         if pending.request.method == "GET" && pending.request.path == REQUEST_LOG_ICON_PATH {
             write_static_response(&mut stream, "image/png", REQUEST_LOG_ICON).await?;
             return Ok(());
-        }
-        if pending.request.path == "/mcp/history" {
-            return history_mcp::handle(self, &mut stream, pending).await;
         }
         let authorized = if let Some((token, path)) = native_inference_path(&pending.request.path) {
             let valid = pending.request.method == "POST"
@@ -1183,7 +1079,7 @@ impl RouterServer {
 
     /// Waits briefly for request-buffer budget, then reads the body under the
     /// router read timeout. Returns `None` after writing the error response.
-    pub(super) async fn read_admitted_request_body(
+    async fn read_admitted_request_body(
         &self,
         stream: &mut TcpStream,
         pending: PendingHttpRequest,
@@ -2654,71 +2550,22 @@ impl RouterServer {
             None => None,
         };
         if let Some(attempt) = portable_attempt.as_mut() {
-            let local =
-                (snapshot.portable_handoff_v2 || attempt.plain_only).then_some(LocalHandoff {
-                    budget: snapshot.portable_handoff_budget_tokens,
-                    token: &self.token,
-                });
-            if local.is_some()
-                && downstream_websocket
-                && responses_previous_response_id(&body).is_some()
-                && let Some(source) = previous_binding.as_ref()
-            {
-                // Resolve only a continuation belonging to the ticket's source, on this socket.
-                let restored = if ProtocolBridge::from_upstream_protocol(attempt.source.protocol)
-                    == ProtocolBridge::NativeResponses
-                {
-                    let requested = body["model"].take();
-                    body["model"] = Value::String(attempt.model.clone());
-                    let restored =
-                        downstream.restore_native_account_switch_context(source, &mut body);
-                    body["model"] = requested;
-                    restored
-                } else {
-                    downstream.prepare_adapted_response_context(&mut body)
-                };
-                if let Ok(true) = restored {
-                    encoded_body = None;
-                    body_mutated = true;
-                }
-            }
             let cache = self
                 .portable_history_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .snapshot();
-            let mut hot = if let Some(local) = local {
-                attempt.prepare_local_handoff(
-                    local,
-                    &body,
-                    &cache,
-                    portable_target_metadata.as_ref(),
-                    &request._body_budget_permit,
-                    &self.request_body_budget,
-                )
-            } else {
-                attempt.prepare_target(
-                    &mut body,
-                    &cache,
-                    portable_target_metadata.as_ref(),
-                    &mut request._body_budget_permit,
-                    &self.request_body_budget,
-                )
-            };
+            let hot = attempt.prepare_target(
+                &mut body,
+                &cache,
+                portable_target_metadata.as_ref(),
+                &mut request._body_budget_permit,
+                &self.request_body_budget,
+            );
             drop(cache);
             let mut path = "hot";
-            let mut selected = None;
-            let mut local_rejection = None;
             let mut status = match hot {
-                TargetPreparation::Local(ref mut response) => {
-                    selected = Some(response.take());
-                    "local"
-                }
                 TargetPreparation::Prepared => "prepared",
-                TargetPreparation::LocalRejected(reason) => {
-                    local_rejection = Some(reason);
-                    "rejected"
-                }
                 TargetPreparation::Rejected => "rejected",
                 TargetPreparation::CacheMiss { .. } => "cache_miss",
             };
@@ -2751,31 +2598,7 @@ impl RouterServer {
                 .await;
                 match outcome {
                     rollout_recovery::RolloutRecoveryOutcome::Recovered(restoration) => {
-                        if let Some(local) = local {
-                            match attempt.select_restored_handoff(
-                                local,
-                                restoration,
-                                input_limit,
-                                &request._body_budget_permit,
-                                &self.request_body_budget,
-                            ) {
-                                Ok(response) => selected = Some(response),
-                                Err(reason) => {
-                                    let window = PortableAttempt::effective_window(
-                                        portable_target_metadata.as_ref(),
-                                    )
-                                    .unwrap_or(input_limit);
-                                    local_rejection = Some(
-                                        reason.with_reserve(window.saturating_sub(input_limit)),
-                                    );
-                                }
-                            }
-                            status = if selected.is_some() {
-                                "local"
-                            } else {
-                                "rejected"
-                            };
-                        } else if let Some(restored) = attempt.prepare_target_with_restoration(
+                        if let Some(restored) = attempt.prepare_target_with_restoration(
                             restoration,
                             input_limit,
                             &mut request._body_budget_permit,
@@ -2795,36 +2618,8 @@ impl RouterServer {
             }
             let _ = codey_runtime_core::diagnostic_log::append_diagnostic_log(
                 "router.portable_handoff",
-                json!({"path":path, "outcome":status, "reason":unavailable, "local_rejection":local_rejection}),
+                json!({"path":path, "outcome":status, "reason":unavailable}),
             );
-            if let Some(mut response) = selected {
-                route_decision.reason =
-                    crate::route_request_log::RouteDecisionReason::PortableTargetHandoff;
-                route_decision.candidate_count = 1;
-                if let Some(probe) = decision_probe {
-                    probe.record_route_decision(route_decision);
-                }
-                if request_kind == ResponsesRequestKind::Compact {
-                    response["object"] = "response.compaction".into();
-                }
-                if downstream_websocket
-                    || (request_kind == ResponsesRequestKind::Create && body["stream"] == true)
-                {
-                    write_local_handoff_as_events(downstream, &response).await?;
-                } else {
-                    downstream.write_json(200, &response).await?;
-                }
-                attempt.complete();
-                return Ok(());
-            }
-            if attempt.plain_only {
-                let reason = local_rejection
-                    .unwrap_or_else(|| handoff_selection::Rejection::new("history_changed", 0));
-                attempt.reject_plain(reason);
-                return downstream
-                    .write_error(409, "portable_handoff_rejected", reason.message(), None)
-                    .await;
-            }
             if attempt.uses_target {
                 body_mutated = true;
                 encoded_body = None;
@@ -2976,14 +2771,6 @@ impl RouterServer {
         // A return from automatic failover uses the destination's issuer history.
         let leaving_failover = replays_official_history && previous_failover;
         let official_account_switch = replays_official_history && !previous_failover;
-        let verify_replay = snapshot.portable_handoff_v2
-            && (official_account_switch
-                || (!compacting
-                    && previous_binding.as_ref().is_some_and(|binding| {
-                        binding.provider_id == resolved.provider_id
-                            && binding.context_config == Some(resolved.route.context_config)
-                            && !model_id::equal(&binding.upstream_model, &resolved.upstream_model)
-                    })));
         if model != resolved.upstream_model {
             body.as_object_mut()
                 .expect("validated Responses body must remain an object")
@@ -3291,21 +3078,6 @@ impl RouterServer {
         // Only a full, restored request can establish portability. An unresolved
         // previous_response_id carries history that is absent from this input.
         let history_portable = portable_compaction::resolved_history_portability(&body);
-        let incremental_history = responses_previous_response_id(&body).is_some();
-        let observed_history = (snapshot.portable_handoff_v2 && !compacting).then(|| {
-            metadata.projection.as_ref().map_or_else(
-                || {
-                    (
-                        handoff_selection::history_text_bytes(&body["input"]),
-                        !handoff_selection::selectable_history(
-                            input_items(&body),
-                            incremental_history,
-                        ),
-                    )
-                },
-                |(_, checks)| (checks.history_text_bytes, checks.handoff_unsupported),
-            )
-        });
         let discard_opaque_reasoning =
             (route_changed && !official_account_switch) || restoring_adapted_history;
         let own_only = resolved.route.official_account
@@ -3475,10 +3247,7 @@ impl RouterServer {
             let refresh_session_binding = !subagent_request
                 && incoming_header(&request, "x-codex-parent-thread-id").is_none()
                 && (route_hint.is_some() || incoming_header(&request, "thread-id").is_none());
-            if failover.defers_binding(refresh_session_binding)
-                || native_compaction
-                || verify_replay
-            {
+            if failover.defers_binding(refresh_session_binding) || native_compaction {
                 native_compaction_binding = Some(PendingNativeCompactionBinding::prepare(
                     &self.bindings,
                     &binding_keys,
@@ -3486,19 +3255,16 @@ impl RouterServer {
                     refresh_session_binding,
                 ));
             } else {
-                let mut bindings = self
-                    .bindings
+                self.bindings
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                bindings.remember_with_handoff_size(
-                    &binding_keys,
-                    &resolved,
-                    refresh_session_binding,
-                    false,
-                    history_portable,
-                    observed_history,
-                    incremental_history,
-                );
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remember_resolved(
+                        &binding_keys,
+                        &resolved,
+                        refresh_session_binding,
+                        false,
+                        history_portable,
+                    );
             }
         }
         let cache_key_deleted = resolved
@@ -3532,7 +3298,6 @@ impl RouterServer {
             status: None,
             error: None,
         };
-        let mut replay_history_rejected = false;
         // 重试只留下还没写进首次请求的摘要。没有摘要时不保留这份列表。
         let chat_reasoning_summaries = (matches!(
             bridge,
@@ -3872,14 +3637,6 @@ impl RouterServer {
         ).await? else {
             return Ok(());
         };
-        if verify_replay
-            && let ReceivedHttpResponse::Rejected { head, body } = &received
-            && (400..500).contains(&head.status)
-            && let Ok(error) = serde_json::from_slice::<Value>(body) {
-            replay_history_rejected = is_context_length_error(&error)
-                || matches!(error.pointer("/error/code").and_then(Value::as_str),
-                    Some("invalid_encrypted_content" | "invalid_encrypted_output"));
-        }
         let portable_checkpoint = if native_compaction && failover_route.is_some() {
             failover.take_compaction_checkpoint()
         } else {
@@ -3929,50 +3686,16 @@ impl RouterServer {
             && observed
                 .status
                 .is_some_and(|status| (200..300).contains(&status))
-            && let Some(binding) = native_compaction_binding.take()
+            && let Some(binding) = native_compaction_binding
         {
             failover.commit_binding(
                 binding,
                 &resolved,
                 native_compaction,
                 history_portable,
-                observed_history,
-                incremental_history,
                 &self.bindings,
                 &binding_keys,
             );
-        } else if native_compaction_binding.is_some()
-            && verify_replay
-            && !failover.switched()
-            && (replay_history_rejected
-                || matches!(
-                    observed.error.as_deref(),
-                    Some(
-                        "invalid_encrypted_content"
-                            | "invalid_encrypted_output"
-                            | "context_length_exceeded"
-                    )
-                ))
-            && let (Some(source), Some(key)) = (&previous_binding, portable_request_key(&request))
-        {
-            let mut bindings = self
-                .bindings
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if bindings
-                .routes
-                .get(&key)
-                .is_some_and(|b| b.generation == source.generation)
-            {
-                bindings
-                    .handoff_history
-                    .entry(key)
-                    .or_default()
-                    .rejected_target = Some(handoff_selection::HandoffTarget::new(
-                    &resolved.route,
-                    &resolved.upstream_model,
-                ));
-            }
         }
         result
     }
@@ -4254,106 +3977,6 @@ mod native_metadata_tests {
             assert_eq!(
                 result.map_err(|e| e.to_string()),
                 serde_json::from_slice::<Value>(wire).map_err(|e| e.to_string())
-            );
-        }
-    }
-
-    #[test]
-    fn handoff_selection_projected_tool_declarations_match_full_validation() {
-        for (declaration, valid) in [
-            (
-                json!({"type":"additional_tools","role":"developer","tools":[]}),
-                true,
-            ),
-            (
-                json!({"type":"additional_tools","role":"developer","tools":[{"type":"namespace","name":"lib","tools":[{"type":"custom","name":"patch"}]}]}),
-                true,
-            ),
-            (
-                json!({"type":"additional_tools","role":"user","tools":[]}),
-                false,
-            ),
-            (json!({"type":"additional_tools","tools":[]}), false),
-            (
-                json!({"type":"additional_tools","role":"developer","tools":{}}),
-                false,
-            ),
-            (json!({"type":"additional_tools","role":"developer"}), false),
-            (
-                json!({"type":"additional_tools","role":"developer","tools":[{}]}),
-                false,
-            ),
-            (
-                json!({"type":"additional_tools","role":"developer","tools":[{"type":"  "}]}),
-                false,
-            ),
-            (
-                json!({"type":"additional_tools","role":"developer","tools":[{"type":"function","parameters":{"encrypted_content":null}}]}),
-                false,
-            ),
-            (
-                json!({"type":"additional_tools","role":"developer","tools":[],"encrypted_content":"opaque"}),
-                false,
-            ),
-            (
-                json!({"type":"additional_tools","role":"developer","tools":[],"status":"in_progress"}),
-                false,
-            ),
-            (
-                json!({"type":"additional_tools","role":"developer","tools":[],"future":true}),
-                false,
-            ),
-            (
-                json!({"type":"additional_tools","role":"developer","tools":[],"id":17}),
-                false,
-            ),
-            (
-                json!({"type":"additional_tools","role":"developer","tools":[],"id":"at_1","status":"completed"}),
-                true,
-            ),
-            (
-                json!({"type":"additional_tools","role":"developer","tools":[],"id":null,"status":null}),
-                true,
-            ),
-            (
-                json!({"role":"user","content":[{"type":"future_part","text":"visible"}]}),
-                false,
-            ),
-            (
-                json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"},{"type":"audio_transcript","text":"words"}]}),
-                false,
-            ),
-            (
-                json!({"role":"assistant","content":[{"type":"output_text","text":6}]}),
-                false,
-            ),
-            (
-                json!({"role":"assistant","content":[{"type":"refusal","refusal":"declined"}]}),
-                true,
-            ),
-            (
-                json!({"role":"assistant","content":[{"type":"output_text","text":r#"{"author":"a","recipient":"b","trigger_turn":1}"#}]}),
-                false,
-            ),
-            (
-                json!({"role":"user","content":r#"{"author":"a","recipient":"b","trigger_turn":1}"#}),
-                true,
-            ),
-        ] {
-            for input in [declaration.clone(), json!([declaration])] {
-                let body = json!({"input":input});
-                let projected: NativeMetadata =
-                    serde_json::from_slice(&serde_json::to_vec(&body).unwrap()).unwrap();
-                assert_eq!(projected.checks.handoff_unsupported, !valid, "{body}");
-                assert_eq!(
-                    handoff_selection::selectable_history(input_items(&body), false),
-                    valid
-                );
-            }
-            let body = json!({"input":[declaration,{"role":"user","content":"task"}]});
-            assert_eq!(
-                handoff_selection::select(&body, 8192, 2048, "t", 0, "key", "m").is_ok(),
-                valid
             );
         }
     }

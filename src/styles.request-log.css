@@ -76,35 +76,6 @@
   .request-log-health-dot.is-warning { animation: none; }
 }
 
-/* 普通标签与请求状态沿用配置页配色。 */
-:is(.request-log-workspace, .request-log-drawer) .chip--accent.chip--soft {
-  color: var(--codey-blue);
-  background: var(--codey-blue-soft);
-}
-
-:is(.request-log-workspace, .request-log-drawer) .chip--success.chip--soft {
-  color: var(--codey-green);
-  background: var(--codey-green-soft);
-}
-
-:is(.request-log-workspace, .request-log-drawer) .chip--danger.chip--soft {
-  color: var(--codey-red);
-  background: var(--codey-red-soft);
-}
-
-:is(.request-log-workspace, .request-log-drawer) .chip--warning.chip--soft {
-  color: var(--codey-amber);
-  background: var(--codey-amber-soft);
-}
-
-:is(.request-log-workspace, .request-log-drawer) .chip--secondary {
-  color: var(--codey-muted);
-  background: var(--codey-control-fill);
-}
-
-.request-log-status .tabs__tab[data-selected="true"] { color: var(--codey-blue); }
-.request-log-status .tabs__indicator { background: var(--codey-nav-active); box-shadow: none; }
-
 /* 概览指标：图标 + 标签 + 等宽读数 + 说明行。 */
 .request-log-summary {
   display: grid;
@@ -227,7 +198,6 @@
   gap: 10px 16px;
 }
 .request-log-search { display: flex; flex: 1 1 360px; align-items: center; gap: 8px; min-width: 260px; max-width: 560px; }
-.request-log-search .input-group__input { min-width: 0; }
 .request-log-facets { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .request-log-tab-label { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 

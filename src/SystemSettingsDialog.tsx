@@ -16,12 +16,15 @@ import {
 import {
   Badge,
   Button,
+  Checkbox,
   Select,
   Tooltip,
 } from "./components/ui";
 import { SettingsPageHeader } from "./SettingsPageHeader";
+import { HIDEABLE_SETTINGS_PAGES } from "./SettingsLayout";
 import type { Config } from "./App.types";
 import { useAppearance } from "./AppearanceProvider";
+import { setHiddenNavPages, useNavPreferences, withNavPageHidden } from "./navPreferences";
 import {
   CONSOLE_ACCENTS,
   CONSOLE_FONTS,
@@ -79,6 +82,7 @@ function SystemSettingsPageComponent({
   const [copied, setCopied] = useState(false);
   const [highlightUpdates, setHighlightUpdates] = useState(false);
   const { preferences, setPreferences, saved, accent = DEFAULT_ACCENT, setAccent } = useAppearance();
+  const { hiddenPages, saved: navigationSaved } = useNavPreferences();
   const pathCopyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const highlightTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const updatesSectionRef = useRef<HTMLElement | null>(null);
@@ -122,6 +126,7 @@ function SystemSettingsPageComponent({
   const handleResetAppearance = () => {
     setPreferences(DEFAULT_APPEARANCE);
     setAccent?.(DEFAULT_ACCENT);
+    setHiddenNavPages([]);
   };
 
   const updateActionLabel = isInstallingUpdate
@@ -151,7 +156,7 @@ function SystemSettingsPageComponent({
         id="system-title"
         title="系统设置"
         icon={<IconSettings size={15} />}
-        description="调整界面字体与主题色，查看版本和路径，管理配置维护与更新策略。"
+        description="调整界面字体、主题色与侧栏页面，查看版本和路径，管理配置维护与更新策略。"
       />
 
       <div className="system-settings-grid">
@@ -236,8 +241,26 @@ function SystemSettingsPageComponent({
             </div>
           )}
 
+          <div className="system-settings-option">
+            <div className="system-settings-option-text">
+              <span className="system-settings-option-label" id="codey-console-hidden-nav">隐藏侧栏页面</span>
+              <p className="system-settings-option-desc">勾选后从侧栏隐藏不常用的页面，取消勾选即恢复；其余页面始终显示。</p>
+            </div>
+            <div className="system-settings-nav-group" role="group" aria-labelledby="codey-console-hidden-nav">
+              {HIDEABLE_SETTINGS_PAGES.map((page) => (
+                <Checkbox
+                  key={page.id}
+                  checked={hiddenPages.includes(page.id)}
+                  label={page.title}
+                  onCheckedChange={(checked) =>
+                    setHiddenNavPages(withNavPageHidden(hiddenPages, page.id, checked === true))}
+                />
+              ))}
+            </div>
+          </div>
+
           <p className="system-settings-footnote" role="status">
-            {saved ? "已自动保存，仅影响 Codey 控制台及其弹窗。" : "当前无法保存偏好，本次调整仍然生效。"}
+            {saved && navigationSaved ? "已自动保存，仅影响 Codey 控制台及其弹窗。" : "当前无法保存偏好，本次调整仍然生效。"}
           </p>
         </section>
 

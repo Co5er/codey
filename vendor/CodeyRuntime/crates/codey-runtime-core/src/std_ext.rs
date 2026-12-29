@@ -493,11 +493,7 @@ pub mod semver {
 
     impl PartialEq for Version {
         fn eq(&self, other: &Self) -> bool {
-            self.major == other.major
-                && self.minor == other.minor
-                && self.patch == other.patch
-                && self.pre == other.pre
-                && self.build == other.build
+            self.cmp(other) == Ordering::Equal
         }
     }
 
@@ -1648,6 +1644,10 @@ mod tests {
         assert!(v2 < v3);
         assert!(!v1.pre.is_empty());
         assert!(v3.pre.is_empty());
+        let build = Version::parse("1.2.3+build-42").unwrap();
+        assert_eq!(v3, build);
+        assert_eq!(v3.cmp(&build), std::cmp::Ordering::Equal);
+        assert_eq!(build.to_string(), "1.2.3+build-42");
         assert!(Version::parse("01.2.3").is_err());
     }
 

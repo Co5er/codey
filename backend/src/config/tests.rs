@@ -13,55 +13,21 @@ fn named_config(name: &str) -> CodeyConfig {
 }
 
 #[test]
-fn portable_handoff_defaults_clamp_and_round_trip_to_snapshot() {
-    let old: CodeyConfig = serde_json::from_value(serde_json::json!({})).unwrap();
-    assert!(!old.portable_handoff_v2);
-    assert_eq!(
-        (
-            old.portable_handoff_threshold_tokens,
-            old.portable_handoff_budget_tokens
-        ),
-        (32_768, 16_384)
-    );
-    for (n, expected) in [
-        (0, (4_096, 1_024)),
-        (8192, (8192, 8192)),
-        (u64::MAX, (262_144, 65_536)),
-    ] {
-        let config: CodeyConfig = serde_json::from_value(serde_json::json!({
-            "portableHandoffV2":true, "portableHandoffThresholdTokens":n, "portableHandoffBudgetTokens":n
-        })).unwrap();
-        assert_eq!(
-            (
-                config.portable_handoff_threshold_tokens,
-                config.portable_handoff_budget_tokens
-            ),
-            expected
-        );
-        let saved = serde_json::to_value(&config).unwrap();
-        assert_eq!(saved["portableHandoffBudgetTokens"], expected.1);
-        let raw = CodeyConfig {
-            portable_handoff_threshold_tokens: n,
-            portable_handoff_budget_tokens: n,
-            ..config
-        };
-        let normalized = raw.clone().normalize();
-        assert_eq!(
-            (
-                normalized.portable_handoff_threshold_tokens,
-                normalized.portable_handoff_budget_tokens
-            ),
-            expected
-        );
-        let snapshot = local_router::RouterSnapshot::from_config(&raw);
-        assert!(snapshot.portable_handoff_v2);
-        assert_eq!(
-            (
-                snapshot.portable_handoff_threshold_tokens,
-                snapshot.portable_handoff_budget_tokens
-            ),
-            expected
-        );
+fn retired_settings_are_ignored_on_load_and_never_written_back() {
+    let legacy = serde_json::json!({
+        "releaseAdminUrl":"https://retired.invalid", "releaseBuildId":"old",
+        "portableHandoffV2":true, "portableHandoffThresholdTokens":1,
+        "portableHandoffBudgetTokens":1, "slimCodexPet":true, "hideFullAccessWarning":true,
+    });
+    let mut input = legacy.clone();
+    input["settingsRevision"] = 37.into();
+    let config = serde_json::from_value::<CodeyConfig>(input)
+        .unwrap()
+        .normalize();
+    assert_eq!(config.settings_revision, 37);
+    let saved = serde_json::to_value(&config).unwrap();
+    for name in legacy.as_object().unwrap().keys() {
+        assert!(saved.get(name).is_none(), "{name}");
     }
 }
 
@@ -1925,71 +1891,6 @@ fn update_manifest_url_requires_an_explicit_build_source() {
 }
 
 #[test]
-fn release_admin_url_is_empty_without_a_release_build_identity() {
-    // 开发构建与测试一律不登记发布管理服务，正式构建也要构建标识和服务地址齐全。
-    for release_build in [false, true] {
-        assert_eq!(
-            release_admin_url_for(release_build, None, Some("https://admin.example.com")),
-            ""
-        );
-        assert_eq!(
-            release_admin_url_for(
-                release_build,
-                Some("   "),
-                Some("https://admin.example.com")
-            ),
-            ""
-        );
-        assert_eq!(
-            release_admin_url_for(release_build, Some("build_1"), None),
-            ""
-        );
-        assert_eq!(
-            release_admin_url_for(release_build, Some("build_1"), Some("  ")),
-            ""
-        );
-    }
-    assert_eq!(
-        release_admin_url_for(false, Some("build_1"), Some("https://admin.example.com")),
-        ""
-    );
-    assert_eq!(
-        release_admin_url_for(
-            true,
-            Some(" build_1 "),
-            Some(" https://admin.example.com/ ")
-        ),
-        "https://admin.example.com"
-    );
-}
-
-#[test]
-fn local_builds_have_no_release_build_id_or_admin_url() {
-    assert_eq!(release_build_id(), None);
-    assert_eq!(default_release_admin_url(), "");
-}
-
-#[test]
-fn pet_slim_mode_defaults_to_enabled_for_existing_configs() {
-    let config = serde_json::from_str::<CodeyConfig>(r#"{"activeProfileId":"","profiles":[]}"#)
-        .unwrap()
-        .normalize();
-
-    assert!(config.slim_codex_pet);
-}
-
-#[test]
-fn pet_slim_mode_can_be_disabled_explicitly() {
-    let config = serde_json::from_str::<CodeyConfig>(
-        r#"{"activeProfileId":"","profiles":[],"slimCodexPet":false}"#,
-    )
-    .unwrap()
-    .normalize();
-
-    assert!(!config.slim_codex_pet);
-}
-
-#[test]
 fn gpu_launch_mode_defaults_to_off() {
     let config = serde_json::from_str::<CodeyConfig>(r#"{"activeProfileId":"","profiles":[]}"#)
         .unwrap()
@@ -2334,15 +2235,6 @@ fn subagent_config_is_global_and_obsolete_provider_entries_are_ignored() {
     .normalize();
     assert_eq!(obsolete.subagent_model, "global-model");
     assert!(serde_json::to_value(obsolete).unwrap()["subagentConfigByProvider"].is_null());
-}
-
-#[test]
-fn full_access_warning_shield_defaults_to_disabled_for_existing_configs() {
-    let config = serde_json::from_str::<CodeyConfig>(r#"{"activeProfileId":"","profiles":[]}"#)
-        .unwrap()
-        .normalize();
-
-    assert!(!config.hide_full_access_warning);
 }
 
 #[test]

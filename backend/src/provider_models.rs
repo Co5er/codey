@@ -28,7 +28,7 @@ static PROXY_CLIENTS: LazyLock<ModelProxyClientCache> = LazyLock::new(Mutex::def
 pub(crate) const MAX_PROVIDER_MODELS: usize = 10_000;
 pub(crate) const MAX_PROVIDER_MODEL_ID_BYTES: usize = 512;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct ProviderModelCatalog {
     pub(crate) models: Vec<String>,
     pub(crate) speed_tiers: BTreeMap<String, ModelSpeedTiers>,

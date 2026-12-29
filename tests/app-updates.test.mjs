@@ -508,6 +508,88 @@ test("不检查策略的手动检查不接受实验版", async () => {
   assert.match(fixture.render().updateResult.text, /仅检查稳定版/);
 });
 
+test("预发布判定遵循 Semver：只看构建元数据之前的预发布段", () => {
+  const exports = {};
+  new Function("require", "exports", "window", compiled)(() => ({}), exports, {});
+  const { isPrereleaseVersion } = exports;
+  for (const version of [
+    "1.2.0-beta.1", "1.2.0-rc.1", "1.2.0-0", "v1.2.0-alpha", "1.2.0-beta.1+build.5",
+    // 预发布标识自身可以带连字符，构建元数据也可以同时带。
+    "1.2.0-x-y-z.1", "1.2.0-rc.1+exp.sha-5114f85",
+  ]) {
+    assert.equal(isPrereleaseVersion(version), true, version);
+  }
+  for (const version of [
+    "1.2.0", "v1.2.0", "10.20.30",
+    // `+` 之后是构建元数据：其中的连字符与预发布无关。
+    "1.2.0+build-5", "1.2.0+20261230-nightly", "1.2.0+exp.sha-5114f85", "1.2.0+-", "1.2.0+a-b+c-d",
+  ]) {
+    assert.equal(isPrereleaseVersion(version), false, version);
+  }
+});
+
+for (const policy of ["stable", "off"]) {
+  test(`${policy} 策略的手动检查接受带连字符构建元数据的稳定版，仍拒绝预发布版`, async () => {
+    const stable = harness(false);
+    let confirmation = null;
+    stable.options.setConfirmation = value => { confirmation = typeof value === "function" ? value(confirmation) : value; };
+    stable.options.codeyUpdatePolicy = policy;
+    stable.render();
+    const asset = { fileName: "Codey-1.2.0.dmg", size: 1024, sha256: "a".repeat(64) };
+    const build = { ...available, latestVersion: "1.2.0+build-5", selectedAsset: asset };
+    const checking = stable.render().checkForUpdates();
+    stable.requests[0].resolve(build);
+    await checking;
+    assert.deepEqual(stable.render().updateCheck, build, "构建元数据里的连字符不能把稳定版挡在外面");
+    assert.equal(stable.render().updateResult.tone, "success");
+    assert.equal(confirmation?.action, "download-update");
+    // 下载与安装沿用同一判定，不会在后续步骤被当成预发布版丢弃。
+    confirmation.run();
+    assert.equal(stable.requests[1].command, "download_update");
+    assert.deepEqual(stable.requests[1].args, { expectedVersion: "1.2.0+build-5", expectedPolicyId: null });
+    stable.requests[1].resolve({ latestVersion: "1.2.0+build-5", filePath: "/updates/Codey-1.2.0.dmg", fileName: asset.fileName, size: 1024 });
+    await settle();
+    assert.equal(confirmation?.action, "install-update");
+
+    const prerelease = harness(false);
+    let prereleaseConfirmation = null;
+    prerelease.options.setConfirmation = value => { prereleaseConfirmation = typeof value === "function" ? value(prereleaseConfirmation) : value; };
+    prerelease.options.codeyUpdatePolicy = policy;
+    prerelease.render();
+    const rejecting = prerelease.render().checkForUpdates();
+    prerelease.requests[0].resolve({ ...available, latestVersion: "1.2.0-rc.1+build-5", selectedAsset: asset });
+    await rejecting;
+    assert.equal(prerelease.render().updateCheck, null);
+    assert.equal(prereleaseConfirmation, null);
+    assert.match(prerelease.render().updateResult.text, /仅检查稳定版/);
+  });
+}
+
+test("其他窗口广播的更新按同一规则过滤：稳定版采纳带构建元数据的版本，忽略预发布版", () => {
+  const announce = (fixture, latestVersion) => {
+    const detail = { ...available, latestVersion };
+    fixture.window.dispatchEvent(Object.assign(new Event("codey-update-availability-changed"), { detail }));
+    return detail;
+  };
+  const stable = harness(false);
+  announce(stable, "1.3.0-rc.1");
+  assert.equal(stable.render().updateCheck, null, "稳定版策略忽略预发布版");
+  const build = announce(stable, "1.3.0+build-7");
+  assert.deepEqual(stable.render().updateCheck, build, "构建元数据里的连字符不影响采纳");
+
+  const experimental = harness(false);
+  experimental.options.codeyUpdatePolicy = "experimental";
+  experimental.render();
+  const candidate = announce(experimental, "1.3.0-rc.1");
+  assert.deepEqual(experimental.render().updateCheck, candidate, "实验版策略照常采纳预发布版");
+
+  const off = harness(false);
+  off.options.codeyUpdatePolicy = "off";
+  off.render();
+  announce(off, "1.3.0+build-7");
+  assert.equal(off.render().updateCheck, null, "不检查策略不采纳自动发现的更新");
+});
+
 test("切换频道丢弃进行中的旧请求并清除已发现的更新", async () => {
   const fixture = harness(false);
   const checking = fixture.render().checkForUpdates();

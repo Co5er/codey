@@ -13,7 +13,6 @@
 
 mod anchors;
 mod cache;
-mod startup;
 #[cfg(test)]
 mod tests;
 
@@ -41,10 +40,6 @@ const RENDERER_ASSET_PATCH_SCRIPT: &str = include_str!("renderer_asset_patch.js"
 const NUMERIC_ASSET_URL_PATTERN: &str = "app://*/assets/?*.js*";
 /// 带内容哈希的样式表资源；扫描未完成时宽匹配，请求处理时按哈希名严格筛选。
 const CSS_ASSET_URL_PATTERN: &str = "app://*/assets/*.css*";
-/// 宠物精灵图。rspack 构建保留可读文件名，按宠物 id 前缀识别；只在关闭宠物时拦截。
-const PET_SPRITE_URL_PATTERN: &str = "app://*/assets/*-spritesheet-v*.webp*";
-/// 未选择过宠物时 Codex 使用的内置形象。
-const DEFAULT_AVATAR_ID: &str = "codex";
 /// 等 Codex 调试端点就绪的总预算；超时后由下一次注入重新拉起服务。
 const CONNECT_BUDGET: Duration = Duration::from_secs(60);
 /// 端点未就绪时的重连间隔：主窗口通常在端点出现后数百毫秒内导航，间隔要短。
@@ -76,35 +71,16 @@ pub(crate) fn renderer_asset_patch_document_script() -> &'static str {
 
 struct ServiceHandle {
     debug_port: u16,
-    disable_pet: bool,
-    paths: Option<CodexPaths>,
+    app_dir: Option<PathBuf>,
     context: Arc<ServiceContext>,
     task: tokio::task::JoinHandle<()>,
 }
 
-/// 本次启动的 Codex 安装目录与数据目录：前者用于离线扫描前端资源，后者用于
-/// 读取当前选中的宠物。
-#[derive(Clone, Debug)]
-pub(crate) struct CodexPaths {
-    pub(crate) app_dir: PathBuf,
-    pub(crate) codex_home: PathBuf,
-}
-
 /// Codex 启动前调用：替换旧服务，从端点一出现就开始挂载页面。
-pub(crate) fn start_service(debug_port: u16, disable_pet: bool, paths: Option<CodexPaths>) {
-    replace_service(debug_port, disable_pet, paths, true);
-}
-
-fn replace_service(
-    debug_port: u16,
-    disable_pet: bool,
-    paths: Option<CodexPaths>,
-    cold_start: bool,
-) {
-    let mut context = ServiceContext::new(disable_pet, default_cache_dir());
-    context.startup_animation = cold_start;
-    if let Some(paths) = &paths {
-        context.start_asset_scan(paths);
+pub(crate) fn start_service(debug_port: u16, app_dir: Option<PathBuf>) {
+    let mut context = ServiceContext::new(default_cache_dir());
+    if let Some(dir) = &app_dir {
+        context.start_asset_scan(dir.clone());
     }
     let context = Arc::new(context);
     let task = tokio::spawn(run_service(debug_port, context.clone()));
@@ -113,8 +89,7 @@ fn replace_service(
         .expect("patch service slot poisoned")
         .replace(ServiceHandle {
             debug_port,
-            disable_pet,
-            paths,
+            app_dir,
             context,
             task,
         });
@@ -125,21 +100,19 @@ fn replace_service(
 
 /// 注入路径调用：同一端口的服务仍在运行时什么都不做；重启时沿用上次启动
 /// 登记的 Codex 路径。
-pub(crate) fn ensure_service(debug_port: u16, disable_pet: bool) {
+pub(crate) fn ensure_service(debug_port: u16) {
     let (running, paths) = {
         let slot = service_slot().lock().expect("patch service slot poisoned");
         let service = slot.as_ref();
         (
             service.is_some_and(|service| {
-                service.debug_port == debug_port
-                    && service.disable_pet == disable_pet
-                    && !service.task.is_finished()
+                service.debug_port == debug_port && !service.task.is_finished()
             }),
-            service.and_then(|service| service.paths.clone()),
+            service.and_then(|service| service.app_dir.clone()),
         )
     };
     if !running {
-        replace_service(debug_port, disable_pet, paths, false);
+        start_service(debug_port, paths);
     }
 }
 
@@ -159,10 +132,8 @@ pub(crate) struct PageStats {
     pub(crate) patched: u64,
     pub(crate) cache_hits: u64,
     pub(crate) skipped: u64,
-    /// 补丁执行期上报失配/失败门禁的次数（含部分成功块，禁止写入持久化缓存）。
+    /// 失配门禁次数。含失配的资源只放行原响应，不写入缓存。
     pub(crate) failed_gates: u64,
-    /// 关闭宠物时拦下的未选中宠物精灵图。
-    pub(crate) blocked: u64,
 }
 
 struct PageEntry {
@@ -174,44 +145,27 @@ struct PageEntry {
 
 type PendingAssetScan = tokio::task::JoinHandle<Result<crate::renderer_asset_scan::ScanOutcome>>;
 
-struct CachedSelectedPet {
-    home: PathBuf,
-    stamp: crate::pet_slim_patch::GlobalStateStamp,
-    pet_id: String,
-}
-
 struct ServiceContext {
     install_script: Arc<str>,
     /// 当前拦截规则。离线扫描完成后换成精确地址，并下发给已挂上的页面。
     patterns: Mutex<Value>,
-    disable_pet: bool,
-    /// Codex 数据目录；读取当前选中的宠物。
-    codex_home: Option<PathBuf>,
-    /// 按全局状态文件元数据缓存的选中宠物 id，避免每次拦截精灵图重复读盘解析。
-    selected_pet: tokio::sync::Mutex<Option<CachedSelectedPet>>,
     /// 与连接调试端点并行进行的资源扫描，服务开始时取走。
     pending_scan: Mutex<Option<PendingAssetScan>>,
     /// 页面补丁的复合前置规则；资源一条都不命中时不必送进页面求值。
     matcher: PatchAnchorMatcher,
     cache: PatchCache,
-    /// The opening animation is enabled only by the launcher, never by bridge recovery.
-    startup_animation: bool,
     /// 按扁平化会话 id 记录已挂上的页面。
     pages: Mutex<HashMap<String, PageEntry>>,
     permits: tokio::sync::Semaphore,
 }
 
 impl ServiceContext {
-    fn new(disable_pet: bool, cache_dir: PathBuf) -> Self {
+    fn new(cache_dir: PathBuf) -> Self {
         let install_script: Arc<str> = Arc::from(renderer_asset_patch_document_script());
         Self {
             cache: PatchCache::new(cache_dir, &install_script),
-            startup_animation: false,
             install_script,
-            patterns: Mutex::new(fetch_patterns(disable_pet, None)),
-            disable_pet,
-            codex_home: None,
-            selected_pet: tokio::sync::Mutex::new(None),
+            patterns: Mutex::new(fetch_patterns(None)),
             pending_scan: Mutex::new(None),
             matcher: PatchAnchorMatcher::for_script(RENDERER_ASSET_PATCH_SCRIPT)
                 .expect("renderer_asset_patch.js 内置复合前置规则表无效"),
@@ -220,9 +174,7 @@ impl ServiceContext {
         }
     }
 
-    fn start_asset_scan(&mut self, paths: &CodexPaths) {
-        self.codex_home = Some(paths.codex_home.clone());
-        let app_dir = paths.app_dir.clone();
+    fn start_asset_scan(&mut self, app_dir: PathBuf) {
         let cache_file = self
             .cache
             .dir
@@ -237,18 +189,10 @@ impl ServiceContext {
     }
 
     fn current_patterns(&self) -> Value {
-        let mut patterns = self
-            .patterns
+        self.patterns
             .lock()
             .expect("patch pattern slot poisoned")
-            .clone();
-        if self.startup_animation {
-            patterns
-                .as_array_mut()
-                .expect("fetch patterns are an array")
-                .push(startup::asset_pattern());
-        }
-        patterns
+            .clone()
     }
 
     /// 采用扫描结果；扫描失败时保留通配拦截，补丁照常生效。
@@ -292,7 +236,7 @@ impl ServiceContext {
             }),
         );
         *self.patterns.lock().expect("patch pattern slot poisoned") =
-            fetch_patterns(self.disable_pet, Some(&outcome.scan));
+            fetch_patterns(Some(&outcome.scan));
         true
     }
 
@@ -411,12 +355,9 @@ pub(crate) fn with_coordinated_patch_cache_cleanup<R>(
 }
 
 /// 只在请求阶段拦截可改写的数字 chunk 与带哈希样式表；有扫描结果时只拦截精确候选地址，
-/// 否则按通配地址拦截再在正文上预筛。开启宠物精简时额外拦截宠物精灵图。
-fn fetch_patterns(
-    disable_pet: bool,
-    scan: Option<&crate::renderer_asset_scan::AssetScan>,
-) -> Value {
-    let mut patterns: Vec<Value> = match scan {
+/// 否则按通配地址拦截再在正文上预筛。
+fn fetch_patterns(scan: Option<&crate::renderer_asset_scan::AssetScan>) -> Value {
+    let patterns: Vec<Value> = match scan {
         Some(scan) => scan
             .candidates
             .iter()
@@ -446,86 +387,7 @@ fn fetch_patterns(
             }),
         ],
     };
-    if disable_pet {
-        // Codex 以图片元素解码精灵图。
-        patterns.push(json!({
-            "urlPattern": PET_SPRITE_URL_PATTERN,
-            "resourceType": "Image",
-            "requestStage": "Request",
-        }));
-    }
     Value::Array(patterns)
-}
-
-/// 内置宠物精灵图的宠物 id，如 `null-signal-spritesheet-v7.e7af0b42f5.webp` 为
-/// `null-signal`；不是精灵图时返回 None。
-fn pet_sprite_id(url: &str) -> Option<String> {
-    let url = reqwest::Url::parse(url).ok()?;
-    if url.scheme() != "app" {
-        return None;
-    }
-    let name = url.path().strip_prefix("/assets/")?;
-    let stem = name.strip_suffix(".webp")?;
-    let (pet, version) = stem.rsplit_once("-spritesheet-v")?;
-    let (number, hash) = version.split_once('.')?;
-    let valid_pet = !pet.is_empty()
-        && pet
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
-    (valid_pet
-        && !number.is_empty()
-        && number.bytes().all(|byte| byte.is_ascii_digit())
-        && (8..=32).contains(&hash.len())
-        && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
-    .then(|| pet.to_string())
-}
-
-/// 当前选中的内置宠物；读不到设置时按 Codex 默认形象处理。自定义宠物使用
-/// 自己的精灵图地址，不会与任何内置精灵图同名。
-async fn selected_pet_id(context: &ServiceContext) -> String {
-    let Some(home) = context.codex_home.clone() else {
-        return DEFAULT_AVATAR_ID.to_string();
-    };
-    let mut cached = context.selected_pet.lock().await;
-    let previous = cached.take();
-    match tokio::task::spawn_blocking(move || -> (Option<CachedSelectedPet>, String) {
-        let stamp = crate::pet_slim_patch::global_state_stamp(&home);
-        if let Some(entry) = previous
-            && entry.home == home
-            && entry.stamp == stamp
-        {
-            let pet_id = entry.pet_id.clone();
-            return (Some(entry), pet_id);
-        }
-        match crate::pet_slim_patch::selected_avatar_id(&home) {
-            Ok(selected) => {
-                let pet_id = selected.unwrap_or_else(|| DEFAULT_AVATAR_ID.to_string());
-                (
-                    Some(CachedSelectedPet {
-                        home,
-                        stamp,
-                        pet_id: pet_id.clone(),
-                    }),
-                    pet_id,
-                )
-            }
-            Err(error) => {
-                log_service_event(
-                    "renderer_asset_patch.selected_pet_unreadable",
-                    json!({ "message": format!("{error:#}") }),
-                );
-                (None, DEFAULT_AVATAR_ID.to_string())
-            }
-        }
-    })
-    .await
-    {
-        Ok((next_cache, pet_id)) => {
-            *cached = next_cache;
-            pet_id
-        }
-        Err(_) => DEFAULT_AVATAR_ID.to_string(),
-    }
 }
 
 /// 识别可改写的资产 URL：根资源目录或 async 子目录下带内容哈希的数字 chunk JS 与样式表。
@@ -1109,19 +971,7 @@ async fn on_attached(connection: BrowserConnection, context: Arc<ServiceContext>
             json!({ "targetId": target_id, "message": format!("{error:#}") }),
         );
     }
-    // Page commands need a running renderer and only apply to potential main
-    // documents; Fetch interception is already active above so a slow or timed-out
-    // Page.enable never delays asset patching or misses sourceGate.
     resume().await;
-    if context.startup_animation
-        && startup::accepts_target_url(url)
-        && let Err(error) = startup::register_player(&connection, session_id).await
-    {
-        log_service_event(
-            "renderer_asset_patch.startup_script_failed",
-            json!({ "targetId": target_id, "message": format!("{error:#}") }),
-        );
-    }
     if !attached_before_load && url.starts_with("app://") {
         log_service_event(
             "renderer_asset_patch.late_attach",
@@ -1148,37 +998,6 @@ async fn on_request_paused(
             session,
         )
     };
-    if context.startup_animation
-        && let Some(asset) = startup::asset_response_async(url, &params).await
-    {
-        if let Err(error) = connection
-            .call("Fetch.fulfillRequest", asset, session)
-            .await
-        {
-            log_patch_skip(url, format!("startup asset: {error:#}"));
-            pass_through().await;
-        }
-        return;
-    }
-    if context.disable_pet
-        && let Some(pet) = pet_sprite_id(url)
-    {
-        // 关闭宠物时只放行当前选中宠物的精灵图：语音浮窗仍会显示它，其余
-        // 每张解码后约 13 MB，主要由设置页的选择网格一次性加载。
-        if pet == selected_pet_id(&context).await {
-            pass_through().await;
-        } else {
-            connection
-                .notify(
-                    "Fetch.failRequest",
-                    json!({ "requestId": request_id, "errorReason": "BlockedByClient" }),
-                    session,
-                )
-                .await;
-            context.update_page(&session_id, |stats| stats.blocked += 1);
-        }
-        return;
-    }
     if !is_patchable_asset_url(url) {
         pass_through().await;
         return;
@@ -1263,11 +1082,8 @@ async fn on_request_paused(
     match patch_response(&connection, &context, &session_id, request_id, url).await {
         Ok(PatchResponseResult {
             patched: Some(body_base64),
-            failed_gates,
+            failed_gates: 0,
         }) => {
-            if failed_gates > 0 {
-                context.update_page(&session_id, |stats| stats.failed_gates += failed_gates);
-            }
             let mut params = json!({
                 "requestId": request_id,
                 "responseCode": status,
@@ -1286,29 +1102,29 @@ async fn on_request_paused(
                 return;
             }
             context.update_page(&session_id, |stats| stats.patched += 1);
-            // 只要该资源内存在任意失配门禁，禁止持久化写入 PatchCache，防止下次启动直接把破损块当绿色命中放行；
-            // 且直接从 params 移出 20 MB body_base64 字符串，消灭一次整包克隆。
-            if failed_gates == 0 {
-                let Value::String(body_base64) = params["body"].take() else {
-                    unreachable!("fulfillRequest body is a base64 string");
-                };
-                let Value::Array(headers) = params["responseHeaders"].take() else {
-                    unreachable!("fulfillRequest responseHeaders is an array");
-                };
-                let patch = StoredPatch {
-                    status,
-                    headers,
-                    body_base64,
-                };
-                context.cache.store_background(url, Some(patch));
-            }
+            // 直接从 params 移出已编码的响应，避免复制大资源。
+            let Value::String(body_base64) = params["body"].take() else {
+                unreachable!("fulfillRequest body is a base64 string");
+            };
+            let Value::Array(headers) = params["responseHeaders"].take() else {
+                unreachable!("fulfillRequest responseHeaders is an array");
+            };
+            let patch = StoredPatch {
+                status,
+                headers,
+                body_base64,
+            };
+            context.cache.store_background(url, Some(patch));
         }
         Ok(PatchResponseResult {
-            patched: None,
+            patched: _,
             failed_gates,
         }) => {
             if failed_gates > 0 {
-                context.update_page(&session_id, |stats| stats.failed_gates += failed_gates);
+                context.update_page(&session_id, |stats| {
+                    stats.failed_gates += failed_gates;
+                    stats.skipped += 1;
+                });
             }
             drop(permit);
             pass_through().await;
@@ -1502,15 +1318,17 @@ async fn patch_response(
         }
         Err(error) => return Err(error),
     };
-    // 同页重试会复用失配记录且不重复写日志，仍不得把部分成功的资源写进磁盘缓存。
-    let failed_gates = outcome.cached_failures + outcome.logs.len() as u64;
+    // 同页重试可能复用失败记录，不会再次写日志。两种失配均放行原响应。
+    let failed_gates = outcome
+        .cached_failures
+        .saturating_add(outcome.logs.len() as u64);
     for record in &outcome.logs {
         record_patch_log(record).await;
     }
     if !outcome.installed {
         bail!("页面未能装上补丁入口");
     }
-    let patched = match outcome.patched {
+    let patched = match outcome.patched.filter(|_| failed_gates == 0) {
         Some(patched) => {
             let offload = patched.len() >= BASE64_OFFLOAD_BYTES;
             let encode = move || base64::engine::general_purpose::STANDARD.encode(patched);

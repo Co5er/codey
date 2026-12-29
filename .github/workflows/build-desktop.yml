@@ -1,23 +1,7 @@
 name: Build desktop packages
-run-name: "${{ inputs.build_id && format('Codey build {0} #{1}', inputs.build_id, inputs.attempt) || github.ref_name }}"
 
 on:
   workflow_dispatch:
-    inputs:
-      build_id:
-        type: string
-      attempt:
-        type: string
-      source_sha:
-        type: string
-      version:
-        type: string
-      base_sha:
-        type: string
-      base_tag:
-        type: string
-      artifact_run_id:
-        type: string
   push:
     tags:
       - "v*"
@@ -26,81 +10,22 @@ permissions:
   contents: read
 
 concurrency:
-  group: codey-release-automation
+  group: codey-desktop-${{ github.ref }}
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_BUILD_DIR: target
   RUSTFLAGS: -D warnings
-  RELEASE_BUILD_ID: ${{ inputs.build_id }}
-  RELEASE_ATTEMPT: ${{ inputs.attempt }}
-  RELEASE_SOURCE_SHA: ${{ inputs.source_sha }}
-  RELEASE_VERSION: ${{ inputs.version }}
-  RELEASE_BASE_SHA: ${{ inputs.base_sha }}
-  RELEASE_BASE_TAG: ${{ inputs.base_tag }}
-  RELEASE_ACTION: build
-  RELEASE_ARTIFACT_RUN_ID: ${{ inputs.artifact_run_id }}
 
 jobs:
-  prepare:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      claimed: ${{ steps.claim.outputs.claimed }}
-      ci_passed: ${{ steps.ci.outputs.passed }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.source_sha || github.ref }}
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Claim platform build
-        id: claim
-        if: inputs.build_id != ''
-        env:
-          CODEY_RELEASE_ADMIN_URL: ${{ vars.CODEY_RELEASE_ADMIN_URL }}
-          RELEASE_ADMIN_CALLBACK_SECRET: ${{ secrets.RELEASE_ADMIN_CALLBACK_SECRET }}
-        run: node scripts/release-automation.mjs claim
-      # ci.yml 已在 master 推送时对同一提交跑过 Linux 全量检查和 Windows Rust 测试；
-      # 托管打包命中成功记录时复用结论，只保留 ci.yml 未覆盖的 macOS 检查。
-      - name: Reuse quality checks already passed for this commit
-        id: ci
-        if: inputs.build_id != ''
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          count="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${RELEASE_SOURCE_SHA}&event=push&status=success&per_page=1" --jq '.total_count' 2>/dev/null || echo 0)"
-          if [ "${count:-0}" -gt 0 ]; then
-            echo "passed=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::Quality checks already passed on ${RELEASE_SOURCE_SHA}; skipping duplicated frontend and Windows checks."
-          else
-            echo "passed=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Save claimed build
-        if: inputs.build_id != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-build-context
-          path: .release-build.json
-          include-hidden-files: true
-          if-no-files-found: error
-
   frontend:
-    if: inputs.artifact_run_id == ''
-    needs: prepare
     name: Embedded frontend overlay
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Codey
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_sha || github.ref }}
           persist-credentials: false
 
       - name: Setup pnpm
@@ -115,16 +40,6 @@ jobs:
           node-version: "22"
           cache: pnpm
           cache-dependency-path: pnpm-lock.yaml
-
-      - name: Download claimed platform build
-        if: inputs.build_id != ''
-        uses: actions/download-artifact@v4
-        with:
-          name: release-build-context
-
-      - name: Inject validated platform release version
-        if: inputs.build_id != ''
-        run: node scripts/release-automation.mjs prepare-version
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -141,15 +56,12 @@ jobs:
 
   # 类型检查和 JS 测试与平台编译并行，只作为发布前置，不再阻塞产物构建。
   frontend-check:
-    if: inputs.artifact_run_id == '' && needs.prepare.outputs.ci_passed != 'true'
-    needs: prepare
     name: Frontend checks
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Codey
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_sha || github.ref }}
           persist-credentials: false
 
       - name: Setup pnpm
@@ -165,16 +77,6 @@ jobs:
           cache: pnpm
           cache-dependency-path: pnpm-lock.yaml
 
-      - name: Download claimed platform build
-        if: inputs.build_id != ''
-        uses: actions/download-artifact@v4
-        with:
-          name: release-build-context
-
-      - name: Inject validated platform release version
-        if: inputs.build_id != ''
-        run: node scripts/release-automation.mjs prepare-version
-
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
@@ -184,48 +86,8 @@ jobs:
       - name: JavaScript tests
         run: pnpm run test:js
 
-  notes:
-    if: inputs.build_id != ''
-    needs: prepare
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      copilot-requests: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.source_sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Check out release analysis tools
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          path: .release-tools
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - uses: actions/download-artifact@v4
-        with:
-          name: release-build-context
-      - name: Install Copilot CLI
-        continue-on-error: true
-        run: npm install --global @github/copilot@1.0.91
-      - name: Generate evidence-backed release notes
-        env:
-          COPILOT_GITHUB_TOKEN: ${{ github.token }}
-        run: node .release-tools/scripts/release-automation.mjs notes
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-notes-evidence
-          path: release-notes.json
-          if-no-files-found: error
-
   macos:
-    if: inputs.artifact_run_id == ''
     needs:
-      - prepare
       - frontend
     name: macOS ${{ matrix.arch }} checks and unsigned build
     runs-on: ${{ matrix.runner }}
@@ -243,7 +105,6 @@ jobs:
       - name: Checkout Codey
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_sha || github.ref }}
           persist-credentials: false
 
       - name: Setup Node
@@ -256,16 +117,6 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Download claimed platform build
-        if: inputs.build_id != ''
-        uses: actions/download-artifact@v4
-        with:
-          name: release-build-context
-
-      - name: Inject validated platform release version
-        if: inputs.build_id != ''
-        run: node scripts/release-automation.mjs prepare-version
-
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
@@ -277,17 +128,6 @@ jobs:
         with:
           name: frontend-overlay-assets
           path: dist-overlay
-
-      - name: Verify release admin endpoint
-        shell: bash
-        env:
-          CODEY_RELEASE_ADMIN_URL: ${{ vars.CODEY_RELEASE_ADMIN_URL }}
-        run: |
-          set -euo pipefail
-          case "${CODEY_RELEASE_ADMIN_URL%/}" in
-            https://*) ;;
-            *) echo "CODEY_RELEASE_ADMIN_URL must be configured as an HTTPS URL." >&2; exit 1 ;;
-          esac
 
       - name: Rust format
         run: cargo fmt --all -- --check
@@ -307,8 +147,6 @@ jobs:
           CODEY_SKIP_CODESIGN: "1"
           CODEY_SKIP_OVERLAY_BUILD: "1"
           CODEY_UPDATE_BASE_URL: ${{ vars.CLOUDFLARE_R2_PUBLIC_BASE_URL }}
-          CODEY_RELEASE_ADMIN_URL: ${{ vars.CODEY_RELEASE_ADMIN_URL }}
-          CODEY_RELEASE_BUILD_ID: ${{ inputs.build_id }}
         run: node scripts/build.mjs
 
       - name: Verify and archive macOS app
@@ -332,7 +170,7 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
             VERSION="${GITHUB_REF_NAME#v}"
             VERSION="${VERSION#V}"
-          elif [[ -z "$RELEASE_BUILD_ID" ]]; then
+          else
             VERSION="${VERSION}-${GITHUB_RUN_NUMBER}"
           fi
           VERSION="${VERSION//\//-}"
@@ -355,9 +193,7 @@ jobs:
           if-no-files-found: error
 
   windows:
-    if: inputs.artifact_run_id == ''
     needs:
-      - prepare
       - frontend
     name: Windows x64
     runs-on: windows-latest
@@ -372,7 +208,6 @@ jobs:
       - name: Checkout Codey
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_sha || github.ref }}
           persist-credentials: false
 
       - name: Keep Windows Defender off the Cargo directories
@@ -395,16 +230,6 @@ jobs:
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
-
-      - name: Download claimed platform build
-        if: inputs.build_id != ''
-        uses: actions/download-artifact@v4
-        with:
-          name: release-build-context
-
-      - name: Inject validated platform release version
-        if: inputs.build_id != ''
-        run: node scripts/release-automation.mjs prepare-version
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
@@ -443,21 +268,10 @@ jobs:
           name: frontend-overlay-assets
           path: dist-overlay
 
-      - name: Verify release admin endpoint
-        shell: pwsh
-        env:
-          CODEY_RELEASE_ADMIN_URL: ${{ vars.CODEY_RELEASE_ADMIN_URL }}
-        run: |
-          if (-not $env:CODEY_RELEASE_ADMIN_URL -or $env:CODEY_RELEASE_ADMIN_URL -notmatch '^https://') {
-            throw "CODEY_RELEASE_ADMIN_URL must be configured as an HTTPS URL."
-          }
-
       - name: Build Windows executable
         env:
           CODEY_SKIP_OVERLAY_BUILD: "1"
           CODEY_UPDATE_BASE_URL: ${{ vars.CLOUDFLARE_R2_PUBLIC_BASE_URL }}
-          CODEY_RELEASE_ADMIN_URL: ${{ vars.CODEY_RELEASE_ADMIN_URL }}
-          CODEY_RELEASE_BUILD_ID: ${{ inputs.build_id }}
         run: node scripts/build.mjs
 
       - name: Build Windows packages
@@ -467,7 +281,7 @@ jobs:
           $version = node -p "require('./package.json').version"
           if ($env:GITHUB_REF_TYPE -eq "tag") {
             $version = $env:GITHUB_REF_NAME.TrimStart("v", "V")
-          } elseif (-not $env:RELEASE_BUILD_ID) {
+          } else {
             $version = "$version-$env:GITHUB_RUN_NUMBER"
           }
           $version = $version -replace '[\\/]', '-'
@@ -502,7 +316,7 @@ jobs:
           }
           $cargoVersion = $cargoMatch.Matches[0].Groups[1].Value
           $manifestVersion = $version
-          if (-not $env:RELEASE_BUILD_ID -and $env:GITHUB_REF_TYPE -ne "tag") {
+          if ($env:GITHUB_REF_TYPE -ne "tag") {
             $manifestVersion = $version -replace '-\d+$', ''
           }
           if ($cargoVersion -ne $manifestVersion) {
@@ -536,9 +350,7 @@ jobs:
           if-no-files-found: error
 
   windows-check:
-    if: inputs.artifact_run_id == '' && needs.prepare.outputs.ci_passed != 'true'
     needs:
-      - prepare
       - frontend
     name: Windows checks
     runs-on: windows-latest
@@ -548,7 +360,6 @@ jobs:
       - name: Checkout Codey
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_sha || github.ref }}
           persist-credentials: false
 
       - name: Keep Windows Defender off the Cargo directories
@@ -574,16 +385,6 @@ jobs:
         with:
           components: clippy
 
-      - name: Download claimed platform build
-        if: inputs.build_id != ''
-        uses: actions/download-artifact@v4
-        with:
-          name: release-build-context
-
-      - name: Inject validated platform release version
-        if: inputs.build_id != ''
-        run: node scripts/release-automation.mjs prepare-version
-
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
@@ -608,7 +409,7 @@ jobs:
 
   publish:
     name: Attach packages to GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v') && inputs.build_id == ''
+    if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
     needs:
@@ -652,21 +453,20 @@ jobs:
             echo "Tag $GITHUB_REF_NAME does not match package.json version $PACKAGE_VERSION." >&2
             exit 1
           }
-          node --input-type=module <<'NODE'
-          import { appendFileSync } from 'node:fs';
-          import { releaseIdentity } from './scripts/release-policy.mjs';
-          const identity = releaseIdentity(process.env.GITHUB_REF_NAME.slice(1));
-          appendFileSync(process.env.GITHUB_OUTPUT, `name=${identity.name}\nprerelease=${identity.prerelease}\nmake_latest=${identity.makeLatest}\ntag=${identity.tag}\n`);
-          NODE
+          if [[ "${TAG_VERSION%%+*}" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Publish release assets
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          name: ${{ steps.release-metadata.outputs.name }}
-          tag_name: ${{ steps.release-metadata.outputs.tag }}
+          name: ${{ github.ref_name }}
+          tag_name: ${{ github.ref_name }}
           prerelease: ${{ steps.release-metadata.outputs.prerelease == 'true' }}
-          make_latest: ${{ steps.release-metadata.outputs.make_latest }}
+          make_latest: ${{ steps.release-metadata.outputs.prerelease == 'false' && 'true' || 'false' }}
           files: release-assets/*
 
       - name: Explain skipped Cloudflare R2 update sync
@@ -745,88 +545,3 @@ jobs:
             wait "$pid"
           done
           upload_object "releases/${TAG}/latest.json" "release-assets/latest.json" "application/json" "no-cache, no-store, max-age=0"
-
-  managed-publish:
-    if: >-
-      always() && inputs.build_id != '' && needs.prepare.result == 'success' &&
-      needs.notes.result == 'success' &&
-      (needs.frontend.result == 'success' || (inputs.artifact_run_id != '' && needs.frontend.result == 'skipped')) &&
-      (needs.frontend-check.result == 'success' || ((inputs.artifact_run_id != '' || needs.prepare.outputs.ci_passed == 'true') && needs.frontend-check.result == 'skipped')) &&
-      (needs.macos.result == 'success' || (inputs.artifact_run_id != '' && needs.macos.result == 'skipped')) &&
-      (needs.windows.result == 'success' || (inputs.artifact_run_id != '' && needs.windows.result == 'skipped')) &&
-      (needs.windows-check.result == 'success' || ((inputs.artifact_run_id != '' || needs.prepare.outputs.ci_passed == 'true') && needs.windows-check.result == 'skipped'))
-    needs:
-      - prepare
-      - frontend
-      - frontend-check
-      - notes
-      - macos
-      - windows
-      - windows-check
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      actions: read
-    env:
-      GH_TOKEN: ${{ github.token }}
-      CODEY_RELEASE_ADMIN_URL: ${{ vars.CODEY_RELEASE_ADMIN_URL }}
-      RELEASE_ADMIN_CALLBACK_SECRET: ${{ secrets.RELEASE_ADMIN_CALLBACK_SECRET }}
-      CLOUDFLARE_R2_BUCKET: ${{ vars.CLOUDFLARE_R2_BUCKET }}
-      CLOUDFLARE_R2_PUBLIC_BASE_URL: ${{ vars.CLOUDFLARE_R2_PUBLIC_BASE_URL }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.source_sha }}
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Install Wrangler CLI
-        run: npm install --global wrangler@4.112.0
-      - uses: actions/download-artifact@v4
-        with:
-          name: release-build-context
-      - uses: actions/download-artifact@v4
-        with:
-          name: release-notes-evidence
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: codey-*
-          path: release-assets
-          merge-multiple: true
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.artifact_run_id || github.run_id }}
-      - name: Record immutable artifacts for upload retries
-        run: node scripts/release-automation.mjs artifacts-ready
-      - name: Publish managed draft and verified R2 artifacts
-        run: node scripts/release-automation.mjs publish
-
-  report-failure:
-    if: always() && inputs.build_id != '' && needs.prepare.outputs.claimed == 'true' && needs.managed-publish.result != 'success'
-    needs:
-      - prepare
-      - frontend
-      - frontend-check
-      - notes
-      - macos
-      - windows
-      - windows-check
-      - managed-publish
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.source_sha }}
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Report failed build without hiding job failures
-        continue-on-error: true
-        env:
-          CODEY_RELEASE_ADMIN_URL: ${{ vars.CODEY_RELEASE_ADMIN_URL }}
-          RELEASE_ADMIN_CALLBACK_SECRET: ${{ secrets.RELEASE_ADMIN_CALLBACK_SECRET }}
-          RELEASE_ERROR: 构建、检查或产物验收失败，请查看本次 GitHub Actions 日志
-        run: node scripts/release-automation.mjs failed

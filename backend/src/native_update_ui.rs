@@ -40,28 +40,13 @@ impl NativeUpdateUi {
         latest_version: &str,
         release_notes: Option<&str>,
     ) -> Result<bool, String> {
-        let rollback = crate::semver::Version::parse(latest_version)
-            .ok()
-            .zip(crate::semver::Version::parse(current_version).ok())
-            .is_some_and(|(target, current)| target < current);
-        let prompt = if rollback {
-            UpdatePrompt {
-                title: format!("回退 Codey 至 v{latest_version}"),
-                description: format!(
-                    "管理员已授权将 v{current_version} 降级至 v{latest_version}。请保存工作；确认后下载安装旧版本并重启，安装前将再次校验授权。"
-                ),
-                notes: release_notes.map(parse_update_notes).unwrap_or_default(),
-                primary_label: "回退并重启".to_string(),
-            }
-        } else {
-            UpdatePrompt {
-                title: format!("发现 Codey v{latest_version} 更新"),
-                description: format!(
-                    "当前版本为 v{current_version}。更新时会退出 Codex 和 Codey，安装完成后尝试启动新版。"
-                ),
-                notes: release_notes.map(parse_update_notes).unwrap_or_default(),
-                primary_label: "更新并重启".to_string(),
-            }
+        let prompt = UpdatePrompt {
+            title: format!("发现 Codey v{latest_version} 更新"),
+            description: format!(
+                "当前版本为 v{current_version}。更新时会退出 Codex 和 Codey，安装完成后尝试启动新版。"
+            ),
+            notes: release_notes.map(parse_update_notes).unwrap_or_default(),
+            primary_label: "更新并重启".to_string(),
         };
         show_update_prompt(prompt).await
     }

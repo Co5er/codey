@@ -9,16 +9,12 @@ test("renderer core loads session tools after idle time or sidebar use", async (
     inject,
     sessionTools,
     bridge,
-    petShield,
-    securityShield,
     quotaDismiss,
     promptOptimize,
   ] = await Promise.all([
     readSource("public/renderer-inject.js"),
     readSource("public/codey-inject.js"),
     readSource("public/codey-bridge.js"),
-    readSource("public/pet-control-shield.js"),
-    readSource("public/security-warning-shield.js"),
     readSource("public/quota-notice-dismiss.js"),
     readSource("public/prompt-optimize.js"),
   ]);
@@ -195,20 +191,16 @@ test("renderer core loads session tools after idle time or sidebar use", async (
   );
   assert.match(modelWhitelist, /characterData:\s*true/);
   assert.doesNotMatch(inject, /__codeyBlockNativePetControls/);
-  assert.match(petShield, /const block = \(root = document, options = \{\}\)/);
-  assert.match(petShield, /if \(!enabled\) \{/);
   assert.match(bridge, /window\.__codeyMutationDispatcher = Object\.freeze/);
   assert.match(bridge, /const createShieldLifecycle = \(\{/);
   assert.doesNotMatch(bridge, /const controlsWithin = \(root, selector\) =>/);
-  assert.doesNotMatch(petShield, /const controlsWithin = \(root, selector\) =>/);
-  assert.match(petShield, /__codeyMutationDispatcher\?\.createShieldLifecycle/);
   assert.match(bridge, /const conversationTurnSelector = "\[data-turn-key\]"/);
   assert.match(bridge, /const isPrunedWarningTurn = \(node\) => isConversationTurn\(node\) && !isPositionedWarningSurface\(node\)/);
   assert.match(inject, /const openStateMutationOptions = \{[^}]*skipConversationTurn: true/);
   assert.match(inject, /const bootstrapMutationOptions = \{[^}]*skipConversationTurn: true/);
   assert.match(promptOptimize, /const globalComposerMutationOptions = \{[^}]*skipConversationTurn: true/);
   assert.match(modelWhitelist, /dispatcher\.subscribe\(handleGroupedMenuMutations, \{[^}]*skipConversationTurn: true/);
-  for (const script of [quotaDismiss, securityShield]) {
+  for (const script of [quotaDismiss]) {
     assert.match(script, /__codeyMutationDispatcher\.subscribe/);
     assert.match(script, /skipConversationTurn: "unlessWarningSurface"/);
     assert.match(script, /walkWarningElementsBudgeted\(\s*root,/);
@@ -217,14 +209,11 @@ test("renderer core loads session tools after idle time or sidebar use", async (
     assert.match(script, /pendingRoots\.values\(\)\.next\(\)\.value/);
     assert.doesNotMatch(script, /pendingRoots\.add\(document\.documentElement\)/);
   }
-  assert.doesNotMatch(securityShield, /ultraTitlePatterns|ultraActionPatterns|isUltraAction|isUltraConfirmation/);
   assert.match(sessionTools, /const conversationTurnSelector = "\[data-turn-key\]"/);
   assert.doesNotMatch(
     sessionTools,
     /eligibleFallbackRows|eligibleFallbackSet|fallbackRows|canonicalConversationTurnSelector|modelRouting/,
   );
-  assert.doesNotMatch(petShield, /new MutationObserver/);
-  assert.doesNotMatch(securityShield, /new MutationObserver/);
 });
 
 test("shared bridge leaves native window.fetch untouched without wrapping overhead", async () => {
@@ -416,7 +405,6 @@ test("warning scripts can be installed after an absent or incomplete shared runt
   const complete = window.__codeySharedRuntime;
   for (const [name, marker] of [
     ["quota-notice-dismiss", "__codeyQuotaNoticeDismissInstalled"],
-    ["security-warning-shield", "__codeySecurityWarningShieldInstalled"],
   ]) {
     const script = await readSource(`public/${name}.js`);
     for (const partial of [undefined, { ...complete, walkWarningElementsBudgeted: undefined }]) {

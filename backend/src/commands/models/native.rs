@@ -208,10 +208,14 @@ pub(crate) async fn current_model_state_async(
 pub(crate) async fn model_state_for_route_async(
     config: &CodeyConfig,
     route_id: &str,
+    home: &std::path::Path,
 ) -> Result<model_catalog::ModelSelectionState, String> {
     let mut scoped = config.clone();
     scoped.active_profile_id = route_id.to_string();
-    current_model_state_async(&scoped).await
+    let home = home.to_owned();
+    tokio::task::spawn_blocking(move || current_model_state_at(&scoped, &home))
+        .await
+        .map_err(|error| format!("读取线路模型目录的任务异常退出：{error}"))?
 }
 
 pub(crate) fn current_renderer_model_catalog(config: &CodeyConfig) -> Result<Value, String> {

@@ -310,6 +310,15 @@ mod private_file {
 }
 
 pub(crate) fn atomic_write_private(destination: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    atomic_write_private_before_replace(destination, bytes, || {})
+}
+
+/// 在同目录临时文件已落盘、目标尚未替换时执行备份。回调不得移动目标文件。
+pub(crate) fn atomic_write_private_before_replace(
+    destination: &Path,
+    bytes: &[u8],
+    before_replace: impl FnOnce(),
+) -> anyhow::Result<()> {
     atomic_write_with(destination, |temp| {
         #[cfg(unix)]
         {
@@ -340,6 +349,7 @@ pub(crate) fn atomic_write_private(destination: &Path, bytes: &[u8]) -> anyhow::
             file.write_all(bytes)?;
             file.sync_all()?;
         }
+        before_replace();
         Ok(())
     })?;
     Ok(())

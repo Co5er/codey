@@ -70,11 +70,17 @@ pub(crate) fn chat_completion_to_responses_body_with_tool_bridge(
             "content": content,
         }));
     }
+    let finish_reason = choice.get("finish_reason").and_then(Value::as_str);
     if let Some(tool_calls) = message
         .get("tool_calls")
         .filter(|tool_calls| !tool_calls.is_null())
     {
-        append_chat_tool_calls_to_responses_output(tool_calls, &mut output, tool_bridge)?;
+        append_chat_tool_calls_to_responses_output(
+            tool_calls,
+            &mut output,
+            tool_bridge,
+            finish_reason,
+        )?;
     }
     if let Some(function_call) = message
         .get("function_call")
@@ -84,6 +90,7 @@ pub(crate) fn chat_completion_to_responses_body_with_tool_bridge(
             function_call,
             &mut output,
             tool_bridge,
+            finish_reason,
         )?;
     }
     if output.is_empty() {
@@ -99,7 +106,6 @@ pub(crate) fn chat_completion_to_responses_body_with_tool_bridge(
             }]
         }));
     }
-    let finish_reason = choice.get("finish_reason").and_then(Value::as_str);
     let incomplete_reason = match finish_reason {
         Some("length") => Some("max_output_tokens"),
         Some("content_filter") => Some("content_filter"),
@@ -141,10 +147,33 @@ pub(crate) fn chat_reasoning_item(id: &str, text: &str, status: &str) -> Value {
     })
 }
 
-pub(crate) fn append_chat_tool_calls_to_responses_output(
+fn validate_chat_tool_arguments(arguments: &str, reason: Option<&str>) -> Result<()> {
+    let reason = reason.filter(|reason| !reason.trim().is_empty());
+    if (reason == Some("length") || (reason.is_none() && !arguments.trim().is_empty()))
+        && serde_json::from_str::<serde::de::IgnoredAny>(arguments).is_err()
+    {
+        anyhow::bail!(
+            "Chat Completions 工具参数被截断或未闭合（finish_reason={}）",
+            reason.unwrap_or("unknown")
+        );
+    }
+    Ok(())
+}
+
+fn chat_function_arguments(
+    function: &serde_json::Map<String, Value>,
+    finish_reason: Option<&str>,
+) -> Result<String> {
+    let arguments = json_value_as_chat_string(function.get("arguments"));
+    validate_chat_tool_arguments(arguments.as_deref().unwrap_or_default(), finish_reason)?;
+    Ok(arguments.unwrap_or_else(|| "{}".to_string()))
+}
+
+fn append_chat_tool_calls_to_responses_output(
     tool_calls: &Value,
     output: &mut Vec<Value>,
     tool_bridge: &ResponsesToolBridge,
+    finish_reason: Option<&str>,
 ) -> Result<()> {
     if tool_calls.is_null() {
         return Ok(());
@@ -172,8 +201,7 @@ pub(crate) fn append_chat_tool_calls_to_responses_output(
             .and_then(Value::as_str)
             .filter(|name| !name.is_empty())
             .ok_or_else(|| anyhow::anyhow!("Chat tool_call.function 缺少 name"))?;
-        let arguments = json_value_as_chat_string(function.get("arguments"))
-            .unwrap_or_else(|| "{}".to_string());
+        let arguments = chat_function_arguments(function, finish_reason)?;
         let call_id = object
             .get("id")
             .and_then(Value::as_str)
@@ -192,10 +220,11 @@ pub(crate) fn append_chat_tool_calls_to_responses_output(
     Ok(())
 }
 
-pub(crate) fn append_legacy_chat_function_call_to_responses_output(
+fn append_legacy_chat_function_call_to_responses_output(
     function_call: &Value,
     output: &mut Vec<Value>,
     tool_bridge: &ResponsesToolBridge,
+    finish_reason: Option<&str>,
 ) -> Result<()> {
     if function_call.is_null() {
         return Ok(());
@@ -212,7 +241,7 @@ pub(crate) fn append_legacy_chat_function_call_to_responses_output(
     output.push(responses_tool_call_item_from_upstream_arguments(
         &tool_name,
         format!("call_codey_{}", Uuid::new_v4()),
-        json_value_as_chat_string(function.get("arguments")).unwrap_or_else(|| "{}".to_string()),
+        chat_function_arguments(function, finish_reason)?,
         "completed",
         "Chat legacy custom function_call.arguments",
     )?);
@@ -429,7 +458,7 @@ impl ChatSseAccumulator {
         Ok(())
     }
 
-    fn prepare_finish(&mut self, done: bool) -> Result<bool> {
+    fn prepare_finish(&mut self, done: bool) -> Result<()> {
         let has_finish_reason = self
             .finish_reason
             .as_deref()
@@ -463,7 +492,7 @@ impl ChatSseAccumulator {
         if self.tool_calls.values().any(|tool| tool.name.is_empty()) {
             anyhow::bail!("Chat stream tool_call 缺少 function.name");
         }
-        Ok(has_finish_reason)
+        Ok(())
     }
 
     pub(crate) fn finish_streaming(
@@ -471,7 +500,7 @@ impl ChatSseAccumulator {
         done: bool,
         tool_bridge: &ResponsesToolBridge,
     ) -> Result<(String, Option<Value>, Option<&'static str>)> {
-        let has_finish_reason = self.prepare_finish(done)?;
+        self.prepare_finish(done)?;
         // 仅在诊断中显示已知原因，供应商自定义值仍按原协议处理。
         let finish_reason = self
             .finish_reason
@@ -497,13 +526,8 @@ impl ChatSseAccumulator {
                 .with_context(|| {
                     format!("转换 Chat Completions 流式结果失败（finish_reason={finish_reason}）")
                 })?;
-            } else if (!has_finish_reason || self.finish_reason.as_deref() == Some("length"))
-                && !tool_call.arguments.trim().is_empty()
-                && serde_json::from_str::<serde::de::IgnoredAny>(&tool_call.arguments).is_err()
-            {
-                anyhow::bail!(
-                    "Chat Completions 流式工具参数被截断或未闭合（finish_reason={finish_reason}）"
-                );
+            } else {
+                validate_chat_tool_arguments(&tool_call.arguments, self.finish_reason.as_deref())?;
             }
         }
         let incomplete_reason = match self.finish_reason.as_deref() {
@@ -538,6 +562,7 @@ impl ChatSseAccumulator {
         if !self.tool_calls.is_empty() {
             let mut calls = Vec::with_capacity(self.tool_calls.len());
             for tool_call in self.tool_calls.into_values() {
+                validate_chat_tool_arguments(&tool_call.arguments, self.finish_reason.as_deref())?;
                 calls.push(json!({
                     "id": if tool_call.id.is_empty() {
                         format!("call_codey_{}", Uuid::new_v4())
@@ -808,4 +833,50 @@ pub(crate) fn parse_chat_completion_sse_bytes(bytes: &[u8], model: &str) -> Resu
     parse_sse_frames(bytes, &mut accumulator)?;
     let done = accumulator.done;
     accumulator.into_chat_completion(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncated_tool_json_is_rejected_for_streamed_buffered_and_direct_chat() {
+        for legacy in [false, true] {
+            for arguments in [r#"{"key":"unfinished"#, "", r#"{"key":1}"#] {
+                let function = json!({"name":"lookup","arguments":arguments});
+                let message = if legacy {
+                    json!({"function_call":function})
+                } else {
+                    json!({"tool_calls":[{"index":0,"type":"function","id":"call","function":function}]})
+                };
+                let chunk = json!({"choices":[{"delta":message,"finish_reason":"length"}]});
+                let mut stream = ChatSseAccumulator::for_streaming("test");
+                stream.ingest(&chunk).unwrap();
+                let streamed = stream.finish_streaming(true, &ResponsesToolBridge::default());
+                let mut buffered = ChatSseAccumulator::new("test");
+                buffered.ingest(&chunk).unwrap();
+                let collected = buffered.into_chat_completion(true);
+                let direct = chat_completion_to_responses_body(
+                    json!({"choices":[{"message":message,"finish_reason":"length"}]}),
+                    "test",
+                );
+                if arguments.ends_with('}') {
+                    assert_eq!(streamed.unwrap().2, Some("max_output_tokens"));
+                    assert_eq!(
+                        chat_completion_to_responses_body(collected.unwrap(), "test").unwrap()["status"],
+                        "incomplete"
+                    );
+                    assert_eq!(direct.unwrap()["status"], "incomplete");
+                } else {
+                    for error in [
+                        streamed.unwrap_err(),
+                        collected.unwrap_err(),
+                        direct.unwrap_err(),
+                    ] {
+                        assert!(error.to_string().contains("finish_reason=length"));
+                    }
+                }
+            }
+        }
+    }
 }

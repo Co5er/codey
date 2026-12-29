@@ -81,7 +81,7 @@ test("Rust embeds the gzip forms and builds costly settings/session scripts only
   const embeds = [...production.matchAll(/(?:embedded_script|include_bytes)!\("\.\.\/\.\.\/dist-overlay\/([^"]+\.js\.gz)"\)/g)];
   const expected = readdirSync(new URL("../public/", import.meta.url)).filter(name => name.endsWith(".js"))
     .map(name => "inject/" + name + ".gz").concat("codey-overlay.js.gz");
-  assert.equal(embeds.length, 11);
+  assert.equal(embeds.length, 9);
   assert.deepEqual(embeds.map(match => match[1]).sort(), expected.sort());
   assert.doesNotMatch(production, /static (?:SETTINGS_OVERLAY_SCRIPT|CODEY_SESSION_TOOLS_SCRIPT): LazyLock/);
   assert.match(router, /include_bytes!\("\.\.\/\.\.\/\.\.\/dist-overlay\/codey-request-logs\.js\.gz"\)/);

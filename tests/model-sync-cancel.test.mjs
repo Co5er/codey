@@ -101,33 +101,73 @@ test("a newer load supersedes the one still waiting, and upstream failures still
   await assert.rejects(secondWait, /upstream timeout/);
 });
 
+const savingConfig = (settingsRevision) => ({
+  settingsRevision, activeProfileId: "route-a", localRouterEnabled: true,
+  profiles: [{ id: "route-a", name: "线路 A", shortName: "主", authMode: "apiKey", enabled: true }],
+});
+
 test("saving the model selection goes through the caller's revision retry", async () => {
-  let attempts = 0;
   const wrapped = [];
   const h = modelSelectionHarness({
-    config: {
-      activeProfileId: "route-a", localRouterEnabled: true,
-      profiles: [{ id: "route-a", name: "线路 A", shortName: "主", authMode: "apiKey", enabled: true }],
-    },
-    respond() {
-      attempts += 1;
-      if (attempts === 1) throw new Error("Codey 设置在保存模型期间已更新，请重新载入后再操作");
-      return { config: { settingsRevision: 3 }, modelState: emptyState };
+    config: savingConfig(4),
+    // 后端按修订号拒绝基于旧配置的保存；这里只有重载得到的修订号才会被接受。
+    respond(_command, args) {
+      if (args.expectedRevision !== 7) throw new Error("Codey 设置已被其他操作更新，请重新载入后再操作线路");
+      return { config: { settingsRevision: 8 }, modelState: emptyState };
     },
     hook: {
       withRevisionRetry: (run) => {
         wrapped.push(run);
-        return retryOnRevisionConflict(null, () => run(), async () => null);
+        return retryOnRevisionConflict(savingConfig(4), run, async () => savingConfig(7));
       },
     },
   });
   h.render().openModelPicker({ ...emptyState, thirdPartyModels: ["m1"], upstreamModels: ["m1"] }, "", "route-a");
   await h.render().saveModelSelection();
   assert.equal(wrapped.length, 1);
-  assert.deepEqual(h.calls.map((call) => call.command), ["save_selected_models", "save_selected_models"]);
-  assert.deepEqual(h.calls[1].args, h.calls[0].args, "the retry resubmits the same selection");
+  assert.deepEqual(h.calls.map((call) => [call.command, call.args.expectedRevision]), [
+    ["save_selected_models", 4],
+    ["save_selected_models", 7],
+  ]);
+  assert.deepEqual({ ...h.calls[1].args, expectedRevision: 4 }, h.calls[0].args, "the retry resubmits the same selection");
   assert.equal(h.render().modelPickerVisible, false);
   assert.equal(h.notices.at(-1).tone, "success");
+});
+
+test("a model save without a retry wrapper still submits the revision of the loaded config", async () => {
+  const h = modelSelectionHarness({
+    config: savingConfig(11),
+    respond: () => ({ config: { settingsRevision: 12 }, modelState: emptyState }),
+  });
+  h.render().openModelPicker({ ...emptyState, thirdPartyModels: ["m1"], upstreamModels: ["m1"] }, "", "route-a");
+  await h.render().saveModelSelection();
+  assert.deepEqual(h.calls.map((call) => [call.command, call.args.expectedRevision]), [["save_selected_models", 11]]);
+});
+
+test("a model save before the config has loaded fails loudly instead of skipping the revision check", async () => {
+  const h = modelSelectionHarness({ respond: () => assert.fail("nothing may be submitted without a revision") });
+  h.render().openModelPicker({ ...emptyState, thirdPartyModels: ["m1"], upstreamModels: ["m1"] });
+  await assert.rejects(h.render().saveModelSelection(), /设置尚未加载/);
+  assert.deepEqual(h.calls, []);
+  assert.equal(h.render().modelPickerVisible, true);
+});
+
+test("discarding a load closes the picker only while it still waits for that load", () => {
+  const h = modelSelectionHarness();
+  const first = h.render().beginModelPickerLoad("route-a");
+  const second = h.render().beginModelPickerLoad("route-b");
+  // 已被新的加载取代：旧会话不能关掉正在等待的弹窗。
+  assert.equal(h.render().discardModelPickerLoad(first), false);
+  assert.equal(h.render().modelPickerVisible, true);
+  assert.equal(h.render().modelPickerLoading, true);
+
+  assert.equal(h.render().discardModelPickerLoad(second), true);
+  assert.equal(h.render().modelPickerVisible, false);
+  assert.equal(h.render().modelPickerLoading, false);
+  // 关闭后这次加载即告结束，迟到的结果不会重新打开弹窗。
+  assert.equal(h.render().discardModelPickerLoad(second), false);
+  assert.equal(h.render().completeModelPickerLoad(second, { ...emptyState, thirdPartyModels: ["late"] }), false);
+  assert.equal(h.render().modelPickerVisible, false);
 });
 
 const ui = autoStubModule("ui");
@@ -208,10 +248,12 @@ function syncHarness() {
   };
   const picker = modelSelectionHarness({ config });
   const hook = picker.render();
-  const requests = [], notices = [], adopted = [];
-  const state = { busy: null };
+  const requests = [], notices = [], adopted = [], events = [];
+  // acceptResults 为 false 时模拟配置版本检查拒绝了过期响应。
+  const state = { busy: null, acceptResults: true };
   const app = loadAppFunctions(
-    ["thirdPartyRouteModelState", "applyRouteResult", "withLatestRevision", "settleAbandonedSync", "fetchRouteModels"],
+    ["thirdPartyRouteModelState", "applyRouteResult", "withLatestRevision", "settleAbandonedSync",
+      "dismissStaleModelSync", "fetchRouteModels"],
     {
       ...modelRoutes, ...modelIds,
       config, modelState: emptyState,
@@ -225,11 +267,16 @@ function syncHarness() {
       },
       beginModelPickerLoad: hook.beginModelPickerLoad,
       completeModelPickerLoad: (...args) => picker.render().completeModelPickerLoad(...args),
+      discardModelPickerLoad: (...args) => picker.render().discardModelPickerLoad(...args),
       awaitModelPickerLoad: hook.awaitModelPickerLoad,
-      applyCommandResult: (result) => { adopted.push(result.config); return true; },
+      applyCommandResult: (result) => {
+        if (!state.acceptResults) return false;
+        adopted.push(result.config);
+        return true;
+      },
       adoptRouteConfig: (incoming) => ({ config: incoming, dirty: false }),
       publicConfigSummary: (value) => ({ settingsRevision: value.settingsRevision }),
-      window: { dispatchEvent() {} },
+      window: { dispatchEvent: (event) => events.push(event) },
       CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init.detail; } },
       syncCurrentProvider: async () => assert.fail("local routing syncs the route itself"),
       setNotice: (notice) => notices.push(notice),
@@ -240,8 +287,10 @@ function syncHarness() {
     },
   );
   const synced = { config: { ...config, settingsRevision: 2 }, routeModelState: { ...emptyState, thirdPartyModels: ["fresh-model"] } };
-  return { app, route, picker, requests, notices, adopted, state, synced };
+  return { app, route, picker, requests, notices, adopted, events, state, synced };
 }
+
+const STALE_SYNC_NOTICE = { tone: "info", text: "设置已被其他操作更新，本次同步结果已失效，请重新同步" };
 
 test("cancelling a model sync releases the settings window before the upstream answers", async () => {
   const h = syncHarness();
@@ -298,6 +347,134 @@ test("an uninterrupted sync still fills the picker, and a failure still opens ma
   assert.match(failed.picker.render().modelSyncWarning, /自动同步失败：upstream timeout/);
   assert.deepEqual([...failed.picker.render().draftModelSet], ["saved-model"]);
   assert.deepEqual(failed.notices, [{ tone: "error", text: "模型同步失败，已打开手动配置" }]);
+});
+
+test("a sync result older than the adopted config never reaches the picker", async () => {
+  const h = syncHarness();
+  const operation = h.app.fetchRouteModels(h.route);
+  await flushMicrotasks();
+  assert.equal(h.picker.render().modelPickerLoading, true);
+
+  // 响应返回时，另一处操作已经把配置推进到更新的修订号：这份结果被配置版本检查拒绝。
+  h.state.acceptResults = false;
+  h.requests[0].resolve(h.synced);
+  await operation;
+
+  assert.equal(h.state.busy, null);
+  assert.deepEqual(h.adopted, [], "the stale config is not adopted");
+  assert.deepEqual(h.events, [], "and is not broadcast either");
+  // 过期的模型列表不进入选择器：等待结束、弹窗关闭，并提示重新同步。
+  assert.equal(h.picker.render().modelPickerLoading, false);
+  assert.equal(h.picker.render().modelPickerVisible, false);
+  assert.equal(h.picker.render().draftModelSet.has("fresh-model"), false);
+  assert.deepEqual(h.notices, [STALE_SYNC_NOTICE]);
+  // 这次加载已经结束，同一份结果之后也无法再填进弹窗。
+  assert.equal(h.picker.render().completeModelPickerLoad(1, h.synced.routeModelState, "", h.route.id), false);
+});
+
+test("an accepted sync result still broadcasts the config and fills the picker", async () => {
+  const h = syncHarness();
+  const operation = h.app.fetchRouteModels(h.route);
+  await flushMicrotasks();
+  h.requests[0].resolve(h.synced);
+  await operation;
+  assert.deepEqual(h.events.map((event) => [event.type, event.detail.config]), [
+    ["codey:config-changed", { settingsRevision: 2 }],
+  ]);
+  assert.deepEqual([...h.picker.render().draftModelSet], ["fresh-model"]);
+  assert.deepEqual(h.notices, []);
+});
+
+test("a stale result stays silent once the picker has moved on, and a sync without a picker still explains itself", () => {
+  const run = (session, stillWaiting) => {
+    const notices = [], discarded = [];
+    const { dismissStaleModelSync } = loadAppFunctions(["dismissStaleModelSync"], {
+      discardModelPickerLoad: (value) => { discarded.push(value); return stillWaiting; },
+      setNotice: (notice) => notices.push(notice),
+    });
+    dismissStaleModelSync(session);
+    return { notices, discarded };
+  };
+  assert.deepEqual(run(3, true), { notices: [STALE_SYNC_NOTICE], discarded: [3] });
+  // 弹窗已被关闭或被新的同步取代：过期结果与当前界面无关。
+  assert.deepEqual(run(3, false), { notices: [], discarded: [3] });
+  // 本地路由开启时的「同步当前线路」不打开弹窗，仍要说明这次结果被丢弃。
+  assert.deepEqual(run(null, false), { notices: [STALE_SYNC_NOTICE], discarded: [] });
+});
+
+function providerSyncHarness({ nativeMode }) {
+  const provider = { id: "primary", name: "主力线路", official: false };
+  const config = {
+    settingsRevision: 5, localRouterEnabled: !nativeMode, activeProfileId: "route-a",
+    profiles: [{ id: "route-a", name: "线路 A", shortName: "主", authMode: "apiKey", enabled: true }],
+  };
+  const picker = modelSelectionHarness({ config });
+  const hook = picker.render();
+  const requests = [], notices = [], events = [];
+  const state = { acceptResults: true };
+  const app = loadAppFunctions(
+    ["applyRouteResult", "settleAbandonedSync", "dismissStaleModelSync", "syncCurrentProvider"],
+    {
+      config, provider, dirty: false, isBusy: false, modelState: emptyState,
+      isOnlyNativeRouterToggle: () => false,
+      persistLatest: async () => assert.fail("nothing is pending to save"),
+      savedOfficialModelState: () => emptyState,
+      errorText: (error) => error.message,
+      invoke: (command, args) => {
+        const request = { command, args, ...deferred() };
+        requests.push(request);
+        return request.promise;
+      },
+      beginModelPickerLoad: hook.beginModelPickerLoad,
+      completeModelPickerLoad: (...args) => picker.render().completeModelPickerLoad(...args),
+      discardModelPickerLoad: (...args) => picker.render().discardModelPickerLoad(...args),
+      awaitModelPickerLoad: hook.awaitModelPickerLoad,
+      applyCommandResult: () => state.acceptResults,
+      adoptRouteConfig: (incoming) => ({ config: incoming, dirty: false }),
+      publicConfigSummary: (value) => ({ settingsRevision: value.settingsRevision }),
+      window: { dispatchEvent: (event) => events.push(event) },
+      CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init.detail; } },
+      setNotice: (notice) => notices.push(notice),
+      runOperation: async (_name, action) => {
+        try { await action(); } catch (error) { notices.push({ tone: "error", text: error.message }); }
+      },
+    },
+  );
+  const synced = {
+    config: { ...config, settingsRevision: 4 },
+    providerStatus: { provider },
+    modelState: { ...emptyState, thirdPartyModels: ["fresh-model"] },
+  };
+  return { app, picker, requests, notices, events, state, synced };
+}
+
+test("syncing the current provider applies the same stale-result guard in both routing modes", async () => {
+  for (const nativeMode of [true, false]) {
+    const stale = providerSyncHarness({ nativeMode });
+    const rejected = stale.app.syncCurrentProvider();
+    await flushMicrotasks();
+    assert.equal(stale.requests[0].command, "sync_current_provider");
+    assert.equal(stale.picker.render().modelPickerLoading, nativeMode, "only native mode waits in the picker");
+    stale.state.acceptResults = false;
+    stale.requests[0].resolve(stale.synced);
+    await rejected;
+    assert.deepEqual(stale.notices, [STALE_SYNC_NOTICE], `nativeMode=${nativeMode}`);
+    assert.deepEqual(stale.events, []);
+    assert.equal(stale.picker.render().modelPickerVisible, false);
+    assert.equal(stale.picker.render().modelPickerLoading, false);
+    assert.equal(stale.picker.render().draftModelSet.has("fresh-model"), false);
+
+    const fresh = providerSyncHarness({ nativeMode });
+    const accepted = fresh.app.syncCurrentProvider();
+    await flushMicrotasks();
+    fresh.requests[0].resolve(fresh.synced);
+    await accepted;
+    assert.equal(fresh.events.length, 1);
+    assert.equal(fresh.picker.render().modelPickerVisible, nativeMode);
+    assert.equal(fresh.picker.render().draftModelSet.has("fresh-model"), nativeMode);
+    assert.equal(fresh.notices.length, 1);
+    assert.match(fresh.notices[0].text, nativeMode ? /已同步当前线路「主力线路」/ : /已重新读取 Codex 配置/);
+  }
 });
 
 test("only a pending model sync leaves the close controls enabled while busy", () => {

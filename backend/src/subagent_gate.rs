@@ -1139,12 +1139,7 @@ fn active_root_scope(read_only_batch: bool) -> String {
 fn is_root_read_only_tool(tool_name: &str, tool_input: Option<&Value>) -> bool {
     if matches!(
         normalized_collaboration_tool(tool_name).as_str(),
-        "read_file"
-            | "grep"
-            | "glob"
-            | "view_image"
-            | "mcp__codey_history__list_turns"
-            | "mcp__codey_history__read_turn"
+        "read_file" | "grep" | "glob" | "view_image"
     ) {
         return true;
     }

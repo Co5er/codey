@@ -6,6 +6,7 @@ import {
   autoStubModule,
   collectElements,
   createComponentModule,
+  createModuleGraph,
   elementProps,
   elementType,
   textContent,
@@ -28,6 +29,10 @@ const appearance = {
   setPreferences: value => appearanceChanges.push(value),
   setAccent: value => accentChanges.push(value),
 };
+// 侧栏页面的隐藏偏好：判定与增删用真实实现，当前值与写入由用例掌握。
+const navPreferences = createModuleGraph(new URL("../src/navPreferences.ts", import.meta.url)).exports;
+const navigation = { hiddenPages: [], saved: true };
+const navigationChanges = [];
 const { exports: dialog, reset } = await createComponentModule(
   new URL("../src/SystemSettingsDialog.tsx", import.meta.url),
   {
@@ -37,6 +42,11 @@ const { exports: dialog, reset } = await createComponentModule(
       "@tabler/icons-react": icons,
       "./SettingsPageHeader": header,
       "./AppearanceProvider": { useAppearance: () => appearance },
+      "./navPreferences": {
+        ...navPreferences,
+        useNavPreferences: () => navigation,
+        setHiddenNavPages: pages => navigationChanges.push(pages),
+      },
     },
   },
 );
@@ -115,6 +125,67 @@ test("字体字号选择、强调色和恢复默认接入偏好，保存失败�
   appearance.saved = false;
   assert.match(textContent(renderDialog().tree), /当前无法保存偏好/);
   appearance.saved = true;
+});
+
+const hiddenPageBoxes = (tree) => collectElements(tree, element => elementType(element) === ui.Checkbox);
+
+test("侧栏页面隐藏偏好只列出四个边缘页面，核心页面没有隐藏入口", () => {
+  navigation.hiddenPages = [];
+  const { tree } = renderDialog();
+  const boxes = hiddenPageBoxes(tree);
+  assert.deepEqual(boxes.map(element => elementProps(element).label), ["提示词优化", "子代理优化", "Codey 插件", "存储清理"]);
+  assert.ok(boxes.every(element => elementProps(element).checked === false), "默认全部显示，没有页面被勾选隐藏");
+  for (const corePage of ["基础功能", "线路与模型", "MCP 管理", "Skill 管理", "系统设置"]) {
+    assert.equal(boxes.some(element => elementProps(element).label === corePage), false, corePage);
+  }
+  // 这组勾选框有可访问的分组名称，并说明核心页面始终显示。
+  const [group] = collectElements(tree, element => elementProps(element).role === "group"
+    && elementProps(element)["aria-labelledby"] === "codey-console-hidden-nav");
+  assert.ok(group);
+  assert.deepEqual(hiddenPageBoxes(group).length, 4);
+  assert.equal(collectElements(tree, element => elementProps(element).id === "codey-console-hidden-nav").length, 1);
+  assert.match(textContent(tree), /隐藏侧栏页面/);
+  assert.match(textContent(tree), /其余页面始终显示/);
+});
+
+test("勾选隐藏、取消勾选恢复，恢复默认时一并取消全部隐藏", () => {
+  navigationChanges.length = 0;
+  navigation.hiddenPages = ["plugins"];
+  const { tree } = renderDialog();
+  const box = (label) => elementProps(hiddenPageBoxes(tree).find(element => elementProps(element).label === label));
+  assert.deepEqual(hiddenPageBoxes(tree).map(element => elementProps(element).checked), [false, false, true, false]);
+
+  box("提示词优化").onCheckedChange(true);
+  box("存储清理").onCheckedChange(true);
+  box("Codey 插件").onCheckedChange(false);
+  // 已处于目标状态的重复操作不产生重复项，半选状态不当作隐藏。
+  box("Codey 插件").onCheckedChange(true);
+  box("子代理优化").onCheckedChange("indeterminate");
+  assert.deepEqual(navigationChanges, [
+    ["prompt", "plugins"],
+    ["plugins", "storageCleanup"],
+    [],
+    ["plugins"],
+    ["plugins"],
+  ]);
+
+  navigationChanges.length = 0;
+  appearanceChanges.length = 0;
+  accentChanges.length = 0;
+  elementProps(byText(tree, "恢复默认")[0]).onClick();
+  assert.deepEqual(navigationChanges, [[]]);
+  assert.deepEqual(appearanceChanges, [{ font: "system", fontSize: 14 }]);
+  assert.deepEqual(accentChanges, ["jade"]);
+  navigation.hiddenPages = [];
+});
+
+test("隐藏偏好写入失败时同样提示无法保存，不谎称已自动保存", () => {
+  navigation.saved = false;
+  const failed = textContent(renderDialog().tree);
+  assert.match(failed, /当前无法保存偏好，本次调整仍然生效/);
+  assert.doesNotMatch(failed, /已自动保存/);
+  navigation.saved = true;
+  assert.match(textContent(renderDialog().tree), /已自动保存/);
 });
 
 test("复制路径、修复配置与更新策略都接到真实回调", async (t) => {

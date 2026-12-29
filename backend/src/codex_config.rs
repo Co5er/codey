@@ -29,7 +29,6 @@ use crate::local_router::{self, RuntimeRouterEndpoint};
 mod context_budget;
 pub(crate) use context_budget::GlobalContextBudget;
 mod fs_io;
-pub(crate) mod history_mcp;
 mod olem;
 mod olem_gain;
 mod repair;
@@ -213,7 +212,6 @@ pub(crate) struct RuntimeRouterConfigOptions<'a> {
     pub default_model: Option<&'a str>,
     pub olem_enabled: bool,
     pub olem_local: Option<&'a crate::config::LocalOlem>,
-    pub portable_handoff_v2: bool,
     pub subagent_optimization: bool,
     pub subagent_model: &'a str,
     pub subagent_reasoning_effort: &'a str,
@@ -307,7 +305,7 @@ pub(crate) fn apply_runtime_router_config(
     // Most runtime values stay command-local `-c` overlays. Codex Desktop still
     // looks up a thread's saved `model_provider` from disk, so persist only the
     // live loopback `codey_router` table after the isolated overlay is ready.
-    let applied = apply_isolated_runtime_router_config_with_history(
+    let applied = apply_isolated_runtime_router_config(
         home,
         RouterApplyOptions {
             local_router: options.local_router,
@@ -326,7 +324,6 @@ pub(crate) fn apply_runtime_router_config(
             marker: &marker,
             backup_root: &backup_root,
         },
-        options.portable_handoff_v2,
     )?;
     if let Some(local_router) = options.local_router {
         persist_runtime_router_disk_provider_or_rollback(home, &marker, local_router)?;
@@ -351,18 +348,9 @@ fn persist_runtime_router_disk_provider_or_rollback(
     Ok(())
 }
 
-#[cfg(test)]
 fn apply_isolated_runtime_router_config(
     home: &Path,
     options: RouterApplyOptions<'_>,
-) -> Result<AppliedRuntimeRouterConfig> {
-    apply_isolated_runtime_router_config_with_history(home, options, false)
-}
-
-fn apply_isolated_runtime_router_config_with_history(
-    home: &Path,
-    options: RouterApplyOptions<'_>,
-    portable_handoff_v2: bool,
 ) -> Result<AppliedRuntimeRouterConfig> {
     let RouterApplyOptions {
         local_router,
@@ -554,24 +542,10 @@ fn apply_isolated_runtime_router_config_with_history(
         &mut effective_document,
         local_router.and(model_contexts),
     )?;
-    let history_endpoint = local_router.filter(|_| {
-        portable_handoff_v2
-            && persistent
-                .get("mcp_servers")
-                .and_then(|servers| servers.get(history_mcp::CODEY_HISTORY_MCP_SERVER_ID))
-                .is_none()
-    });
-    if history_endpoint.is_some() {
-        ensure_direct_only_tool_namespace(
-            &mut effective_document,
-            history_mcp::CODEY_HISTORY_MCP_NAMESPACE,
-        )?;
-    }
     let runtime_config_overrides = build_isolated_runtime_overrides(
         &effective_document,
         &runtime_agents,
         olem_command.is_some(),
-        history_endpoint,
         local_router.map(|_| local_router::ROUTER_PROVIDER_ID),
         &hook_trust_entries,
         scope_guard,
@@ -2413,7 +2387,6 @@ fn build_isolated_runtime_overrides(
     effective: &DocumentMut,
     runtime_agents: &[RuntimeAgentRegistration],
     olem_enabled: bool,
-    history_endpoint: Option<&RuntimeRouterEndpoint>,
     provider_id: Option<&str>,
     hook_trust_entries: &[RuntimeHookTrustEntry],
     scope_guard: bool,
@@ -2548,11 +2521,6 @@ fn build_isolated_runtime_overrides(
                 &format!("mcp_servers.olem.{field}"),
             )?;
         }
-    }
-    if let Some(endpoint) = history_endpoint {
-        history_mcp::push_overrides(&mut overrides, endpoint);
-    }
-    if history_endpoint.is_some() || olem_enabled {
         push_required_document_override(
             &mut overrides,
             effective,
@@ -2570,7 +2538,7 @@ fn build_isolated_runtime_overrides(
     }
 
     if !runtime_agents.is_empty() {
-        if !olem_enabled && history_endpoint.is_none() {
+        if !olem_enabled {
             push_document_override(
                 &mut overrides,
                 effective,

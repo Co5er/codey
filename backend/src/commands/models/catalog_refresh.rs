@@ -228,7 +228,7 @@ pub(crate) async fn refreshed_model_state_async(
     refreshed_model_state_at_async(config, codex_home(), refresh_only_when_populated).await
 }
 
-async fn refreshed_model_state_at_async(
+pub(super) async fn refreshed_model_state_at_async(
     config: &CodeyConfig,
     home: &std::path::Path,
     refresh_only_when_populated: bool,
@@ -488,7 +488,7 @@ fn try_refresh_model_catalog(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[tokio::test]
@@ -608,7 +608,7 @@ mod tests {
         assert_eq!(synced.synced_ultrafast_models, [model]);
     }
 
-    fn config_with_custom_context() -> CodeyConfig {
+    pub(in crate::commands::models) fn config_with_custom_context() -> CodeyConfig {
         let mut official = crate::config::ProviderProfile::new("Official");
         official.source_provider_id = Some("openai".into());
         official.auth_mode = crate::config::AUTH_MODE_OFFICIAL_ACCOUNT.into();

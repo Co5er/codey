@@ -1,23 +1,5 @@
 use super::*;
 
-#[tokio::test]
-async fn pet_state_failure_does_not_abort_startup_or_replace_state() {
-    for slim_codex_pet in [true, false] {
-        let temp = tempfile::tempdir().unwrap();
-        let primary = temp.path().join(".codex-global-state.json");
-        let backup = temp.path().join(".codex-global-state.json.bak");
-        std::fs::write(&primary, b"{broken").unwrap();
-        std::fs::write(&backup, b"{also broken").unwrap();
-
-        apply_startup_pet_slim(temp.path(), slim_codex_pet).await;
-        let patch = select_startup_debug_port().unwrap();
-
-        assert_ne!(patch.debug_port, 0);
-        assert_eq!(std::fs::read(&primary).unwrap(), b"{broken");
-        assert_eq!(std::fs::read(&backup).unwrap(), b"{also broken");
-    }
-}
-
 #[test]
 fn debug_port_failure_aborts_before_startup_patches() {
     let temp = tempfile::tempdir().unwrap();

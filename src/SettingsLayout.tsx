@@ -12,6 +12,7 @@ import {
   IconSparkles,
   IconUsersGroup,
 } from "@tabler/icons-react";
+import { isHideableNavPage, useNavPreferences } from "./navPreferences";
 import { SettingsPageHeaderTarget } from "./SettingsPageHeader";
 
 const SETTINGS_PAGES = [
@@ -30,7 +31,6 @@ const SETTINGS_GROUPS = ["核心配置", "扩展生态", "系统维护"] as cons
 const SETTINGS_GROUP_ENTRIES = SETTINGS_GROUPS.map(
   (group) => [group, SETTINGS_PAGES.filter((page) => page.group === group)] as const,
 );
-const MENU_PAGES = SETTINGS_GROUP_ENTRIES.flatMap(([, pages]) => pages);
 const MENU_NAVIGATION_KEYS = new Set([
   "ArrowDown",
   "ArrowUp",
@@ -42,6 +42,10 @@ const MENU_NAVIGATION_KEYS = new Set([
 
 export type SettingsPageId = (typeof SETTINGS_PAGES)[number]["id"];
 type SettingsSection = ReactNode | ((active: boolean) => ReactNode);
+
+/** 可按个人偏好从侧栏隐藏的页面及其标题，供系统设置页列出。 */
+export const HIDEABLE_SETTINGS_PAGES = SETTINGS_PAGES.flatMap((page) =>
+  isHideableNavPage(page.id) ? [{ id: page.id, title: page.title }] : []);
 
 type SettingsLayoutProps = {
   active?: boolean;
@@ -85,6 +89,14 @@ export function SettingsLayout({ active: layoutActive = true, brand, sections, s
   );
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const id = useId();
+  // 可隐藏的页面都是已登记的设置页；偏好里出现未登记的 id 时，这里的赋值会报类型错误。
+  const hiddenPages: readonly SettingsPageId[] = useNavPreferences().hiddenPages;
+  const menuGroups = SETTINGS_GROUP_ENTRIES
+    .map(([group, pages]) => [group, pages.filter((page) => !hiddenPages.includes(page.id))] as const)
+    .filter(([, pages]) => pages.length > 0);
+  const menuPages = menuGroups.flatMap(([, pages]) => pages);
+  // 当前页被隐藏（例如在另一个窗口里改了偏好）时立即回到基础功能，不留在已无入口的页面上。
+  const currentPage: SettingsPageId = hiddenPages.includes(activePage) ? "overview" : activePage;
 
   function selectPage(page: SettingsPageId) {
     setVisitedPages((visited) => visited.has(page) ? visited : new Set([...visited, page]));
@@ -95,6 +107,11 @@ export function SettingsLayout({ active: layoutActive = true, brand, sections, s
     if (!navigationRequest) return;
     selectPage(navigationRequest.page);
   }, [navigationRequest]);
+
+  // 把回退结果写回状态：之后取消隐藏时不会突然跳回原来的页面。
+  useEffect(() => {
+    if (currentPage !== activePage) setActivePage(currentPage);
+  }, [currentPage, activePage]);
 
   function handleMenuKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
     if (!MENU_NAVIGATION_KEYS.has(event.key)) return;
@@ -114,7 +131,7 @@ export function SettingsLayout({ active: layoutActive = true, brand, sections, s
       nextIndex = (currentIndex + step + items.length) % items.length;
     }
     const nextButton = items[nextIndex];
-    const nextPage = MENU_PAGES[nextIndex];
+    const nextPage = menuPages[nextIndex];
     if (nextButton && nextPage) {
       selectPage(nextPage.id);
       nextButton.focus();
@@ -144,7 +161,7 @@ export function SettingsLayout({ active: layoutActive = true, brand, sections, s
           </div>
         )}
         <div className="settings-sidebar-menu" onKeyDown={handleMenuKeyDown}>
-          {SETTINGS_GROUP_ENTRIES.map(([group, pages]) => (
+          {menuGroups.map(([group, pages]) => (
             <div key={group} className="settings-nav-group">
               <div className="settings-nav-group-title">{group}</div>
               {pages.map((page) => {
@@ -156,7 +173,7 @@ export function SettingsLayout({ active: layoutActive = true, brand, sections, s
                     type="button"
                     className="settings-nav-item"
                     title={sidebarCollapsed ? page.title : undefined}
-                    aria-current={activePage === page.id ? "page" : undefined}
+                    aria-current={currentPage === page.id ? "page" : undefined}
                     aria-controls={`${id}-page-${page.id}`}
                     onClick={() => selectPage(page.id)}
                   >
@@ -177,7 +194,7 @@ export function SettingsLayout({ active: layoutActive = true, brand, sections, s
         {contentHeader}
         {/* 首次访问时挂载模块，之后保留草稿、展开状态和异步加载结果。 */}
         {SETTINGS_PAGES.map((page) => {
-          const active = layoutActive && !hidden && activePage === page.id;
+          const active = layoutActive && !hidden && currentPage === page.id;
           const content = sections[page.id];
           return (
             <section

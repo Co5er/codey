@@ -15609,7 +15609,6 @@ async fn request_log_browser_token_only_authorizes_catalog_and_read_queries() {
         "/v1/messages",
         "/v1/images/generations",
         "/v1/images/edits",
-        "/mcp/history",
         "/codey/api/appserver",
         "/codey/api/save_codey_config",
         "/codey/api/clear_route_request_logs",

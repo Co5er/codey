@@ -426,7 +426,6 @@ if (import.meta.env.DEV) {
         backup: ["claude-sonnet-4-5", "claude-opus-4-1"],
       },
       defaultModel: "primary/provider-fast-coder",
-      slimCodexPet: true,
       gpuLaunchMode: "off" as const,
       codexLaunchProxy: "",
       olemEnabled: previewOlemActive || previewOlem === "local-changed",
@@ -446,7 +445,6 @@ if (import.meta.env.DEV) {
         default: { enabled: true, model: "gpt-5.6-sol", reasoningEffort: "medium" },
       },
       miscModel: "",
-      hideFullAccessWarning: false,
       showAccountUsageInHeader: true,
     };
     let previewOfficialAccounts: OfficialAccount[] = [
@@ -1294,20 +1292,20 @@ if (import.meta.env.DEV) {
               detail: "模型目录已加载（5 个模型）",
             },
             {
-              id: "pet-control-shield",
-              name: "宠物控制精简",
+              id: "quota-notice-dismiss",
+              name: "额度提示关闭",
               source: "builtin",
               visibility: "feature",
               status: "effective",
-              detail: "宠物控制精简已启用",
+              detail: "额度提示关闭按钮已就绪",
             },
             {
-              id: "security-warning-shield",
-              name: "安全提示控制",
+              id: "quota-unlock",
+              name: "额度状态兼容",
               source: "builtin",
               visibility: "feature",
               status: "inactive",
-              detail: "控制器已就绪，当前屏蔽策略关闭",
+              detail: "额度状态兼容已关闭",
             },
             {
               id: "settings-overlay-loader",
@@ -1744,7 +1742,11 @@ if (import.meta.env.DEV) {
           restartRequired: false,
         };
       }
-      if (command === "delete_route" || command === "fetch_route_models" || command === "set_route_enabled") {
+      // 线路操作必须带修订号；模型写操作与后端一致，传入 expectedRevision 时才校验。
+      const modelWriteWithRevision = args.expectedRevision !== undefined && (
+        command === "save_selected_models" || command === "save_default_model" || command === "save_official_route_models"
+      );
+      if (command === "delete_route" || command === "fetch_route_models" || command === "set_route_enabled" || modelWriteWithRevision) {
         const expectedRevision = Number(args.expectedRevision);
         if (expectedRevision !== previewConfig.settingsRevision) {
           return {
@@ -2123,9 +2125,6 @@ if (import.meta.env.DEV) {
           repaired: configRepairPreview !== "unchanged",
           backupPath: null,
         };
-      }
-      if (command === "get_device_machine_no") {
-        return "m_preview_codey_device_001";
       }
       if (command === "check_for_updates") {
         return {

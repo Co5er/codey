@@ -110,6 +110,7 @@ test("the config-changed summary carries only what the injected scripts read", (
   const config = {
     settingsRevision: 12,
     codeyUpdatePolicy: "off",
+    // 已随安全提示屏蔽脚本一并裁掉的旧字段：即便旧配置里还带着，也不再进入事件。
     hideFullAccessWarning: true,
     localRouterEnabled: true,
     profiles: [{ id: "route-a", name: "线路 A", apiKey: "sk-route-secret", baseUrl: "https://private.example.com/v1" }],
@@ -124,7 +125,6 @@ test("the config-changed summary carries only what the injected scripts read", (
   assert.deepEqual(summary, {
     settingsRevision: 12,
     codeyUpdatePolicy: "off",
-    hideFullAccessWarning: true,
     promptOptimization: { enabled: true, mode: "manual", apiKeyConfigured: true },
   });
   const serialized = JSON.stringify(summary);
@@ -165,7 +165,6 @@ const profile = (overrides = {}) => ({
 const appConfig = (overrides = {}) => ({
   settingsRevision: 1,
   codeyUpdatePolicy: "stable",
-  hideFullAccessWarning: false,
   localRouterEnabled: true,
   profiles: [profile()],
   webhook: { channels: [] },
@@ -174,7 +173,7 @@ const appConfig = (overrides = {}) => ({
 });
 
 // 与 App 相同的操作外壳：操作内抛出的错误变成一条错误提示。
-function appHarness({ config = appConfig(), respond }) {
+function appHarness({ config = appConfig(), respond, functions = [], dependencies: extraDependencies = {} }) {
   const calls = [], notices = [], events = [], submittedDrafts = [];
   const dependencies = {
     config, dirty: false, isBusy: false,
@@ -195,10 +194,11 @@ function appHarness({ config = appConfig(), respond }) {
     },
     window: { dispatchEvent: (event) => events.push(event) },
     CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init.detail; } },
+    ...extraDependencies,
   };
   const app = loadAppFunctions(
     ["reloadMergedConfig", "persist", "persistLatest", "applyRouteResult", "withLatestRevision",
-      "saveRoute", "setRouteEnabled", "reorderedProfiles", "reorderRoute"],
+      "saveRoute", "setRouteEnabled", "reorderedProfiles", "reorderRoute", ...functions],
     dependencies,
   );
   const of = (command) => calls.filter((call) => call.command === command);
@@ -244,6 +244,71 @@ test("a route toggle that keeps conflicting stops after one retry with a clear m
   assert.match(h.notices[0].text, /已自动读取最新配置并重试一次/);
   assert.deepEqual(h.events, []);
 });
+
+// 模型写操作与线路操作共用同一套乐观并发：提交时带上所依据的修订号，冲突后用重载得到的修订号重试。
+const officialRoute = profile({ id: "official-a", name: "官方甲", shortName: "官", authMode: "officialAccount" });
+const modelWriteHarness = (respond) => appHarness({
+  config: appConfig({ settingsRevision: 3, profiles: [profile(), officialRoute] }),
+  respond,
+  functions: ["setRouteDefaultModel", "saveOfficialRouteSettings"],
+  dependencies: {
+    modelState: { officialModelIds: ["gpt-5.6-sol"] },
+    enabledModelsForRoute: () => ["gpt-5.6-sol", "provider-model"],
+    includesModelId: (models, model) => models.includes(model),
+    handleOfficialAccountsChanged() {},
+    customContextRestoredNote: () => "",
+  },
+});
+const modelWrites = [
+  ["save_default_model", (app) => app.setRouteDefaultModel("route-a", "provider-model"), "已将全局默认模型设为「[主] 线路 A / provider-model」"],
+  ["save_official_route_models", (app) => app.saveOfficialRouteSettings("official-a", ["gpt-5.6-sol"], true, true, undefined),
+    "官方账号设置已保存，模型与额度展示已更新"],
+];
+
+for (const [command, run, savedText] of modelWrites) {
+  test(`${command} carries the revision it was based on`, async () => {
+    const h = modelWriteHarness((invoked, args) => {
+      assert.equal(invoked, command);
+      return { config: appConfig({ settingsRevision: 4, profiles: [profile(), officialRoute] }), modelState: {} };
+    });
+    await run(h.app);
+    assert.deepEqual(h.calls.map((call) => [call.command, call.args.expectedRevision]), [[command, 3]]);
+    assert.deepEqual(h.notices, [{ tone: "success", text: savedText }]);
+    assert.deepEqual(h.events.map((event) => event.detail.config.settingsRevision), [4]);
+  });
+
+  test(`a stale ${command} reloads the latest revision and resubmits the same change once`, async () => {
+    const latest = appConfig({ settingsRevision: 8, profiles: [profile(), officialRoute] });
+    const h = modelWriteHarness((invoked, args) => {
+      if (invoked === "load_codey_config") return { config: latest };
+      if (args.expectedRevision !== 8) throw new Error(ROUTE_CONFLICT);
+      return { config: { ...latest, settingsRevision: 9 }, modelState: {} };
+    });
+    await run(h.app);
+    assert.deepEqual(h.calls.map((call) => [call.command, call.args?.expectedRevision]), [
+      [command, 3],
+      ["load_codey_config", undefined],
+      [command, 8],
+    ]);
+    const [first, , retried] = h.calls;
+    assert.deepEqual({ ...retried.args, expectedRevision: 3 }, first.args, "only the revision changes on the retry");
+    assert.deepEqual(h.notices, [{ tone: "success", text: savedText }]);
+  });
+
+  test(`a ${command} that keeps conflicting stops after one retry`, async () => {
+    const h = modelWriteHarness((invoked) => {
+      if (invoked === "load_codey_config") return { config: appConfig({ settingsRevision: 8, profiles: [profile(), officialRoute] }) };
+      throw new Error(ROUTE_CONFLICT);
+    });
+    await run(h.app);
+    assert.equal(h.of(command).length, 2);
+    assert.equal(h.of("load_codey_config").length, 1);
+    assert.equal(h.notices.length, 1);
+    assert.equal(h.notices[0].tone, "error");
+    assert.match(h.notices[0].text, /已自动读取最新配置并重试一次/);
+    assert.deepEqual(h.events, []);
+  });
+}
 
 test("a conflicting route save is rebuilt on top of the reloaded config", async () => {
   const other = profile({ id: "route-b", name: "线路 B", shortName: "备" });
@@ -335,17 +400,20 @@ test("every config-changed broadcast from the console sends the public summary",
 });
 
 test("every revision-guarded write goes through the conflict retry", () => {
-  for (const command of ["set_route_enabled", "reorder_route_models", "delete_route", "fetch_route_models"]) {
+  for (const command of [
+    "set_route_enabled", "reorder_route_models", "delete_route", "fetch_route_models",
+    "save_official_route_models", "save_default_model",
+  ]) {
     assert.match(
       appSource,
       new RegExp(`withLatestRevision\\([\\s\\S]*?"${command}",[\\s\\S]*?expectedRevision: latest\\.settingsRevision`),
       command,
     );
   }
-  // 不再有按渲染时的旧修订号直接提交的写操作。
+  // 不再有按渲染时的旧修订号直接提交的写操作，也没有绕过修订号的写操作。
   assert.doesNotMatch(appSource, /expectedRevision: (?:config|savedConfig)\.settingsRevision/);
-  for (const command of ["save_official_route_models", "save_default_model"]) {
-    assert.match(appSource, new RegExp(`withLatestRevision\\(config, \\(\\) => invoke<[\\s\\S]*?>\\("${command}"`), command);
-  }
+  assert.doesNotMatch(appSource, /withLatestRevision\(\w+, \(\) =>/, "every retried write must use the revision it is given");
+  // 模型弹窗的保存由钩子提交，App 只负责把重试外壳交给它。
+  assert.match(appSource, /withRevisionRetry: config \? \(run\) => withLatestRevision\(config, run\) : undefined/);
   assert.doesNotMatch(appSource, /await persist\(/, "draft saves must use persistLatest");
 });

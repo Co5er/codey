@@ -11,10 +11,15 @@ const compiled = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
 }).outputText;
 const pages = ["overview", "models", "prompt", "subagents", "plugins", "mcp", "skills", "storageCleanup", "system"];
+const corePages = ["overview", "models", "mcp", "skills", "system"];
+const hideablePages = ["prompt", "subagents", "plugins", "storageCleanup"];
+// 可隐藏页面的判定用真实实现；本机偏好由各个用例直接给定。
+const navPreferences = createModuleGraph(new URL("../src/navPreferences.ts", import.meta.url)).exports;
 
 // 与现有组件测试一样，用轻量 hook/组件身份模型验证生命周期，无需 DOM 或新增依赖。
 function layoutHarness() {
   const fibers = new Map(), mounts = [], unmounts = [], callbacks = [];
+  const preferences = { hiddenPages: [], saved: true };
   let current, cursor, tree;
   const react = {
     useState(initial) {
@@ -42,6 +47,7 @@ function layoutHarness() {
     if (name === "react/jsx-runtime") return { jsx, jsxs: jsx };
     if (name === "@tabler/icons-react") return new Proxy({}, { get: () => "icon" });
     if (name === "./SettingsPageHeader") return { SettingsPageHeaderTarget: { Provider: "header-provider" } };
+    if (name === "./navPreferences") return { ...navPreferences, useNavPreferences: () => preferences };
     throw new Error(`unexpected import: ${name}`);
   }, exports);
 
@@ -90,8 +96,21 @@ function layoutHarness() {
     find("button").find(node => node.props.id.endsWith(`-menu-${id}`)).props.onClick();
     render();
   }
+  // 本机偏好变化（在系统设置里勾选，或另一个窗口改了偏好）后布局重新渲染。
+  function hide(hiddenPages) {
+    preferences.hiddenPages = hiddenPages;
+    render();
+  }
+  const menu = () => find("button").map(node => node.props.id.replace("settings-menu-", ""));
+  const activePage = () => find("button").filter(node => node.props["aria-current"] === "page")
+    .map(node => node.props.id.replace("settings-menu-", ""));
+  const visibleSections = () => find("section").filter(node => node.props.hidden === false)
+    .map(node => node.props.id.replace("settings-page-", ""));
   render();
-  return { render, select, find, mounts, unmounts, callbacks, page: id => find("page-probe").find(node => node.props.id === id)?.props };
+  return {
+    render, select, hide, find, menu, activePage, visibleSections, mounts, unmounts, callbacks,
+    exports, page: id => find("page-probe").find(node => node.props.id === id)?.props,
+  };
 }
 
 test("initial overview mounts alone while every menu retains its section association", () => {
@@ -219,6 +238,106 @@ test("sidebar keyboard navigation follows grouped menu order", () => {
   assert.equal(focused, "settings-menu-system");
   assert.equal(isActive("system"), true);
   assert.equal(harness.page("system").active, true);
+});
+
+test("every page is listed by default, and the hideable set is exactly the four peripheral pages", () => {
+  const harness = layoutHarness();
+  assert.deepEqual(harness.menu(), pages);
+  assert.deepEqual(harness.exports.HIDEABLE_SETTINGS_PAGES, [
+    { id: "prompt", title: "提示词优化" },
+    { id: "subagents", title: "子代理优化" },
+    { id: "plugins", title: "Codey 插件" },
+    { id: "storageCleanup", title: "存储清理" },
+  ]);
+});
+
+test("hidden pages leave the sidebar while every core page stays", () => {
+  const harness = layoutHarness();
+  harness.hide(["plugins"]);
+  assert.deepEqual(harness.menu(), pages.filter(id => id !== "plugins"));
+
+  harness.hide(hideablePages);
+  assert.deepEqual(harness.menu(), corePages);
+  // 三个分组各自至少保留一个核心页面，分组标题不会悬空。
+  const groups = harness.find("div").filter(node => node.props.className === "settings-nav-group");
+  assert.equal(groups.length, 3);
+  // 页面区块仍按完整清单保留，隐藏的页面只是没有入口，也不会被激活。
+  assert.equal(harness.find("section").length, pages.length);
+  assert.deepEqual(harness.visibleSections(), ["overview"]);
+  assert.deepEqual(harness.mounts, ["overview"], "hiding a page never mounts it");
+
+  harness.hide([]);
+  assert.deepEqual(harness.menu(), pages);
+});
+
+test("hiding the page being viewed returns to the overview and does not jump back once it is shown again", () => {
+  const harness = layoutHarness();
+  harness.select("prompt");
+  const prompt = harness.page("prompt");
+  prompt.edit("unsaved prompt draft");
+  assert.deepEqual(harness.activePage(), ["prompt"]);
+
+  // 例如另一个窗口隐藏了当前正在查看的页面：同一次渲染就回到基础功能，不留在没有入口的页面上。
+  harness.hide(["prompt"]);
+  assert.deepEqual(harness.activePage(), ["overview"]);
+  assert.deepEqual(harness.visibleSections(), ["overview"]);
+  assert.equal(harness.page("prompt").instance, prompt.instance, "the hidden page keeps its state");
+  assert.deepEqual(harness.unmounts, []);
+
+  // 取消隐藏后入口回来了，但当前页仍是基础功能。
+  harness.hide([]);
+  assert.ok(harness.menu().includes("prompt"));
+  assert.deepEqual(harness.activePage(), ["overview"]);
+  assert.deepEqual(harness.visibleSections(), ["overview"]);
+
+  harness.select("prompt");
+  assert.deepEqual(harness.activePage(), ["prompt"]);
+  assert.equal(harness.page("prompt").instance, prompt.instance);
+  assert.equal(harness.page("prompt").draft, "unsaved prompt draft");
+});
+
+test("hiding other pages leaves the page being viewed alone", () => {
+  const harness = layoutHarness();
+  harness.select("mcp");
+  harness.hide(["prompt", "storageCleanup"]);
+  assert.deepEqual(harness.activePage(), ["mcp"]);
+  assert.equal(harness.page("mcp").active, true);
+  harness.select("system");
+  harness.hide(hideablePages);
+  assert.deepEqual(harness.activePage(), ["system"]);
+  assert.equal(harness.page("system").active, true);
+});
+
+test("keyboard navigation walks only the pages still in the sidebar", () => {
+  const harness = layoutHarness();
+  harness.hide(["subagents", "plugins", "storageCleanup"]);
+  assert.deepEqual(harness.menu(), ["overview", "models", "prompt", "mcp", "skills", "system"]);
+  const menu = () => harness.find("div").find(node => node.props.className === "settings-sidebar-menu");
+  let focused = null;
+  const press = (from, key) => {
+    const items = harness.find("button").map(node => ({ id: node.props.id, focus() { focused = node.props.id; } }));
+    menu().props.onKeyDown({
+      key,
+      target: items.find(item => item.id === `settings-menu-${from}`),
+      currentTarget: { querySelectorAll: () => items },
+      preventDefault() {},
+    });
+    harness.render();
+  };
+  // 提示词优化之后直接到 MCP 管理，跳过被隐藏的子代理优化与 Codey 插件。
+  press("prompt", "ArrowDown");
+  assert.equal(focused, "settings-menu-mcp");
+  assert.deepEqual(harness.activePage(), ["mcp"]);
+  press("mcp", "ArrowUp");
+  assert.deepEqual(harness.activePage(), ["prompt"]);
+  // 末尾是系统设置：存储清理被隐藏后不再是最后一项之前的停靠点。
+  press("skills", "ArrowDown");
+  assert.deepEqual(harness.activePage(), ["system"]);
+  press("system", "ArrowDown");
+  assert.deepEqual(harness.activePage(), ["overview"]);
+  press("overview", "End");
+  assert.deepEqual(harness.activePage(), ["system"]);
+  assert.deepEqual(harness.mounts.filter(id => ["subagents", "plugins", "storageCleanup"].includes(id)), []);
 });
 
 test("external navigationRequest activates system and mounts it on demand", () => {

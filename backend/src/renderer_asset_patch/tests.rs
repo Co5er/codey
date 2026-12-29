@@ -21,7 +21,7 @@ impl TestService {
     async fn start_with(cache_dir: &Path, configure: impl FnOnce(&mut ServiceContext)) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let mut context = ServiceContext::new(true, cache_dir.to_path_buf());
+        let mut context = ServiceContext::new(cache_dir.to_path_buf());
         configure(&mut context);
         let context = Arc::new(context);
         let client = tokio::spawn({
@@ -113,112 +113,6 @@ fn paused(session: &str, request_id: &str, url: &str, response: bool) -> Value {
 }
 
 #[tokio::test]
-async fn startup_animation_resumes_the_page_before_registering_the_player() {
-    let temp = tempfile::tempdir().unwrap();
-    let mut service = TestService::start_with(temp.path(), |context| {
-        context.startup_animation = true;
-    })
-    .await;
-    service.answer_startup(json!([])).await;
-    service
-        .attach_page(
-            "aux-session",
-            "aux",
-            "app://-/index.html?initialRoute=%2Fglobal-dictation",
-            true,
-        )
-        .await;
-    // Auxiliary windows with an explicit initialRoute resume immediately without Page.enable.
-    let aux_resume = service.expect("Runtime.runIfWaitingForDebugger").await;
-    assert_eq!(aux_resume["sessionId"], "aux-session");
-    service.attach_page("main-session", "main", "", true).await;
-    // The renderer cannot acknowledge Page.enable while waiting for the debugger.
-    let resume = service.expect("Runtime.runIfWaitingForDebugger").await;
-    assert_eq!(resume["sessionId"], "main-session");
-    let page_enable = service.expect("Page.enable").await;
-    assert_eq!(page_enable["sessionId"], "main-session");
-    service.reply(&page_enable, json!({})).await;
-    let script = service
-        .expect("Page.addScriptToEvaluateOnNewDocument")
-        .await;
-    assert_eq!(script["sessionId"], "main-session");
-    assert_eq!(script["params"]["worldName"], "codey-startup");
-    assert_eq!(script["params"]["runImmediately"], true);
-    service
-        .reply(&script, json!({ "identifier": "startup" }))
-        .await;
-
-    service
-        .attach_page(
-            "restore-session",
-            "restore-main",
-            "app://-/index.html?restoreLastRoute=1",
-            true,
-        )
-        .await;
-    let restore_resume = service.expect("Runtime.runIfWaitingForDebugger").await;
-    assert_eq!(restore_resume["sessionId"], "restore-session");
-    let restore_page_enable = service.expect("Page.enable").await;
-    assert_eq!(restore_page_enable["sessionId"], "restore-session");
-    service.reply(&restore_page_enable, json!({})).await;
-    let restore_script = service
-        .expect("Page.addScriptToEvaluateOnNewDocument")
-        .await;
-    assert_eq!(restore_script["sessionId"], "restore-session");
-    assert_eq!(restore_script["params"]["worldName"], "codey-startup");
-    service
-        .reply(&restore_script, json!({ "identifier": "startup-restore" }))
-        .await;
-
-    service.finish().await;
-}
-
-#[tokio::test]
-async fn stalled_startup_page_enable_never_blocks_fetch_source_gate_patching() {
-    let temp = tempfile::tempdir().unwrap();
-    let mut service = TestService::start_with(temp.path(), |context| {
-        context.startup_animation = true;
-    })
-    .await;
-    service.answer_startup(json!([])).await;
-    service.attach_page("main-session", "main", "", true).await;
-    let resume = service.expect("Runtime.runIfWaitingForDebugger").await;
-    assert_eq!(resume["sessionId"], "main-session");
-    let page_enable = service.expect("Page.enable").await;
-    assert_eq!(page_enable["sessionId"], "main-session");
-    // Do NOT reply to Page.enable: simulate cold-start Page.enable stall (#63240).
-    let url = "app://-/assets/async/49792.d8d33ace73.js";
-    service
-        .send(paused("main-session", "r-gate", url, true))
-        .await;
-    let body = service.expect("Fetch.getResponseBody").await;
-    service
-        .reply(
-            &body,
-            json!({ "body": "Desktop host did not provide its AppServerManager service" }),
-        )
-        .await;
-    let evaluate = service.expect("Runtime.evaluate").await;
-    service
-        .reply(
-            &evaluate,
-            json!({ "result": { "type": "object", "objectId": "obj-gate" } }),
-        )
-        .await;
-    let call_fn = service.expect("Runtime.callFunctionOn").await;
-    service
-        .reply(
-            &call_fn,
-            json!({ "result": { "value": { "installed": true, "cachedFailures": 0, "patched": "patchedGate()", "logs": [] } } }),
-        )
-        .await;
-    let fulfill = service.expect("Fetch.fulfillRequest").await;
-    service.reply(&fulfill, json!({})).await;
-
-    service.finish().await;
-}
-
-#[tokio::test]
 async fn new_pages_resume_only_after_interception_is_in_place() {
     let temp = tempfile::tempdir().unwrap();
     let mut service = TestService::start(temp.path()).await;
@@ -244,9 +138,7 @@ async fn new_pages_resume_only_after_interception_is_in_place() {
     assert_eq!(fetch["sessionId"], "page-session");
     let patterns = fetch["params"]["patterns"].as_array().unwrap();
     assert!(patterns.iter().all(|pattern| {
-        let expected_type = if pattern["urlPattern"] == PET_SPRITE_URL_PATTERN {
-            "Image"
-        } else if pattern["urlPattern"] == CSS_ASSET_URL_PATTERN {
+        let expected_type = if pattern["urlPattern"] == CSS_ASSET_URL_PATTERN {
             "Stylesheet"
         } else {
             "Script"
@@ -429,6 +321,51 @@ async fn failed_evaluation_passes_the_original_response_through_uncached() {
 }
 
 #[tokio::test]
+async fn failed_gate_discards_even_a_patched_response_and_does_not_cache_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut service = TestService::start(temp.path()).await;
+    service.answer_startup(json!([])).await;
+    service
+        .attach_page("s1", "main", "about:blank", false)
+        .await;
+    let url = "app://-/assets/357055.788c31e830.js";
+    service.send(paused("s1", "r1", url, true)).await;
+    let body = service.expect("Fetch.getResponseBody").await;
+    service
+        .reply(
+            &body,
+            json!({"body":"Desktop host did not provide its AppServerManager service"}),
+        )
+        .await;
+    let evaluate = service.expect("Runtime.evaluate").await;
+    service
+        .reply(
+            &evaluate,
+            json!({"result":{"type":"object", "objectId":"obj-global"}}),
+        )
+        .await;
+    let call = service.expect("Runtime.callFunctionOn").await;
+    service
+        .reply(
+            &call,
+            json!({"result":{"value":{
+                "installed":true, "patched":"partial", "cachedFailures":0,
+                "logs":["required gate mismatch"]
+            }}}),
+        )
+        .await;
+    let pass = service.expect("Fetch.continueRequest").await;
+    assert_eq!(pass["params"], json!({"requestId":"r1"}));
+    let stats = service.context.page_stats("main").unwrap();
+    assert_eq!(
+        (stats.failed_gates, stats.patched, stats.skipped),
+        (1, 0, 1)
+    );
+    assert!(service.context.cache.load(url).await.is_none());
+    service.finish().await;
+}
+
+#[tokio::test]
 async fn second_miss_reuses_installed_patch_entry_and_recovers_from_stale_object_id() {
     let temp = tempfile::tempdir().unwrap();
     let mut service = TestService::start(temp.path()).await;
@@ -459,7 +396,7 @@ async fn second_miss_reuses_installed_patch_entry_and_recovers_from_stale_object
     let fulfill1 = service.expect("Fetch.fulfillRequest").await;
     service.reply(&fulfill1, json!({})).await;
 
-    // 第二个分包复用 objectId。页面已记住失配，不重复产生日志，仍须禁止缓存。
+    // 第二个分包复用 objectId。页面已记住失配，即使没有新日志也须放行原文且不缓存。
     let url2 = "app://-/assets/async/222222.bbbbbbbb.js";
     service.send(paused("s1", "r2", url2, true)).await;
     let b2 = service.expect("Fetch.getResponseBody").await;
@@ -472,8 +409,9 @@ async fn second_miss_reuses_installed_patch_entry_and_recovers_from_stale_object
             json!({ "result": { "value": { "installed": true, "cachedFailures": 1, "patched": "p2()", "logs": [] } } }),
         )
         .await;
-    let fulfill2 = service.expect("Fetch.fulfillRequest").await;
-    service.reply(&fulfill2, json!({})).await;
+    let pass = service.expect("Fetch.continueRequest").await;
+    assert_eq!(pass["params"], json!({"requestId":"r2"}));
+    service.reply(&pass, json!({})).await;
 
     // 重载导致旧 objectId 失效时，自动重新安装入口并重试 callFunctionOn。
     let url3 = "app://-/assets/async/333333.cccccccc.js";
@@ -777,7 +715,6 @@ fn compound_rule_matcher_requires_all_literals_and_splits_js_from_css() {
     assert!(matcher.matches(
         "operationSource:\"turn_diff_analytics\" turn-diff-capture-start turn-diff-capture-complete visualizationSnapshot:"
     ));
-    assert!(matcher.matches(".appServices.customAvatars.load() \"custom-avatars\""));
     assert!(matcher.matches("bluetooth_signal_ready hands_free Microphone input ended"));
 
     // 面包屑锚点与 Issue 规则（#65144 / #65908 / #67514 / #67317）前置字面量校验。
@@ -995,7 +932,7 @@ fn prune_caps_entry_count_by_recent_use() {
 }
 
 #[test]
-fn interception_covers_numeric_css_and_pet_sprites() {
+fn interception_covers_only_numeric_scripts_and_css() {
     let urls = |patterns: Value| -> Vec<String> {
         patterns
             .as_array()
@@ -1004,21 +941,11 @@ fn interception_covers_numeric_css_and_pet_sprites() {
             .map(|pattern| pattern["urlPattern"].as_str().unwrap().to_string())
             .collect()
     };
-    let with_pet = urls(fetch_patterns(true, None));
-    let without_pet = urls(fetch_patterns(false, None));
     assert_eq!(
-        without_pet,
+        urls(fetch_patterns(None)),
         vec![
             NUMERIC_ASSET_URL_PATTERN.to_string(),
             CSS_ASSET_URL_PATTERN.to_string(),
-        ]
-    );
-    assert_eq!(
-        with_pet,
-        vec![
-            NUMERIC_ASSET_URL_PATTERN.to_string(),
-            CSS_ASSET_URL_PATTERN.to_string(),
-            PET_SPRITE_URL_PATTERN.to_string(),
         ]
     );
 }
@@ -1040,7 +967,7 @@ fn asset_scans_replace_the_numeric_wildcard_with_exact_chunks() {
             "async/e77f816560c6.css".to_string(),
         ],
     };
-    let exact_patterns = fetch_patterns(false, Some(&scan));
+    let exact_patterns = fetch_patterns(Some(&scan));
     let exact = urls(exact_patterns.clone());
     assert_eq!(
         exact,
@@ -1060,88 +987,6 @@ fn asset_scans_replace_the_numeric_wildcard_with_exact_chunks() {
                     && pattern["resourceType"] == "Stylesheet"
             )
     );
-    let exact_with_pet = urls(fetch_patterns(true, Some(&scan)));
-    assert_eq!(exact_with_pet.len(), exact.len() + 1);
-    assert!(exact_with_pet.contains(&PET_SPRITE_URL_PATTERN.to_string()));
-}
-
-#[test]
-fn pet_sprites_are_identified_by_their_hashed_file_names() {
-    for (url, pet) in [
-        (
-            "app://-/assets/hoots-spritesheet-v8.52075ad356.webp",
-            "hoots",
-        ),
-        (
-            "app://codex/assets/null-signal-spritesheet-v7.e7af0b42f5.webp?x=1",
-            "null-signal",
-        ),
-    ] {
-        assert_eq!(pet_sprite_id(url).as_deref(), Some(pet), "{url}");
-    }
-    for url in [
-        "https://codex.example/assets/hoots-spritesheet-v8.52075ad356.webp",
-        "app://-/assets/async/hoots-spritesheet-v8.52075ad356.webp",
-        "app://-/assets/hoots-spritesheet-v8.webp",
-        "app://-/assets/hoots-spritesheet-v8.52075ad356.png",
-        "app://-/assets/Hoots-spritesheet-v8.52075ad356.webp",
-        "app://-/assets/-spritesheet-v8.52075ad356.webp",
-        "app://-/assets/hoots-spritesheet-vX.52075ad356.webp",
-        "app://-/assets/bsod-spritesheet-v5.not-a-hash.webp",
-    ] {
-        assert_eq!(pet_sprite_id(url), None, "{url}");
-    }
-}
-
-#[tokio::test]
-async fn slim_pet_keeps_only_the_selected_pet_sprite() {
-    let temp = tempfile::tempdir().unwrap();
-    let home = temp.path().join("codex-home");
-    std::fs::create_dir_all(&home).unwrap();
-    let sqlite_path = home.join(".codex-global-state.sqlite");
-    {
-        let conn = rusqlite::Connection::open(&sqlite_path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE settings (
-                scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
-                PRIMARY KEY (scope, key)
-            ) WITHOUT ROWID;
-            INSERT INTO settings (scope, key, value) VALUES ('global', 'selected-avatar-id', '\"hoots\"');",
-        )
-        .unwrap();
-    }
-    let mut service = TestService::start_with(&temp.path().join("cache"), |context| {
-        context.codex_home = Some(home.clone());
-    })
-    .await;
-    service.answer_startup(json!([])).await;
-    service.attach_page("s1", "main", "", true).await;
-    let _ = service.expect("Runtime.runIfWaitingForDebugger").await;
-
-    let selected = "app://-/assets/hoots-spritesheet-v8.52075ad356.webp";
-    service.send(paused("s1", "r1", selected, false)).await;
-    let pass = service.expect("Fetch.continueRequest").await;
-    assert_eq!(pass["params"], json!({ "requestId": "r1" }));
-
-    let other = "app://-/assets/dewey-spritesheet-v5.81cf696c13.webp";
-    service.send(paused("s1", "r2", other, false)).await;
-    let blocked = service.expect("Fetch.failRequest").await;
-    assert_eq!(
-        blocked["params"],
-        json!({ "requestId": "r2", "errorReason": "BlockedByClient" })
-    );
-
-    std::fs::remove_file(&sqlite_path).unwrap();
-    let default = "app://-/assets/codex-spritesheet-v6.922b99db4b.webp";
-    service.send(paused("s1", "r3", default, false)).await;
-    assert_eq!(
-        service.expect("Fetch.continueRequest").await["params"],
-        json!({ "requestId": "r3" }),
-        "without a saved choice Codex shows its default pet"
-    );
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert_eq!(service.context.page_stats("main").unwrap().blocked, 1);
-    service.finish().await;
 }
 
 #[tokio::test]

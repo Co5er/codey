@@ -2,7 +2,7 @@
 import { spawnSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveReleaseVersion } from "./release-policy.mjs";
+import { resolveReleaseVersion } from "./release-semver.mjs";
 
 const args = process.argv.slice(2);
 if (args[0] === "--") args.shift();

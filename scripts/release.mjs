@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { releaseIdentity } from "./release-policy.mjs";
+import { releaseIdentity } from "./release-semver.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -247,7 +247,7 @@ function main() {
   if (options.push) {
     run("git", ["push", options.remote, branch]);
     run("git", ["push", options.remote, options.tag]);
-    console.log(`Published ${options.tag}. GitHub Actions will build and upload the R2 manifest.`);
+    console.log(`Published ${options.tag}. GitHub Actions will build the release.`);
   } else {
     console.log(`Created local tag ${options.tag}. Push with: git push ${options.remote} ${branch} && git push ${options.remote} ${options.tag}`);
   }

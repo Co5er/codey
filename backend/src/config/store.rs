@@ -75,9 +75,14 @@ impl ConfigStore {
     pub(crate) fn persist(&self, config: CodeyConfig) -> Result<CodeyConfig> {
         let config = config.normalize();
         let bytes = serde_json::to_vec_pretty(&config)?;
-        self.rotate_backups_best_effort(&bytes);
-        crate::fs_util::atomic_write_private_with_parent(&self.path, &bytes)
-            .with_context(|| format!("替换 Codey 配置失败：{}", self.path.display()))?;
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("创建 Codey 配置目录失败：{}", parent.display()))?;
+        }
+        crate::fs_util::atomic_write_private_before_replace(&self.path, &bytes, || {
+            self.rotate_backups_best_effort(&bytes);
+        })
+        .with_context(|| format!("替换 Codey 配置失败：{}", self.path.display()))?;
         Ok(config)
     }
 
@@ -125,8 +130,8 @@ impl ConfigStore {
         self.path.with_file_name(format!("{file_name}.bak.{index}"))
     }
 
-    /// Shift the current file into the backup chain with renames. Renames keep
-    /// the private file mode and avoid re-parsing every backup on each save.
+    /// Copy the primary into a private backup. Only older backups may be moved:
+    /// the primary must remain readable until its atomic replacement succeeds.
     /// Backups are best-effort: a failure here must never block persisting the
     /// user's settings, so errors are logged instead of returned.
     fn rotate_backups_best_effort(&self, next_bytes: &[u8]) {
@@ -156,7 +161,7 @@ impl ConfigStore {
                 );
             }
         }
-        if let Err(error) = fs::rename(&self.path, self.backup_path(1)) {
+        if let Err(error) = crate::fs_util::atomic_write_private(&self.backup_path(1), &current) {
             crate::error_log::record_failure(
                 "config_backup_rotate_failed",
                 "rotate_codey_config_backups",
@@ -179,4 +184,30 @@ pub(super) fn parse_config_contents(contents: &str, path: &Path) -> Result<Codey
     let config = serde_json::from_str::<CodeyConfig>(contents)
         .with_context(|| format!("解析 Codey 配置失败：{}", path.display()))?;
     Ok(config.normalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synced_replacement_and_primary_coexist_during_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(dir.path().join("config.json"));
+        let original = b"previous";
+        fs::write(store.path(), original).unwrap();
+        crate::fs_util::atomic_write_private_before_replace(store.path(), b"next", || {
+            let temp = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "tmp"))
+                .unwrap();
+            assert_eq!(fs::read(temp).unwrap(), b"next");
+            store.rotate_backups_best_effort(b"next");
+            assert_eq!(fs::read(store.path()).unwrap(), original);
+            assert_eq!(fs::read(store.backup_path(1)).unwrap(), original);
+        })
+        .unwrap();
+        assert_eq!(fs::read(store.path()).unwrap(), b"next");
+    }
 }
