@@ -39,3 +39,31 @@
 - 清理前确认无正在运行的 `cargo` / `rustc` 构建任务，并检查是否有进程正从待清理目录运行（如 `codey.exe`）；严禁强行终止正在运行的程序，遇文件占用时跳过占用项并如实告知用户。
 - 严格限定清理范围：仅清理上述三个目录，严禁删除 `.build-tools/codey-skill-links-tools-20261004/` 下的编译工具链与依赖缓存（`rustup/`、`w64devkit/`、`nsis-3.11/`、`cargo/registry/`、`cargo/bin/` 及构建脚本），未经用户明确要求也不得删除 `.build-tools/updater/releases/` 中的已交付版本。
 - 清理结束后，在最终回复中简明说明上述三个目录的检查与清理结果（已清理、原本不存在或因占用跳过）。
+
+<!-- TRELLIS:START -->
+# mini-trellis
+
+This project uses mini-trellis as a memory layer. Working knowledge lives under `.trellis/`:
+
+- `.trellis/spec/` — durable contracts (short markdown; read `index.md` first)
+- `.trellis/research/` — cross-task research by recurring question (`<topic>.md`; `README.md` is not a topic)
+- `.trellis/workspace/` — per-developer journals
+
+Save project knowledge with `/mini-trellis:remember` (Claude/OpenCode), `/mini-trellis-remember` (Pi/OMP/Kiro/Antigravity/Droid/Trae/MiniMax Code), `$mini-trellis-remember` (Codex/ZCode), or the `mini-trellis-remember` skill (Cursor and DeepSeek Harness). Before proposing a design, changing existing behavior, or answering how this project does something, use the relevant project knowledge. If the current context is insufficient, check `.trellis/index.md` and open the entries that apply. Use `mini-trellis mem recall` when project documents may fill the remaining gap, or `--source history` for original dialogue. If evidence is still insufficient, try one query rewrite grounded in a project term. Stop when the evidence suffices, and skip lookup for unrelated work. Promote lasting boundaries into spec with `mini-trellis-update-spec`.
+
+When the user confirms or corrects a project rule, save it through remember even without an explicit “remember” request, unless they ask not to save. An agreed future policy is recorded as agreed, not implemented. Save findings with evidence that another task can use for a specific decision. Questions, reviews, ordinary edits and unconfirmed proposals need no new record. New installs write notes without an automatic git commit; use `mini-trellis doctor` to check host wiring and `mini-trellis refresh --dry-run` before refreshing assets.
+
+Keep one current rule in the document that already owns it. Preserve conditions with their rules: “when X, do not Y” must not become “never Y.” Unconfirmed scope, exceptions, and implementation choices stay open or are labeled as inference, not added to the contract.
+
+For a confirmed update, use remember to edit the existing topic, verify the saved section once and finish. A journal entry is optional, including in older installations whose stock mini-memory guide required one. For the same event and outcome, link to the original entry as written. For a separate entry requested by the user or a new milestone worth dating, record it and check the entry/index row. Keep status, tests and next steps in the existing plan or report. Complete these authorized steps in the same turn without asking again between writes. Reuse returned file contents while unchanged instead of repeating reads. Journal-only success is not topic success; report partial writes accurately. New notes follow the requested or discussion language; updates preserve the document language.
+
+For a memory-only update, reply with one short sentence linking the actual files updated; expand for conflicts or partial writes. In a development task, include the links briefly with the requested result. Update affected README/docs/spec/research descriptions, including stale implementation status, in the same turn as the code. This maintenance needs no separate remember request or new journal entry.
+
+When recall excerpts already answer the question with source and qualifiers, cite them and stop. Expand only missing context; do not repeat a lookup or fall back to dialogue-only `search` merely to reconfirm sufficient evidence.
+
+Use project knowledge or supply Markdown/text exports when working with earlier ZCode, Kiro, OMP, or MiniMax Code conversations. To organize selected past sessions or supplied exports into project knowledge, use `mini-trellis-session-insight`, update existing documents, and preserve sources.
+
+mini-trellis does not create or drive tasks.
+
+Managed by mini-trellis. Edits outside this block are preserved.
+<!-- TRELLIS:END -->
