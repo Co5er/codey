@@ -37,3 +37,35 @@ Topics: [.trellis/spec/standalone/index.md](../../spec/standalone/index.md), [.t
 ### Next Steps
 
 - Dispatch Stage 1 (P0): Backend fixes via GPT-6.3 Astra Max Fast and Frontend fixes via Fable 5.2 Max in parallel
+
+
+## Session 2: Stage 1 (P0) backend and frontend fixes completed
+<!-- trellis-session: v=3 fp=4886f46c475a2bcd -->
+
+**Date**: 2026-12-30
+**Task**: Stage 1 (P0) backend and frontend fixes completed
+**Branch**: `master`
+
+### Summary
+
+Completed all P0 backend (GPT-6.3 Astra Max Fast) and frontend (Fable 5.2 Max) fixes: full secret redaction & narrowed config-changed events, Windows Win32 ACL private writes, per-launch router token + read-only request-log token isolation, storage cleanup non-default DB & partial failure reporting + concurrent progress/cancel, CDP bridge docId/context isolation, default updates off & download dedupe, plus frontend revision conflict auto-heal, cancellable model sync, Shadow DOM light-theme accent/padding/focus fixes, inline quota loading, and plugin route guards.
+Topics: [.trellis/spec/standalone/p0-contracts.md](../../spec/standalone/p0-contracts.md)
+
+### Main Changes
+
+- Backend P0 (31 files): redacted_config, Win32 ACL, read-only log token, storage cleanup safety & bridge concurrency, CDP docId isolation, updates off
+- Frontend P0 (26 files): narrowed config-changed event, FeedbackQrButton removed, revision auto-heal, cancellable model sync, light-theme token & padding fixes, inline quota loading, Shadow DOM ref focus, plugin route read-only guard, storage cancel confirmation
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `1e417ea5f` | fix(p0): harden config secrets, token isolation, bridge docId, storage cleanup, and console regressions |
+
+### Testing
+
+- Rust: 185 codey-runtime-core + 671 targeted codey tests passed; JS: pnpm check, pnpm test:js (1461 pass / 0 fail), pnpm vite:build + headless Chrome smoke tests passed
+
+### Next Steps
+
+- Execute Stage 2 (P1): complete upstream decoupling, module pruning, and core backend/frontend reliability hardening
