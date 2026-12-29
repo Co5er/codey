@@ -184,78 +184,11 @@ pub fn build_bridge_script(binding_name: &str) -> String {
 fn build_bridge_script_for_session(binding_name: &str, session_token: &str) -> String {
     let session_token = serde_json::to_string(session_token)
         .expect("serializing a bridge session token cannot fail");
+    let binding_name =
+        serde_json::to_string(binding_name).expect("serializing a bridge binding name cannot fail");
+    let transport = include_str!("bridge_transport.js");
     format!(
-        r#"
-(() => {{
-  const bridgeSession = {session_token};
-  // 重新注入会替换回调表，先把上一代表里仍在等待的调用全部置为失败，
-  // 否则它们的 Promise 永远挂起，调用方（如会话时间戳刷新）会被一次性卡死。
-  const previousCallbacks = window.__codexSessionDeleteCallbacks;
-  if (previousCallbacks && typeof previousCallbacks.forEach === "function") {{
-    previousCallbacks.forEach((callback) => {{
-      try {{
-        if (callback?.timeout) window.clearTimeout(callback.timeout);
-        callback?.resolve?.({{
-          status: "failed",
-          code: "bridge_reinstalled",
-          message: "Codey 桥接已重新注入，请重试",
-        }});
-      }} catch {{}}
-    }});
-  }}
-  window.__codexSessionDeleteCallbacks = new Map();
-  window.__codexSessionDeleteSeq = 0;
-  const takeCallback = (id) => {{
-    const callback = window.__codexSessionDeleteCallbacks.get(id);
-    if (!callback) return null;
-    window.__codexSessionDeleteCallbacks.delete(id);
-    if (callback.timeout) window.clearTimeout(callback.timeout);
-    return callback;
-  }};
-  window.__codexSessionDeleteResolve = (id, result) => {{
-    const callback = takeCallback(id);
-    if (!callback) return;
-    callback.resolve(result);
-  }};
-  window.__codexSessionDeleteReject = (id, message) => {{
-    const callback = takeCallback(id);
-    if (!callback) return;
-    callback.resolve({{ status: "failed", code: "bridge_request_failed", message }});
-  }};
-  window.__codexSessionDeleteBridge = (path, payload, options = {{}}) => new Promise((resolve) => {{
-    const id = String(++window.__codexSessionDeleteSeq);
-    const configuredTimeout = Number(options?.timeoutMs);
-    const timeoutMs = Number.isFinite(configuredTimeout)
-      ? Math.max(250, Math.min(configuredTimeout, 60_000))
-      : 0;
-    const callback = {{ resolve, timeout: 0 }};
-    window.__codexSessionDeleteCallbacks.set(id, callback);
-    if (timeoutMs > 0) {{
-      callback.timeout = window.setTimeout(() => {{
-        const expired = takeCallback(id);
-        if (!expired) return;
-        expired.resolve({{
-          status: "failed",
-          code: "bridge_timeout",
-          message: "Codey 后端响应超时",
-          timeout: true,
-        }});
-      }}, timeoutMs);
-    }}
-    try {{
-      window.{binding_name}(JSON.stringify({{ id, path, payload, bridgeSession }}));
-    }} catch (error) {{
-      const failed = takeCallback(id);
-      if (!failed) return;
-      failed.resolve({{
-        status: "failed",
-        code: "bridge_unavailable",
-        message: error instanceof Error ? error.message : String(error),
-      }});
-    }}
-  }});
-}})();
-"#
+        "(() => {{ const bridgeSession = {session_token};\n{transport}({binding_name}, bridgeSession); }})();"
     )
 }
 
@@ -421,10 +354,10 @@ pub async fn install_bridge_with_timings(
     // 桥接连接启用了 Runtime 域，页面大型 console.* 帧可能超过默认的 16 MiB 上限，
     // 放宽到 64 MiB 防止单条大控制台输出炸断整条桥接消息泵。
     let socket = connect_cdp_websocket_for_bulk_transfer(websocket_url, 64 * 1024 * 1024).await?;
-    let session_token = format!("bridge-{}", next_message_id());
+    let session_token = format!("bridge-{}", crate::std_ext::uuid::Uuid::new_v4());
     let mut session = CdpSession::new(socket)
         .with_handler(handler)
-        .with_binding_session(session_token.clone());
+        .with_binding_session(binding_name, session_token.clone());
 
     // 重复装桥先注销同一 target 上的旧持久脚本：注册标识没有枚举接口，只能由
     // 上一次装桥记下。注销失败不阻断安装，残项随下次装桥再清。
@@ -627,17 +560,27 @@ pub fn runtime_evaluate_params_with_await_promise(script: &str, await_promise: b
     })
 }
 
-pub fn resolve_bridge_expression(request_id: &str, result: &Value) -> anyhow::Result<String> {
+pub fn resolve_bridge_expression(
+    doc_id: &str,
+    request_id: &str,
+    result: &Value,
+) -> anyhow::Result<String> {
     Ok(format!(
-        "window.__codexSessionDeleteResolve({}, {})",
+        "window.__codexSessionDeleteResolve({}, {}, {})",
+        serde_json::to_string(doc_id)?,
         serde_json::to_string(request_id)?,
         serde_json::to_string(result)?,
     ))
 }
 
-pub fn reject_bridge_expression(request_id: &str, message: &str) -> anyhow::Result<String> {
+pub fn reject_bridge_expression(
+    doc_id: &str,
+    request_id: &str,
+    message: &str,
+) -> anyhow::Result<String> {
     Ok(format!(
-        "window.__codexSessionDeleteReject({}, {})",
+        "window.__codexSessionDeleteReject({}, {}, {})",
+        serde_json::to_string(doc_id)?,
         serde_json::to_string(request_id)?,
         serde_json::to_string(message)?,
     ))
@@ -748,23 +691,161 @@ fn split_authority_host_port(authority: &str) -> (&str, Option<&str>) {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BridgeDocument {
+    session_id: String,
+    context_id: u32,
+    doc_id: String,
+}
+
 struct BridgeCall {
+    document: BridgeDocument,
     request_id: String,
     path: String,
     payload: Value,
 }
 
-enum BridgeCompletion {
-    Resolve { request_id: String, result: Value },
-    Reject { request_id: String, message: String },
+struct BridgeCompletion {
+    document: BridgeDocument,
+    request_id: String,
+    result: Result<Value, String>,
 }
 
 enum ParsedBridgeDispatch {
+    Install(BridgeDocument),
+    Retire(BridgeDocument),
     Call(BridgeCall),
-    Completion(BridgeCompletion),
 }
 
 type BridgeCallFuture = Pin<Box<dyn Future<Output = BridgeCompletion> + Send>>;
+
+#[derive(Default)]
+struct BridgeQueue {
+    active: Option<BridgeDocument>,
+    pending_concurrent: VecDeque<BridgeCall>,
+    pending_serial: VecDeque<BridgeCall>,
+    ready: VecDeque<BridgeCompletion>,
+    concurrent: FuturesUnordered<BridgeCallFuture>,
+    serial: FuturesUnordered<BridgeCallFuture>,
+}
+
+impl BridgeQueue {
+    fn handle_event(&mut self, message: Value, binding_name: &str, session: Option<&str>) {
+        // This connection attaches directly to a page. A flattened child target
+        // has a separate CDP session and may reuse the same context numbers.
+        if message.get("sessionId").is_some() {
+            return;
+        }
+        match message["method"].as_str() {
+            Some("Runtime.executionContextsCleared") => *self = Self::default(),
+            Some("Runtime.executionContextDestroyed") => {
+                if self.active.as_ref().is_some_and(|doc| {
+                    message["params"]["executionContextId"].as_u64() == Some(doc.context_id.into())
+                }) {
+                    *self = Self::default();
+                }
+            }
+            Some("Runtime.bindingCalled") => {
+                let Some(dispatch) = parse_bridge_binding_call(message, binding_name, session)
+                else {
+                    return;
+                };
+                match dispatch {
+                    ParsedBridgeDispatch::Install(document) => {
+                        if self.active.as_ref() != Some(&document) {
+                            *self = Self {
+                                active: Some(document),
+                                ..Self::default()
+                            };
+                        }
+                    }
+                    ParsedBridgeDispatch::Retire(document) => {
+                        if self.active.as_ref() == Some(&document) {
+                            *self = Self::default();
+                        }
+                    }
+                    ParsedBridgeDispatch::Call(call) => {
+                        // Only an explicit install may advance the generation. A delayed
+                        // call from the old document must never make it active again.
+                        if self.active.as_ref() != Some(&call.document) {
+                            return;
+                        }
+                        if self.pending_concurrent.len() + self.pending_serial.len()
+                            >= BRIDGE_MAX_PENDING_CALLS
+                        {
+                            self.ready.push_back(BridgeCompletion {
+                                document: call.document,
+                                request_id: call.request_id,
+                                result: Err("Codey 桥接请求排队已满，请稍后重试".to_string()),
+                            });
+                        } else if bridge_path_can_run_concurrently(&call.path) {
+                            self.pending_concurrent.push_back(call);
+                        } else {
+                            self.pending_serial.push_back(call);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_bridge_event(text: &str) -> bool {
+    text.contains("Runtime.bindingCalled")
+        || text.contains("Runtime.executionContextDestroyed")
+        || text.contains("Runtime.executionContextsCleared")
+}
+
+fn parse_bridge_binding_call(
+    message: Value,
+    binding_name: &str,
+    binding_session: Option<&str>,
+) -> Option<ParsedBridgeDispatch> {
+    let params = message.get("params")?;
+    if params.get("name")?.as_str()? != binding_name || message.get("sessionId").is_some() {
+        return None;
+    }
+    let context_id = u32::try_from(params.get("executionContextId")?.as_u64()?).ok()?;
+    if context_id == 0 {
+        return None;
+    }
+    // Never synthesize a rejection from a partially parsed, unauthenticated payload.
+    let mut parsed: Value = serde_json::from_str(params.get("payload")?.as_str()?).ok()?;
+    let session_id = parsed.get("sessionId")?.as_str()?;
+    if binding_session.is_some_and(|expected| session_id != expected) {
+        return None;
+    }
+    let doc_id = parsed.get("docId")?.as_str()?;
+    if doc_id.len() != 32 || !doc_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let document = BridgeDocument {
+        session_id: session_id.into(),
+        context_id,
+        doc_id: doc_id.into(),
+    };
+    match parsed.get("type") {
+        Some(kind) if kind == "document" => return Some(ParsedBridgeDispatch::Install(document)),
+        Some(kind) if kind == "retire" => return Some(ParsedBridgeDispatch::Retire(document)),
+        Some(_) => return None,
+        None => {}
+    }
+    let request_id = parsed.get("id")?.as_str()?.to_owned();
+    let path = parsed.get("path")?.as_str()?.to_owned();
+    if request_id.is_empty() || path.is_empty() {
+        return None;
+    }
+    Some(ParsedBridgeDispatch::Call(BridgeCall {
+        document,
+        request_id,
+        path,
+        payload: parsed
+            .get_mut("payload")
+            .map(Value::take)
+            .unwrap_or_else(|| json!({})),
+    }))
+}
 
 async fn run_bridge_pump(
     session: CdpSession<ConnectedCdpSocket>,
@@ -777,75 +858,70 @@ async fn run_bridge_pump(
         mut binding_calls,
         handler,
         binding_session,
+        binding_name,
         ..
     } = session;
     let Some(handler) = handler else {
         return Ok(());
     };
     let (mut writer, mut reader) = socket.split();
-    let mut pending_concurrent = VecDeque::<BridgeCall>::new();
-    let mut pending_serial = VecDeque::<BridgeCall>::new();
-    let mut ready = VecDeque::<BridgeCompletion>::new();
-    let mut concurrent = FuturesUnordered::<BridgeCallFuture>::new();
-    let mut serial = FuturesUnordered::<BridgeCallFuture>::new();
+    let mut queue = BridgeQueue::default();
     let mut pending_evals = HashMap::<u64, oneshot::Sender<anyhow::Result<Value>>>::new();
     let mut stream_open = true;
 
     while let Some(message) = binding_calls.pop_front() {
-        queue_bridge_dispatch(
-            parse_bridge_binding_call(message, binding_session.as_deref()),
-            &mut pending_concurrent,
-            &mut pending_serial,
-            &mut ready,
-        );
+        queue.handle_event(message, &binding_name, binding_session.as_deref());
     }
 
     loop {
-        while concurrent.len() < BRIDGE_MAX_CONCURRENT_READ_HANDLERS {
-            let Some(call) = pending_concurrent.pop_front() else {
+        while queue.concurrent.len() < BRIDGE_MAX_CONCURRENT_READ_HANDLERS {
+            let Some(call) = queue.pending_concurrent.pop_front() else {
                 break;
             };
-            concurrent.push(execute_bridge_call(Arc::clone(&handler), call));
+            queue
+                .concurrent
+                .push(execute_bridge_call(Arc::clone(&handler), call));
         }
-        if serial.is_empty()
-            && let Some(call) = pending_serial.pop_front()
+        if queue.serial.is_empty()
+            && let Some(call) = queue.pending_serial.pop_front()
         {
-            serial.push(execute_bridge_call(Arc::clone(&handler), call));
+            queue
+                .serial
+                .push(execute_bridge_call(Arc::clone(&handler), call));
         }
 
-        if let Some(completion) = ready.pop_front() {
-            send_bridge_completion(&mut writer, completion).await?;
+        if let Some(completion) = queue.ready.pop_front() {
+            if queue.active.as_ref() == Some(&completion.document) {
+                send_bridge_completion(&mut writer, completion).await?;
+            }
             continue;
         }
         if closing.load(Ordering::Acquire) {
             break;
         }
         if !stream_open
-            && concurrent.is_empty()
-            && serial.is_empty()
-            && pending_concurrent.is_empty()
-            && pending_serial.is_empty()
+            && queue.concurrent.is_empty()
+            && queue.serial.is_empty()
+            && queue.pending_concurrent.is_empty()
+            && queue.pending_serial.is_empty()
         {
             break;
         }
 
-        let pending_count = pending_concurrent
-            .len()
-            .saturating_add(pending_serial.len());
         tokio::select! {
             _ = shutdown.notified() => {
                 if closing.load(Ordering::Acquire) {
                     break;
                 }
             }
-            completion = concurrent.next(), if !concurrent.is_empty() => {
+            completion = queue.concurrent.next(), if !queue.concurrent.is_empty() => {
                 if let Some(completion) = completion {
-                    ready.push_back(completion);
+                    queue.ready.push_back(completion);
                 }
             }
-            completion = serial.next(), if !serial.is_empty() => {
+            completion = queue.serial.next(), if !queue.serial.is_empty() => {
                 if let Some(completion) = completion {
-                    ready.push_back(completion);
+                    queue.ready.push_back(completion);
                 }
             }
             Some(request) = requests.recv(), if stream_open => {
@@ -864,13 +940,13 @@ async fn run_bridge_pump(
                 send_pump_evaluate(&mut writer, id, params).await?;
             }
             // 始终持续排空 Chromium 的 WS 帧，避免排队满 256 时停读 reader 引发 TCP 全双工死锁；
-            // 非 Runtime.bindingCalled 且非在途 Runtime.evaluate 响应的帧直接字符串预筛跳过 JSON 解析。
+            // 只解析桥接事件、执行上下文销毁通知和在途 Runtime.evaluate 的响应。
             message = reader.next(), if stream_open => {
                 match message {
                     Some(Ok(Message::Text(text))) => {
                         let may_match_pending_eval =
                             !pending_evals.is_empty() && text.contains("\"id\"");
-                        if !may_match_pending_eval && !text.contains("Runtime.bindingCalled") {
+                        if !may_match_pending_eval && !is_bridge_event(&text) {
                             continue;
                         }
                         let value = serde_json::from_str::<Value>(&text)
@@ -881,27 +957,8 @@ async fn run_bridge_pump(
                             let result = command_result(value, "Runtime.evaluate", id)
                                 .and_then(ensure_runtime_evaluate_succeeded);
                             let _ = reply.send(result);
-                        } else if value.get("method").and_then(Value::as_str)
-                            == Some("Runtime.bindingCalled")
-                        {
-                            let dispatch = parse_bridge_binding_call(value, binding_session.as_deref());
-                            if pending_count >= BRIDGE_MAX_PENDING_CALLS {
-                                if let Some(ParsedBridgeDispatch::Call(call)) = dispatch {
-                                    ready.push_back(BridgeCompletion::Reject {
-                                        request_id: call.request_id,
-                                        message: "Codey 桥接请求排队已满，请稍后重试".to_string(),
-                                    });
-                                } else if let Some(ParsedBridgeDispatch::Completion(completion)) = dispatch {
-                                    ready.push_back(completion);
-                                }
-                            } else {
-                                queue_bridge_dispatch(
-                                    dispatch,
-                                    &mut pending_concurrent,
-                                    &mut pending_serial,
-                                    &mut ready,
-                                );
-                            }
+                        } else {
+                            queue.handle_event(value, &binding_name, binding_session.as_deref());
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => {
@@ -923,61 +980,6 @@ async fn run_bridge_pump(
     Ok(())
 }
 
-fn parse_bridge_binding_call(
-    message: Value,
-    binding_session: Option<&str>,
-) -> Option<ParsedBridgeDispatch> {
-    let payload_text = message
-        .get("params")
-        .and_then(|params| params.get("payload"))
-        .and_then(Value::as_str)?;
-    let parsed: Value = match serde_json::from_str(payload_text) {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            let request_id = extract_string_field(payload_text, "id")?;
-            return Some(ParsedBridgeDispatch::Completion(BridgeCompletion::Reject {
-                request_id,
-                message: format!("failed to parse bridge payload: {error}"),
-            }));
-        }
-    };
-    if let (Some(expected), Some(actual)) = (
-        binding_session,
-        parsed.get("bridgeSession").and_then(Value::as_str),
-    ) && actual != expected
-    {
-        return None;
-    }
-    let request_id = parsed.get("id").and_then(Value::as_str)?.to_string();
-    let path = parsed
-        .get("path")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let payload = parsed.get("payload").cloned().unwrap_or_else(|| json!({}));
-    Some(ParsedBridgeDispatch::Call(BridgeCall {
-        request_id,
-        path,
-        payload,
-    }))
-}
-
-fn queue_bridge_dispatch(
-    dispatch: Option<ParsedBridgeDispatch>,
-    pending_concurrent: &mut VecDeque<BridgeCall>,
-    pending_serial: &mut VecDeque<BridgeCall>,
-    ready: &mut VecDeque<BridgeCompletion>,
-) {
-    match dispatch {
-        Some(ParsedBridgeDispatch::Call(call)) if bridge_path_can_run_concurrently(&call.path) => {
-            pending_concurrent.push_back(call);
-        }
-        Some(ParsedBridgeDispatch::Call(call)) => pending_serial.push_back(call),
-        Some(ParsedBridgeDispatch::Completion(completion)) => ready.push_back(completion),
-        None => {}
-    }
-}
-
 fn bridge_path_can_run_concurrently(path: &str) -> bool {
     matches!(
         path,
@@ -993,6 +995,8 @@ fn bridge_path_can_run_concurrently(path: &str) -> bool {
             | "/internal/codey/settings-overlay/load"
             | "/internal/codey/session-tools/load"
             | "/api/check_for_updates"
+            | "/api/get_storage_cleanup_scan_progress"
+            | "/api/cancel_storage_cleanup_scan"
             | "/session/wake-watcher"
             | "/plugins/list"
     )
@@ -1000,15 +1004,13 @@ fn bridge_path_can_run_concurrently(path: &str) -> bool {
 
 fn execute_bridge_call(handler: BridgeHandler, call: BridgeCall) -> BridgeCallFuture {
     Box::pin(async move {
-        match handler(call.path, call.payload).await {
-            Ok(result) => BridgeCompletion::Resolve {
-                request_id: call.request_id,
-                result,
-            },
-            Err(error) => BridgeCompletion::Reject {
-                request_id: call.request_id,
-                message: error.to_string(),
-            },
+        let result = handler(call.path, call.payload)
+            .await
+            .map_err(|error| error.to_string());
+        BridgeCompletion {
+            document: call.document,
+            request_id: call.request_id,
+            result,
         }
     })
 }
@@ -1021,21 +1023,25 @@ where
     S: Sink<Message> + Unpin,
     S::Error: std::error::Error + Send + Sync + 'static,
 {
-    let (request_id, expression, failure_event) = match completion {
-        BridgeCompletion::Resolve { request_id, result } => {
-            let expression = resolve_bridge_expression(&request_id, &result)?;
-            (request_id, expression, "bridge.resolve_failed")
-        }
-        BridgeCompletion::Reject {
-            request_id,
-            message,
-        } => {
-            let expression = reject_bridge_expression(&request_id, &message)?;
-            (request_id, expression, "bridge.reject_failed")
-        }
+    let BridgeCompletion {
+        document,
+        request_id,
+        result,
+    } = completion;
+    let (expression, failure_event) = match result {
+        Ok(result) => (
+            resolve_bridge_expression(&document.doc_id, &request_id, &result)?,
+            "bridge.resolve_failed",
+        ),
+        Err(message) => (
+            reject_bridge_expression(&document.doc_id, &request_id, &message)?,
+            "bridge.reject_failed",
+        ),
     };
     let message_id = next_message_id();
-    let sent = send_pump_evaluate(writer, message_id, runtime_evaluate_params(&expression)).await;
+    let mut params = runtime_evaluate_params(&expression);
+    params["contextId"] = document.context_id.into();
+    let sent = send_pump_evaluate(writer, message_id, params).await;
     if let Err(error) = &sent {
         let _ = crate::diagnostic_log::append_diagnostic_log(
             failure_event,
@@ -1070,6 +1076,7 @@ struct CdpSession<S> {
     binding_calls: VecDeque<Value>,
     handler: Option<BridgeHandler>,
     binding_session: Option<String>,
+    binding_name: String,
 }
 
 impl<S> CdpSession<S>
@@ -1087,6 +1094,7 @@ where
             binding_calls: VecDeque::new(),
             handler: None,
             binding_session: None,
+            binding_name: BRIDGE_BINDING_NAME.into(),
         }
     }
 
@@ -1095,7 +1103,8 @@ where
         self
     }
 
-    fn with_binding_session(mut self, session_token: String) -> Self {
+    fn with_binding_session(mut self, binding_name: &str, session_token: String) -> Self {
+        self.binding_name = binding_name.into();
         self.binding_session = Some(session_token);
         self
     }
@@ -1248,7 +1257,14 @@ where
         };
         let value: Value = serde_json::from_str(&text).context("failed to parse CDP message")?;
 
-        if value.get("method").and_then(Value::as_str) == Some("Runtime.bindingCalled") {
+        if matches!(
+            value["method"].as_str(),
+            Some(
+                "Runtime.bindingCalled"
+                    | "Runtime.executionContextDestroyed"
+                    | "Runtime.executionContextsCleared"
+            )
+        ) {
             self.binding_calls.push_back(value);
             return Ok(Some(json!({})));
         }
@@ -1272,44 +1288,6 @@ fn ensure_runtime_evaluate_succeeded(response: Value) -> anyhow::Result<Value> {
         bail!("Runtime.evaluate raised an exception: {exception}");
     }
     Ok(response)
-}
-
-fn extract_string_field(input: &str, field: &str) -> Option<String> {
-    let needle = format!("\"{field}\"");
-    let mut index = input.find(&needle)? + needle.len();
-    let bytes = input.as_bytes();
-
-    while matches!(bytes.get(index), Some(b' ' | b'\n' | b'\r' | b'\t')) {
-        index += 1;
-    }
-    if bytes.get(index) != Some(&b':') {
-        return None;
-    }
-    index += 1;
-    while matches!(bytes.get(index), Some(b' ' | b'\n' | b'\r' | b'\t')) {
-        index += 1;
-    }
-    if bytes.get(index) != Some(&b'"') {
-        return None;
-    }
-    index += 1;
-
-    let mut output = String::new();
-    let mut escaped = false;
-    for ch in input[index..].chars() {
-        if escaped {
-            output.push(ch);
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' => escaped = true,
-            '"' => return Some(output),
-            _ => output.push(ch),
-        }
-    }
-
-    None
 }
 
 fn next_message_id() -> u64 {
@@ -1371,13 +1349,20 @@ mod tests {
                 json!({"id":stale["id"], "error":{"message":"late"}}),
             )
             .await;
-            let payload = json!({"id":"callback", "path":"/backend/health", "payload":{}});
+            send(&mut socket, binding(7, DOC, json!({"type":"document"}))).await;
             send(
                 &mut socket,
-                json!({"method":"Runtime.bindingCalled","params":{"payload":payload.to_string()}}),
+                binding(7, DOC, json!({"id":"callback","path":"/backend/health"})),
             )
             .await;
             let completion = receive(&mut socket).await;
+            assert_eq!(completion["params"]["contextId"], 7);
+            assert!(
+                completion["params"]["expression"]
+                    .as_str()
+                    .unwrap()
+                    .contains(DOC)
+            );
             assert!(
                 completion["params"]["expression"]
                     .as_str()
@@ -1748,45 +1733,137 @@ mod tests {
         assert_eq!(cdp_connect_attempt_timeout(2), CDP_CONNECT_TIMEOUT / 2);
     }
 
-    fn bridge_call(request_id: &str, path: &str) -> ParsedBridgeDispatch {
-        ParsedBridgeDispatch::Call(BridgeCall {
-            request_id: request_id.to_string(),
-            path: path.to_string(),
-            payload: json!({}),
-        })
+    const DOC: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const NEW_DOC: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn binding(context: u32, doc_id: &str, mut body: Value) -> Value {
+        body["sessionId"] = "session".into();
+        body["docId"] = doc_id.into();
+        json!({"method":"Runtime.bindingCalled","params":{
+            "name":BRIDGE_BINDING_NAME, "executionContextId":context, "payload":body.to_string()
+        }})
     }
 
     #[test]
-    fn update_checks_use_the_concurrent_read_lane() {
-        let mut pending_concurrent = VecDeque::new();
-        let mut pending_serial = VecDeque::new();
-        let mut ready = VecDeque::new();
-        for (request_id, path) in [
+    fn bridge_binding_requires_a_complete_session_context_and_document() {
+        let parse =
+            |message| parse_bridge_binding_call(message, BRIDGE_BINDING_NAME, Some("session"));
+        let body = json!({"id":"1","path":"/settings/get"});
+        let valid = binding(7, DOC, body.clone());
+        assert!(matches!(
+            parse(valid.clone()),
+            Some(ParsedBridgeDispatch::Call(_))
+        ));
+        for key in ["sessionId", "docId", "id", "path"] {
+            let mut event = valid.clone();
+            let mut payload: Value =
+                serde_json::from_str(event["params"]["payload"].as_str().unwrap()).unwrap();
+            payload.as_object_mut().unwrap().remove(key);
+            event["params"]["payload"] = payload.to_string().into();
+            assert!(parse(event).is_none(), "{key}");
+        }
+        let mut child = valid.clone();
+        child["sessionId"] = "different-cdp-session".into();
+        assert!(parse(child).is_none());
+        assert!(
+            parse_bridge_binding_call(valid.clone(), BRIDGE_BINDING_NAME, Some("other")).is_none()
+        );
+        assert!(
+            parse_bridge_binding_call(valid.clone(), "wrong-binding", Some("session")).is_none()
+        );
+        let mut missing_context = valid;
+        missing_context["params"]
+            .as_object_mut()
+            .unwrap()
+            .remove("executionContextId");
+        assert!(parse(missing_context).is_none());
+        assert!(parse(binding(0, DOC, body.clone())).is_none());
+        assert!(parse(binding(7, "invalid", body)).is_none());
+    }
+
+    #[test]
+    fn document_switch_clears_queued_running_and_ready_calls_and_rejects_stale_contexts() {
+        let mut queue = BridgeQueue::default();
+        let event = |q: &mut BridgeQueue, message| {
+            q.handle_event(message, BRIDGE_BINDING_NAME, Some("session"))
+        };
+        let install = json!({"type":"document"});
+        let body = json!({"id":"1", "path":"/settings/set"});
+        event(&mut queue, binding(7, DOC, install.clone()));
+        event(&mut queue, binding(7, DOC, body.clone()));
+        assert_eq!(queue.pending_serial.len(), 1);
+        queue.serial.push(Box::pin(std::future::pending()));
+        queue.concurrent.push(Box::pin(std::future::pending()));
+        queue.ready.push_back(BridgeCompletion {
+            document: queue.active.clone().unwrap(),
+            request_id: "1".into(),
+            result: Ok(Value::Null),
+        });
+        event(&mut queue, binding(7, NEW_DOC, install.clone()));
+        assert!(
+            queue.pending_serial.is_empty()
+                && queue.serial.is_empty()
+                && queue.concurrent.is_empty()
+        );
+        assert!(queue.ready.is_empty());
+        event(&mut queue, binding(7, DOC, body.clone()));
+        event(&mut queue, binding(8, NEW_DOC, body.clone()));
+        event(&mut queue, binding(7, DOC, json!({"type":"retire"})));
+        assert!(queue.pending_serial.is_empty());
+        event(&mut queue, binding(7, NEW_DOC, body.clone()));
+        assert_eq!(queue.pending_serial.len(), 1);
+        event(
+            &mut queue,
+            json!({"method":"Runtime.executionContextDestroyed","params":{"executionContextId":7}}),
+        );
+        assert!(queue.active.is_none() && queue.pending_serial.is_empty());
+        event(&mut queue, binding(7, NEW_DOC, body));
+        assert!(queue.pending_serial.is_empty());
+        event(&mut queue, binding(9, DOC, install));
+        event(
+            &mut queue,
+            json!({"method":"Runtime.executionContextsCleared"}),
+        );
+        assert!(queue.active.is_none());
+    }
+
+    #[test]
+    fn update_checks_and_scan_controls_bypass_the_serial_lane() {
+        let mut queue = BridgeQueue::default();
+        queue.handle_event(
+            binding(7, DOC, json!({"type":"document"})),
+            BRIDGE_BINDING_NAME,
+            Some("session"),
+        );
+        for (id, path) in [
             ("update-check", "/api/check_for_updates"),
+            ("scan", "/api/scan_storage_cleanup"),
+            ("progress", "/api/get_storage_cleanup_scan_progress"),
+            ("cancel", "/api/cancel_storage_cleanup_scan"),
             ("settings", "/settings/set"),
         ] {
-            queue_bridge_dispatch(
-                Some(bridge_call(request_id, path)),
-                &mut pending_concurrent,
-                &mut pending_serial,
-                &mut ready,
+            queue.handle_event(
+                binding(7, DOC, json!({"id":id,"path":path})),
+                BRIDGE_BINDING_NAME,
+                Some("session"),
             );
         }
-
         assert_eq!(
-            pending_concurrent
+            queue
+                .pending_concurrent
                 .iter()
                 .map(|call| call.request_id.as_str())
                 .collect::<Vec<_>>(),
-            ["update-check"]
+            ["update-check", "progress", "cancel"]
         );
         assert_eq!(
-            pending_serial
+            queue
+                .pending_serial
                 .iter()
                 .map(|call| call.request_id.as_str())
                 .collect::<Vec<_>>(),
-            ["settings"]
+            ["scan", "settings"]
         );
-        assert!(ready.is_empty());
+        assert!(queue.ready.is_empty());
     }
 }

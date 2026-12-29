@@ -160,7 +160,7 @@ function NotificationChannelDialogComponent({
                 {isEditing
                   ? draft.kind === "wechatClaw"
                     ? "已绑定的接收用户会直接显示；重新扫码可更换绑定。"
-                    : "已保存的配置可直接查看和修改；地址或 Token 留空会保留。"
+                    : "已保存的地址和 Token 不会回显；留空会保留原值，填写新值即可替换。"
                   : "选择发送渠道，并填写该渠道需要的专属配置。"}
               </DialogDescription>
             </DialogHeader>

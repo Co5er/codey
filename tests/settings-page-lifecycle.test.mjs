@@ -371,46 +371,13 @@ test("UiProvider drains late toasts while inactive and unsubscribes on reopen an
   assert.equal(releases[1].mock.callCount(), 1);
 });
 
-test("the memoized feedback button mounts its dated QR image only for hover or focus", async () => {
-  const url = new URL("../src/App.tsx", import.meta.url);
-  const source = await readFile(url, "utf8");
-  assert.match(source, /<FeedbackQrButton\s*\/>/);
-  // 保留实际 App 模块和 JSX，只替换其外部依赖，单独驱动 memo 组件的状态。
-  const parsed = ts.createSourceFile("App.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  const stubs = Object.fromEntries(parsed.statements.filter(ts.isImportDeclaration)
-    .map(statement => statement.moduleSpecifier.text).filter(name => name.startsWith("."))
-    .map(name => [name, autoStubModule(name)]));
-  let button;
-  stubs.react = {
-    memo(component) { if (component.name === "FeedbackQrButton") button = component; return component; },
-    useState: initial => graph.react.useState(initial),
-  };
-  const graph = createModuleGraph(url, { stubs, autoStub: true });
-  const render = (open) => {
-    graph.restart();
-    const tree = button();
-    assert.equal(tree.props.className, "config-header-feedback");
-    const [trigger, popover] = tree.props.children;
-    assert.equal(trigger.props["aria-describedby"], "codey-feedback-qr-description");
-    assert.equal(popover.props.className, "feedback-qr-popover");
-    assert.ok(collectElements(popover, node => node.props.id === trigger.props["aria-describedby"]).length);
-    const images = collectElements(popover, node => node.type === "img");
-    assert.equal(images.length, open ? 1 : 0);
-    if (open) {
-      assert.equal(images[0].props.alt, "问题反馈群二维码");
-      assert.deepEqual([images[0].props.width, images[0].props.height], [160, 160]);
-      assert.match(images[0].props.src, /\/qr\.png\?date=\d{8}$/);
-    }
-    return tree.props;
-  };
-  const event = selector => ({ currentTarget: { matches: query => query === selector } });
-  render(false).onPointerEnter();
-  render(true).onPointerLeave(event(""));
-  render(false).onFocus();
-  render(true).onPointerLeave(event(":focus-within"));
-  render(true).onBlur(event(":hover"));
-  render(true).onBlur(event(""));
-  render(false);
+test("the console no longer loads the upstream feedback-group QR image", async () => {
+  // 独立版本不再从上游的对象存储拉取反馈群二维码，入口、请求地址与专用样式一并移除。
+  const [app, styles] = await Promise.all(["../src/App.tsx", "../src/styles.css"]
+    .map(path => readFile(new URL(path, import.meta.url), "utf8")));
+  assert.doesNotMatch(app, /FeedbackQr|feedback-qr|config-header-feedback|问题反馈群/);
+  assert.doesNotMatch(app, /r2\.dev|qr\.png/);
+  assert.doesNotMatch(styles, /feedback-qr|config-header-feedback/);
 });
 
 test("content header stays pinned above every page and survives page switches", () => {

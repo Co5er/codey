@@ -177,9 +177,10 @@ test("ntfy participates in the preview fixtures and runtime status count", () =>
     mockSource,
     /channel\.kind === "ntfy"[\s\S]*?channel\.urlConfigured && Boolean\(channel\.chatId\.trim\(\)\)/,
   );
+  // 测试发送沿用已保存的地址：脱敏后草稿里的地址为空，只看「已配置」标志。
   assert.match(
     mockSource,
-    /channel\?\.kind === "ntfy"[\s\S]*?channel\.url\?\.trim\(\) && channel\.chatId\?\.trim\(\)/,
+    /channel\?\.kind === "ntfy"[\s\S]*?channel\.urlConfigured && channel\.chatId\?\.trim\(\)/,
   );
 });
 
@@ -233,10 +234,11 @@ test("notification dialog waits for the channel configuration to persist", () =>
   assert.match(dialogSource, /onSave: \(channel: NotificationChannel\) => Promise<boolean>/);
   assert.match(dialogSource, /if \(await onSave\(draft\)\) onOpenChange\(false\)/);
   assert.match(appSource, /async function persistNotificationChannels/);
-  assert.match(appSource, /await persist\(\{[\s\S]*?webhook:[\s\S]*?channels/);
+  // 渠道列表基于最新配置重建后保存，修订号冲突重试时不会用旧列表覆盖其他改动。
+  assert.match(appSource, /await persistLatest\(current, \(latest\) => \(\{[\s\S]*?webhook:[\s\S]*?channels: update\(latest\.webhook\.channels\)/);
 });
 
 test("installing an update saves pending settings first", () => {
-  assert.match(appSource, /beforeInstall: async \(\) => \{[\s\S]*?await persist\(config\)/);
+  assert.match(appSource, /beforeInstall: async \(\) => \{[\s\S]*?await persistLatest\(config\)/);
   assert.match(updateSource, /await beforeInstall\(\);[\s\S]*?install_downloaded_update/);
 });

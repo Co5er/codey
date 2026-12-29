@@ -1,4 +1,4 @@
-import { memo, startTransition, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { startTransition, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   IconBrandGithub,
   IconCheck,
@@ -7,7 +7,6 @@ import {
   IconGitBranch as GitBranch,
   IconLayoutDashboard,
   IconLoader2 as LoaderCircle,
-  IconMessageCircleQuestion,
   IconRefresh as RefreshCw,
   IconX,
 } from "@tabler/icons-react";
@@ -44,6 +43,8 @@ import { useModelSelection } from "./useModelSelection";
 import { useRuntimeStatus } from "./useRuntimeStatus";
 import { configApplyNotice } from "./configApply";
 import { applyConfigCommandResult, type ConfigCommandResult } from "./configCommandResult";
+import { publicConfigSummary } from "./publicConfigSummary";
+import { retryOnRevisionConflict } from "./settingsRevision";
 import { useAppUpdates } from "./useAppUpdates";
 import {
   ConfigApplyErrorToast,
@@ -72,8 +73,6 @@ import type { StyleSection } from "./shadowStyles";
 
 const extensionRequest: ExtensionTransport = request => invoke("codex_extensions", { request });
 const X = IconX;
-const FEEDBACK_GROUP_QR_BASE_URL =
-  "https://pub-2d17a6a8bc22426a92e297a59f55ccc3.r2.dev/qr.png";
 const UNKNOWN_OLEM_STATUS: OlemStatus = {
   userConfigured: false,
   externalServerEnabled: false,
@@ -82,43 +81,6 @@ const UNKNOWN_OLEM_STATUS: OlemStatus = {
 };
 const CONFIG_LOAD_TIMEOUT_MS = 30_000;
 const PLUGIN_MARKETPLACE_STATUS_TIMEOUT_MS = 15_000;
-
-function localDateCacheKey(date: Date) {
-  return [
-    date.getFullYear(),
-    String(date.getMonth() + 1).padStart(2, "0"),
-    String(date.getDate()).padStart(2, "0"),
-  ].join("");
-}
-
-const FeedbackQrButton = memo(function FeedbackQrButton() {
-  const [qrOpen, setQrOpen] = useState(false);
-  const feedbackGroupQrUrl = qrOpen
-    ? `${FEEDBACK_GROUP_QR_BASE_URL}?date=${localDateCacheKey(new Date())}` : undefined;
-  return (
-    <div
-      className="config-header-feedback"
-      onPointerEnter={() => setQrOpen(true)}
-      onPointerLeave={(event) => setQrOpen(event.currentTarget.matches(":focus-within"))}
-      onFocus={() => setQrOpen(true)}
-      onBlur={(event) => setQrOpen(event.currentTarget.matches(":hover"))}
-    >
-      <Button
-        aria-describedby="codey-feedback-qr-description"
-        aria-label="问题反馈群，鼠标悬停或键盘聚焦查看二维码"
-        className="sidebar-footer-icon-btn"
-        size="icon-sm"
-        variant="ghost"
-      >
-        <IconMessageCircleQuestion size={15} aria-hidden="true" />
-      </Button>
-      <div className="feedback-qr-popover" role="tooltip">
-        {qrOpen ? <img src={feedbackGroupQrUrl} alt="问题反馈群二维码" width={160} height={160} /> : null}
-        <span id="codey-feedback-qr-description">扫码加入问题反馈群</span>
-      </div>
-    </div>
-  );
-});
 
 function thirdPartyRouteModelState(
   config: Config,
@@ -180,6 +142,7 @@ export function App({
     dirty,
     setDirty,
     persistedConfigRef,
+    draftConfigRef,
     setPersistedConfig,
     canSyncCurrentProvider,
     editConfig,
@@ -378,6 +341,7 @@ export function App({
     setModelPickerVisible,
     beginModelPickerLoad,
     completeModelPickerLoad,
+    awaitModelPickerLoad,
     customModelInput,
     modelInputError,
     modelSyncWarning,
@@ -406,9 +370,12 @@ export function App({
     officialAccountAvailable: status.officialAccountAvailable === true,
     runOperation,
     applyConfigResult: (result) => applyCommandResult(result, adoptRouteConfig),
+    withRevisionRetry: (run) => (config ? withLatestRevision(config, run) : run()),
     setNotice: handleModelSelectionNotice,
   });
   const mountModelPicker = useRetainedDialog(modelPickerVisible);
+  // 上游同步可能长时间无响应，等待期间仍允许取消弹窗或关闭设置窗口。
+  const modelSyncPending = modelPickerLoading || busy === "fetch-route-models";
   const {
     automaticallyChecking,
     updateResult,
@@ -425,7 +392,7 @@ export function App({
     setNotice,
     setConfirmation,
     beforeInstall: async () => {
-      if (config && dirty) await persist(config);
+      if (config && dirty) await persistLatest(config);
     },
   });
 
@@ -436,30 +403,47 @@ export function App({
     };
   }, []);
 
-  const refreshPluginRoutesRef = useRef<() => void>(() => undefined);
-  refreshPluginRoutesRef.current = () => {
-    void invoke<{
+  // 重新读取已保存的配置并与当前草稿三方合并，返回合并后的最新草稿。
+  // 读到的配置比已接纳的旧时不覆盖现状，沿用当前草稿。
+  async function reloadMergedConfig() {
+    const result = await invoke<{
       config: Config;
       providerStatus?: ProviderStatus;
       modelState?: ModelState;
-    }>("load_codey_config")
-      .then((result) => {
-        const merged = adoptRouteConfig(result.config);
-        if (!merged) return;
-        setDirty(merged.dirty);
-        if (result.providerStatus) setProviderStatus(result.providerStatus);
-        if (result.modelState) setModelState(result.modelState);
-      })
-      .catch((error) => setNotice({
-        tone: "error",
-        text: `未能刷新插件线路：${errorText(error)}。请重新加载设置页面；已完成的插件操作无需重复。`,
-      }));
+    }>("load_codey_config");
+    const merged = adoptRouteConfig(result.config);
+    if (!merged) return draftConfigRef.current ?? result.config;
+    setDirty(merged.dirty);
+    if (result.providerStatus) setProviderStatus(result.providerStatus);
+    if (result.modelState) setModelState(result.modelState);
+    return merged.config;
+  }
+
+  const refreshPluginRoutesRef = useRef<() => void>(() => undefined);
+  refreshPluginRoutesRef.current = () => {
+    void reloadMergedConfig().catch((error) => setNotice({
+      tone: "error",
+      text: `未能刷新插件线路：${errorText(error)}。请重新加载设置页面；已完成的插件操作无需重复。`,
+    }));
   };
   useEffect(() => {
     const refresh = () => refreshPluginRoutesRef.current();
     window.addEventListener("codey:plugin-routes-changed", refresh);
     return () => window.removeEventListener("codey:plugin-routes-changed", refresh);
   }, []);
+
+  // 嵌入态关闭后组件保持挂载。重新打开时读取最新配置，避免沿用已被账号、插件等
+  // 其他入口推进过的旧修订号，否则之后的每次保存都会被后端拒绝。
+  const overlayWasActiveRef = useRef(overlayActive);
+  useEffect(() => {
+    const wasActive = overlayWasActiveRef.current;
+    overlayWasActiveRef.current = overlayActive;
+    if (!overlayActive || wasActive || !persistedConfigRef.current) return;
+    void reloadMergedConfig().catch((error) => setNotice({
+      tone: "error",
+      text: `未能读取最新设置：${errorText(error)}。当前显示的配置可能不是最新的。`,
+    }));
+  }, [overlayActive]);
 
   async function load() {
     const generation = ++loadGenerationRef.current;
@@ -570,8 +554,7 @@ export function App({
     });
   }
 
-  async function persist(next: Config) {
-    const submittedDraft = config;
+  async function persist(next: Config, submittedDraft: Config | null = config) {
     const result = await invoke<{
       config: Config;
       providerStatus?: ProviderStatus;
@@ -602,7 +585,7 @@ export function App({
     );
     window.dispatchEvent(
       new CustomEvent("codey:config-changed", {
-        detail: { config: result.config },
+        detail: { config: publicConfigSummary(result.config) },
       }),
     );
     // 保存结果已包含配置、模型和重启状态；其余运行状态在后台补充。
@@ -610,21 +593,30 @@ export function App({
     return result;
   }
 
+  // 以草稿为基准构造并保存配置。修订号冲突时重载合并，再从最新草稿重建并重试一次。
+  function persistLatest(draft: Config, build: (latest: Config) => Config = (latest) => latest) {
+    return retryOnRevisionConflict(
+      draft,
+      (latest) => persist(build(latest), latest),
+      reloadMergedConfig,
+    );
+  }
+
   async function persistNotificationChannels(
     current: Config,
-    channels: NotificationChannel[],
+    update: (channels: NotificationChannel[]) => NotificationChannel[],
     successText: string,
   ) {
     if (isBusy) return false;
     setBusy("save-notification-channel");
     try {
-      const result = await persist({
-        ...current,
+      const result = await persistLatest(current, (latest) => ({
+        ...latest,
         webhook: {
-          ...current.webhook,
-          channels,
+          ...latest.webhook,
+          channels: update(latest.webhook.channels),
         },
-      });
+      }));
       if (result.configApply) {
         notifyConfigApply(result.configApply);
       } else {
@@ -641,14 +633,11 @@ export function App({
 
   async function addNotificationChannel(channel: NotificationChannel) {
     if (!config) return false;
-    const channels = config.webhook.channels.some(
-      (existing) => existing.id === channel.id,
-    )
-      ? config.webhook.channels
-      : [...config.webhook.channels, channel];
     return persistNotificationChannels(
       config,
-      channels,
+      (channels) => channels.some((existing) => existing.id === channel.id)
+        ? channels
+        : [...channels, channel],
       "通知渠道已保存，自动通知已生效",
     );
   }
@@ -658,24 +647,20 @@ export function App({
     patch: Partial<NotificationChannel>,
   ) {
     if (!config) return false;
-    const channels = config.webhook.channels.map((channel) =>
-      channel.id === channelId ? { ...channel, ...patch } : channel,
-    );
     return persistNotificationChannels(
       config,
-      channels,
+      (channels) => channels.map((channel) =>
+        channel.id === channelId ? { ...channel, ...patch } : channel,
+      ),
       "通知渠道已更新，自动通知已生效",
     );
   }
 
   async function removeNotificationChannel(channelId: string) {
     if (!config) return false;
-    const channels = config.webhook.channels.filter(
-      (channel) => channel.id !== channelId,
-    );
     return persistNotificationChannels(
       config,
-      channels,
+      (channels) => channels.filter((channel) => channel.id !== channelId),
       "通知渠道已删除",
     );
   }
@@ -689,19 +674,28 @@ export function App({
     if (dirty && !shouldPersistNativeToggle) return;
     await runOperation("sync-provider", async () => {
       if (shouldPersistNativeToggle) {
-        await persist(config);
+        await persistLatest(config);
       }
       const session = nativeMode
         ? beginModelPickerLoad(provider?.official ? null : provider?.id ?? null, false)
         : 0;
+      const request = invoke<{
+        config: Config;
+        providerStatus: ProviderStatus;
+        modelState: ModelState;
+        configApply?: import("./App.types").ConfigApplyStatus | null;
+        restartRequired?: boolean;
+      }>("sync_current_provider");
       try {
-        const result = await invoke<{
-          config: Config;
-          providerStatus: ProviderStatus;
-          modelState: ModelState;
-          configApply?: import("./App.types").ConfigApplyStatus | null;
-          restartRequired?: boolean;
-        }>("sync_current_provider");
+        // 只有原生模式会打开等待中的模型弹窗，也只有它可以被用户放弃。
+        const settled = nativeMode
+          ? await awaitModelPickerLoad(session, request)
+          : { value: await request };
+        if (!settled) {
+          settleAbandonedSync(request);
+          return;
+        }
+        const result = settled.value;
         applyRouteResult(result);
         if (nativeMode) {
           completeModelPickerLoad(
@@ -723,7 +717,7 @@ export function App({
         });
       } catch (error) {
         if (nativeMode) {
-          completeModelPickerLoad(
+          const shown = completeModelPickerLoad(
             session,
             provider?.official
               ? savedOfficialModelState(config, provider.id, modelState)
@@ -731,6 +725,8 @@ export function App({
             `自动同步失败：${errorText(error)}。请重试以读取当前账号可用模型。`,
             provider?.official ? null : provider?.id ?? null,
           );
+          // 失败与放弃可能同时发生；弹窗已不再等待这次同步时不再提示。
+          if (!shown) return;
         }
         throw error;
       }
@@ -754,38 +750,46 @@ export function App({
     if (!applyCommandResult(result, adoptRouteConfig)) return false;
     window.dispatchEvent(
       new CustomEvent("codey:config-changed", {
-        detail: { config: result.config },
+        detail: { config: publicConfigSummary(result.config) },
       }),
     );
     return true;
+  }
+
+  // 线路与模型的即时写操作：带上最新修订号提交，冲突时重载合并后重试一次。
+  function withLatestRevision<T>(current: Config, run: (latest: Config) => Promise<T>) {
+    return retryOnRevisionConflict(current, run, reloadMergedConfig);
+  }
+
+  // 用户已放弃等待的模型同步：对应操作提前结束以解除忙碌状态。请求稍后成功时仍接纳
+  // 其配置，让修订号保持同步；它的失败属于已取消的操作，不再提示。
+  function settleAbandonedSync(request: Promise<ConfigCommandResult>) {
+    void request.then(applyRouteResult, () => undefined);
   }
 
   async function saveRoute(route: Profile) {
     if (!config) return false;
     let saved = false;
     await runOperation("save-route", async () => {
-      const routeExists = config.profiles.some(
-        (profile) => profile.id === route.id,
-      );
-      const nextConfig = {
-        ...config,
-        profiles: routeExists
-          ? config.profiles.map((profile) =>
+      const result = await persistLatest(config, (latest) => ({
+        ...latest,
+        profiles: latest.profiles.some((profile) => profile.id === route.id)
+          ? latest.profiles.map((profile) =>
               profile.id === route.id ? route : profile
             )
-          : [...config.profiles, route],
-      };
-      const result = await persist(nextConfig);
+          : [...latest.profiles, route],
+      }));
       saved = true;
       if (result.configApply) {
         notifyConfigApply(result.configApply);
         return;
       }
+      const routeLabel = prefixedRouteName(route);
       setNotice({
         tone: result.restartRequired ? "info" : "success",
         text: result.restartRequired
-          ? `线路「${route.name}」已保存，重启 Codex 后注册新的接入配置`
-          : `线路「${route.name}」已保存，模型选择器已刷新`,
+          ? `线路「${routeLabel}」已保存，重启 Codex 后注册新的接入配置`
+          : `线路「${routeLabel}」已保存，模型选择器已刷新`,
       });
     });
     return saved;
@@ -797,7 +801,7 @@ export function App({
     if (!route) return false;
     let saved = false;
     await runOperation("set-route-enabled", async () => {
-      const result = await invoke<{
+      const result = await withLatestRevision(config, (latest) => invoke<{
         config: Config;
         providerStatus?: ProviderStatus;
         modelState: ModelState;
@@ -808,8 +812,8 @@ export function App({
       }>("set_route_enabled", {
         routeId,
         enabled,
-        expectedRevision: config.settingsRevision,
-      });
+        expectedRevision: latest.settingsRevision,
+      }));
       applyRouteResult(result);
       saved = true;
       if (result.configApply) {
@@ -819,7 +823,7 @@ export function App({
       const reloadError = result.modelHotReloadError || result.subagentConfigHotReloadError;
       setNotice({
         tone: reloadError || result.restartRequired ? "info" : "success",
-        text: `线路「${route.name}」已${enabled ? "启用" : "停用"}${reloadError
+        text: `线路「${prefixedRouteName(route)}」已${enabled ? "启用" : "停用"}${reloadError
           ? `，部分运行配置未更新：${reloadError}`
           : result.restartRequired ? "，重启 Codex 后完全生效" : ""}`,
       });
@@ -827,16 +831,26 @@ export function App({
     return saved;
   }
 
+  // 把 sourceId 移到 targetId 的位置；任一线路不存在或启用状态不同则不调整。
+  function reorderedProfiles(profiles: Profile[], sourceId: string, targetId: string) {
+    const next = [...profiles];
+    const sourceIndex = next.findIndex((profile) => profile.id === sourceId);
+    const targetIndex = next.findIndex((profile) => profile.id === targetId);
+    if (sourceIndex < 0 || targetIndex < 0 || sourceIndex === targetIndex) return null;
+    if ((next[sourceIndex].enabled === false) !== (next[targetIndex].enabled === false)) return null;
+    next.splice(targetIndex, 0, next.splice(sourceIndex, 1)[0]);
+    return next;
+  }
+
   async function reorderRoute(sourceId: string, targetId: string) {
     if (!config || dirty || isBusy || !config.localRouterEnabled) return;
-    const profiles = [...config.profiles];
-    const sourceIndex = profiles.findIndex((profile) => profile.id === sourceId);
-    const targetIndex = profiles.findIndex((profile) => profile.id === targetId);
-    if (sourceIndex < 0 || targetIndex < 0 || sourceIndex === targetIndex) return;
-    if ((profiles[sourceIndex].enabled === false) !== (profiles[targetIndex].enabled === false)) return;
-    profiles.splice(targetIndex, 0, profiles.splice(sourceIndex, 1)[0]);
+    if (!reorderedProfiles(config.profiles, sourceId, targetId)) return;
     await runOperation("reorder-routes", async () => {
-      const result = await persist({ ...config, profiles });
+      const result = await persistLatest(config, (latest) => {
+        const profiles = reorderedProfiles(latest.profiles, sourceId, targetId);
+        if (!profiles) throw new Error("线路列表已变化，请重新调整顺序");
+        return { ...latest, profiles };
+      });
       if (result.configApply) {
         notifyConfigApply(result.configApply);
       } else {
@@ -850,7 +864,7 @@ export function App({
     const route = config.profiles.find((profile) => profile.id === routeId);
     if (!route) return;
     await runOperation("reorder-route-models", async () => {
-      const result = await invoke<{
+      const result = await withLatestRevision(config, (latest) => invoke<{
         config: Config;
         modelState: ModelState;
         configApply?: import("./App.types").ConfigApplyStatus | null;
@@ -858,8 +872,8 @@ export function App({
       } & ModelRuntimeUpdate>("reorder_route_models", {
         routeId,
         models,
-        expectedRevision: config.settingsRevision,
-      });
+        expectedRevision: latest.settingsRevision,
+      }));
       applyRouteResult(result);
       // 顺序调整即时生效，不按重启状态提示；只有推送到选择器失败时才提醒。
       if (result.configApply) {
@@ -880,7 +894,7 @@ export function App({
   async function deleteRoute(routeId: string) {
     if (!config || dirty) return;
     await runOperation("delete-route", async () => {
-      const result = await invoke<{
+      const result = await withLatestRevision(config, (latest) => invoke<{
         config: Config;
         providerStatus: ProviderStatus;
         modelState: ModelState;
@@ -889,8 +903,8 @@ export function App({
         modelHotReloaded?: boolean;
       }>("delete_route", {
         routeId,
-        expectedRevision: config.settingsRevision,
-      });
+        expectedRevision: latest.settingsRevision,
+      }));
       applyRouteResult(result);
       if (result.configApply) {
         notifyConfigApply(result.configApply);
@@ -952,20 +966,26 @@ export function App({
         savedRoute.id,
         savedRoute.supportsAutoReview === true,
       );
+      const request = withLatestRevision(savedConfig, (latest) => invoke<{
+        config: Config;
+        providerStatus: ProviderStatus;
+        modelState: ModelState;
+        routeModelState: ModelState;
+        models: string[];
+        configApply?: import("./App.types").ConfigApplyStatus | null;
+        restartRequired?: boolean;
+        modelHotReloaded?: boolean;
+      }>("fetch_route_models", {
+        routeId: savedRoute.id,
+        expectedRevision: latest.settingsRevision,
+      }));
       try {
-        const result = await invoke<{
-          config: Config;
-          providerStatus: ProviderStatus;
-          modelState: ModelState;
-          routeModelState: ModelState;
-          models: string[];
-          configApply?: import("./App.types").ConfigApplyStatus | null;
-          restartRequired?: boolean;
-          modelHotReloaded?: boolean;
-        }>("fetch_route_models", {
-          routeId: savedRoute.id,
-          expectedRevision: savedConfig.settingsRevision,
-        });
+        const settled = await awaitModelPickerLoad(session, request);
+        if (!settled) {
+          settleAbandonedSync(request);
+          return;
+        }
+        const result = settled.value;
         applyRouteResult(result);
         completeModelPickerLoad(
           session,
@@ -994,17 +1014,20 @@ export function App({
         const fallback = savedRoute.authMode === "officialAccount"
           ? savedOfficialModelState(savedConfig, providerId, modelState)
           : thirdPartyRouteModelState(savedConfig, savedRoute, modelState);
-        completeModelPickerLoad(
+        // 失败与放弃可能同时发生；弹窗已不再等待这次同步时不打开手动配置，也不提示。
+        const shown = completeModelPickerLoad(
           session,
           { ...fallback, syncedUltrafastModels },
           warning,
           savedRoute.id,
           savedRoute.supportsAutoReview === true,
         );
-        setNotice({
-          tone: "error",
-          text: savedRoute.authMode === "officialAccount" ? "官方模型同步失败" : "模型同步失败，已打开手动配置",
-        });
+        if (shown) {
+          setNotice({
+            tone: "error",
+            text: savedRoute.authMode === "officialAccount" ? "官方模型同步失败" : "模型同步失败，已打开手动配置",
+          });
+        }
       }
     });
   }
@@ -1033,7 +1056,7 @@ export function App({
     }
     let saved = false;
     await runOperation("save-official-route-settings", async () => {
-      const modelResult = await invoke<{
+      const modelResult = await withLatestRevision(config, () => invoke<{
         config: Config;
         modelState: ModelState;
         configApply?: import("./App.types").ConfigApplyStatus | null;
@@ -1058,7 +1081,7 @@ export function App({
               maxConcurrency: routeSettings.maxConcurrency,
             }
           : {}),
-      });
+      }));
       // 旧响应已被配置版本检查拒绝时，也不能回写账号缓存或关闭当前草稿。
       if (!applyRouteResult(modelResult)) return;
       if (routeSettings) handleOfficialAccountsChanged(modelResult);
@@ -1091,7 +1114,7 @@ export function App({
       return;
     }
     await runOperation("save-default-model", async () => {
-      const result = await invoke<{
+      const result = await withLatestRevision(config, () => invoke<{
         config: Config;
         modelState: ModelState;
         configApply?: import("./App.types").ConfigApplyStatus | null;
@@ -1099,7 +1122,7 @@ export function App({
       }>("save_default_model", {
         routeId,
         model,
-      });
+      }));
       applyRouteResult(result);
       if (result.configApply) {
         notifyConfigApply(result.configApply);
@@ -1107,7 +1130,7 @@ export function App({
       }
       setNotice({
         tone: result.restartRequired ? "info" : "success",
-        text: `已将全局默认模型设为「${profile.name} / ${model}」`,
+        text: `已将全局默认模型设为「${prefixedRouteName(profile)} / ${model}」`,
       });
     });
   }
@@ -1120,7 +1143,7 @@ export function App({
       await runOperation("save", async () => {
         const retryCountChanged =
           persistedConfigRef.current?.streamMaxRetries !== submitted.streamMaxRetries;
-        const result = await persist(submitted);
+        const result = await persistLatest(submitted);
         if (result.configApply) {
           notifyConfigApply(result.configApply);
           return;
@@ -1175,8 +1198,11 @@ export function App({
     discardDraft();
   }
 
+  // 其他操作进行中时不允许关闭；等待上游同步模型除外，关闭即放弃这次同步。
+  const closeLocked = isBusy && !modelSyncPending;
+
   function closeSettings() {
-    if (isBusy) return;
+    if (closeLocked) return;
     discardSettings();
     setModelPickerVisible(false);
     setUsageAnalysisOpen(false);
@@ -1186,7 +1212,7 @@ export function App({
   }
 
   function requestCloseSettings() {
-    if (isBusy) return;
+    if (closeLocked) return;
     if (!dirty) {
       closeSettings();
       return;
@@ -1238,7 +1264,7 @@ export function App({
   async function restartCodex() {
     if (!config) return;
     await runOperation("restart", async () => {
-      if (dirty) await persist(config);
+      if (dirty) await persistLatest(config);
       setNotice({
         tone: "info",
         text: "正在重启 Codex，Codey 将自动重新拉起客户端…",
@@ -1492,7 +1518,7 @@ export function App({
   const handleRepairCodexConfig = useStableEvent(askRepairCodexConfig);
   const handleChangeUpdatePolicy = useStableEvent(changeUpdatePolicy);
   const handleModelPickerOpenChange = useStableEvent((open: boolean) => {
-    if (!isBusy || open) setModelPickerVisible(open);
+    if (open || !isBusy || modelSyncPending) setModelPickerVisible(open);
   });
   const brand = (
     <div className="sidebar-brand">
@@ -1508,7 +1534,7 @@ export function App({
       key="settings-close"
       aria-label="关闭配置"
       className="settings-close-button"
-      disabled={isBusy}
+      disabled={closeLocked}
       onClick={handleCloseSettings}
       size="icon"
       variant="ghost"
@@ -1743,20 +1769,17 @@ export function App({
             ))}
           </div>
           {embedded && (
-            <>
-              <FeedbackQrButton />
-              <Tooltip content="GitHub 仓库" position="top">
-                <Button
-                  aria-label="打开 Codey GitHub 仓库"
-                  className="sidebar-footer-icon-btn"
-                  onClick={() => window.open("https://github.com/SuperGness/codey", "_blank", "noopener,noreferrer")}
-                  size="icon-sm"
-                  variant="ghost"
-                >
-                  <IconBrandGithub size={15} aria-hidden="true" />
-                </Button>
-              </Tooltip>
-            </>
+            <Tooltip content="GitHub 仓库" position="top">
+              <Button
+                aria-label="打开 Codey GitHub 仓库"
+                className="sidebar-footer-icon-btn"
+                onClick={() => window.open("https://github.com/SuperGness/codey", "_blank", "noopener,noreferrer")}
+                size="icon-sm"
+                variant="ghost"
+              >
+                <IconBrandGithub size={15} aria-hidden="true" />
+              </Button>
+            </Tooltip>
           )}
         </div>
       </div>

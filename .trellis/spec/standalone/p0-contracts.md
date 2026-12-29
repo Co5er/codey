@@ -20,7 +20,7 @@
     config: {
       settingsRevision: result.config.settingsRevision,
       codeyUpdatePolicy: result.config.codeyUpdatePolicy,
-      hideFullAccessSecurityWarning: result.config.hideFullAccessSecurityWarning,
+      hideFullAccessWarning: result.config.hideFullAccessWarning,
       promptOptimization: {
         enabled: result.config.promptOptimization.enabled,
         mode: result.config.promptOptimization.mode,

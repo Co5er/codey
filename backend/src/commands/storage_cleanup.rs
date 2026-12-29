@@ -19,6 +19,33 @@ pub(super) struct ActiveStorageScan {
     pub progress: Arc<ScanProgress>,
 }
 
+fn active_scan(state: &AppState) -> std::sync::MutexGuard<'_, Option<ActiveStorageScan>> {
+    state
+        .storage_cleanup_scan
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+struct ScanGuard<'a> {
+    state: &'a AppState,
+    progress: Arc<ScanProgress>,
+}
+
+impl ScanGuard<'_> {
+    fn take_active(&self) -> Option<ActiveStorageScan> {
+        // A caller can reuse a scanId. Only the owning invocation may clear its slot.
+        active_scan(self.state).take_if(|current| Arc::ptr_eq(&current.progress, &self.progress))
+    }
+}
+
+impl Drop for ScanGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(active) = self.take_active() {
+            active.cancel.cancel();
+        }
+    }
+}
+
 struct PrecomputedRequestLogBackend {
     result: Option<RouteRequestLogClearResult>,
 }
@@ -104,7 +131,7 @@ async fn start_scan(state: &Arc<AppState>, args: &Value) -> Result<Value, String
     let progress = Arc::new(ScanProgress::default());
 
     {
-        let mut active = state.storage_cleanup_scan.lock().await;
+        let mut active = active_scan(state);
         if let Some(previous) = active.replace(ActiveStorageScan {
             scan_id: scan_id.clone(),
             cancel: cancel.clone(),
@@ -114,6 +141,10 @@ async fn start_scan(state: &Arc<AppState>, args: &Value) -> Result<Value, String
         }
     }
 
+    let guard = ScanGuard {
+        state,
+        progress: Arc::clone(&progress),
+    };
     let roots = build_roots_from_state(state).await?;
     let worker_id = scan_id.clone();
     let worker_cancel = cancel.clone();
@@ -123,30 +154,22 @@ async fn start_scan(state: &Arc<AppState>, args: &Value) -> Result<Value, String
     .await
     .map_err(|error| format!("存储清理扫描任务异常退出：{error}"))?;
 
-    {
-        let mut active = state.storage_cleanup_scan.lock().await;
-        if active
-            .as_ref()
-            .is_some_and(|current| current.scan_id == scan_id)
-        {
-            *active = None;
-        }
-    }
-
     let Some((report, snapshot)) = scan_outcome else {
         return Ok(json!({
             "status": "cancelled",
             "scanId": scan_id,
         }));
     };
-    if cancel.is_cancelled() {
+    let mut slot = state.storage_cleanup_snapshot.lock().await;
+    if guard.take_active().is_none() || cancel.is_cancelled() {
         return Ok(json!({
             "status": "cancelled",
             "scanId": scan_id,
         }));
     }
 
-    *state.storage_cleanup_snapshot.lock().await = Some(snapshot);
+    *slot = Some(snapshot);
+    drop(slot);
     serde_json::to_value(report).map_err(|error| format!("序列化扫描结果失败：{error}"))
 }
 
@@ -154,21 +177,20 @@ async fn cancel_scan(state: &Arc<AppState>, args: &Value) -> Result<Value, Strin
     let target_id = optional_argument::<String>(args, "scanId")?
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
-    let mut active = state.storage_cleanup_scan.lock().await;
-    if let Some(current) = active.as_ref()
-        && target_id
+    let cancelled = active_scan(state).take_if(|current| {
+        target_id
             .as_deref()
             .is_none_or(|expected| expected == current.scan_id)
-    {
+    });
+    if let Some(current) = &cancelled {
         current.cancel.cancel();
-        *active = None;
     }
-    Ok(json!({ "status": "ok" }))
+    Ok(json!({ "status": "ok", "cancelled": cancelled.is_some() }))
 }
 
 async fn scan_progress(state: &Arc<AppState>, args: &Value) -> Result<Value, String> {
     let scan_id = string_argument(args, "scanId")?;
-    let active = state.storage_cleanup_scan.lock().await;
+    let active = active_scan(state);
     let Some(current) = active.as_ref().filter(|current| current.scan_id == scan_id) else {
         return Ok(json!({ "status": "idle", "scanId": scan_id }));
     };
@@ -255,4 +277,72 @@ async fn reveal_path(state: &Arc<AppState>, args: &Value) -> Result<Value, Strin
         .await
         .map_err(|error| format!("打开目录位置任务异常退出：{error}"))??;
     Ok(json!({ "status": "ok" }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancel_scan_only_confirms_the_matching_active_scan_once() {
+        let state = Arc::new(AppState::default());
+        let cancel = CancelFlag::new();
+        *active_scan(&state) = Some(ActiveStorageScan {
+            scan_id: "current".into(),
+            cancel: cancel.clone(),
+            progress: Arc::default(),
+        });
+        let args = json!({"scanId": "current"});
+        assert_eq!(
+            cancel_scan(&state, &json!({"scanId": "other"}))
+                .await
+                .unwrap()["cancelled"],
+            false
+        );
+        assert!(!cancel.is_cancelled());
+        assert_eq!(
+            scan_progress(&state, &args).await.unwrap()["status"],
+            "running"
+        );
+        assert_eq!(
+            cancel_scan(&state, &args).await.unwrap(),
+            json!({"status":"ok","cancelled":true})
+        );
+        assert!(cancel.is_cancelled());
+        assert_eq!(
+            cancel_scan(&state, &args).await.unwrap()["cancelled"],
+            false
+        );
+        assert_eq!(
+            scan_progress(&state, &args).await.unwrap()["status"],
+            "idle"
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_registration_is_released_on_early_error_and_dropped_future() {
+        let bad = Arc::new(AppState::with_store(crate::config::ConfigStore::new(
+            std::path::PathBuf::new(),
+        )));
+        let args = json!({"scanId":"same"});
+        assert!(start_scan(&bad, &args).await.is_err());
+        assert!(active_scan(&bad).is_none());
+
+        let state = Arc::new(AppState::default());
+        let _hold = state.available_update.write().await;
+        let mut first = Box::pin(start_scan(&state, &args));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let mut second = Box::pin(start_scan(&state, &args));
+        assert!(futures_util::poll!(&mut second).is_pending());
+        drop(first);
+        assert_eq!(
+            scan_progress(&state, &args).await.unwrap()["status"],
+            "running"
+        );
+        drop(second);
+        assert_eq!(
+            scan_progress(&state, &args).await.unwrap()["status"],
+            "idle"
+        );
+    }
 }

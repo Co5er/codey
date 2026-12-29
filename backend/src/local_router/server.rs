@@ -27,6 +27,7 @@ pub(crate) fn record_router_failure_nonblocking(
 pub(crate) struct RuntimeRouterEndpoint {
     pub base_url: String,
     pub token: String,
+    pub(crate) request_log_token: String,
     pub supports_websockets: bool,
     /// 至少一条线路支持原生远程压缩；不影响统一 Provider 的选择。
     #[cfg_attr(not(test), allow(dead_code))]
@@ -47,7 +48,7 @@ impl RuntimeRouterEndpoint {
         format!(
             "{}/codey/request-logs{query}#{}",
             self.base_url.trim_end_matches("/v1"),
-            self.token
+            self.request_log_token
         )
     }
 }
@@ -171,35 +172,17 @@ pub(crate) async fn bind_router_listener() -> Result<TcpListener> {
     bind_router_listener_with(TcpListener::bind).await
 }
 
-/// 路由访问令牌持久化在应用状态目录下，重启后沿用同一个令牌，
-/// 已打开的日志页面刷新后仍能通过鉴权。
-fn router_token_path() -> PathBuf {
-    codey_runtime_core::paths::default_app_state_dir().join("router-token")
-}
-
-/// 读取或生成路由令牌：已有持久化令牌沿用，文件缺失或内容损坏时生成新令牌
-/// 并尽量写回；写盘失败退回本次启动的临时令牌，不阻塞路由启动。
-fn load_or_create_router_token() -> String {
-    load_or_create_router_token_at(&router_token_path())
-}
-
-pub(super) fn load_or_create_router_token_at(path: &Path) -> String {
-    if let Ok(bytes) = crate::fs_util::read_bounded(path, 256) {
-        let token = String::from_utf8_lossy(&bytes).trim().to_string();
-        if token.starts_with("codey-router-") {
-            return token;
-        }
-    }
-    let token = format!("codey-router-{}", Uuid::new_v4());
-    if let Err(error) = crate::fs_util::atomic_write_private_with_parent(path, token.as_bytes()) {
-        record_router_failure_nonblocking(
-            "router_token_persist_failed",
-            "persist_router_token",
-            format!("{error:#}"),
-            serde_json::json!({ "path": path.display().to_string() }),
-        );
-    }
-    token
+// Authentication must fail closed if the system random source is unavailable.
+fn random_router_token(prefix: &str) -> Result<String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("无法生成本地路由凭据"))?;
+    Ok(format!(
+        "{prefix}{}",
+        crate::uuid::Builder::from_random_bytes(bytes).into_uuid()
+    ))
 }
 
 pub(crate) struct LocalRouter {
@@ -281,10 +264,10 @@ impl LocalRouter {
         let address = listener
             .local_addr()
             .context("读取 Codey 本地路由监听地址失败")?;
-        let token = load_or_create_router_token();
         let endpoint = RuntimeRouterEndpoint {
             base_url: format!("http://{address}/v1"),
-            token,
+            token: random_router_token("codey-router-")?,
+            request_log_token: random_router_token("codey-log-")?,
             supports_websockets: config.runtime_supports_websockets(),
             supports_remote_compaction: config.runtime_supports_remote_compaction(),
             requires_openai_auth: config.router_requires_openai_auth(),
@@ -309,7 +292,7 @@ impl LocalRouter {
         }
         let bindings = Arc::new(Mutex::new(RouteBindings::default()));
         // 内置 openai 仅支持覆盖地址，不能配置路由认证头。临时凭据只授权本次启动的推理请求。
-        let native_resume_token = crate::uuid::Uuid::new_v4().to_string();
+        let native_resume_token = random_router_token("")?;
         let native_resume_url = format!("{}/native/{native_resume_token}", endpoint.base_url);
         let server = RouterServer {
             endpoint: endpoint.clone(),

@@ -235,12 +235,7 @@ pub struct PreparedInjectionScripts {
     disable_pet: bool,
 }
 
-struct CachedBuiltinInjectionScripts {
-    // scripts[0] 和 descriptors 也是有用户脚本时复用的内置包及描述，无需保留第二份。
-    empty_user_scripts: PreparedInjectionScripts,
-}
-
-static BUILTIN_INJECTION_SCRIPTS: [OnceLock<CachedBuiltinInjectionScripts>; 8] =
+static BUILTIN_INJECTION_SCRIPTS: [OnceLock<PreparedInjectionScripts>; 8] =
     [const { OnceLock::new() }; 8];
 
 pub struct InjectedTarget {
@@ -339,7 +334,7 @@ pub fn prepare_injection_scripts(
     local_router_enabled: bool,
     slim_codex_pet: bool,
     hide_full_access_warning: bool,
-    user_scripts: &[String],
+    _legacy_user_scripts: &[String],
 ) -> PreparedInjectionScripts {
     let index = (usize::from(local_router_enabled) << 2)
         | (usize::from(slim_codex_pet) << 1)
@@ -351,53 +346,21 @@ pub fn prepare_injection_scripts(
             hide_full_access_warning,
         )
     });
-    let mut nonempty = user_scripts
-        .iter()
-        .filter(|script| !script.trim().is_empty())
-        .peekable();
-    if nonempty.peek().is_none() {
-        return cached.empty_user_scripts.clone();
-    }
-
-    let builtins = &cached.empty_user_scripts;
-    let mut scripts = Vec::with_capacity(1 + user_scripts.len());
-    scripts.push(builtins.scripts[0].clone());
-    let mut descriptors = Vec::with_capacity(builtins.descriptors.len() + user_scripts.len());
-    descriptors.extend_from_slice(&builtins.descriptors);
-    for (index, script) in nonempty.enumerate() {
-        let descriptor = InjectionScriptDescriptor {
-            id: format!("user-script-{}", index + 1),
-            name: format!("用户脚本 {}", index + 1),
-            source: "user",
-            visibility: InjectionScriptVisibility::Feature,
-            probe: None,
-        };
-        let mut guarded = String::with_capacity(script.len() + 512);
-        append_guarded_script(&mut guarded, &descriptor, script);
-        scripts.push(guarded);
-        descriptors.push(descriptor);
-    }
-    PreparedInjectionScripts {
-        #[cfg(windows)]
-        portable_skydive: None,
-        scripts: Arc::from(scripts),
-        descriptors: Arc::from(descriptors),
-        disable_pet: slim_codex_pet,
-    }
+    // Legacy configurations may contain scripts. Only bundled code may enter CDP.
+    cached.clone()
 }
 
 pub fn spawn_prepare_injection_scripts(
     local_router_enabled: bool,
     slim_codex_pet: bool,
     hide_full_access_warning: bool,
-    user_scripts: Vec<String>,
 ) -> tokio::task::JoinHandle<PreparedInjectionScripts> {
     tokio::task::spawn_blocking(move || {
         prepare_injection_scripts(
             local_router_enabled,
             slim_codex_pet,
             hide_full_access_warning,
-            &user_scripts,
+            &[],
         )
     })
 }
@@ -406,7 +369,7 @@ fn build_builtin_injection_scripts(
     local_router_enabled: bool,
     slim_codex_pet: bool,
     hide_full_access_warning: bool,
-) -> CachedBuiltinInjectionScripts {
+) -> PreparedInjectionScripts {
     use InjectionScriptVisibility::{Feature, Internal};
 
     let mut builtin_scripts = vec![
@@ -595,14 +558,12 @@ fn build_builtin_injection_scripts(
     }
 
     core_bundle.push_str("\n//# sourceURL=codey/inject/core-bundle.js");
-    CachedBuiltinInjectionScripts {
-        empty_user_scripts: PreparedInjectionScripts {
-            #[cfg(windows)]
-            portable_skydive: None,
-            scripts: Arc::new([core_bundle]),
-            descriptors: Arc::from(descriptors),
-            disable_pet: slim_codex_pet,
-        },
+    PreparedInjectionScripts {
+        #[cfg(windows)]
+        portable_skydive: None,
+        scripts: Arc::new([core_bundle]),
+        descriptors: Arc::from(descriptors),
+        disable_pet: slim_codex_pet,
     }
 }
 
@@ -624,13 +585,6 @@ fn append_guarded_script(
     let id = serde_json::to_string(&descriptor.id).expect("script id should serialize");
     let name = serde_json::to_string(&descriptor.name).expect("script name should serialize");
     let source = serde_json::to_string(descriptor.source).expect("script source should serialize");
-    // Built-ins repair their own state on reconnect; user scripts may install
-    // listeners or timers and should run only once per document after success.
-    if descriptor.source == "user" {
-        bundle.push_str("\nif (window.__codeyInjectionStatus?.[");
-        bundle.push_str(&id);
-        bundle.push_str("]?.status !== \"executed\") {\n");
-    }
     bundle.push_str("\n(window.__codeyInjectionStatus ||= Object.create(null))[");
     bundle.push_str(&id);
     bundle.push_str("] = { id: ");
@@ -668,9 +622,6 @@ fn append_guarded_script(
     bundle.push_str(");\n  console.error(\"[Codey] ");
     bundle.push_str(&descriptor.name);
     bundle.push_str(" injection failed\", error);\n}\n");
-    if descriptor.source == "user" {
-        bundle.push_str("}\n");
-    }
 }
 
 /// 预取的内部预算与注入总期限同级。
@@ -2130,13 +2081,8 @@ fn reconcile_injection_statuses(
                     detail
                         .map(|detail| truncate_chars(&detail, MAX_INJECTION_ERROR_CHARS))
                         .or_else(|| {
-                            (reported_status == "executed").then(|| {
-                                if descriptor.source == "user" {
-                                    "脚本已执行，但未提供生效自检".to_string()
-                                } else {
-                                    "脚本已执行，但生效探针尚未通过".to_string()
-                                }
-                            })
+                            (reported_status == "executed")
+                                .then(|| "脚本已执行，但生效探针尚未通过".to_string())
                         })
                 } else {
                     None
@@ -2645,45 +2591,13 @@ mod tests {
     }
 
     #[test]
-    fn user_scripts_run_once_per_document_and_retry_after_failure() {
-        let scripts = prepare_injection_scripts(
-            false,
-            false,
-            false,
-            &["window.attempts = (window.attempts || 0) + 1; if (window.fail) throw new Error('retry');".to_string()],
-        );
-        let harness = r#"
-const assert = require('node:assert/strict');
-const vm = require('node:vm');
-const script = JSON.parse(process.argv[1]);
-const context = () => vm.createContext({ window: {}, console: { error() {} } });
-const page = context();
-page.window.fail = true;
-vm.runInContext(script, page);
-assert.equal(page.window.__codeyInjectionStatus['user-script-1'].status, 'failed');
-page.window.fail = false;
-vm.runInContext(script, page);
-vm.runInContext(script, page);
-assert.equal(page.window.attempts, 2);
-assert.equal(page.window.__codeyInjectionStatus['user-script-1'].status, 'executed');
-const nextPage = context();
-vm.runInContext(script, nextPage);
-vm.runInContext(script, nextPage);
-assert.equal(nextPage.window.attempts, 1);
-"#;
-        let output = std::process::Command::new("node")
-            .args([
-                "-e",
-                harness,
-                &serde_json::to_string(&scripts.scripts[1]).unwrap(),
-            ])
-            .output()
-            .expect("Node should run the generated user script");
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+    fn legacy_user_scripts_are_accepted_but_never_injected() {
+        let config: crate::config::CodeyConfig =
+            serde_json::from_str(r#"{"userScripts":["window.legacyScriptRan = true"]}"#).unwrap();
+        let prepared = prepare_injection_scripts(false, false, false, &config.user_scripts);
+        assert_eq!(prepared.scripts.len(), 1);
+        assert!(!prepared.scripts[0].contains("legacyScriptRan"));
+        assert!(prepared.descriptors.iter().all(|d| d.source == "builtin"));
     }
 
     #[test]
@@ -3661,8 +3575,7 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
         for router in [false, true] {
             for pet in [false, true] {
                 for warning in [false, true] {
-                    let reference =
-                        build_builtin_injection_scripts(router, pet, warning).empty_user_scripts;
+                    let reference = build_builtin_injection_scripts(router, pet, warning);
                     let empty = prepare_injection_scripts(router, pet, warning, &[]);
                     assert_eq!(empty.scripts, reference.scripts);
                     assert_eq!(empty.descriptors, reference.descriptors);
@@ -3673,30 +3586,8 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
 
                     let inputs = ["", "  first() ", "\t", "second()"].map(str::to_owned);
                     let custom = prepare_injection_scripts(router, pet, warning, &inputs);
-                    let mut expected_scripts = reference.scripts.to_vec();
-                    let mut expected_descriptors = reference.descriptors.to_vec();
-                    for (number, body) in [(1, "  first() "), (2, "second()")] {
-                        let descriptor = InjectionScriptDescriptor {
-                            id: format!("user-script-{number}"),
-                            name: format!("用户脚本 {number}"),
-                            source: "user",
-                            visibility: InjectionScriptVisibility::Feature,
-                            probe: None,
-                        };
-                        let mut script = String::new();
-                        append_guarded_script(&mut script, &descriptor, body);
-                        expected_scripts.push(script);
-                        expected_descriptors.push(descriptor);
-                    }
-                    assert_eq!(&*custom.scripts, &expected_scripts);
-                    assert_eq!(&*custom.descriptors, &expected_descriptors);
-                    assert_eq!(custom.disable_pet, pet);
-                    let other =
-                        prepare_injection_scripts(router, pet, warning, &["other()".into()]);
-                    assert_eq!(other.scripts.len(), 2);
-                    assert_eq!(other.scripts[0], reference.scripts[0]);
-                    assert!(!other.scripts[1].contains("first()"));
-                    assert!(other.scripts[1].contains("other()"));
+                    assert!(Arc::ptr_eq(&custom.scripts, &empty.scripts));
+                    assert!(Arc::ptr_eq(&custom.descriptors, &empty.descriptors));
                     assert_eq!(empty.scripts.len(), 1);
                 }
             }
@@ -3707,7 +3598,7 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
     async fn blocking_script_preparation_matches_the_synchronous_entry_point() {
         for inputs in [Vec::new(), vec!["window.custom = true".into()]] {
             let expected = prepare_injection_scripts(true, false, true, &inputs);
-            let actual = spawn_prepare_injection_scripts(true, false, true, inputs)
+            let actual = spawn_prepare_injection_scripts(true, false, true)
                 .await
                 .unwrap();
             assert_eq!(actual.scripts, expected.scripts);
@@ -3717,7 +3608,7 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
     }
 
     #[test]
-    fn core_scripts_share_one_cdp_document_script_and_user_scripts_stay_isolated() {
+    fn core_scripts_share_one_cdp_document_script_and_ignore_user_scripts() {
         let prepared = prepare_injection_scripts(
             true,
             false,
@@ -3725,7 +3616,7 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
             &["".to_string(), "window.userScriptRan = true;".to_string()],
         );
 
-        assert_eq!(prepared.scripts.len(), 2);
+        assert_eq!(prepared.scripts.len(), 1);
         let core = &prepared.scripts[0];
         assert_eq!(core.matches("//# sourceURL=").count(), 1);
         assert!(core.ends_with("\n//# sourceURL=codey/inject/core-bundle.js"));
@@ -3754,16 +3645,8 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
         assert!(core.contains("会话状态条 injection failed"));
         assert!(!core.contains("plugin-marketplace-compatibility"));
         assert!(core.contains("window.__codeyInjectionStatus"));
-        assert!(prepared.scripts[1].contains("window.userScriptRan = true;"));
-        assert!(prepared.scripts[1].contains(r#"status = "executed""#));
-        assert!(prepared.scripts[1].contains("用户脚本 1 injection failed"));
-        assert_eq!(prepared.descriptors.len(), 11);
-        let user_script = prepared
-            .descriptors
-            .iter()
-            .find(|descriptor| descriptor.id == "user-script-1")
-            .expect("user script descriptor should be present");
-        assert_eq!(user_script.source, "user");
+        assert!(!core.contains("window.userScriptRan"));
+        assert_eq!(prepared.descriptors.len(), 10);
         assert_eq!(
             prepared.descriptors[0].visibility,
             InjectionScriptVisibility::Internal
@@ -3782,7 +3665,6 @@ const run = async (patch, waitMs = 40, onPending = () => {}) => {
                 .any(|descriptor| descriptor.id == "quota-unlock")
         );
         assert!(core.contains("__codeyQuotaUnlock"));
-        assert_eq!(user_script.visibility, InjectionScriptVisibility::Feature);
         let snapshot_script = injection_status_snapshot_script(&prepared.descriptors);
         assert!(snapshot_script.contains("bridge-helpers"));
         assert!(snapshot_script.contains("effective: false"));
@@ -3898,7 +3780,7 @@ const check = () => vm.runInNewContext(process.argv[1], { window, setTimeout: fn
         );
         let reported = vec![
             RuntimeInjectionStatus {
-                id: "user-script-1".to_string(),
+                id: prepared.descriptors.last().unwrap().id.clone(),
                 status: "failed".to_string(),
                 detail: None,
                 error: Some("boom".repeat(200)),
@@ -3929,7 +3811,10 @@ const check = () => vm.runInNewContext(process.argv[1], { window, setTimeout: fn
         assert_eq!(statuses[3].status, "inactive");
         assert_eq!(
             statuses.last().map(|status| status.id.as_str()),
-            Some("user-script-1")
+            prepared
+                .descriptors
+                .last()
+                .map(|descriptor| descriptor.id.as_str())
         );
         assert_eq!(
             statuses.last().map(|status| status.status.as_str()),

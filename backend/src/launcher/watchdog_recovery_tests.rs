@@ -141,6 +141,7 @@ impl MockCdp {
                         return;
                     };
                     let mut bridge = false;
+                    let mut bridge_session = String::new();
                     state.ws_connections.fetch_add(1, Ordering::SeqCst);
                     loop {
                         // Dropping the socket without a close frame mimics
@@ -160,6 +161,12 @@ impl MockCdp {
                             continue;
                         };
                         let command: serde_json::Value = serde_json::from_str(text).unwrap();
+                        if command["id"] == 7
+                            && let Some(source) = command["params"]["expression"].as_str()
+                            && let Some((_, suffix)) = source.split_once("const bridgeSession = ")
+                        {
+                            bridge_session = serde_json::from_str(suffix.split_once(';').unwrap().0).unwrap();
+                        }
                         let is_health_check = command["method"] == "Runtime.evaluate"
                             && command["params"]["expression"]
                                 == codey_runtime_core::bridge::bridge_health_check_script();
@@ -180,7 +187,7 @@ impl MockCdp {
                                     return;
                                 }
                                 ProbeBehavior::NestedBinding if bridge => {
-                                    complete_nested_binding(&mut socket).await;
+                                    complete_nested_binding(&mut socket, &bridge_session).await;
                                 }
                                 _ => {}
                             }
@@ -308,19 +315,27 @@ impl MockCdp {
 
 async fn complete_nested_binding(
     socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    session: &str,
 ) {
-    let payload = json!({"id":"watchdog-probe", "path":"/backend/health", "payload":{}});
-    let event = json!({"method":"Runtime.bindingCalled", "params":{"payload":payload.to_string()}});
-    socket
-        .send(Message::Text(event.to_string().into()))
-        .await
-        .unwrap();
+    for mut payload in [
+        json!({"type":"document"}),
+        json!({"id":"watchdog-probe", "path":"/backend/health", "payload":{}}),
+    ] {
+        payload["sessionId"] = session.into();
+        payload["docId"] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into();
+        let event = json!({"method":"Runtime.bindingCalled", "params":{
+            "name":codey_runtime_core::bridge::BRIDGE_BINDING_NAME, "executionContextId":9,
+            "payload":payload.to_string()
+        }});
+        socket.send(Message::Text(event.to_string().into())).await.unwrap();
+    }
     let frame = socket.next().await.unwrap().unwrap();
     let reply: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
     assert_eq!(reply["method"], "Runtime.evaluate");
+    assert_eq!(reply["params"]["contextId"], 9);
     assert_eq!(
         reply["params"]["expression"],
-        r#"window.__codexSessionDeleteResolve("watchdog-probe", {"status":"ok"})"#
+        r#"window.__codexSessionDeleteResolve("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "watchdog-probe", {"status":"ok"})"#
     );
     let ack = json!({"id":reply["id"], "result":{}});
     socket

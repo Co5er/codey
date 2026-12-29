@@ -327,121 +327,72 @@ impl WebhookConfig {
 
     pub fn merge_redacted_secrets(&mut self, previous: &Self) {
         for channel in &mut self.channels {
-            if matches!(
-                channel.kind,
-                NotificationChannelKind::Feishu
-                    | NotificationChannelKind::Wecom
-                    | NotificationChannelKind::Ntfy
-            ) {
-                restore_redacted_url(channel, previous);
+            let existing = previous
+                .channels
+                .iter()
+                .find(|saved| saved.id == channel.id && saved.kind == channel.kind);
+            let has_fresh_binding = !channel.bot_token.trim().is_empty()
+                && !channel.context_token.trim().is_empty()
+                && !channel.chat_id.trim().is_empty();
+
+            channel.url_configured = merge_secret(
+                &mut channel.url,
+                channel.clear_url,
+                existing.map(|saved| &saved.url),
+            );
+            channel.bot_token_configured = merge_secret(
+                &mut channel.bot_token,
+                channel.clear_bot_token,
+                existing.map(|saved| &saved.bot_token),
+            );
+            channel.context_token_configured = merge_secret(
+                &mut channel.context_token,
+                channel.clear_context_token,
+                existing.map(|saved| &saved.context_token),
+            );
+
+            if channel.clear_bot_token || channel.clear_context_token {
+                channel.get_updates_buf.clear();
+                channel.session_status = NotificationChannelSessionStatus::Active;
+                continue;
             }
-            match channel.kind {
-                NotificationChannelKind::Telegram | NotificationChannelKind::Ntfy => {
-                    let kind = channel.kind;
-                    if channel.clear_bot_token {
-                        channel.bot_token.clear();
-                        channel.bot_token_configured = false;
-                        continue;
-                    }
-                    if !channel.bot_token.trim().is_empty() || !channel.bot_token_configured {
-                        continue;
-                    }
-                    if let Some(existing) = previous
-                        .channels
-                        .iter()
-                        .find(|existing| existing.id == channel.id && existing.kind == kind)
-                    {
-                        channel.bot_token = existing.bot_token.clone();
-                    }
-                }
-                NotificationChannelKind::WechatClaw => {
-                    let existing = previous.channels.iter().find(|existing| {
-                        existing.id == channel.id
-                            && existing.kind == NotificationChannelKind::WechatClaw
-                    });
-                    let has_fresh_binding = !channel.bot_token.trim().is_empty()
-                        && !channel.context_token.trim().is_empty()
-                        && !channel.chat_id.trim().is_empty();
-                    let preserve_existing_expired_status = existing.is_some_and(|existing| {
-                        existing.session_status == NotificationChannelSessionStatus::Expired
-                    }) && !channel.clear_url
-                        && !channel.clear_bot_token
-                        && !channel.clear_context_token
-                        && !has_fresh_binding;
-
-                    if channel.clear_url {
-                        channel.url.clear();
-                        channel.url_configured = false;
-                    } else if channel.url.trim().is_empty()
-                        && channel.url_configured
-                        && let Some(existing) = existing
-                    {
-                        channel.url = existing.url.clone();
-                    }
-
-                    if channel.clear_context_token {
-                        channel.context_token.clear();
-                        channel.context_token_configured = false;
-                    } else if channel.context_token.trim().is_empty()
-                        && channel.context_token_configured
-                        && let Some(existing) = existing
-                    {
-                        channel.context_token = existing.context_token.clone();
-                    }
-
-                    if channel.clear_bot_token {
-                        channel.bot_token.clear();
-                        channel.bot_token_configured = false;
-                    } else if channel.bot_token.trim().is_empty()
-                        && channel.bot_token_configured
-                        && let Some(existing) = existing
-                    {
-                        channel.bot_token = existing.bot_token.clone();
-                    }
-
-                    if channel.clear_bot_token || channel.clear_context_token {
-                        channel.get_updates_buf.clear();
-                        channel.session_status = NotificationChannelSessionStatus::Active;
-                        continue;
-                    }
-                    if channel.get_updates_buf.trim().is_empty()
-                        && let Some(existing) = existing
-                        && same_wechat_claw_binding(channel, existing)
-                    {
-                        channel.get_updates_buf = existing.get_updates_buf.clone();
-                    }
-                    if preserve_existing_expired_status {
-                        channel.session_status = NotificationChannelSessionStatus::Expired;
-                    } else if !channel.bot_token.trim().is_empty()
-                        && !channel.context_token.trim().is_empty()
-                        && !channel.chat_id.trim().is_empty()
-                    {
-                        channel.session_status = NotificationChannelSessionStatus::Active;
-                    }
-                }
-                NotificationChannelKind::Feishu | NotificationChannelKind::Wecom => {}
+            if channel.get_updates_buf.trim().is_empty()
+                && let Some(saved) = existing
+                && (channel.kind != NotificationChannelKind::WechatClaw
+                    || same_wechat_claw_binding(channel, saved))
+            {
+                channel.get_updates_buf.clone_from(&saved.get_updates_buf);
+            }
+            if channel.kind != NotificationChannelKind::WechatClaw {
+                continue;
+            }
+            if !has_fresh_binding
+                && !channel.clear_url
+                && existing.is_some_and(|saved| {
+                    saved.session_status == NotificationChannelSessionStatus::Expired
+                })
+            {
+                channel.session_status = NotificationChannelSessionStatus::Expired;
+            } else if !channel.bot_token.trim().is_empty()
+                && !channel.context_token.trim().is_empty()
+                && !channel.chat_id.trim().is_empty()
+            {
+                channel.session_status = NotificationChannelSessionStatus::Active;
             }
         }
     }
 }
 
-fn restore_redacted_url(channel: &mut NotificationChannelConfig, previous: &WebhookConfig) {
-    if channel.clear_url {
-        channel.url.clear();
-        channel.url_configured = false;
-        return;
-    }
-    if !channel.url.trim().is_empty() || !channel.url_configured {
-        return;
-    }
-    let kind = channel.kind;
-    if let Some(existing) = previous
-        .channels
-        .iter()
-        .find(|existing| existing.id == channel.id && existing.kind == kind)
+// Configured flags are display hints. Only an explicit clear may discard a stored secret.
+fn merge_secret(value: &mut String, clear: bool, previous: Option<&String>) -> bool {
+    if clear {
+        value.clear();
+    } else if value.trim().is_empty()
+        && let Some(saved) = previous
     {
-        channel.url = existing.url.clone();
+        value.clone_from(saved);
     }
+    !value.trim().is_empty()
 }
 
 fn same_wechat_claw_binding(

@@ -30,8 +30,16 @@ function generateScanId(): string {
   return `scan-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
 }
 
-function cancelRemoteScan(scanId: string) {
-  void invoke("cancel_storage_cleanup_scan", { scanId }).catch(() => {});
+/** `cancelled` 为 false 表示后端没有这次扫描可取消；旧版后端不返回该字段。 */
+type CancelScanResult = { status?: string; cancelled?: boolean };
+
+function requestScanCancel(scanId: string) {
+  return invoke<CancelScanResult>("cancel_storage_cleanup_scan", { scanId });
+}
+
+// 页面卸载或被新的扫描取代时，旧扫描的结果已无人使用；通知后端停止即可，不依赖其结果。
+function abandonRemoteScan(scanId: string) {
+  void requestScanCancel(scanId).catch(() => {});
 }
 
 export type RunningScanProgress = Extract<StorageScanProgress, { status: "running" }>;
@@ -46,8 +54,12 @@ export function useStorageCleanupController(active: boolean) {
   const [notice, setNotice] = useState<string | null>(null);
   const [progress, setProgress] = useState<RunningScanProgress | null>(null);
   const [activeScanId, setActiveScanId] = useState<string | null>(null);
+  const [cancelling, setCancelling] = useState(false);
 
   const scanIdRef = useRef<string | null>(null);
+  // 已向后端提出取消、尚未得到确认的扫描。
+  const cancelRequestRef = useRef<string | null>(null);
+  const progressInFlightRef = useRef(false);
   const reportRef = useRef<StorageScanReport | null>(null);
   const selectedRef = useRef<ReadonlySet<string>>(selectedIds);
   const autoScannedRef = useRef(false);
@@ -60,18 +72,28 @@ export function useStorageCleanupController(active: boolean) {
       const running = scanIdRef.current;
       scanIdRef.current = null;
       autoScannedRef.current = false;
-      if (running) cancelRemoteScan(running);
+      if (running) abandonRemoteScan(running);
     },
     [],
   );
+
+  // 当前扫描结束（完成、被取消或出错）：等待中的取消请求随之失效。
+  const endScan = useCallback(() => {
+    scanIdRef.current = null;
+    cancelRequestRef.current = null;
+    setActiveScanId(null);
+    setCancelling(false);
+  }, []);
 
   const startScan = useCallback(async (options?: { keepExecution?: boolean }) => {
     const scanId = generateScanId();
     const previous = scanIdRef.current;
     scanIdRef.current = scanId;
-    if (previous) cancelRemoteScan(previous);
+    cancelRequestRef.current = null;
+    if (previous) abandonRemoteScan(previous);
 
     setActiveScanId(scanId);
+    setCancelling(false);
     setProgress(null);
     setPhase("scanning");
     setError(null);
@@ -81,8 +103,7 @@ export function useStorageCleanupController(active: boolean) {
     try {
       const response = await invoke<StorageScanResponse>("scan_storage_cleanup", { scanId });
       if (scanIdRef.current !== scanId) return;
-      scanIdRef.current = null;
-      setActiveScanId(null);
+      endScan();
       if (response.status === "cancelled") {
         setPhase(reportRef.current ? "ready" : "idle");
         setNotice("已取消扫描，没有改动任何文件。");
@@ -93,12 +114,11 @@ export function useStorageCleanupController(active: boolean) {
       setPhase("ready");
     } catch (cause) {
       if (scanIdRef.current !== scanId) return;
-      scanIdRef.current = null;
-      setActiveScanId(null);
+      endScan();
       setError(errorText(cause));
       setPhase(reportRef.current ? "ready" : "idle");
     }
-  }, []);
+  }, [endScan]);
 
   useEffect(() => {
     if (!active) return;
@@ -117,33 +137,59 @@ export function useStorageCleanupController(active: boolean) {
   useEffect(() => {
     if (phase !== "scanning" || !activeScanId) return;
     let stopped = false;
+    let timer: number | undefined;
+    // 上一次查询返回后才安排下一次；后端响应慢时不会按固定间隔堆叠请求。
     const poll = async () => {
-      try {
-        const next = await invoke<StorageScanProgress>("get_storage_cleanup_scan_progress", {
-          scanId: activeScanId,
-        });
-        if (!stopped && next.status === "running") setProgress(next);
-      } catch {
-        // 进度只用于展示，查询失败时保持上一次的状态
+      if (!progressInFlightRef.current) {
+        progressInFlightRef.current = true;
+        try {
+          const next = await invoke<StorageScanProgress>("get_storage_cleanup_scan_progress", {
+            scanId: activeScanId,
+          });
+          if (!stopped && next.status === "running") setProgress(next);
+        } catch {
+          // 进度只用于展示，查询失败时保持上一次的状态
+        } finally {
+          progressInFlightRef.current = false;
+        }
       }
+      if (!stopped) timer = window.setTimeout(() => void poll(), PROGRESS_POLL_MS);
     };
     void poll();
-    const timer = window.setInterval(() => void poll(), PROGRESS_POLL_MS);
     return () => {
       stopped = true;
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
     };
   }, [activeScanId, phase]);
 
+  // 取消只是向后端提出请求：得到确认后才把界面切到已取消，期间扫描仍可能先自行结束。
   const cancelScan = useCallback(() => {
-    const running = scanIdRef.current;
-    scanIdRef.current = null;
-    setActiveScanId(null);
-    setProgress(null);
-    setPhase(reportRef.current ? "ready" : "idle");
-    setNotice("已取消扫描，没有改动任何文件。");
-    if (running) cancelRemoteScan(running);
-  }, []);
+    const scanId = scanIdRef.current;
+    if (!scanId || cancelRequestRef.current === scanId) return;
+    cancelRequestRef.current = scanId;
+    setCancelling(true);
+    void requestScanCancel(scanId).then(
+      (result) => {
+        if (cancelRequestRef.current !== scanId) return;
+        if (result?.cancelled === false) {
+          // 后端已没有这次扫描：它刚好结束，结果由扫描请求自己交付。
+          cancelRequestRef.current = null;
+          setCancelling(false);
+          return;
+        }
+        endScan();
+        setProgress(null);
+        setPhase(reportRef.current ? "ready" : "idle");
+        setNotice("已取消扫描，没有改动任何文件。");
+      },
+      (cause) => {
+        if (cancelRequestRef.current !== scanId) return;
+        cancelRequestRef.current = null;
+        setCancelling(false);
+        setError(`取消扫描失败：${errorText(cause)}`);
+      },
+    );
+  }, [endScan]);
 
   const selection = useMemo(
     () => computeSelectionSummary(report, selectedIds),
@@ -213,6 +259,7 @@ export function useStorageCleanupController(active: boolean) {
 
   return {
     phase,
+    cancelling,
     report,
     progress,
     selectedIds,

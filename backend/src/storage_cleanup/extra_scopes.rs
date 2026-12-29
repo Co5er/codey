@@ -658,12 +658,12 @@ pub(super) fn scan_deleted_session_data(
     };
     let parent = ParentSpec {
         id: "deleted-sessions",
-        group: CleanupGroupKind::Recommended,
+        group: CleanupGroupKind::Manual,
         category: CleanupCategory::DeletedSessionData,
         title: "已删除会话的残留数据",
         source_label: format!("Codex 数据目录（{}）", codex.display()),
         basis: "会话正文已缺失且不在会话索引、桌面端会话列表及存活父子关系中，无法再被打开",
-        impact: "不影响现有会话；已删除会话遗留的历史记录、僵尸会话表行、模型记录和空目录一并移除",
+        impact: "将永久删除选中的会话历史、数据库记录及关联文件，请核实后手动选择",
     };
 
     let mut resolved = Vec::new();

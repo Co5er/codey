@@ -122,6 +122,7 @@ pub(super) fn test_server(config: &CodeyConfig) -> RouterServer {
         endpoint: RuntimeRouterEndpoint {
             base_url: "http://127.0.0.1:9/v1".into(),
             token: "test-router".into(),
+            request_log_token: "codey-log-test".into(),
             supports_websockets: false,
             supports_remote_compaction: false,
             requires_openai_auth: false,

@@ -15466,7 +15466,7 @@ async fn request_log_excludes_non_model_paths_but_keeps_rejected_model_requests(
 }
 
 #[tokio::test]
-async fn request_log_page_is_public_but_its_api_requires_the_launch_token() {
+async fn request_log_browser_token_only_authorizes_catalog_and_read_queries() {
     let (config, provider_id, model) = router_config("http://127.0.0.1:9/v1".to_string());
     let router = LocalRouter::start(&config).await.unwrap();
     let endpoint = router.endpoint();
@@ -15492,14 +15492,17 @@ async fn request_log_page_is_public_but_its_api_requires_the_launch_token() {
     assert!(!script_text.contains("codey-overlay-modal-container"));
     assert_eq!(
         endpoint.request_log_url(None),
-        format!("{gateway_root}{REQUEST_LOG_PAGE_PATH}#{}", endpoint.token)
+        format!(
+            "{gateway_root}{REQUEST_LOG_PAGE_PATH}#{}",
+            endpoint.request_log_token
+        )
     );
     for theme in ["light", "dark"] {
         assert_eq!(
             endpoint.request_log_url(Some(theme)),
             format!(
                 "{gateway_root}{REQUEST_LOG_PAGE_PATH}?theme={theme}#{}",
-                endpoint.token
+                endpoint.request_log_token
             )
         );
     }
@@ -15527,7 +15530,7 @@ async fn request_log_page_is_public_but_its_api_requires_the_launch_token() {
 
     let catalog = client
         .post(format!("{gateway_root}/codey/api/load_codey_config"))
-        .header(ROUTER_AUTH_HEADER, &endpoint.token)
+        .header(ROUTER_AUTH_HEADER, &endpoint.request_log_token)
         .json(&json!({}))
         .send()
         .await
@@ -15546,7 +15549,7 @@ async fn request_log_page_is_public_but_its_api_requires_the_launch_token() {
         .post(format!(
             "{gateway_root}/codey/api/query_route_request_log_models"
         ))
-        .header(ROUTER_AUTH_HEADER, &endpoint.token)
+        .header(ROUTER_AUTH_HEADER, &endpoint.request_log_token)
         .json(&json!({"fromUnixMs": 1, "toUnixMs": 2000}))
         .send()
         .await
@@ -15561,7 +15564,7 @@ async fn request_log_page_is_public_but_its_api_requires_the_launch_token() {
         .post(format!(
             "{gateway_root}/codey/api/query_route_request_log_models"
         ))
-        .header(ROUTER_AUTH_HEADER, &endpoint.token)
+        .header(ROUTER_AUTH_HEADER, &endpoint.request_log_token)
         .json(&json!({"unrecognizedField": true}))
         .send()
         .await
@@ -15570,6 +15573,85 @@ async fn request_log_page_is_public_but_its_api_requires_the_launch_token() {
         invalid_candidates.status(),
         reqwest::StatusCode::BAD_REQUEST
     );
+
+    assert!(!endpoint.request_log_url(None).contains(&endpoint.token));
+    for command in [
+        "query_route_request_logs",
+        "query_route_request_log_stats",
+        "list_official_accounts",
+    ] {
+        let response = client
+            .post(format!("{gateway_root}/codey/api/{command}"))
+            .header(ROUTER_AUTH_HEADER, &endpoint.request_log_token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK, "{command}");
+        if command == "list_official_accounts" {
+            let result = response.json::<Value>().await.unwrap();
+            for summary in result["accounts"].as_array().unwrap() {
+                assert!(
+                    summary
+                        .as_object()
+                        .unwrap()
+                        .keys()
+                        .all(|key| { matches!(key.as_str(), "id" | "routeName" | "isDefault") })
+                );
+            }
+        }
+    }
+    for path in [
+        "/v1/responses",
+        "/responses",
+        "/v1/responses/compact",
+        "/v1/chat/completions",
+        "/v1/messages",
+        "/v1/images/generations",
+        "/v1/images/edits",
+        "/mcp/history",
+        "/codey/api/appserver",
+        "/codey/api/save_codey_config",
+        "/codey/api/clear_route_request_logs",
+        "/codey/api/query_route_request_logs/clear",
+        "/codey/api/export_official_accounts",
+        "/codey/api/query_official_account_usage",
+    ] {
+        let forbidden = client
+            .post(format!("{gateway_root}{path}"))
+            .header(ROUTER_AUTH_HEADER, &endpoint.request_log_token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), reqwest::StatusCode::FORBIDDEN, "{path}");
+    }
+    for path in ["/v1/models", "/codey/api/load_codey_config"] {
+        let forbidden = client
+            .get(format!("{gateway_root}{path}"))
+            .bearer_auth(&endpoint.request_log_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), reqwest::StatusCode::FORBIDDEN);
+    }
+    let mut handshake = format!(
+        "{}/responses",
+        endpoint.base_url.replace("http://", "ws://")
+    )
+    .into_client_request()
+    .unwrap();
+    handshake.headers_mut().insert(
+        ROUTER_AUTH_HEADER,
+        endpoint.request_log_token.parse().unwrap(),
+    );
+    let error = connect_async_with_config(handshake, None, false)
+        .await
+        .unwrap_err();
+    let WebSocketError::Http(response) = error else {
+        panic!("expected a handshake rejection")
+    };
+    assert_eq!(response.status(), WebSocketStatusCode::FORBIDDEN);
 
     let usage = client
         .post(format!(
@@ -16145,21 +16227,30 @@ async fn router_listener_falls_back_after_all_candidates_fail() {
     }
 }
 
-#[test]
-fn router_token_persists_across_router_starts() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("router-token");
-
-    let first = load_or_create_router_token_at(&path);
-    assert!(first.starts_with("codey-router-"));
-    // 重启再次读取时沿用同一个令牌，旧日志页面刷新后仍能通过鉴权。
-    assert_eq!(load_or_create_router_token_at(&path), first);
-    // 内容损坏时生成并写回新令牌，不阻塞路由启动。
-    std::fs::write(&path, b"garbage").unwrap();
-    let regenerated = load_or_create_router_token_at(&path);
-    assert!(regenerated.starts_with("codey-router-"));
-    assert_ne!(regenerated, first);
-    assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), regenerated);
+#[tokio::test]
+async fn inference_and_browser_tokens_rotate_on_every_router_start() {
+    let (config, _, _) = router_config("http://127.0.0.1:9/v1".into());
+    let first = LocalRouter::start(&config).await.unwrap();
+    let old = first.endpoint();
+    first.stop().await.unwrap();
+    let second = LocalRouter::start(&config).await.unwrap();
+    let current = second.endpoint();
+    assert!(current.token.starts_with("codey-router-"));
+    assert!(current.request_log_token.starts_with("codey-log-"));
+    assert_ne!(old.token, current.token);
+    assert_ne!(old.request_log_token, current.request_log_token);
+    let root = current.base_url.trim_end_matches("/v1");
+    for stale in [old.token, old.request_log_token] {
+        let response = test_http_client()
+            .post(format!("{root}/codey/api/load_codey_config"))
+            .header(ROUTER_AUTH_HEADER, stale)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+    second.stop().await.unwrap();
 }
 
 #[tokio::test]

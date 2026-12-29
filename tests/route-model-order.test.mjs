@@ -294,9 +294,10 @@ test("有未保存改动或操作进行中时模型手柄禁用，本地路由�
 test("控制台通过带版本号的排序命令保存模型顺序", async () => {
   const [app, api] = await Promise.all([readSource("src/App.tsx"), readSource("src/api.ts")]);
   assert.match(app, /onReorderRouteModels=\{handleReorderRouteModels\}/);
+  // 修订号取自重载合并后的最新配置，冲突重试时不再沿用点击时的旧值。
   assert.match(
     app,
-    /"reorder_route_models",\s*\{\s*routeId,\s*models,\s*expectedRevision: config\.settingsRevision,\s*\}/,
+    /withLatestRevision\(config, \(latest\) => invoke<[\s\S]*?>\("reorder_route_models",\s*\{\s*routeId,\s*models,\s*expectedRevision: latest\.settingsRevision,\s*\}\)\)/,
   );
   assert.match(app, /if \(!config \|\| dirty \|\| isBusy \|\| !config\.localRouterEnabled\) return;\s*const route = config\.profiles\.find\(\(profile\) => profile\.id === routeId\);/);
   assert.match(api, /"reorder_route_models",/);

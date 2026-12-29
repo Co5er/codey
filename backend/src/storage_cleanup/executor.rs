@@ -102,7 +102,7 @@ pub(crate) fn execute_storage_cleanup_with_options(
         .fold(0u64, |acc, item| acc.saturating_add(item.freed_bytes));
 
     StorageCleanupExecutionReport {
-        status: "ok",
+        status: if failed.is_empty() { "ok" } else { "partial" },
         scan_id: snapshot.scan_id,
         actual_freed_bytes,
         cleaned,
@@ -355,7 +355,7 @@ fn execute_single_entry(
                 Ok(()) => delete_orphan_history(&roots.codex_home, db, identity, thread_ids),
                 Err(reason) => Err(format!("路径安全核验未通过：{reason}")),
             };
-            push_database_outcome(entry, db, result, cleaned, skipped);
+            push_database_outcome(entry, db, result, cleaned, skipped, failed);
         }
         SnapshotTargetAction::OrphanStateThreads {
             db,
@@ -366,14 +366,14 @@ fn execute_single_entry(
                 Ok(()) => delete_orphan_state_threads(&roots.codex_home, db, identity, thread_ids),
                 Err(reason) => Err(format!("路径安全核验未通过：{reason}")),
             };
-            push_database_outcome(entry, db, result, cleaned, skipped);
+            push_database_outcome(entry, db, result, cleaned, skipped, failed);
         }
         SnapshotTargetAction::CompactDatabase { root, db, identity } => {
             let result = match snapshot.verify_root(root) {
                 Ok(()) => compact_database(root, db, identity),
                 Err(reason) => Err(format!("路径安全核验未通过：{reason}")),
             };
-            push_database_outcome(entry, db, result, cleaned, skipped);
+            push_database_outcome(entry, db, result, cleaned, skipped, failed);
         }
         SnapshotTargetAction::TruncateActiveLog { kind, root, path } => {
             if let Err(reason) = snapshot.verify_root(root) {
@@ -679,6 +679,7 @@ fn push_database_outcome(
     result: Result<DatabaseOutcome, String>,
     cleaned: &mut Vec<ExecutionItemOutcome>,
     skipped: &mut Vec<ExecutionItemOutcome>,
+    failed: &mut Vec<ExecutionItemOutcome>,
 ) {
     let outcome = |id: String, freed_bytes, affected_count, reason| ExecutionItemOutcome {
         id,
@@ -706,6 +707,9 @@ fn push_database_outcome(
                     result.skipped,
                     Some(format!("{} 个会话在扫描后重新出现，已保留", result.skipped)),
                 ));
+            }
+            if let Some(reason) = result.failure {
+                failed.push(outcome(format!("{}:failed", entry.id), 0, 1, Some(reason)));
             }
         }
         Err(reason) => skipped.push(outcome(format!("{}:skipped", entry.id), 0, 1, Some(reason))),

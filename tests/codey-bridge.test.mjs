@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { webcrypto } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
@@ -72,6 +73,46 @@ function createRuntime({
     window,
   };
 }
+
+test("bridge reinstall isolates callbacks and timeouts when document request ids repeat", async () => {
+  const transport = await readFile(
+    new URL("../vendor/CodeyRuntime/crates/codey-runtime-core/src/bridge_transport.js", import.meta.url),
+    "utf8",
+  );
+  const { window, context } = createRuntime();
+  const messages = [];
+  const timeouts = [];
+  window.crypto = webcrypto;
+  window.binding = (payload) => messages.push(JSON.parse(payload));
+  window.setTimeout = (callback) => timeouts.push(callback);
+  window.clearTimeout = () => {};
+  vm.runInNewContext(transport, context)("binding", "session");
+  const oldBridge = window.__codexSessionDeleteBridge;
+  const pending = window.__codeyCall("/old", {}, { timeoutMs: 500 });
+  const old = messages.at(-1);
+  assert.equal(old.sessionId, "session");
+  assert.match(old.docId, /^[0-9a-f]{32}$/);
+
+  vm.runInNewContext(source, context);
+  assert.equal((await pending).code, "bridge_reinstalled");
+  assert.equal((await oldBridge("/obsolete")).code, "bridge_reinstalled");
+  assert.equal(messages.at(-2).type, "retire");
+  assert.equal(messages.at(-1).type, "document");
+  const current = window.__codeyCall("/current");
+  const next = messages.at(-1);
+  assert.notEqual(next.docId, old.docId);
+  assert.equal(next.id, old.id);
+  timeouts[0]();
+  window.__codexSessionDeleteResolve(old.docId, old.id, "stale");
+  window.__codexSessionDeleteReject(old.docId, old.id, "stale");
+  assert.equal(window.__codexSessionDeleteCallbacks.size, 1);
+  window.__codexSessionDeleteResolve(next.docId, next.id, "current");
+  assert.equal(await current, "current");
+  const rejected = window.__codeyCall("/reject");
+  window.__codexSessionDeleteReject(next.docId, messages.at(-1).id, "error");
+  assert.equal((await rejected).code, "bridge_request_failed");
+  assert.equal(window.__codexSessionDeleteCallbacks.size, 0);
+});
 
 test("file contents copy checks local metadata before reading a large or binary file (#69588, #56051)", async () => {
   const { window, document } = createRuntime();

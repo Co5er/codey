@@ -1,4 +1,11 @@
 (() => {
+  // Rotate the transport even when the page helpers themselves can be reused.
+  const installDocument = window.__codexSessionDeleteBridge?.installDocument;
+  if (typeof installDocument === "function") {
+    const nonce = window.crypto.getRandomValues(new Uint8Array(16));
+    const docId = Array.from(nonce, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    installDocument(docId);
+  }
   if (
     window.__codeyBridgeHelpersInstalled
     && window.__codeyMutationDispatcher?.createShieldLifecycle

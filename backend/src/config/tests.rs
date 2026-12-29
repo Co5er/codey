@@ -1830,15 +1830,12 @@ fn local_router_defaults_to_enabled_for_existing_configs() {
 fn codey_update_policy_preserves_channels_and_rejects_unknown_values() {
     assert_eq!(
         CodeyConfig::default().codey_update_policy,
-        CodeyUpdatePolicy::Stable
+        CodeyUpdatePolicy::Off
     );
     let default_loaded = serde_json::from_str::<CodeyConfig>(r#"{}"#)
         .unwrap()
         .normalize();
-    assert_eq!(
-        default_loaded.codey_update_policy,
-        CodeyUpdatePolicy::Stable
-    );
+    assert_eq!(default_loaded.codey_update_policy, CodeyUpdatePolicy::Off);
 
     for policy in ["off", "stable", "experimental"] {
         let config: CodeyConfig =
@@ -1918,11 +1915,9 @@ fn user_update_manifest_url_is_ignored_and_not_persisted() {
 }
 
 #[test]
-fn update_manifest_url_defaults_to_the_public_source_for_local_builds() {
-    let expected = format!("{DEFAULT_UPDATE_BASE_URL}/latest.json");
-
-    assert_eq!(update_manifest_url_from_base(None), expected);
-    assert_eq!(update_manifest_url_from_base(Some("  ")), expected);
+fn update_manifest_url_requires_an_explicit_build_source() {
+    assert_eq!(update_manifest_url_from_base(None), "");
+    assert_eq!(update_manifest_url_from_base(Some("  ")), "");
     assert_eq!(
         update_manifest_url_from_base(Some("https://updates.example.com/codey/")),
         "https://updates.example.com/codey/latest.json"

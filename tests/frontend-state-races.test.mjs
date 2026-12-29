@@ -764,18 +764,21 @@ test("manual account file content uses the existing import path and stale reads 
 test("plugin route refresh reports failures without changing the completed plugin operation", async () => {
   // 执行 App 中实际注册的刷新回调，依赖边界使用内存替身。
   const source = ts.createSourceFile("App.tsx", readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  let callback;
+  let callback, reload;
   const visit = node => {
     if (ts.isBinaryExpression(node) && node.left.getText(source) === "refreshPluginRoutesRef.current") callback = node.right;
+    // 刷新回调与弹窗重开、冲突重试共用同一段重载合并流程。
+    if (ts.isFunctionDeclaration(node) && node.name?.text === "reloadMergedConfig") reload = node;
     ts.forEachChild(node, visit);
   };
   visit(source);
   assert.ok(callback);
-  const compiled = ts.transpileModule(`const callback = ${callback.getText(source)};`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+  assert.ok(reload);
+  const compiled = ts.transpileModule(`${reload.getText(source)}\nconst callback = ${callback.getText(source)};`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
   const notices = [], applied = [];
   let result = deferred();
-  const refresh = new Function("invoke", "adoptRouteConfig", "setDirty", "setProviderStatus", "setModelState", "setNotice", "errorText", `${compiled}; return callback;`)(
-    () => result.promise, config => { applied.push(config); return { dirty: false }; }, () => {}, () => {}, () => {}, notice => notices.push(notice), error => error.message,
+  const refresh = new Function("invoke", "adoptRouteConfig", "setDirty", "setProviderStatus", "setModelState", "setNotice", "errorText", "draftConfigRef", `${compiled}; return callback;`)(
+    () => result.promise, config => { applied.push(config); return { dirty: false }; }, () => {}, () => {}, () => {}, notice => notices.push(notice), error => error.message, { current: null },
   );
   refresh(); result.reject(new Error("offline")); await flush();
   assert.equal(applied.length, 0);

@@ -292,10 +292,11 @@ async fn scenario_3_updates_and_patch_cache_protect_pending_and_allow_rebuild() 
     fs::write(&future_pkg, b"pending-upgrade-060").unwrap();
     fs::write(&rollback_pkg, b"pending-rollback-030").unwrap();
 
-    let _dl_guard = crate::commands::mark_update_downloading_for_test(
-        &PathBuf::from("/unused"),
-        &live_download,
-    );
+    let active_file = fs::OpenOptions::new()
+        .write(true)
+        .open(&live_download)
+        .unwrap();
+    active_file.try_lock().unwrap();
 
     let patch_dir = sb.roots.codey_state_dir.join("renderer-patch-cache");
     fs::create_dir_all(&patch_dir).unwrap();
@@ -1106,11 +1107,18 @@ fn deleted_session_history_is_removed_and_database_space_reclaimed() {
         &CancelFlag::new(),
     )
     .unwrap();
+    assert!(
+        report
+            .recommended
+            .iter()
+            .all(|item| item.id != "deleted-sessions")
+    );
     let deleted = report
-        .recommended
+        .manual
         .iter()
         .find(|item| item.id == "deleted-sessions")
-        .expect("deleted session data is recommended");
+        .expect("deleted session data requires explicit selection");
+    assert!(deleted.selectable && !deleted.default_selected);
     let history_child = deleted
         .children
         .iter()
@@ -1674,10 +1682,11 @@ fn zombie_state_threads_orphan_subagents_and_auto_vacuum_zero_are_reclaimed() {
     .unwrap();
 
     let deleted = report
-        .recommended
+        .manual
         .iter()
         .find(|item| item.id == "deleted-sessions")
-        .expect("deleted-sessions recommended");
+        .expect("deleted-sessions is manual");
+    assert!(!deleted.default_selected);
     let history_child = deleted
         .children
         .iter()
@@ -2226,12 +2235,7 @@ fn linked_managed_roots_scan_reveal_clean_and_block_retarget_or_inner_links() {
     assert!(report.overview.iter().any(|root| root.id == "codex-home"));
 
     // 各受管范围均正常进入可清理列表，而非因“受管理根目录不能是链接”落入受保护
-    assert!(
-        report
-            .recommended
-            .iter()
-            .any(|i| i.id == "deleted-sessions")
-    );
+    assert!(report.manual.iter().any(|i| i.id == "deleted-sessions"));
     assert!(report.recommended.iter().any(|i| i.id == "legacy-residues"));
     assert!(report.recommended.iter().any(|i| i.id == "patch-cache"));
     assert!(report.manual.iter().any(|i| i.id == "codex-caches"));
@@ -2409,6 +2413,71 @@ fn registered_parent_after_preview_protects_the_entire_segment() {
     assert!(file.is_file());
     assert!(result.cleaned.is_empty());
     assert!(!result.skipped.is_empty());
+}
+
+#[test]
+fn orphan_cleanup_rechecks_each_batch_and_reports_only_committed_deletions() {
+    for (file, table, key, batch_size) in [
+        ("thread_history_1.sqlite", "thread_items", "thread_id", 16),
+        ("state_5.sqlite", "threads", "id", 32),
+    ] {
+        let sb = TestSandbox::new("1.0.0");
+        let home = &sb.roots.codex_home;
+        let path = home.join(file);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let id = |index: usize| format!("01c00000-0000-7000-8000-{index:012x}");
+        db.execute_batch(&format!(
+            "CREATE TABLE local_thread_catalog(thread_id TEXT);
+             INSERT INTO local_thread_catalog VALUES ('{LIVE_ID}');
+             CREATE TABLE {table}({key} TEXT PRIMARY KEY, rollout_path TEXT);
+             CREATE TRIGGER recover AFTER DELETE ON {table} WHEN OLD.{key} = '{}'
+               BEGIN INSERT INTO local_thread_catalog VALUES ('{}'); END;
+             CREATE TRIGGER fail_second BEFORE DELETE ON {table} WHEN OLD.{key} = '{}'
+               BEGIN SELECT RAISE(ABORT, 'second batch error'); END;",
+            id(0),
+            id(batch_size),
+            id(batch_size + 2)
+        ))
+        .unwrap();
+        for index in 0..batch_size + 3 {
+            db.execute(
+                &format!("INSERT INTO {table} VALUES (?1,'missing.jsonl')"),
+                [id(index)],
+            )
+            .unwrap();
+        }
+        let before = codex_threads::database_footprint(&path);
+        let (_, snapshot) =
+            scan_storage_cleanup("batches".into(), sb.roots, &CancelFlag::new()).unwrap();
+        let report = execute_storage_cleanup(
+            snapshot,
+            &["deleted-sessions".into()],
+            &PrecomputedBackend(RouteRequestLogClearResult::failed(false, "unused")),
+        );
+        assert_eq!(report.status, "partial", "{file}: {report:?}");
+        assert_eq!(report.cleaned.len(), 1);
+        assert_eq!(report.cleaned[0].affected_count, batch_size);
+        assert_eq!(
+            report.actual_freed_bytes,
+            before.saturating_sub(codex_threads::database_footprint(&path))
+        );
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(report.skipped[0].affected_count, 1);
+        assert_eq!(report.failed.len(), 1);
+        assert!(
+            report.failed[0]
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("second batch error")
+        );
+        let remaining: usize = db
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(remaining, 3, "the entire failed batch must roll back");
+    }
 }
 
 #[test]

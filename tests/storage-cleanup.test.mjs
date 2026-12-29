@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { flushMicrotasks } from "./helpers/flush.mjs";
+import { createModuleGraph } from "./helpers/jsx-tree.mjs";
 import { loadTypeScriptModule } from "./helpers/load-typescript-module.mjs";
 
 const api = await loadTypeScriptModule(new URL("../src/api.ts", import.meta.url));
@@ -353,4 +355,173 @@ test("overridable protected items are opt-in, counted separately and never recon
   const next = createSampleReport();
   next.protected[0].overridable = true;
   assert.equal(state.reconcileSelection(report, selected, next).has(orphan.id), false);
+});
+
+// 以下用例执行真实的控制器钩子：hook 槽位跨渲染保留，effect 按依赖重跑，桥接请求由用例逐个兑现。
+function controllerHarness(t) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  globalThis.window = {
+    setTimeout: (...args) => setTimeout(...args),
+    clearTimeout: (...args) => clearTimeout(...args),
+  };
+  const cells = [];
+  const effects = [];
+  let cursor = 0;
+  let dirty = false;
+  const changed = (deps, previous) => !previous || deps.some((value, index) => !Object.is(value, previous[index]));
+  const react = {
+    useState(initial) {
+      const cell = cells[cursor++] ??= { value: typeof initial === "function" ? initial() : initial };
+      cell.set ??= (next) => {
+        const value = typeof next === "function" ? next(cell.value) : next;
+        if (!Object.is(value, cell.value)) { cell.value = value; dirty = true; }
+      };
+      return [cell.value, cell.set];
+    },
+    useRef(initial) { return cells[cursor++] ??= { current: initial }; },
+    useMemo(factory, deps) {
+      const cell = cells[cursor++] ??= {};
+      if (changed(deps, cell.deps)) { cell.value = factory(); cell.deps = deps; }
+      return cell.value;
+    },
+    useCallback(callback, deps) { return react.useMemo(() => callback, deps); },
+    useEffect(effect, deps) {
+      const cell = cells[cursor++] ??= {};
+      if (!changed(deps, cell.deps)) return;
+      cell.deps = deps;
+      effects.push(() => { cell.cleanup?.(); cell.cleanup = effect(); });
+    },
+  };
+  const requests = [];
+  const graph = createModuleGraph(
+    new URL("../src/features/storage-cleanup/useStorageCleanupController.ts", import.meta.url),
+    { stubs: { react, "../../api": { invoke(command, args) {
+      const request = { command, args, ...Promise.withResolvers() };
+      requests.push(request);
+      return request.promise;
+    } } } },
+  );
+  let controller;
+  const render = () => {
+    do {
+      dirty = false;
+      cursor = 0;
+      controller = graph.exports.useStorageCleanupController(true);
+      effects.splice(0).forEach((effect) => effect());
+    } while (dirty);
+    return controller;
+  };
+  t.after(() => {
+    cells.forEach((cell) => cell.cleanup?.());
+    delete globalThis.window;
+  });
+  render();
+  return {
+    get controller() { return render(); },
+    of: (command) => requests.filter((request) => request.command === command),
+    async settle() { await flushMicrotasks(); render(); },
+    tick(ms) { t.mock.timers.tick(ms); render(); },
+  };
+}
+
+test("scan progress keeps a single request in flight however slow the bridge is", async (t) => {
+  const h = controllerHarness(t);
+  const progress = () => h.of("get_storage_cleanup_scan_progress");
+  assert.equal(h.of("scan_storage_cleanup").length, 1, "the page scans on first activation");
+  assert.equal(h.controller.phase, "scanning");
+  assert.equal(progress().length, 1);
+
+  // 旧实现按 250ms 定时发起查询，响应慢时请求会不断堆叠。
+  for (let elapsed = 0; elapsed < 2_000; elapsed += 250) h.tick(250);
+  assert.equal(progress().length, 1);
+
+  const scanId = h.of("scan_storage_cleanup")[0].args.scanId;
+  progress()[0].resolve({ status: "running", scanId, total: 4, completed: 1, running: ["请求日志"] });
+  await h.settle();
+  assert.equal(h.controller.progress.completed, 1);
+  h.tick(249);
+  assert.equal(progress().length, 1, "the next poll waits a full interval after the previous answer");
+  h.tick(1);
+  assert.equal(progress().length, 2);
+
+  // 查询失败只是暂时没有进度，下一轮照常继续。
+  progress()[1].reject(new Error("bridge busy"));
+  await h.settle();
+  h.tick(250);
+  assert.equal(progress().length, 3);
+  assert.equal(h.controller.progress.completed, 1);
+});
+
+test("cancelling a scan waits for the backend to confirm before the page says so", async (t) => {
+  const h = controllerHarness(t);
+  const scan = h.of("scan_storage_cleanup")[0];
+  h.controller.cancelScan();
+  assert.equal(h.controller.cancelling, true);
+  assert.equal(h.controller.phase, "scanning", "nothing is announced before the backend answers");
+  assert.equal(h.controller.notice, null);
+  h.controller.cancelScan();
+  assert.deepEqual(h.of("cancel_storage_cleanup_scan").map((request) => request.args), [{ scanId: scan.args.scanId }]);
+
+  h.of("cancel_storage_cleanup_scan")[0].resolve({ status: "ok", cancelled: true });
+  await h.settle();
+  assert.equal(h.controller.cancelling, false);
+  assert.equal(h.controller.phase, "idle");
+  assert.equal(h.controller.notice, "已取消扫描，没有改动任何文件。");
+
+  // 已确认取消的扫描稍后返回的结果不再采用。
+  scan.resolve(createSampleReport());
+  await h.settle();
+  assert.equal(h.controller.report, null);
+  assert.equal(h.controller.phase, "idle");
+});
+
+test("a backend with no such scan to cancel lets the finished scan deliver its report", async (t) => {
+  const h = controllerHarness(t);
+  const scan = h.of("scan_storage_cleanup")[0];
+  h.controller.cancelScan();
+  h.of("cancel_storage_cleanup_scan")[0].resolve({ status: "ok", cancelled: false });
+  await h.settle();
+  assert.equal(h.controller.cancelling, false);
+  assert.equal(h.controller.phase, "scanning");
+  assert.equal(h.controller.notice, null, "a scan that was not cancelled is not reported as cancelled");
+
+  scan.resolve(createSampleReport());
+  await h.settle();
+  assert.equal(h.controller.phase, "ready");
+  assert.equal(h.controller.report.scanId, "scan-test-1");
+});
+
+test("older backends that omit the cancelled flag still confirm the cancellation", async (t) => {
+  const h = controllerHarness(t);
+  h.controller.cancelScan();
+  h.of("cancel_storage_cleanup_scan")[0].resolve({ status: "ok" });
+  await h.settle();
+  assert.equal(h.controller.phase, "idle");
+  assert.equal(h.controller.notice, "已取消扫描，没有改动任何文件。");
+});
+
+test("a failed cancel request keeps the scan running and says why", async (t) => {
+  const h = controllerHarness(t);
+  const scan = h.of("scan_storage_cleanup")[0];
+  h.controller.cancelScan();
+  h.of("cancel_storage_cleanup_scan")[0].reject(new Error("bridge offline"));
+  await h.settle();
+  assert.equal(h.controller.cancelling, false);
+  assert.equal(h.controller.phase, "scanning");
+  assert.equal(h.controller.error, "取消扫描失败：bridge offline");
+  assert.equal(h.controller.notice, null);
+
+  // 取消可以再试一次。
+  h.controller.cancelScan();
+  assert.equal(h.of("cancel_storage_cleanup_scan").length, 2);
+  scan.resolve({ status: "cancelled", scanId: scan.args.scanId });
+  await h.settle();
+  assert.equal(h.controller.phase, "idle");
+  assert.equal(h.controller.cancelling, false);
+  assert.equal(h.controller.notice, "已取消扫描，没有改动任何文件。");
+  // 扫描已自行报告取消，迟到的取消应答不再改动界面。
+  h.of("cancel_storage_cleanup_scan")[1].reject(new Error("too late"));
+  await h.settle();
+  assert.equal(h.controller.error, "取消扫描失败：bridge offline");
+  assert.equal(h.controller.phase, "idle");
 });

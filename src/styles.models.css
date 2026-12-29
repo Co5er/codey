@@ -153,7 +153,8 @@
   padding: 16px 20px 10px;
 }
 
-.settings-page .route-tab-pane-accounts {
+/* 特异性须高于上方 `.route-catalog-pane > div:not([hidden]):not(:empty)` 的 padding: 0，否则账号页内容贴边。 */
+.settings-page .route-catalog-pane > .route-tab-pane.route-tab-pane-accounts:not([hidden]) {
   padding: 16px 20px 14px;
 }
 
@@ -1015,76 +1016,6 @@
   display: grid;
   gap: 12px;
   margin-top: 16px;
-}
-
-.official-model-editor-heading,
-.official-model-option {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.official-model-editor-heading > span,
-.official-model-option > span {
-  display: grid;
-  min-width: 0;
-  gap: 2px;
-}
-
-.official-model-editor-heading strong,
-.official-model-option strong {
-  color: var(--mac-text-primary);
-  font-size: 12.5px;
-  font-weight: 600;
-}
-
-.official-model-editor-heading small,
-.official-model-option small {
-  color: var(--mac-text-secondary);
-  font-size: 10.5px;
-  line-height: 1.4;
-}
-
-.official-model-editor {
-  overflow: hidden;
-  border: 1px solid rgba(var(--codey-ink-rgb, 0, 0, 0), 0.08);
-  border-radius: 10px;
-  background: var(--codey-surface, #ffffff);
-}
-
-.official-model-editor-heading {
-  min-height: 48px;
-  padding: 9px 12px;
-  border-bottom: 1px solid rgba(var(--codey-ink-rgb, 0, 0, 0), 0.07);
-  background: var(--codey-surface-sunken, #f5f5f7);
-}
-
-.official-model-options {
-  display: grid;
-  max-height: 300px;
-  overflow-y: auto;
-  padding: 5px;
-  gap: 2px;
-  scrollbar-color: rgba(99, 99, 104, 0.38) transparent;
-  scrollbar-width: thin;
-}
-
-.official-model-option {
-  min-height: 44px;
-  justify-content: flex-start;
-  border-radius: 7px;
-  padding: 5px 8px;
-  cursor: pointer;
-  transition: background 120ms ease;
-}
-
-.official-model-option:hover {
-  background: color-mix(in srgb, var(--codey-blue) 5%, transparent);
-}
-
-.official-model-option > span {
-  flex: 1;
 }
 
 .route-editor-footer {

@@ -806,7 +806,8 @@ export type OfficialAccountsPanelProps = {
   onAccountsLoaded?: (accounts: OfficialAccount[] | null) => void;
   onAccountsChanged: (result: OfficialAccountsResult) => void;
   onNotice: (notice: { tone: "success" | "info" | "error"; text: string }) => void;
-  onRequestConfirmation?: (confirmation: Confirmation) => void;
+  /** 切换默认账号、停用直连与移除账号都交给控制台统一的确认弹窗。 */
+  onRequestConfirmation: (confirmation: Confirmation) => void;
   onUsagesChange?: (usages: Record<string, AccountUsageSnapshot | null>) => void;
   onFailoverStateChange?: (state: OfficialAccountFailoverBrief) => void;
   highlightedAccountId?: string | null;
@@ -848,7 +849,6 @@ function OfficialAccountsPanelComponent({
   const [accountQuery, setAccountQuery] = useState("");
   const [accountFilter, setAccountFilter] = useState<AccountFilterKind>("all");
   const [pending, setPending] = useState<string | null>(null);
-  const [confirmAccount, setConfirmAccount] = useState<OfficialAccount | null>(null);
   const [usages, setUsages] = useState<Record<string, AccountUsageSnapshot | null>>({});
   const [usagePending, setUsagePending] = useState<Record<string, symbol>>({});
   const [windowUsages, setWindowUsages] = useState<Record<string, WindowUsageState>>({});
@@ -905,16 +905,11 @@ function OfficialAccountsPanelComponent({
   const [siwcLogin, setSiwcLogin] = useState<(LoginStart & { accountId: string }) | null>(null);
   const [siwcError, setSiwcError] = useState("");
   const [siwcCopied, setSiwcCopied] = useState(false);
-  const [confirmSiwcAccount, setConfirmSiwcAccount] = useState<OfficialAccount | null>(null);
-  const [confirmDefaultAccount, setConfirmDefaultAccount] = useState<OfficialAccount | null>(null);
   const loginDialog = useLazyDialogValue(login);
   const siwcDialog = useLazyDialogValue(siwcLogin);
   const manualDialog = useLazyDialogValue(useMemo(() => manualOpen ? {
     input: manualInput, error: manualError, fileName: manualFileName, reading: manualFileReading,
   } : null, [manualOpen, manualInput, manualError, manualFileName, manualFileReading]));
-  const defaultAccountDialog = useLazyDialogValue(confirmDefaultAccount);
-  const disableSiwcDialog = useLazyDialogValue(confirmSiwcAccount);
-  const removeAccountDialog = useLazyDialogValue(confirmAccount);
   const switchTipRef = useRef<SwitchTipController | null>(null);
   const switchTipController = switchTipRef.current ??= createSwitchTipController();
   const loginRef = useRef<LoginStart | null>(null);
@@ -1322,18 +1317,13 @@ function OfficialAccountsPanelComponent({
   }
 
   function handleRemoveSiwc(account: OfficialAccount) {
-    const label = accountLabel(account);
-    if (onRequestConfirmation) {
-      onRequestConfirmation({
-        action: "disable-official-account-siwc",
-        title: `停用「${label}」的官方直连？`,
-        description: "将撤销授权并恢复默认通道；账号的额度查询与登录不受影响。",
-        confirmLabel: "停用直连",
-        run: () => void executeRemoveSiwc(account),
-      });
-      return;
-    }
-    setConfirmSiwcAccount(account);
+    onRequestConfirmation({
+      action: "disable-official-account-siwc",
+      title: `停用「${accountLabel(account)}」的官方直连？`,
+      description: "将撤销授权并恢复默认通道；账号的额度查询与登录不受影响。",
+      confirmLabel: "停用直连",
+      run: () => void executeRemoveSiwc(account),
+    });
   }
 
   async function startLogin() {
@@ -1489,18 +1479,13 @@ function OfficialAccountsPanelComponent({
   // 卡片点击即切换默认账号；切换会改动 Codex 登录身份，先弹确认窗。
   function askSetDefault(account: OfficialAccount) {
     if (disabled) return;
-    const label = accountLabel(account);
-    if (onRequestConfirmation) {
-      onRequestConfirmation({
-        action: "set-default-official-account",
-        title: `切换默认官方账号为「${label}」？`,
-        description: "默认账号决定 Codex 的登录身份；本地路由会即时切换，其余登录态在重启后完全生效。",
-        confirmLabel: "设为默认",
-        run: () => void setDefault(account),
-      });
-      return;
-    }
-    setConfirmDefaultAccount(account);
+    onRequestConfirmation({
+      action: "set-default-official-account",
+      title: `切换默认官方账号为「${accountLabel(account)}」？`,
+      description: "默认账号决定 Codex 的登录身份；本地路由会即时切换，其余登录态在重启后完全生效。",
+      confirmLabel: "设为默认",
+      run: () => void setDefault(account),
+    });
   }
 
   async function setDefault(account: OfficialAccount) {
@@ -1549,22 +1534,15 @@ function OfficialAccountsPanelComponent({
   }
 
   function handleRemove(account: OfficialAccount) {
-    const label = accountLabel(account);
-    const title = `移除官方账号「${label}」？`;
-    const description = account.isDefault
-      ? "它是当前默认账号，移除后 Codex 将退出该账号登录。"
-      : "确定要移除该官方账号吗？移除后将无法继续使用该账号。";
-    if (onRequestConfirmation) {
-      onRequestConfirmation({
-        action: "delete-official-account",
-        title,
-        description,
-        confirmLabel: "移除账号",
-        run: () => void executeRemove(account),
-      });
-      return;
-    }
-    setConfirmAccount(account);
+    onRequestConfirmation({
+      action: "delete-official-account",
+      title: `移除官方账号「${accountLabel(account)}」？`,
+      description: account.isDefault
+        ? "它是当前默认账号，移除后 Codex 将退出该账号登录。"
+        : "确定要移除该官方账号吗？移除后将无法继续使用该账号。",
+      confirmLabel: "移除账号",
+      run: () => void executeRemove(account),
+    });
   }
 
   const disabled = isBusy || pending !== null;
@@ -2371,97 +2349,6 @@ function OfficialAccountsPanelComponent({
         </Dialog>
       ) : null}
 
-      {defaultAccountDialog !== null ? (
-        <Dialog open={confirmDefaultAccount !== null} onOpenChange={(open) => { if (!open && confirmDefaultAccount) setConfirmDefaultAccount(null); }}>
-          <DialogContent className="confirmation-dialog" container={popupContainer}>
-            <DialogHeader>
-              <DialogTitle>
-                {`切换默认官方账号为「${accountLabel(defaultAccountDialog)}」？`}
-              </DialogTitle>
-              <DialogDescription>
-                默认账号决定 Codex 的登录身份；本地路由会即时切换，其余登录态在重启后完全生效。
-              </DialogDescription>
-            </DialogHeader>
-            <DialogFooter>
-              <Button variant="outline" disabled={!confirmDefaultAccount} onClick={() => setConfirmDefaultAccount(null)}>取消</Button>
-              <Button
-                disabled={!confirmDefaultAccount || disabled}
-                loading={pending === `default:${defaultAccountDialog.id}`}
-                onClick={() => {
-                  if (!confirmDefaultAccount) return;
-                  setConfirmDefaultAccount(null);
-                  void setDefault(confirmDefaultAccount);
-                }}
-              >
-                设为默认
-              </Button>
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
-      ) : null}
-
-      {disableSiwcDialog !== null ? (
-        <Dialog open={confirmSiwcAccount !== null} onOpenChange={(open) => { if (!open && confirmSiwcAccount) setConfirmSiwcAccount(null); }}>
-          <DialogContent className="confirmation-dialog" container={popupContainer}>
-            <DialogHeader>
-              <DialogTitle>
-                {`停用「${accountLabel(disableSiwcDialog)}」的官方直连？`}
-              </DialogTitle>
-              <DialogDescription>
-                将撤销授权并恢复默认通道；账号的额度查询与登录不受影响。
-              </DialogDescription>
-            </DialogHeader>
-            <DialogFooter>
-              <Button variant="outline" disabled={!confirmSiwcAccount} onClick={() => setConfirmSiwcAccount(null)}>取消</Button>
-              <Button
-                variant="destructive"
-                disabled={!confirmSiwcAccount || disabled}
-                loading={pending === `siwc-remove:${disableSiwcDialog.id}`}
-                onClick={() => {
-                  if (!confirmSiwcAccount) return;
-                  setConfirmSiwcAccount(null);
-                  void executeRemoveSiwc(confirmSiwcAccount);
-                }}
-              >
-                停用直连
-              </Button>
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
-      ) : null}
-
-      {removeAccountDialog !== null ? (
-        <Dialog open={confirmAccount !== null} onOpenChange={(open) => { if (!open && confirmAccount) setConfirmAccount(null); }}>
-          <DialogContent className="confirmation-dialog" container={popupContainer}>
-            <DialogHeader>
-              <DialogTitle>
-                {`移除官方账号「${accountLabel(removeAccountDialog)}」？`}
-              </DialogTitle>
-              <DialogDescription>
-                {removeAccountDialog.isDefault
-                  ? "它是当前默认账号，移除后 Codex 将退出该账号登录。"
-                  : "确定要移除该官方账号吗？移除后将无法继续使用该账号。"}
-              </DialogDescription>
-            </DialogHeader>
-            <DialogFooter>
-              <Button variant="outline" disabled={!confirmAccount} onClick={() => setConfirmAccount(null)}>取消</Button>
-              <Button
-                variant="destructive"
-                disabled={!confirmAccount || disabled}
-                loading={pending === `remove:${removeAccountDialog.id}`}
-                onClick={() => {
-                  if (!confirmAccount) return;
-                  setConfirmAccount(null);
-                  void executeRemove(confirmAccount);
-                }}
-              >
-                <IconTrash aria-hidden="true" />
-                移除账号
-              </Button>
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
-      ) : null}
     </div>
   );
 }

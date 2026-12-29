@@ -2807,7 +2807,6 @@ impl CodeyRuntime {
             config.local_router_enabled,
             config.slim_codex_pet,
             config.hide_full_access_warning,
-            config.user_scripts.clone(),
         ));
         stage_timings.mark("startupPreparationMs");
         // apply_runtime_router_config installs the live loopback table before

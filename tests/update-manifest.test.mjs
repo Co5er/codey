@@ -81,6 +81,18 @@ test("rejects a release whose tag does not match its version", async (t) => {
   assert.match(result.stderr, /must match version/);
 });
 
+test("requires an explicit release source without falling back to an upstream host", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "codey-update-manifest-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const result = spawnSync(
+    process.execPath,
+    [manifestScript, "--version", "1.2.3", "--tag", "v1.2.3", "--output", join(directory, "latest.json")],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Missing required option --download-base-url/);
+});
+
 test("rejects non-HTTPS download URLs", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "codey-update-manifest-"));
   t.after(() => rm(directory, { recursive: true, force: true }));

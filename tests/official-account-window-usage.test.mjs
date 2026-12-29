@@ -231,13 +231,19 @@ function panelHarness(t, accounts, options = {}) {
     return instance;
   }
   t.after(() => { instances.forEach(instance => instance.unmount()); delete globalThis.window; });
-  const props = { active: true, isBusy: false, officialAccountAvailable: true, popupContainer: null, onNotice() {}, ...options };
+  // 切换默认账号、停用直连与移除账号都交给控制台的确认弹窗；这里记录请求，由用例决定是否确认。
+  const confirmations = [];
+  const props = {
+    active: true, isBusy: false, officialAccountAvailable: true, popupContainer: null, onNotice() {},
+    onRequestConfirmation(confirmation) { confirmations.push(confirmation); },
+    ...options,
+  };
   let panel = mount(graph.exports.OfficialAccountsPanel, props);
   const find = predicate => collectElements(panel.tree, predicate);
   const calls = command => requests.filter(request => request.command === command);
   const button = label => find(node => node.type === ui.Button && textContent(node) === label)[0].props;
   return {
-    get panel() { return panel; }, mount, find, ui, button, calls,
+    get panel() { return panel; }, mount, find, ui, button, calls, confirmations,
     remount() { panel.unmount(); panel = mount(graph.exports.OfficialAccountsPanel, props); },
     active(active) { props.active = active; panel.render(); panel.flush(); },
     async settle() { await flushMicrotasks(); panel.flush(); },
@@ -248,7 +254,7 @@ function panelHarness(t, accounts, options = {}) {
   };
 }
 
-test("all six account dialogs retain their payload for the 150ms exit and then unmount", async (t) => {
+test("the login, direct-access and manual dialogs retain their payload for the 150ms exit and then unmount", async (t) => {
   const h = panelHarness(t, [{ id: "one", isDefault: true, siwcStatus: "active" }, { id: "two" }], { active: false });
   const dialogs = () => h.find(node => node.type === h.ui.Dialog);
   const assertUnmounted = () => {
@@ -302,41 +308,53 @@ test("all six account dialogs retain their payload for the 150ms exit and then u
   checkClose("手动添加官方账号", dialog => {
     assert.equal(collectElements(dialog, node => node.type === h.ui.TextArea)[0].props.value, "test draft");
   });
+  // 切换默认账号、停用直连与移除账号由控制台统一的确认弹窗承接，面板自身不再渲染确认框。
   action("将 two 设为默认官方账号").onClick({ target: new FakeElementCore("li") }); h.panel.flush();
-  checkClose("切换默认官方账号为「two」？");
   action("停用官方直连").onClick(); h.panel.flush();
-  checkClose("停用「one」的官方直连？");
   action("移除官方账号 two").onClick({ stopPropagation() {} }); h.panel.flush();
-  checkClose("移除官方账号「two」？");
+  assertUnmounted();
+  assert.deepEqual(h.confirmations.map(confirmation => [confirmation.action, confirmation.title]), [
+    ["set-default-official-account", "切换默认官方账号为「two」？"],
+    ["disable-official-account-siwc", "停用「one」的官方直连？"],
+    ["delete-official-account", "移除官方账号「two」？"],
+  ]);
+  for (const command of ["set_default_official_account", "remove_official_account_siwc", "remove_official_account"]) {
+    assert.equal(h.calls(command).length, 0, "nothing runs before the user confirms");
+  }
+  h.confirmations[2].run();
+  assert.deepEqual(h.calls("remove_official_account").map(request => request.args), [{ accountId: "two" }]);
 });
 
-test("reopening an exiting dialog cancels unmount and only the new account can be confirmed", (t) => {
-  const h = panelHarness(t, [{ id: "one", isDefault: true }, { id: "two" }], { active: false });
+test("reopening an exiting dialog cancels unmount and only the new draft can be submitted", async (t) => {
+  const h = panelHarness(t, [{ id: "one", isDefault: true }], { active: false });
   const dialog = () => h.find(node => node.type === h.ui.Dialog)[0];
-  const openRemoval = id => {
-    h.find(node => node.props["aria-label"] === `移除官方账号 ${id}`)[0].props.onClick({ stopPropagation() {} });
-    h.panel.flush();
-  };
-  openRemoval("one");
+  const editor = () => h.find(node => node.props["aria-label"] === "Refresh Token 或 OAuth JSON")[0].props;
+  const openManual = () => { h.button("手动输入").onClick(); h.panel.flush(); };
+  const type = value => { editor().onChange({ target: { value } }); h.panel.flush(); };
+  openManual();
+  type("first draft");
   dialog().props.onOpenChange(false);
   h.panel.flush();
   assert.equal(dialog().props.open, false);
+  assert.equal(editor().value, "first draft", "the exiting dialog keeps what it was showing");
   t.mock.timers.tick(75);
-  openRemoval("two");
+  openManual();
   assert.equal(dialog().props.open, true);
-  assert.match(textContent(dialog()), /移除官方账号「two」/);
+  assert.equal(editor().value, "", "reopening starts from an empty draft");
   const writes = h.panel.writes;
   t.mock.timers.tick(150);
   assert.equal(h.panel.writes, writes);
   h.panel.flush();
   assert.equal(dialog().props.open, true);
 
-  h.button("移除账号").onClick();
+  type("latest draft");
+  h.button("添加").onClick();
   h.panel.flush();
+  h.button("添加").onClick();
+  assert.deepEqual(h.calls("import_official_account_credential").map(request => request.args), [{ credential: "latest draft" }]);
+  h.calls("import_official_account_credential")[0].resolve({ accounts: [{ id: "one", isDefault: true }] });
+  await h.settle();
   assert.equal(dialog().props.open, false);
-  h.button("移除账号").onClick();
-  dialog().props.onOpenChange(false);
-  assert.deepEqual(h.calls("remove_official_account").map(request => request.args), [{ accountId: "two" }]);
   const exitingPanel = h.panel;
   h.remount();
   const writesAtUnmount = exitingPanel.writes;
@@ -562,7 +580,7 @@ test("window cache keys follow reset boundaries and expire; account mutations in
   h.windows()[3].resolve(localResult(4)); await h.settle();
   h.find(node => node.props["aria-label"] === "移除官方账号 a")[0].props.onClick({ stopPropagation() {} });
   h.panel.flush();
-  h.button("移除账号").onClick();
+  h.confirmations.at(-1).run();
   h.calls("remove_official_account")[0].resolve({ accounts: [] }); await h.settle();
   assert.equal(h.find(node => node.type === "li").length, 0);
   h.button("导入当前登录").onClick();

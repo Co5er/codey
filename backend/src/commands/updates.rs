@@ -822,26 +822,28 @@ async fn download_update_candidate_with_mode(
         .selected_asset
         .as_ref()
         .ok_or_else(|| "没有适用于当前系统的可安装更新包".to_string())?;
-    let file_path = match download_update_asset(
+    validate_update_asset_info(asset)?;
+    let directory =
+        update_download_dir(&state.store)?.join(format!("v{}", candidate.check.latest_version));
+    let file_path = directory.join(&asset.file_name);
+    // Keep ownership through approval publication. Another caller must not replace
+    // the verified file between its rename and the accompanying approval write.
+    let _download = ActiveUpdateDownloadGuard::enter(&file_path)?;
+    if let Err(error) = download_update_asset(
         &state.http_client().await?.current(&asset.url).await,
-        &state.store,
-        &candidate.check.latest_version,
+        &file_path,
         asset,
     )
     .await
     {
-        Ok(path) => path,
-        Err(error) => {
-            if let Some(publish_id) = candidate.check.publish_id.as_deref() {
-                let _ = report_publish_event(state, publish_id, "failed", Some(&error)).await;
-            }
-            return Err(error);
+        if let Some(publish_id) = candidate.check.publish_id.as_deref() {
+            let _ = report_publish_event(state, publish_id, "failed", Some(&error)).await;
         }
-    };
+        return Err(error);
+    }
     // 保存用户确认的批次，进程重启后也要检查同一份授权。
     let approval = serde_json::to_vec(&candidate.check).map_err(|e| e.to_string())?;
-    tokio::fs::write(file_path.with_extension("approval.json"), approval)
-        .await
+    crate::fs_util::atomic_write(&file_path.with_extension("approval.json"), &approval)
         .map_err(|e| format!("保存更新确认信息失败：{e}"))?;
     if let Some(publish_id) = candidate.check.publish_id.as_deref() {
         let _ = report_publish_event(state, publish_id, "downloaded", None).await;
@@ -1300,32 +1302,35 @@ fn active_update_downloads_set() -> &'static std::sync::Mutex<std::collections::
     ACTIVE_UPDATE_DOWNLOADS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
 }
 
-struct ActiveUpdateDownloadGuard {
-    temp_path: PathBuf,
-    dir_path: PathBuf,
-}
+struct ActiveUpdateDownloadGuard(PathBuf);
 
 impl ActiveUpdateDownloadGuard {
-    fn enter(dir_path: &Path, temp_path: &Path) -> Self {
+    fn enter(destination: &Path) -> Result<Self, String> {
+        let key = download_key(destination);
         let mut set = active_update_downloads_set()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        set.insert(dir_path.to_path_buf());
-        set.insert(temp_path.to_path_buf());
-        Self {
-            temp_path: temp_path.to_path_buf(),
-            dir_path: dir_path.to_path_buf(),
+        if !set.insert(key.clone()) {
+            return Err("该版本的安装包正在下载中".to_string());
         }
+        Ok(Self(key))
     }
+}
+
+fn download_key(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(name) = path.file_name().and_then(|value| value.to_str()) {
+        return path.with_file_name(name.to_lowercase());
+    }
+    path.to_path_buf()
 }
 
 impl Drop for ActiveUpdateDownloadGuard {
     fn drop(&mut self) {
-        let mut set = active_update_downloads_set()
+        active_update_downloads_set()
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        set.remove(&self.temp_path);
-        set.remove(&self.dir_path);
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.0);
     }
 }
 
@@ -1333,34 +1338,21 @@ pub(crate) fn is_update_path_actively_downloading(path: &Path) -> bool {
     let set = active_update_downloads_set()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    set.contains(path)
-}
-
-#[cfg(test)]
-pub(crate) fn mark_update_downloading_for_test(
-    dir_path: &Path,
-    temp_path: &Path,
-) -> impl Drop + use<> {
-    ActiveUpdateDownloadGuard::enter(dir_path, temp_path)
+    // A version directory remains protected until its last asset is finished.
+    set.contains(&download_key(path)) || set.iter().any(|asset| asset.parent() == Some(path))
 }
 
 async fn download_update_asset(
     client: &reqwest::Client,
-    store: &ConfigStore,
-    version: &str,
+    destination: &Path,
     asset: &UpdateAssetInfo,
-) -> Result<PathBuf, String> {
-    validate_update_asset_info(asset)?;
+) -> Result<(), String> {
     let url = reqwest::Url::parse(&asset.url)
         .map_err(|_| format!("安装包地址无效：{}", asset.file_name))?;
-    let directory = update_download_dir(store)?.join(format!("v{version}"));
-    tokio::fs::create_dir_all(&directory)
+    let directory = destination.parent().ok_or("更新缓存路径无效")?;
+    tokio::fs::create_dir_all(directory)
         .await
         .map_err(|error| format!("创建更新缓存目录失败：{error}"))?;
-    let destination = directory.join(&asset.file_name);
-    let temporary = directory.join(format!(".{}.download", asset.file_name));
-    let _active_download_guard = ActiveUpdateDownloadGuard::enter(&directory, &temporary);
-    let _ = tokio::fs::remove_file(&temporary).await;
 
     let response = client
         .get(url)
@@ -1378,53 +1370,70 @@ async fn download_update_asset(
         return Err("安装包地址重定向到了非 HTTPS 地址".to_string());
     }
 
-    let verified_download = async {
-        let std_file = std::fs::File::create(&temporary)
-            .map_err(|error| format!("创建更新缓存文件失败：{error}"))?;
-        let _ = std_file.try_lock();
-        let mut file = tokio::fs::File::from_std(std_file);
-        let mut stream = response.bytes_stream();
-        let mut hasher = Sha256::new();
-        let mut bytes_written = 0u64;
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|error| format!("读取更新下载数据失败：{error}"))?;
-            bytes_written += chunk.len() as u64;
-            if bytes_written > asset.size {
-                return Err("下载的安装包大小超过更新清单声明".to_string());
-            }
-            hasher.update(&chunk);
-            file.write_all(&chunk)
-                .await
-                .map_err(|error| format!("写入更新缓存文件失败：{error}"))?;
+    let (std_file, temporary) = new_update_temp(directory)?;
+    std_file
+        .try_lock()
+        .map_err(|error| format!("锁定更新缓存文件失败：{error}"))?;
+    let mut file = tokio::fs::File::from_std(std_file);
+    let mut stream = response.bytes_stream();
+    let mut hasher = Sha256::new();
+    let mut bytes_written = 0u64;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| format!("读取更新下载数据失败：{error}"))?;
+        bytes_written += chunk.len() as u64;
+        if bytes_written > asset.size {
+            return Err("下载的安装包大小超过更新清单声明".to_string());
         }
-        file.flush()
+        hasher.update(&chunk);
+        file.write_all(&chunk)
             .await
-            .map_err(|error| format!("刷新更新缓存文件失败：{error}"))?;
-        drop(file);
+            .map_err(|error| format!("写入更新缓存文件失败：{error}"))?;
+    }
+    file.flush()
+        .await
+        .map_err(|error| format!("刷新更新缓存文件失败：{error}"))?;
+    file.sync_all()
+        .await
+        .map_err(|error| format!("同步更新缓存文件失败：{error}"))?;
+    drop(file);
+    persist_verified_download(
+        temporary,
+        destination,
+        asset,
+        bytes_written,
+        &format!("{:x}", hasher.finalize()),
+    )
+}
 
-        if bytes_written != asset.size {
-            return Err(format!(
-                "安装包大小不一致：期望 {} 字节，实际 {} 字节",
-                asset.size, bytes_written
-            ));
-        }
-        let actual_sha256 = format!("{:x}", hasher.finalize());
-        if !actual_sha256.eq_ignore_ascii_case(&asset.sha256) {
-            return Err("安装包 SHA-256 校验失败".to_string());
-        }
-        Ok(())
+fn new_update_temp(directory: &Path) -> Result<(std::fs::File, tempfile::TempPath), String> {
+    tempfile::Builder::new()
+        .prefix(".codey-")
+        .suffix(".download")
+        .tempfile_in(directory)
+        .map(|file| file.into_parts())
+        .map_err(|error| format!("创建更新缓存文件失败：{error}"))
+}
+
+fn persist_verified_download(
+    temporary: tempfile::TempPath,
+    destination: &Path,
+    asset: &UpdateAssetInfo,
+    bytes_written: u64,
+    actual_sha256: &str,
+) -> Result<(), String> {
+    if bytes_written != asset.size {
+        return Err(format!(
+            "安装包大小不一致：期望 {} 字节，实际 {} 字节",
+            asset.size, bytes_written
+        ));
     }
-    .await;
-    if let Err(error) = verified_download {
-        let _ = tokio::fs::remove_file(&temporary).await;
-        return Err(error);
+    if !actual_sha256.eq_ignore_ascii_case(&asset.sha256) {
+        return Err("安装包 SHA-256 校验失败".to_string());
     }
-    let _ = tokio::fs::remove_file(&destination).await;
-    if let Err(error) = tokio::fs::rename(&temporary, &destination).await {
-        let _ = tokio::fs::remove_file(&temporary).await;
-        return Err(format!("保存更新安装包失败：{error}"));
-    }
-    Ok(destination)
+    // Same-directory atomic replacement. TempPath cleans up on failure and cancellation.
+    temporary
+        .persist(destination)
+        .map_err(|error| format!("保存更新安装包失败：{error}"))
 }
 
 fn validate_update_asset_info(asset: &UpdateAssetInfo) -> Result<(), String> {
@@ -2369,6 +2378,56 @@ mod tests {
             release_notes: None,
             assets: vec![valid_asset()],
         }
+    }
+
+    #[test]
+    fn update_download_guard_excludes_duplicates_and_keeps_shared_directory_active() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("v1.2.3");
+        let first = dir.join("package.exe");
+        let second = dir.join("package.zip");
+        let guard = ActiveUpdateDownloadGuard::enter(&first).unwrap();
+        assert!(ActiveUpdateDownloadGuard::enter(&first).is_err());
+        #[cfg(windows)]
+        assert!(ActiveUpdateDownloadGuard::enter(&dir.join("PACKAGE.EXE")).is_err());
+        assert!(is_update_path_actively_downloading(&first));
+        let other = ActiveUpdateDownloadGuard::enter(&second).unwrap();
+        drop(guard);
+        assert!(!is_update_path_actively_downloading(&first));
+        assert!(is_update_path_actively_downloading(&dir));
+        drop(other);
+        assert!(!is_update_path_actively_downloading(&dir));
+        assert!(ActiveUpdateDownloadGuard::enter(&first).is_ok());
+    }
+
+    #[test]
+    fn update_download_only_replaces_destination_after_verification() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("package.exe");
+        std::fs::write(&destination, b"previous").unwrap();
+        let mut asset = asset_info(&valid_asset());
+        asset.size = 3;
+        asset.sha256 = crate::fs_util::sha256_hex(b"new");
+        let (_, first) = new_update_temp(root.path()).unwrap();
+        let (_, second) = new_update_temp(root.path()).unwrap();
+        let first_path = first.to_path_buf();
+        assert_ne!(first_path, second.to_path_buf());
+        std::fs::write(&first, b"bad").unwrap();
+        assert!(
+            persist_verified_download(
+                first,
+                &destination,
+                &asset,
+                3,
+                &crate::fs_util::sha256_hex(b"bad")
+            )
+            .is_err()
+        );
+        assert!(!first_path.exists());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"previous");
+        std::fs::write(&second, b"new").unwrap();
+        persist_verified_download(second, &destination, &asset, 3, &asset.sha256).unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), b"new");
     }
 
     fn install_check(version: &str, file_name: &str, contents: &[u8]) -> UpdateCheck {

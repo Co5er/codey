@@ -3,6 +3,34 @@ use super::*;
 use crate::route_request_log::RequestInputState;
 use serde::de::{DeserializeSeed, SeqAccess};
 
+// Match complete method/path pairs. A new router command must never inherit browser access.
+fn request_log_read_allowed(method: &str, path: &str) -> bool {
+    method == "POST"
+        && matches!(
+            path,
+            "/codey/api/load_codey_config"
+                | "/codey/api/list_official_accounts"
+                | "/codey/api/query_route_request_log_models"
+                | "/codey/api/query_route_request_logs"
+                | "/codey/api/query_route_request_log_stats"
+        )
+}
+
+fn carries_log_token(name: &str, value: &str, token: &str) -> bool {
+    let value = value.trim();
+    let provided = if name.eq_ignore_ascii_case(ROUTER_AUTH_HEADER) {
+        value
+    } else if name.eq_ignore_ascii_case("authorization") {
+        let Some(bearer) = value.strip_prefix("Bearer ") else {
+            return false;
+        };
+        bearer
+    } else {
+        return false;
+    };
+    !token.is_empty() && constant_time_eq(provided.as_bytes(), token.as_bytes())
+}
+
 async fn run_rollout_recovery(
     body: Value,
     permit: Option<OwnedSemaphorePermit>,
@@ -641,6 +669,23 @@ impl RouterServer {
                     return Ok(());
                 }
             };
+        let log_reader =
+            pending.request.headers.iter().any(|(name, value)| {
+                carries_log_token(name, value, &self.endpoint.request_log_token)
+            });
+        // Check before the app-server, history, and native-resume fast paths and before
+        // reading the body, including requests carrying more than one credential.
+        if log_reader && !request_log_read_allowed(&pending.request.method, &pending.request.path) {
+            write_error_response(
+                &mut stream,
+                403,
+                "request_log_read_only",
+                "请求日志页面仅允许只读查询，请在设置控制台执行此操作",
+                None,
+            )
+            .await?;
+            return Ok(());
+        }
         if pending.request.path == "/healthz" {
             write_json_response(&mut stream, 200, &json!({"status":"ok"})).await?;
             return Ok(());
@@ -718,7 +763,7 @@ impl RouterServer {
             pending.request.path = path.into();
             valid
         } else {
-            self.authorized(&pending.request)
+            log_reader || self.authorized(&pending.request)
         };
         if !authorized {
             self.record_rejected_request(
@@ -904,6 +949,22 @@ impl RouterServer {
                     &crate::config::default_config_path(),
                 );
                 let message = match tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+                    // The standalone log filter only needs display labels and local ids.
+                    // Never send proxy settings, account identifiers or auth diagnostics.
+                    if log_reader {
+                        let accounts = store
+                            .summaries()?
+                            .into_iter()
+                            .map(|account| {
+                                json!({
+                                    "id": account.id,
+                                    "routeName": account.route_name,
+                                    "isDefault": account.is_default,
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        return Ok(json!({"status": "ok", "accounts": accounts}));
+                    }
                     let default_account_id = store.default_account_id()?;
                     Ok(json!({
                         "status": "ok",
@@ -1100,28 +1161,24 @@ impl RouterServer {
     }
 
     fn is_known_authenticated_endpoint(method: &str, path: &str) -> bool {
-        matches!(
-            (method, path),
-            ("GET", "/codey/concurrency" | "/v1/models" | "/models")
-                | (
-                    "POST",
-                    "/codey/api/query_official_account_usage"
-                        | "/codey/api/list_official_accounts"
-                        | "/codey/api/load_codey_config"
-                        | "/codey/api/query_route_request_log_models"
-                        | "/codey/api/query_route_request_logs"
-                        | "/codey/api/query_route_request_log_stats"
-                        | "/codey/api/clear_route_request_logs"
-                        | "/v1/responses"
-                        | "/responses"
-                        | "/v1/images/generations"
-                        | "/images/generations"
-                        | "/v1/images/edits"
-                        | "/images/edits"
-                        | "/v1/responses/compact"
-                        | "/responses/compact"
-                )
-        )
+        request_log_read_allowed(method, path)
+            || matches!(
+                (method, path),
+                ("GET", "/codey/concurrency" | "/v1/models" | "/models")
+                    | (
+                        "POST",
+                        "/codey/api/query_official_account_usage"
+                            | "/codey/api/clear_route_request_logs"
+                            | "/v1/responses"
+                            | "/responses"
+                            | "/v1/images/generations"
+                            | "/images/generations"
+                            | "/v1/images/edits"
+                            | "/images/edits"
+                            | "/v1/responses/compact"
+                            | "/responses/compact"
+                    )
+            )
     }
 
     /// Waits briefly for request-buffer budget, then reads the body under the
@@ -1777,6 +1834,7 @@ impl RouterServer {
         let captured_context = Arc::clone(&handshake_context);
         let token = self.token.clone();
         let bearer_token = self.bearer_token.clone();
+        let log_token = self.endpoint.request_log_token.clone();
         let native_resume_token = self.native_resume_token.clone();
         let request_id = current_router_request_id();
         let websocket_config = downstream_websocket_config();
@@ -1785,6 +1843,16 @@ impl RouterServer {
             accept_hdr_async_with_config(
                 WebSocketIngress::new(stream, Arc::clone(&self.request_body_budget)),
                 move |request: &WebSocketRequest, mut response: WebSocketResponse| {
+                    if request.headers().iter().any(|(name, value)| {
+                        value
+                            .to_str()
+                            .is_ok_and(|value| carries_log_token(name.as_str(), value, &log_token))
+                    }) {
+                        return Err(websocket_handshake_error(
+                            WebSocketStatusCode::FORBIDDEN,
+                            "请求日志令牌不可用于 WebSocket 推理",
+                        ));
+                    }
                     let path = request.uri().path();
                     if !responses_websocket_path(path) {
                         return Err(websocket_handshake_error(

@@ -119,6 +119,19 @@ class CodeyApiError extends Error {
   }
 }
 
+/** 经 HTTP 直连本地路由接口时的失败响应；保留状态码与错误码，供页面区分权限类拒绝。 */
+export class CodeyHttpError extends Error {
+  readonly status: number;
+  readonly code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = "CodeyHttpError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
 export async function invoke<T>(
   command: CodeyApiCommand,
   args: Record<string, unknown> = {},

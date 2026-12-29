@@ -37,12 +37,10 @@ import { OfficialAccountsPanel, type AccountUsageSnapshot, type OfficialAccountF
 import { isAccountFailoverEnabled } from "./officialAccountCooldown";
 import { SettingsPageHeader } from "./SettingsPageHeader";
 import { ModelCombobox } from "./components/ModelCombobox";
-import { ModelSettingsFields } from "./components/ModelSettingsFields";
 import type { SubagentModelOption } from "./subagentModels";
 import {
   Badge,
   Button,
-  Checkbox,
   Dialog,
   DialogContent,
   DialogDescription,
@@ -57,7 +55,7 @@ import {
   TextArea,
   Tooltip,
 } from "./components/ui";
-import { indexModelSettings, modelIdsEqual, modelKey, modelSetting, moveModelId, uniqueModelIds } from "./modelIds";
+import { modelIdsEqual, modelKey, modelSetting, moveModelId, uniqueModelIds } from "./modelIds";
 import {
   MAX_ROUTE_NAME_CHARACTERS,
   validateOfficialRouteSettings,
@@ -70,6 +68,7 @@ import {
   MAX_ROUTE_SHORT_NAME_CHARACTERS,
   fallbackRouteShortName,
   prefixedRouteName,
+  routeDisplayPrefix,
   validateThirdPartyRouteShortName,
 } from "./routeShortNames";
 import { validateOutboundApiUrl, validateOutboundProxyUrl } from "./urlValidation";
@@ -124,7 +123,7 @@ type ModelSectionProps = {
   ) => Promise<boolean>;
   onSetDefaultModel: (routeId: string, model: string) => void;
   onConfigChange?: (config: Config) => void;
-  onRequestConfirmation?: (confirmation: Confirmation) => void;
+  onRequestConfirmation: (confirmation: Confirmation) => void;
 };
 
 type RouteModelRef = { routeId: string; model: string };
@@ -168,8 +167,20 @@ type RouteDraftErrors = {
   upstreamProxy: string;
 };
 
-// 官方线路的编辑入口调整线路设置，模型列举交给同步入口。
-type OfficialRouteDialogScope = "settings" | "models";
+/** 托管该线路的插件 ID；非插件线路返回空字符串。 */
+function routePluginOwner(route: Pick<Profile, "pluginOwnerId"> | null | undefined) {
+  return route?.pluginOwnerId?.trim() ?? "";
+}
+
+/** 传输类插件线路由插件自行发出请求，认证、代理与协议特性都不在线路上配置。 */
+function isPluginTransportRoute(route: Pick<Profile, "pluginOwnerId" | "pluginRouteSpec"> | null | undefined) {
+  return Boolean(routePluginOwner(route) && route?.pluginRouteSpec?.transport);
+}
+
+/** 线路名可以留空；控件标签与提示在缺少线路名时改用短名称。 */
+function routeLabel(profile: Profile) {
+  return profile.name.trim() || routeDisplayPrefix(profile);
+}
 
 const UPSTREAM_PROXY_TOOLTIP_CONTENT = (
   <div className="space-y-1.5 text-xs text-left leading-relaxed">
@@ -202,6 +213,19 @@ function validateRouteDraft(route: Profile, profiles: readonly Profile[]): Route
       baseUrl: "",
       apiKey: "",
       upstreamProxy: validateOutboundProxyUrl(route.upstreamProxy || ""),
+    };
+  }
+  if (routePluginOwner(route)) {
+    // 名称、短名称、协议与地址由插件声明，在此只读，不能因它们阻止保存；
+    // 后端也不要求插件线路填写 Key。只校验仍可编辑的上游代理。
+    return {
+      name: "",
+      shortName: "",
+      baseUrl: "",
+      apiKey: "",
+      upstreamProxy: isPluginTransportRoute(route)
+        ? ""
+        : validateOutboundProxyUrl(route.upstreamProxy || ""),
     };
   }
   const errors: RouteDraftErrors = {
@@ -346,9 +370,8 @@ function ModelSectionComponent({
   const [routeHeadersText, setRouteHeadersText] = useState("{}");
   const [headerDialogProfile, setHeaderDialogProfile] = useState<Profile | null>(null);
   const [headerError, setHeaderError] = useState("");
-  const [officialModelDraft, setOfficialModelDraft] = useState<string[]>([]);
-  const [officialModelContextDraft, setOfficialModelContextDraft] =
-    useState<Record<string, ModelContextConfig>>({});
+  // 线路编辑表单的容器。弹窗在嵌入态渲染于 ShadowRoot 内，校验后的聚焦要从这里查找输入框。
+  const routeEditorRef = useRef<HTMLDivElement>(null);
   const [officialAccounts, setOfficialAccounts] = useState<OfficialAccount[] | null>(null);
   const [accountUsages, setAccountUsages] = useState<Record<string, AccountUsageSnapshot | null>>({});
   const [failoverBrief, setFailoverBrief] = useState<OfficialAccountFailoverBrief>(EMPTY_FAILOVER_BRIEF);
@@ -364,8 +387,6 @@ function ModelSectionComponent({
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [officialRouteDraft, setOfficialRouteDraft] =
     useState<OfficialRouteSettingsDraft | null>(null);
-  const [officialDialogScope, setOfficialDialogScope] =
-    useState<OfficialRouteDialogScope | null>(null);
   // 「快速导入」粘贴面板与一次性状态；新建第三方线路时可用。
   const [routeImportOpen, setRouteImportOpen] = useState(false);
   const [routeImportText, setRouteImportText] = useState("");
@@ -411,7 +432,6 @@ function ModelSectionComponent({
     setRouteDialogOpen(false);
     setRouteDraft(null);
     setOfficialRouteDraft(null);
-    setOfficialDialogScope(null);
     setRouteApiKeyVisible(false);
     resetRouteImport();
   }, [resetRouteImport, routeConfigReadOnly]);
@@ -529,7 +549,6 @@ function ModelSectionComponent({
     },
     [config.profiles, nativeProfile, officialAccountAvailable, routeConfigReadOnly, pendingRouteToggle],
   );
-  const officialContexts = indexModelSettings(officialModelContextDraft);
   const officialDisplayNames = useMemo(
     () =>
       new Map(
@@ -547,10 +566,6 @@ function ModelSectionComponent({
         ...modelState.officialModels.map((model) => model.slug),
       ]),
     [modelState.officialModelIds, modelState.officialModels],
-  );
-  const officialModelDraftKeys = useMemo(
-    () => new Set(officialModelDraft.map(modelKey)),
-    [officialModelDraft],
   );
   const modelGroups = useMemo<RouteModelGroup[]>(
     () => {
@@ -613,24 +628,23 @@ function ModelSectionComponent({
     setRouteApiKeyVisible(false);
     setRouteHeadersText(JSON.stringify({}, null, 2));
     setHeaderError("");
-    setOfficialModelDraft([]);
-    setOfficialDialogScope(null);
     resetRouteImport();
     setRouteDialogOpen(true);
   };
-  const openRouteDialog = (
-    profile: Profile,
-    officialScope: OfficialRouteDialogScope | null = null,
-  ) => {
+  // 官方线路在这里调整连接与并发设置，模型列表由线路卡片上的同步入口维护。
+  const openRouteDialog = (profile: Profile) => {
     const official = profile.authMode === "officialAccount";
-    setRouteDraft({ ...profile, shortName: profile.shortName || fallbackRouteShortName(profile.name) });
+    // 插件托管线路的短名称属于插件声明，补默认值会被后端视为改动了线路结构。
+    setRouteDraft(routePluginOwner(profile)
+      ? { ...profile }
+      : { ...profile, shortName: profile.shortName || fallbackRouteShortName(profile.name) });
     setRouteValidationAttempted(false);
     setRouteApiKeyVisible(false);
     setRouteHeadersText(headersTextFromMap(profile.modelRequestHeaders));
     setHeaderError("");
     const routeAccount = official ? accountForRoute(profile) : null;
     setOfficialRouteDraft(
-      official && officialScope === "settings"
+      official
         ? {
             routeName: routeAccount?.routeName ?? profile.name,
             routeShortName: routeAccount?.routeShortName || profile.shortName || fallbackRouteShortName(profile.name),
@@ -640,22 +654,6 @@ function ModelSectionComponent({
           }
         : null,
     );
-    if (official && officialScope === "models") {
-      const providerId = routeProviderId(profile);
-      const configuredModels = modelSetting(config.selectedModelsByProvider, providerId) ?? [];
-      const catalogKeys = new Set(officialCatalog.map(modelKey));
-      const enabledModels = configuredModels.filter((model) => catalogKeys.has(modelKey(model)));
-      setOfficialModelDraft(
-        uniqueModelIds(enabledModels.length > 0 ? enabledModels : officialCatalog),
-      );
-      setOfficialModelContextDraft(
-        modelSetting(config.modelContextByProvider, providerId) ?? {},
-      );
-    } else {
-      setOfficialModelDraft([]);
-      setOfficialModelContextDraft({});
-    }
-    setOfficialDialogScope(official ? officialScope : null);
     resetRouteImport();
     setRouteDialogOpen(true);
   };
@@ -739,7 +737,8 @@ function ModelSectionComponent({
     setHeaderError("");
   };
   const saveHeaders = async () => {
-    if (!headerDialogProfile) return;
+    // 请求头属于插件声明的线路结构，插件托管线路只允许查看。
+    if (!headerDialogProfile || routePluginOwner(headerDialogProfile)) return;
     let modelRequestHeaders: Record<string, string>;
     try {
       modelRequestHeaders = parseHeadersText(routeHeadersText);
@@ -755,35 +754,31 @@ function ModelSectionComponent({
     setRouteApiKeyVisible((visible) => !visible);
   };
   const saveRouteDraft = async () => {
-    if (!routeDraft) return;
+    // 传输类插件线路没有可在此保存的字段。
+    if (!routeDraft || isPluginTransportRoute(routeDraft)) return;
+    const official = routeDraft.authMode === "officialAccount";
     let modelRequestHeaders: Record<string, string>;
-    try {
-      modelRequestHeaders = parseHeadersText(routeHeadersText);
-    } catch (error) {
-      setHeaderError((error as Error).message);
-      setRouteValidationAttempted(true);
-      return;
-    }
-    if (routeDraft.authMode === "officialAccount") {
-      if (officialDialogScope === "models") {
-        if (officialModelDraft.length === 0) return;
-      } else if (officialRouteDraftErrors && Object.values(officialRouteDraftErrors).some(Boolean)) {
+    if (routePluginOwner(routeDraft)) {
+      // 请求头由插件声明，原样带回；重新解析可能改写内容，让线路意外脱离插件。
+      modelRequestHeaders = routeDraft.modelRequestHeaders ?? {};
+    } else {
+      try {
+        modelRequestHeaders = parseHeadersText(routeHeadersText);
+      } catch (error) {
+        setHeaderError((error as Error).message);
         setRouteValidationAttempted(true);
-        requestAnimationFrame(() => {
-          const firstInvalid = document.querySelector<HTMLInputElement>(
-            ".official-route-editor [aria-invalid='true']",
-          );
-          firstInvalid?.focus();
-        });
         return;
       }
-    } else if (routeDraftHasErrors) {
+    }
+    const invalid = official
+      ? Boolean(officialRouteDraftErrors && Object.values(officialRouteDraftErrors).some(Boolean))
+      : routeDraftHasErrors;
+    if (invalid) {
       setRouteValidationAttempted(true);
       requestAnimationFrame(() => {
-        const firstInvalid = document.querySelector<HTMLInputElement>(
-          ".route-editor-form [aria-invalid='true']",
-        );
-        firstInvalid?.focus();
+        routeEditorRef.current
+          ?.querySelector<HTMLInputElement>("[aria-invalid='true']")
+          ?.focus();
       });
       return;
     }
@@ -793,22 +788,17 @@ function ModelSectionComponent({
     const currentOfficialModels = configuredOfficialModels.length > 0
       ? configuredOfficialModels
       : officialCatalog;
-    const savingOfficialSettings =
-      routeDraft.authMode === "officialAccount" && officialDialogScope === "settings";
-    // 同步入口只改模型，代理等设置保持现状，因此不传代理值。
-    const upstreamProxy = savingOfficialSettings
-      ? officialRouteDraft?.upstreamProxy ?? routeDraft.upstreamProxy ?? ""
-      : undefined;
-    const saved = routeDraft.authMode === "officialAccount"
+    const saved = official
       ? (onSaveOfficialRouteSettings
           ? await onSaveOfficialRouteSettings(
               routeDraft.id,
-              officialDialogScope === "models" ? officialModelDraft : currentOfficialModels,
+              currentOfficialModels,
               showAccountUsageInHeader,
               routeDraft.enabled !== false,
-              officialDialogScope === "models" ? officialModelContextDraft : undefined,
-              upstreamProxy,
-              savingOfficialSettings && accountId && officialRouteDraft
+              // 这里只保存连接设置；不带上下文更新，已有的模型预算保持不变。
+              undefined,
+              officialRouteDraft?.upstreamProxy ?? routeDraft.upstreamProxy ?? "",
+              accountId && officialRouteDraft
                 ? {
                     accountId,
                     routeName: officialRouteDraft.routeName.trim(),
@@ -821,12 +811,11 @@ function ModelSectionComponent({
           : true)
       : await onSaveRoute({ ...routeDraft, modelRequestHeaders });
     if (saved) {
-      if (routeDraft.authMode === "officialAccount") void refreshOfficialAccounts();
+      if (official) void refreshOfficialAccounts();
       resetRouteImport();
       setRouteDialogOpen(false);
       setRouteDraft(null);
       setOfficialRouteDraft(null);
-      setOfficialDialogScope(null);
     }
   };
 
@@ -852,6 +841,11 @@ function ModelSectionComponent({
     routeDraft.authMode !== "officialAccount" &&
     !config.profiles.some((profile) => profile.id === routeDraft.id),
   );
+  // 插件托管线路：结构字段只读；传输类线路连认证、代理与协议特性也由插件处理。
+  const draftPluginId = routePluginOwner(routeDraft);
+  const draftPluginManaged = draftPluginId !== "";
+  const draftPluginTransport = isPluginTransportRoute(routeDraft);
+  const headerDialogPluginId = routePluginOwner(headerDialogProfile);
 
   const preferredProfile =
     config.profiles.find((profile) => profile.id === config.activeProfileId) ??
@@ -1207,11 +1201,12 @@ function ModelSectionComponent({
           <div className={`route-manager${routeConfigReadOnly ? " route-manager-current" : ""}`}>
             <div className="route-catalog-pane">
               <div {...routePanelProps("accounts")} className="route-tab-pane route-tab-pane-accounts">
+              {/* 账号面板随整页激活，而不是只在本页签可见时：默认的线路表也要显示官方线路的剩余额度与冷却状态。 */}
               {!routeConfigReadOnly && (
                 <OfficialAccountsPanel
                   officialAccountAvailable={officialAccountAvailable}
                   isBusy={isBusy}
-                  active={active && !routeTabHidden("accounts")}
+                  active={active}
                   maskSensitive={maskSensitive}
                   popupContainer={popupContainer}
                   onAccountsLoaded={setOfficialAccounts}
@@ -1345,6 +1340,8 @@ function ModelSectionComponent({
                     && (draggedProfile.enabled === false) === disabled
                     && !isFilteringRoutes;
                   const officialLoginLabel = officialLoginLabelFor(routeAccount);
+                  const label = routeLabel(profile);
+                  const pluginId = routePluginOwner(profile);
                   const accountEmailText = displayedEmail(routeAccount) || (isOfficial ? "官方账号登录" : "");
                   const addressText = isOfficial ? accountEmailText : formatRouteAddress(profile.baseUrl, maskSensitive);
                   const addressFullTitle = isOfficial ? officialLoginLabel : (profile.baseUrl ? hideUrl(profile.baseUrl) : "待填写 URL");
@@ -1421,7 +1418,7 @@ function ModelSectionComponent({
                               className="route-item-drag-handle cursor-grab text-gray-400 dark:text-gray-400 hover:text-gray-600 active:cursor-grabbing disabled:cursor-default"
                               disabled={sortDisabled}
                               draggable={!sortDisabled}
-                              aria-label={`调整线路 ${profile.name} 的顺序`}
+                              aria-label={`调整线路 ${label} 的顺序`}
                               title={isFilteringRoutes ? "清除筛选后可调整顺序" : "在相同启用状态的线路间拖动排序，也可按上下方向键调整"}
                               onDragStart={(event) => {
                                 event.dataTransfer.setData("text/plain", profile.id);
@@ -1580,7 +1577,7 @@ function ModelSectionComponent({
                                 type="button"
                                 className={`route-model-count-btn${isExpanded ? " is-open" : ""}`}
                                 aria-expanded={isExpanded}
-                                aria-label={`${isExpanded ? "收起" : "查看"} ${profile.name} 的 ${modelCount} 个模型`}
+                                aria-label={`${isExpanded ? "收起" : "查看"} ${label} 的 ${modelCount} 个模型`}
                                 onClick={toggleExpand}
                               >
                                 <span>{modelCount}</span>
@@ -1590,7 +1587,7 @@ function ModelSectionComponent({
 
                             <div className="route-col-enabled">
                               <span
-                                title={disabled ? `点击启用线路「${profile.name}」` : `点击停用线路「${profile.name}」`}
+                                title={disabled ? `点击启用线路「${label}」` : `点击停用线路「${label}」`}
                                 className="provider-route-toggle-wrap"
                               >
                                 <Switch
@@ -1599,7 +1596,7 @@ function ModelSectionComponent({
                                   disabled={isBusy || dirty || pendingRouteToggle !== null}
                                   aria-busy={pendingRouteToggle?.id === profile.id}
                                   onCheckedChange={(checked) => void handleToggleRouteEnabled(profile, checked)}
-                                  aria-label={`${disabled ? "启用" : "停用"}线路 ${profile.name}`}
+                                  aria-label={`${disabled ? "启用" : "停用"}线路 ${label}`}
                                   className="route-status-switch"
                                 />
                               </span>
@@ -1617,8 +1614,8 @@ function ModelSectionComponent({
                                 setSyncingRouteId(profile.id);
                                 syncModels();
                               }}
-                              aria-label={`同步 ${profile.name} 模型`}
-                              title={`同步 ${profile.name} 模型`}
+                              aria-label={`同步 ${label} 模型`}
+                              title={`同步 ${label} 模型`}
                             >
                               <RefreshCw size={14} className={busy === "fetch-route-models" && (routeConfigReadOnly || syncingRouteId === profile.id) ? "animate-spin" : ""} aria-hidden="true" />
                             </Button>
@@ -1631,8 +1628,8 @@ function ModelSectionComponent({
                                 size="icon-sm"
                                 disabled={isBusy || dirty}
                                 onClick={() => openHeadersDialog(profile)}
-                                aria-label={`编辑线路 ${profile.name} 的请求头`}
-                                title="编辑上游请求头"
+                                aria-label={`${pluginId ? "查看" : "编辑"}线路 ${label} 的请求头`}
+                                title={pluginId ? "查看上游请求头（由插件管理）" : "编辑上游请求头"}
                               >
                                 <IconListDetails size={14} aria-hidden="true" />
                               </Button>
@@ -1641,10 +1638,9 @@ function ModelSectionComponent({
                                 color="primary"
                                 size="icon-sm"
                                 disabled={isBusy || dirty}
-                                onClick={() =>
-                                  openRouteDialog(profile, isOfficial ? "settings" : null)}
-                                aria-label={`编辑线路 ${profile.name}`}
-                                title={`编辑线路 ${profile.name}`}
+                                onClick={() => openRouteDialog(profile)}
+                                aria-label={`编辑线路 ${label}`}
+                                title={`编辑线路 ${label}`}
                               >
                                 <Edit size={14} aria-hidden="true" />
                               </Button>
@@ -1844,7 +1840,7 @@ function ModelSectionComponent({
                                       type="button"
                                       className="route-expand-link"
                                       disabled={isBusy || dirty}
-                                      onClick={() => openRouteDialog(profile, null)}
+                                      onClick={() => openRouteDialog(profile)}
                                     >
                                       编辑线路
                                     </button>
@@ -1877,7 +1873,7 @@ function ModelSectionComponent({
                                           className="route-status-switch"
                                           checked={profile.officialWebsockets ?? !profile.officialSiwc}
                                           disabled={isBusy || dirty}
-                                          aria-label={`线路 ${profile.name} WS 优先`}
+                                          aria-label={`线路 ${label} WS 优先`}
                                           onCheckedChange={(checked) => void onSaveRoute({
                                             ...profile,
                                             officialWebsockets: checked,
@@ -2120,7 +2116,6 @@ function ModelSectionComponent({
             if (!open) {
               setRouteDraft(null);
               setOfficialRouteDraft(null);
-              setOfficialDialogScope(null);
               setRouteApiKeyVisible(false);
               resetRouteImport();
             }
@@ -2142,13 +2137,16 @@ function ModelSectionComponent({
               <div className="route-editor-dialog-title-row">
                 <DialogTitle>
                   {routeDraft.authMode === "officialAccount"
-                    ? officialDialogScope === "models"
-                      ? "同步官方模型"
-                      : "编辑官方线路"
+                    ? "编辑官方线路"
                     : config.profiles.some((profile) => profile.id === routeDraft.id)
                       ? "编辑线路"
                       : "新增线路"}
                 </DialogTitle>
+                {draftPluginManaged && (
+                  <Badge variant="secondary" className="ml-auto shrink-0" title={`由插件 ${draftPluginId} 托管`}>
+                    插件托管
+                  </Badge>
+                )}
                 {isNewRouteDraft && (
                   <Button
                     size="xs"
@@ -2166,264 +2164,198 @@ function ModelSectionComponent({
               </div>
               <DialogDescription>
                 {routeDraft.authMode === "officialAccount"
-                  ? officialDialogScope === "models"
-                    ? draftOfficialAccount
-                      ? `当前官方账号：${draftOfficialAccountLabel}。未勾选的模型不会在模型目录和选择器中显示。`
-                      : "未勾选的模型不会在模型目录和选择器中显示。"
-                    : draftOfficialAccount
-                      ? `当前官方账号：${draftOfficialAccountLabel}。调整线路连接与并发设置，模型列表请使用线路卡片上的同步按钮。`
-                      : "调整线路连接与并发设置，模型列表请使用线路卡片上的同步按钮。"
-                  : "配置第三方服务的接入信息。保存后可在模型目录中同步模型。"}
+                  ? draftOfficialAccount
+                    ? `当前官方账号：${draftOfficialAccountLabel}。调整线路连接与并发设置，模型列表请使用线路卡片上的同步按钮。`
+                    : "调整线路连接与并发设置，模型列表请使用线路卡片上的同步按钮。"
+                  : draftPluginTransport
+                    ? `此线路由插件「${draftPluginId}」托管，连接、认证与协议都由插件处理，这里仅供查看；需要调整时请修改该插件的配置。`
+                    : draftPluginManaged
+                      ? `此线路由插件「${draftPluginId}」托管：短名称、线路名、协议、URL 与请求头由插件管理，在此只读；可以填写 Key、上游代理并调整协议特性。`
+                      : "配置第三方服务的接入信息。保存后可在模型目录中同步模型。"}
               </DialogDescription>
             </DialogHeader>
 
             {routeDraft.authMode === "officialAccount" ? (
-              <div className="official-route-editor">
-                {officialDialogScope !== "models" && (
-                  <>
-                    <div className="route-editor-row route-editor-row-names">
-                      <label className="route-field">
-                        <span>短名称 {REQUIRED_FIELD_MARKER}</span>
-                        <Input
-                          id="official-route-short-name-input"
-                          aria-label="短名称"
-                          required
-                          aria-required="true"
-                          error={Boolean(
-                            officialRouteDraftErrors?.shortName &&
-                            (routeValidationAttempted ||
-                              (officialRouteDraft?.routeShortName.length ?? 0) > 0),
-                          )}
-                          aria-errormessage={
-                            officialRouteDraftErrors?.shortName &&
-                            (routeValidationAttempted ||
-                              (officialRouteDraft?.routeShortName.length ?? 0) > 0)
-                              ? "official-route-short-name-error"
-                              : undefined
-                          }
-                          value={officialRouteDraft?.routeShortName ?? ""}
-                          disabled={isBusy || !draftOfficialAccount}
-                          placeholder="如：官1、主"
-                          maxLength={MAX_ROUTE_SHORT_NAME_CHARACTERS}
-                          onChange={(event) =>
-                            updateOfficialRouteDraft({ routeShortName: event.target.value })}
-                        />
-                        {officialRouteDraftErrors?.shortName &&
+              <div className="official-route-editor" ref={routeEditorRef}>
+                <div className="route-editor-row route-editor-row-names">
+                  <label className="route-field">
+                    <span>短名称 {REQUIRED_FIELD_MARKER}</span>
+                    <Input
+                      id="official-route-short-name-input"
+                      aria-label="短名称"
+                      required
+                      aria-required="true"
+                      error={Boolean(
+                        officialRouteDraftErrors?.shortName &&
                         (routeValidationAttempted ||
-                          (officialRouteDraft?.routeShortName.length ?? 0) > 0) ? (
-                          <small
-                            id="official-route-short-name-error"
-                            className="text-[var(--codey-red,#d70015)]"
-                            role="alert"
-                          >
-                            {officialRouteDraftErrors.shortName}
-                          </small>
-                        ) : null}
-                      </label>
-                      <label className="route-field">
-                        <span>线路名（可选）</span>
-                        <Input
-                          id="official-route-name-input"
-                          aria-label="线路名"
-                          maxLength={MAX_ROUTE_NAME_CHARACTERS}
-                          aria-invalid={Boolean(
-                            officialRouteDraftErrors?.routeName &&
-                            (routeValidationAttempted ||
-                              (officialRouteDraft?.routeName.length ?? 0) > 0),
-                          )}
-                          aria-describedby={
-                            officialRouteDraftErrors?.routeName &&
-                            (routeValidationAttempted ||
-                              (officialRouteDraft?.routeName.length ?? 0) > 0)
-                              ? "official-route-name-error"
-                              : undefined
-                          }
-                          value={officialRouteDraft?.routeName ?? ""}
-                          disabled={isBusy || !draftOfficialAccount}
-                          placeholder="留空仅显示短名称"
-                          onChange={(event) =>
-                            updateOfficialRouteDraft({ routeName: event.target.value })}
-                        />
-                        {officialRouteDraftErrors?.routeName &&
-                        (routeValidationAttempted ||
-                          (officialRouteDraft?.routeName.length ?? 0) > 0) ? (
-                          <small
-                            id="official-route-name-error"
-                            className="text-[var(--codey-red,#d70015)]"
-                            role="alert"
-                          >
-                            {officialRouteDraftErrors.routeName}
-                          </small>
-                        ) : !draftOfficialAccount ? (
-                          <small className="route-field-hint">
-                            未找到该线路对应的官方账号记录。
-                          </small>
-                        ) : null}
-                      </label>
-                    </div>
-
-                    <label className="route-field">
-                      <span>最高并发数</span>
-                      <Input
-                        id="official-route-max-concurrency-input"
-                        aria-label="最高并发数"
-                        type="text"
-                        inputMode="numeric"
-                        autoComplete="off"
-                        value={officialRouteDraft?.maxConcurrency ?? "0"}
-                        disabled={isBusy || !draftOfficialAccount}
-                        aria-invalid={Boolean(officialRouteDraftErrors?.maxConcurrency)}
-                        aria-describedby={officialRouteDraftErrors?.maxConcurrency
-                          ? "official-route-max-concurrency-error official-route-max-concurrency-hint"
-                          : "official-route-max-concurrency-hint"}
-                        onChange={(event) => updateOfficialRouteDraft({ maxConcurrency: event.target.value })}
-                      />
-                      {officialRouteDraftErrors?.maxConcurrency ? (
-                        <small id="official-route-max-concurrency-error" className="text-[var(--codey-red,#d70015)]" role="alert">
-                          {officialRouteDraftErrors.maxConcurrency}
-                        </small>
-                      ) : null}
-                      <small id="official-route-max-concurrency-hint" className="route-field-hint">
-                        0 表示不限制；达到上限后等待。降低上限不影响正在执行的请求。
-                      </small>
-                    </label>
-                    <label className="route-field">
-                      <span>网关地址（可选）</span>
-                      <Input
-                        id="official-route-base-url-input"
-                        aria-label="网关地址（可选）"
-                        aria-invalid={Boolean(officialRouteDraftErrors?.baseUrl)}
-                        aria-describedby={
-                          officialRouteDraftErrors?.baseUrl
-                            ? "official-route-base-url-error"
-                            : undefined
-                        }
-                        value={officialRouteDraft?.baseUrl ?? ""}
-                        disabled={isBusy || !draftOfficialAccount}
-                        placeholder="留空使用官方默认网关"
-                        onChange={(event) =>
-                          updateOfficialRouteDraft({ baseUrl: event.target.value })}
-                      />
-                      {officialRouteDraftErrors?.baseUrl ? (
-                        <small
-                          id="official-route-base-url-error"
-                          className="text-[var(--codey-red,#d70015)]"
-                          role="alert"
-                        >
-                          {officialRouteDraftErrors.baseUrl}
-                        </small>
-                      ) : (
-                        <small className="route-field-hint">
-                          默认 https://chatgpt.com/backend-api/codex
-                        </small>
+                          (officialRouteDraft?.routeShortName.length ?? 0) > 0),
                       )}
-                    </label>
+                      aria-errormessage={
+                        officialRouteDraftErrors?.shortName &&
+                        (routeValidationAttempted ||
+                          (officialRouteDraft?.routeShortName.length ?? 0) > 0)
+                          ? "official-route-short-name-error"
+                          : undefined
+                      }
+                      value={officialRouteDraft?.routeShortName ?? ""}
+                      disabled={isBusy || !draftOfficialAccount}
+                      placeholder="如：官1、主"
+                      maxLength={MAX_ROUTE_SHORT_NAME_CHARACTERS}
+                      onChange={(event) =>
+                        updateOfficialRouteDraft({ routeShortName: event.target.value })}
+                    />
+                    {officialRouteDraftErrors?.shortName &&
+                    (routeValidationAttempted ||
+                      (officialRouteDraft?.routeShortName.length ?? 0) > 0) ? (
+                      <small
+                        id="official-route-short-name-error"
+                        className="text-[var(--codey-red,#d70015)]"
+                        role="alert"
+                      >
+                        {officialRouteDraftErrors.shortName}
+                      </small>
+                    ) : null}
+                  </label>
+                  <label className="route-field">
+                    <span>线路名（可选）</span>
+                    <Input
+                      id="official-route-name-input"
+                      aria-label="线路名"
+                      maxLength={MAX_ROUTE_NAME_CHARACTERS}
+                      aria-invalid={Boolean(
+                        officialRouteDraftErrors?.routeName &&
+                        (routeValidationAttempted ||
+                          (officialRouteDraft?.routeName.length ?? 0) > 0),
+                      )}
+                      aria-describedby={
+                        officialRouteDraftErrors?.routeName &&
+                        (routeValidationAttempted ||
+                          (officialRouteDraft?.routeName.length ?? 0) > 0)
+                          ? "official-route-name-error"
+                          : undefined
+                      }
+                      value={officialRouteDraft?.routeName ?? ""}
+                      disabled={isBusy || !draftOfficialAccount}
+                      placeholder="留空仅显示短名称"
+                      onChange={(event) =>
+                        updateOfficialRouteDraft({ routeName: event.target.value })}
+                    />
+                    {officialRouteDraftErrors?.routeName &&
+                    (routeValidationAttempted ||
+                      (officialRouteDraft?.routeName.length ?? 0) > 0) ? (
+                      <small
+                        id="official-route-name-error"
+                        className="text-[var(--codey-red,#d70015)]"
+                        role="alert"
+                      >
+                        {officialRouteDraftErrors.routeName}
+                      </small>
+                    ) : !draftOfficialAccount ? (
+                      <small className="route-field-hint">
+                        未找到该线路对应的官方账号记录。
+                      </small>
+                    ) : null}
+                  </label>
+                </div>
 
-                    <label className="route-field">
-                      <span className="route-option-title-group">
-                        <span>上游代理（可选）</span>
-                        <Tooltip content={UPSTREAM_PROXY_TOOLTIP_CONTENT} asChild>
-                          <span
-                            className="route-option-info-trigger"
-                            tabIndex={0}
-                            aria-label="上游代理格式与提示"
-                            onClick={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                            }}
-                          >
-                            <IconHelpCircle size={13} aria-hidden="true" />
-                          </span>
-                        </Tooltip>
+                <label className="route-field">
+                  <span>最高并发数</span>
+                  <Input
+                    id="official-route-max-concurrency-input"
+                    aria-label="最高并发数"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="off"
+                    value={officialRouteDraft?.maxConcurrency ?? "0"}
+                    disabled={isBusy || !draftOfficialAccount}
+                    aria-invalid={Boolean(officialRouteDraftErrors?.maxConcurrency)}
+                    aria-describedby={officialRouteDraftErrors?.maxConcurrency
+                      ? "official-route-max-concurrency-error official-route-max-concurrency-hint"
+                      : "official-route-max-concurrency-hint"}
+                    onChange={(event) => updateOfficialRouteDraft({ maxConcurrency: event.target.value })}
+                  />
+                  {officialRouteDraftErrors?.maxConcurrency ? (
+                    <small id="official-route-max-concurrency-error" className="text-[var(--codey-red,#d70015)]" role="alert">
+                      {officialRouteDraftErrors.maxConcurrency}
+                    </small>
+                  ) : null}
+                  <small id="official-route-max-concurrency-hint" className="route-field-hint">
+                    0 表示不限制；达到上限后等待。降低上限不影响正在执行的请求。
+                  </small>
+                </label>
+                <label className="route-field">
+                  <span>网关地址（可选）</span>
+                  <Input
+                    id="official-route-base-url-input"
+                    aria-label="网关地址（可选）"
+                    aria-invalid={Boolean(officialRouteDraftErrors?.baseUrl)}
+                    aria-describedby={
+                      officialRouteDraftErrors?.baseUrl
+                        ? "official-route-base-url-error"
+                        : undefined
+                    }
+                    value={officialRouteDraft?.baseUrl ?? ""}
+                    disabled={isBusy || !draftOfficialAccount}
+                    placeholder="留空使用官方默认网关"
+                    onChange={(event) =>
+                      updateOfficialRouteDraft({ baseUrl: event.target.value })}
+                  />
+                  {officialRouteDraftErrors?.baseUrl ? (
+                    <small
+                      id="official-route-base-url-error"
+                      className="text-[var(--codey-red,#d70015)]"
+                      role="alert"
+                    >
+                      {officialRouteDraftErrors.baseUrl}
+                    </small>
+                  ) : (
+                    <small className="route-field-hint">
+                      默认 https://chatgpt.com/backend-api/codex
+                    </small>
+                  )}
+                </label>
+
+                <label className="route-field">
+                  <span className="route-option-title-group">
+                    <span>上游代理（可选）</span>
+                    <Tooltip content={UPSTREAM_PROXY_TOOLTIP_CONTENT} asChild>
+                      <span
+                        className="route-option-info-trigger"
+                        tabIndex={0}
+                        aria-label="上游代理格式与提示"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                        }}
+                      >
+                        <IconHelpCircle size={13} aria-hidden="true" />
                       </span>
-                      <Input
-                        id="official-route-proxy-input"
-                        aria-label="上游代理（可选）"
-                        aria-invalid={Boolean(officialRouteDraftErrors?.upstreamProxy)}
-                        aria-describedby={
-                          officialRouteDraftErrors?.upstreamProxy
-                            ? "official-route-proxy-error"
-                            : undefined
-                        }
-                        value={officialRouteDraft?.upstreamProxy ?? routeDraft.upstreamProxy ?? ""}
-                        disabled={isBusy}
-                        placeholder="留空使用系统代理"
-                        onChange={(event) =>
-                          updateOfficialRouteDraft({ upstreamProxy: event.target.value })}
-                      />
-                      {officialRouteDraftErrors?.upstreamProxy ? (
-                        <small id="official-route-proxy-error" className="text-[var(--codey-red,#d70015)]" role="alert">
-                          {officialRouteDraftErrors.upstreamProxy}
-                        </small>
-                      ) : null}
-                    </label>
-                  </>
-                )}
-
-                {officialDialogScope !== "settings" && (
-                  <>
-                    <div className="official-model-editor">
-                      <div className="official-model-editor-heading">
-                        <span>
-                          <strong>支持的模型</strong>
-                          <small>已启用 {officialModelDraft.length} 个，至少保留一个。</small>
-                        </span>
-                        <Badge variant="secondary">
-                          {officialModelDraft.length} / {officialCatalog.length}
-                        </Badge>
-                      </div>
-                      <div className="official-model-options">
-                        {officialCatalog.map((model) => {
-                          const checked = officialModelDraftKeys.has(modelKey(model));
-                          return (
-                            <div className="official-model-option" style={{ flexWrap: "wrap" }} key={model}>
-                              <Checkbox
-                                checked={checked}
-                                disabled={isBusy || (checked && officialModelDraft.length <= 1)}
-                                onCheckedChange={(nextChecked) => {
-                                  setOfficialModelDraft((current) =>
-                                    nextChecked === true
-                                      ? uniqueModelIds([...current, model])
-                                      : current.filter(
-                                          (candidate) => !modelIdsEqual(candidate, model),
-                                        ),
-                                  );
-                                }}
-                                aria-label={`${checked ? "停用" : "启用"}官方模型 ${model}`}
-                              />
-                              <span>
-                                <strong>
-                                  {officialDisplayNames.get(modelKey(model)) || model}
-                                </strong>
-                                <small>{model}</small>
-                              </span>
-                              {!routeConfigReadOnly && (
-                                <ModelSettingsFields
-                                  model={model}
-                                  disabled={isBusy}
-                                  policy={officialContexts.get(modelKey(model))}
-                                  onChange={(policy) => {
-                                    setOfficialModelContextDraft((current) => {
-                                      const next = Object.fromEntries(
-                                        Object.entries(current).filter(
-                                          ([candidate]) => !modelIdsEqual(candidate, model),
-                                        ),
-                                      );
-                                      return policy ? { ...next, [model]: policy } : next;
-                                    });
-                                  }}
-                                />
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  </>
-                )}
+                    </Tooltip>
+                  </span>
+                  <Input
+                    id="official-route-proxy-input"
+                    aria-label="上游代理（可选）"
+                    aria-invalid={Boolean(officialRouteDraftErrors?.upstreamProxy)}
+                    aria-describedby={
+                      officialRouteDraftErrors?.upstreamProxy
+                        ? "official-route-proxy-error"
+                        : undefined
+                    }
+                    value={officialRouteDraft?.upstreamProxy ?? routeDraft.upstreamProxy ?? ""}
+                    disabled={isBusy}
+                    placeholder="留空使用系统代理"
+                    onChange={(event) =>
+                      updateOfficialRouteDraft({ upstreamProxy: event.target.value })}
+                  />
+                  {officialRouteDraftErrors?.upstreamProxy ? (
+                    <small id="official-route-proxy-error" className="text-[var(--codey-red,#d70015)]" role="alert">
+                      {officialRouteDraftErrors.upstreamProxy}
+                    </small>
+                  ) : null}
+                </label>
               </div>
             ) : (
-              <div className="route-editor-form">
+              <div className="route-editor-form" ref={routeEditorRef}>
                 {isNewRouteDraft && routeImportOpen && (
                   <div className="route-import-panel">
                     <label className="route-field">
@@ -2483,7 +2415,7 @@ function ModelSectionComponent({
                           : undefined
                       }
                       value={routeDraft.shortName}
-                      disabled={isBusy}
+                      disabled={isBusy || draftPluginManaged}
                       placeholder="如：主、备"
                       maxLength={MAX_ROUTE_SHORT_NAME_CHARACTERS}
                       onChange={(event) =>
@@ -2517,7 +2449,7 @@ function ModelSectionComponent({
                           : undefined
                       }
                       value={routeDraft.name}
-                      disabled={isBusy}
+                      disabled={isBusy || draftPluginManaged}
                       placeholder="留空仅显示短名称"
                       onChange={(event) => updateRouteDraft({ name: event.target.value })}
                     />
@@ -2537,7 +2469,7 @@ function ModelSectionComponent({
                     aria-labelledby="route-protocol-label"
                     aria-required={true}
                     value={routeDraft.upstreamProtocol}
-                    disabled={isBusy}
+                    disabled={isBusy || draftPluginManaged}
                     onChange={(value) => {
                       if (value == null) return;
                       const upstreamProtocol = value as Profile["upstreamProtocol"];
@@ -2562,7 +2494,8 @@ function ModelSectionComponent({
                 </div>
 
 
-                {routeDraft.upstreamProtocol === "openaiResponses" && (
+                {/* 传输类插件线路的协议特性由插件处理，后端也会忽略这里的开关。 */}
+                {routeDraft.upstreamProtocol === "openaiResponses" && !draftPluginTransport && (
                   <div className="route-field route-editor-span-all">
                     <div className="route-protocol-section-header">
                       <span className="route-protocol-section-title">
@@ -2720,7 +2653,7 @@ function ModelSectionComponent({
                         : undefined
                     }
                     value={routeDraft.baseUrl}
-                    disabled={isBusy}
+                    disabled={isBusy || draftPluginManaged}
                     placeholder={
                       routeDraft.upstreamProtocol === "anthropicMessages"
                         ? "https://api.anthropic.com"
@@ -2737,12 +2670,17 @@ function ModelSectionComponent({
                 </label>
 
                 <label className="route-field">
-                  <span>Key {REQUIRED_FIELD_MARKER}</span>
+                  {/* 后端不要求插件线路填写 Key；传输类线路的认证由插件处理，填写了也会被清空。 */}
+                  <span>
+                    {draftPluginTransport
+                      ? "Key"
+                      : draftPluginManaged ? "Key（可选）" : <>Key {REQUIRED_FIELD_MARKER}</>}
+                  </span>
                   <PasswordInput
                     id="route-key-input"
                     aria-label="Key"
-                    required={!routeDraft.apiKeyConfigured}
-                    aria-required={!routeDraft.apiKeyConfigured}
+                    required={!draftPluginManaged && !routeDraft.apiKeyConfigured}
+                    aria-required={!draftPluginManaged && !routeDraft.apiKeyConfigured}
                     aria-invalid={Boolean(
                       routeValidationAttempted && routeDraftErrors?.apiKey,
                     )}
@@ -2755,13 +2693,15 @@ function ModelSectionComponent({
                     visibility={routeApiKeyVisible}
                     onVisibilityChange={toggleRouteApiKeyVisibility}
                     value={routeDraft.apiKey}
-                    disabled={isBusy}
+                    disabled={isBusy || draftPluginTransport}
                     placeholder={
-                      routeDraft.apiKeyConfigured
-                        ? "已保存（输入新 Key 替换）"
-                        : routeDraft.upstreamProtocol === "anthropicMessages"
-                          ? "sk-ant-..."
-                          : "sk-..."
+                      draftPluginTransport
+                        ? "由插件处理认证，无需填写"
+                        : routeDraft.apiKeyConfigured
+                          ? "已保存（输入新 Key 替换）"
+                          : routeDraft.upstreamProtocol === "anthropicMessages"
+                            ? "sk-ant-..."
+                            : "sk-..."
                     }
                     onChange={(event) => {
                       updateRouteDraft({ apiKey: event.target.value });
@@ -2805,8 +2745,8 @@ function ModelSectionComponent({
                         : undefined
                     }
                     value={routeDraft.upstreamProxy || ""}
-                    disabled={isBusy}
-                    placeholder="留空使用系统代理"
+                    disabled={isBusy || draftPluginTransport}
+                    placeholder={draftPluginTransport ? "插件传输不支持线路代理" : "留空使用系统代理"}
                     onChange={(event) =>
                       updateRouteDraft({ upstreamProxy: event.target.value })}
                   />
@@ -2824,32 +2764,32 @@ function ModelSectionComponent({
             <DialogFooter className="route-editor-footer">
               <Button
                 variant="outline"
+                className={draftPluginTransport ? "ml-auto" : undefined}
                 disabled={isBusy}
                 onClick={() => {
                   setRouteDialogOpen(false);
                   setRouteDraft(null);
                   setOfficialRouteDraft(null);
-                  setOfficialDialogScope(null);
                   setRouteValidationAttempted(false);
                   setRouteApiKeyVisible(false);
                   resetRouteImport();
                 }}
               >
-                取消
+                {draftPluginTransport ? "关闭" : "取消"}
               </Button>
-              <Button
-                disabled={isBusy || (
-                  routeDraft.authMode === "officialAccount"
-                    ? officialDialogScope === "models" && officialModelDraft.length === 0
-                    : routeValidationAttempted && routeDraftHasErrors
-                )}
-                onClick={() => void saveRouteDraft()}
-              >
-                <Check aria-hidden="true" />
-                {routeDraft.authMode === "officialAccount" && officialDialogScope === "models"
-                  ? "保存模型"
-                  : "保存线路"}
-              </Button>
+              {!draftPluginTransport && (
+                <Button
+                  disabled={isBusy || (
+                    routeDraft.authMode !== "officialAccount" &&
+                    routeValidationAttempted &&
+                    routeDraftHasErrors
+                  )}
+                  onClick={() => void saveRouteDraft()}
+                >
+                  <Check aria-hidden="true" />
+                  保存线路
+                </Button>
+              )}
             </DialogFooter>
           </DialogContent>
         )}
@@ -2858,8 +2798,12 @@ function ModelSectionComponent({
         {headerDialogProfile && (
           <DialogContent className="route-editor-dialog" container={popupContainer ?? undefined}>
             <DialogHeader>
-              <DialogTitle>编辑上游请求头</DialogTitle>
-              <DialogDescription>{headerDialogProfile.name} 的 Codey → 上游请求头，使用 JSON 对象表示；null 或空字符串删除普通请求头，认证和协议必需请求头受保护。</DialogDescription>
+              <DialogTitle>{headerDialogPluginId ? "查看上游请求头" : "编辑上游请求头"}</DialogTitle>
+              <DialogDescription>
+                {headerDialogPluginId
+                  ? `${routeLabel(headerDialogProfile)} 的 Codey → 上游请求头由插件「${headerDialogPluginId}」管理，在此只读；需要调整时请修改该插件的配置。`
+                  : `${routeLabel(headerDialogProfile)} 的 Codey → 上游请求头，使用 JSON 对象表示；null 或空字符串删除普通请求头，认证和协议必需请求头受保护。`}
+              </DialogDescription>
             </DialogHeader>
             <label className="route-field mt-3">
               <span>请求头（JSON）</span>
@@ -2870,6 +2814,7 @@ function ModelSectionComponent({
                 error={Boolean(headerError)}
                 value={routeHeadersText}
                 disabled={isBusy}
+                readOnly={Boolean(headerDialogPluginId)}
                 rows={10}
                 spellCheck={false}
                 className="min-h-48 resize-y font-mono text-xs leading-relaxed"
@@ -2879,8 +2824,17 @@ function ModelSectionComponent({
               {headerError && <small id="request-headers-error" className="text-[var(--codey-red,#d70015)]" role="alert">{headerError}</small>}
             </label>
             <DialogFooter className="route-editor-footer">
-              <Button variant="outline" disabled={isBusy} onClick={() => setHeaderDialogProfile(null)}>取消</Button>
-              <Button disabled={isBusy} onClick={() => void saveHeaders()}><Check aria-hidden="true" />保存请求头</Button>
+              <Button
+                variant="outline"
+                className={headerDialogPluginId ? "ml-auto" : undefined}
+                disabled={isBusy}
+                onClick={() => setHeaderDialogProfile(null)}
+              >
+                {headerDialogPluginId ? "关闭" : "取消"}
+              </Button>
+              {!headerDialogPluginId && (
+                <Button disabled={isBusy} onClick={() => void saveHeaders()}><Check aria-hidden="true" />保存请求头</Button>
+              )}
             </DialogFooter>
           </DialogContent>
         )}

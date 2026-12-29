@@ -98,18 +98,18 @@ fn bridge_health_check_script_uses_real_backend_round_trip() {
 
 #[test]
 fn bridge_result_expressions_json_escape_inputs() {
-    let resolve = bridge::resolve_bridge_expression("request\"1", &json!({"status": "ok"}))
+    let resolve = bridge::resolve_bridge_expression("doc", "request\"1", &json!({"status": "ok"}))
         .expect("resolve expression should build");
-    let reject = bridge::reject_bridge_expression("request\"1", "bad \"value\"")
+    let reject = bridge::reject_bridge_expression("doc", "request\"1", "bad \"value\"")
         .expect("reject expression should build");
 
     assert_eq!(
         resolve,
-        r#"window.__codexSessionDeleteResolve("request\"1", {"status":"ok"})"#
+        r#"window.__codexSessionDeleteResolve("doc", "request\"1", {"status":"ok"})"#
     );
     assert_eq!(
         reject,
-        r#"window.__codexSessionDeleteReject("request\"1", "bad \"value\"")"#
+        r#"window.__codexSessionDeleteReject("doc", "request\"1", "bad \"value\"")"#
     );
 }
 
@@ -522,18 +522,17 @@ async fn install_bridge_routes_binding_while_waiting_for_command_response() {
         let evaluate = recv_json(&mut socket).await;
         assert_eq!(evaluate["id"], 7);
         assert_eq!(evaluate["method"], "Runtime.evaluate");
+        let token = announce_document(&mut socket, &evaluate).await;
         send_json(
             &mut socket,
-            json!({
-                "method": "Runtime.bindingCalled",
-                "params": {
-                    "payload": serde_json::to_string(&json!({
-                        "id": "request-1",
-                        "path": "delete",
-                        "payload": { "target": "session" },
-                    })).unwrap(),
-                },
-            }),
+            binding_event(
+                &token,
+                json!({
+                    "id": "request-1",
+                    "path": "delete",
+                    "payload": { "target": "session" },
+                }),
+            ),
         )
         .await;
         send_json(&mut socket, json!({ "id": 7, "result": {} })).await;
@@ -932,11 +931,7 @@ async fn install_bridge_rejects_javascript_exceptions_and_closes_failed_sessions
 #[tokio::test]
 async fn install_bridge_returns_after_installing_and_keeps_message_pump_alive() {
     let (url, request_rx) = spawn_cdp_server(|mut socket| async move {
-        for expected_id in 1..=7 {
-            let command = recv_json(&mut socket).await;
-            assert_eq!(command["id"], expected_id);
-            send_json(&mut socket, json!({ "id": expected_id, "result": {} })).await;
-        }
+        let token = finish_bridge_install(&mut socket).await;
 
         let add_script = recv_json(&mut socket).await;
         assert_eq!(
@@ -955,16 +950,14 @@ async fn install_bridge_returns_after_installing_and_keeps_message_pump_alive() 
 
         send_json(
             &mut socket,
-            json!({
-                "method": "Runtime.bindingCalled",
-                "params": {
-                    "payload": serde_json::to_string(&json!({
-                        "id": "after-return",
-                        "path": "status",
-                        "payload": {},
-                    })).unwrap(),
-                },
-            }),
+            binding_event(
+                &token,
+                json!({
+                    "id": "after-return",
+                    "path": "status",
+                    "payload": {},
+                }),
+            ),
         )
         .await;
 
@@ -1049,17 +1042,22 @@ async fn only_the_current_bridge_session_routes_a_binding_call() {
         let (mut new_socket, new_token) = accept_installed_bridge(&listener).await;
         assert_ne!(old_token, new_token);
 
-        let binding_call = json!({
-            "method": "Runtime.bindingCalled",
-            "params": {
-                "payload": serde_json::to_string(&json!({
-                    "id": "handoff-request",
-                    "path": "/backend/status",
-                    "payload": {},
-                    "bridgeSession": new_token,
-                })).unwrap(),
-            },
-        });
+        send_json(
+            &mut old_socket,
+            binding_event(&old_token, json!({"type":"document"})),
+        )
+        .await;
+        send_json(
+            &mut new_socket,
+            binding_event(&new_token, json!({"type":"document"})),
+        )
+        .await;
+        let binding_call = binding_event(
+            &new_token,
+            json!({
+                "id":"handoff-request", "path":"/backend/status", "payload":{}
+            }),
+        );
         send_json(&mut old_socket, binding_call.clone()).await;
         send_json(&mut new_socket, binding_call).await;
 
@@ -1144,13 +1142,9 @@ async fn install_bridge_command_error_mentions_method_and_id() {
 }
 
 #[tokio::test]
-async fn install_bridge_rejects_bad_payload_with_id_and_continues_after_unparseable_payload() {
+async fn install_bridge_drops_unauthenticated_malformed_payloads_and_continues() {
     let (url, request_rx) = spawn_cdp_server(|mut socket| async move {
-        for expected_id in 1..=7 {
-            let command = recv_json(&mut socket).await;
-            assert_eq!(command["id"], expected_id);
-            send_json(&mut socket, json!({ "id": expected_id, "result": {} })).await;
-        }
+        let token = finish_bridge_install(&mut socket).await;
 
         send_json(
             &mut socket,
@@ -1170,33 +1164,16 @@ async fn install_bridge_rejects_bad_payload_with_id_and_continues_after_unparsea
         .await;
         send_json(
             &mut socket,
-            json!({
-                "method": "Runtime.bindingCalled",
-                "params": {
-                    "payload": serde_json::to_string(&json!({
-                        "id": "ok-1",
-                        "path": "delete",
-                        "payload": {},
-                    })).unwrap(),
-                },
-            }),
+            binding_event(
+                &token,
+                json!({
+                    "id": "ok-1",
+                    "path": "delete",
+                    "payload": {},
+                }),
+            ),
         )
         .await;
-
-        let reject = recv_json(&mut socket).await;
-        assert!(
-            reject["params"]["expression"]
-                .as_str()
-                .expect("expression should be string")
-                .contains("__codexSessionDeleteReject")
-        );
-        assert!(
-            reject["params"]["expression"]
-                .as_str()
-                .expect("expression should be string")
-                .contains("bad-1")
-        );
-        send_json(&mut socket, json!({ "id": reject["id"], "result": {} })).await;
 
         let resolve = recv_json(&mut socket).await;
         assert!(
@@ -1232,25 +1209,19 @@ async fn install_bridge_rejects_bad_payload_with_id_and_continues_after_unparsea
 #[tokio::test]
 async fn install_bridge_queues_consecutive_bindings_without_recursive_dispatch() {
     let (url, request_rx) = spawn_cdp_server(|mut socket| async move {
-        for expected_id in 1..=7 {
-            let command = recv_json(&mut socket).await;
-            assert_eq!(command["id"], expected_id);
-            send_json(&mut socket, json!({ "id": expected_id, "result": {} })).await;
-        }
+        let token = finish_bridge_install(&mut socket).await;
 
         for request_id in ["first", "second", "third"] {
             send_json(
                 &mut socket,
-                json!({
-                    "method": "Runtime.bindingCalled",
-                    "params": {
-                        "payload": serde_json::to_string(&json!({
-                            "id": request_id,
-                            "path": "delete",
-                            "payload": { "request": request_id },
-                        })).unwrap(),
-                    },
-                }),
+                binding_event(
+                    &token,
+                    json!({
+                        "id": request_id,
+                        "path": "delete",
+                        "payload": { "request": request_id },
+                    }),
+                ),
             )
             .await;
         }
@@ -1294,24 +1265,18 @@ async fn install_bridge_queues_consecutive_bindings_without_recursive_dispatch()
 #[tokio::test]
 async fn install_bridge_does_not_wait_for_resolve_runtime_evaluate_ack() {
     let (url, request_rx) = spawn_cdp_server(|mut socket| async move {
-        for expected_id in 1..=7 {
-            let command = recv_json(&mut socket).await;
-            assert_eq!(command["id"], expected_id);
-            send_json(&mut socket, json!({ "id": expected_id, "result": {} })).await;
-        }
+        let token = finish_bridge_install(&mut socket).await;
 
         send_json(
             &mut socket,
-            json!({
-                "method": "Runtime.bindingCalled",
-                "params": {
-                    "payload": serde_json::to_string(&json!({
-                        "id": "first",
-                        "path": "/backend/status",
-                        "payload": {},
-                    })).unwrap(),
-                },
-            }),
+            binding_event(
+                &token,
+                json!({
+                    "id": "first",
+                    "path": "/backend/status",
+                    "payload": {},
+                }),
+            ),
         )
         .await;
         let first_resolve = recv_json(&mut socket).await;
@@ -1320,16 +1285,14 @@ async fn install_bridge_does_not_wait_for_resolve_runtime_evaluate_ack() {
 
         send_json(
             &mut socket,
-            json!({
-                "method": "Runtime.bindingCalled",
-                "params": {
-                    "payload": serde_json::to_string(&json!({
-                        "id": "second",
-                        "path": "/backend/status",
-                        "payload": {},
-                    })).unwrap(),
-                },
-            }),
+            binding_event(
+                &token,
+                json!({
+                    "id": "second",
+                    "path": "/backend/status",
+                    "payload": {},
+                }),
+            ),
         )
         .await;
         let second_resolve =
@@ -1367,11 +1330,7 @@ async fn bridge_read_routes_bypass_a_slow_serial_handler() {
     let release_slow_handler = Arc::new(tokio::sync::Notify::new());
     let server_release = Arc::clone(&release_slow_handler);
     let (url, request_rx) = spawn_cdp_server(move |mut socket| async move {
-        for expected_id in 1..=7 {
-            let command = recv_json(&mut socket).await;
-            assert_eq!(command["id"], expected_id);
-            send_json(&mut socket, json!({ "id": expected_id, "result": {} })).await;
-        }
+        let token = finish_bridge_install(&mut socket).await;
 
         for (id, path) in [
             ("slow", "/api/fetch_current_provider_models"),
@@ -1382,25 +1341,25 @@ async fn bridge_read_routes_bypass_a_slow_serial_handler() {
             ("fast-compaction", "/session/portable-compaction/status"),
             ("fast-overlay", "/internal/codey/settings-overlay/load"),
             ("fast-tools", "/internal/codey/session-tools/load"),
+            ("fast-progress", "/api/get_storage_cleanup_scan_progress"),
+            ("fast-cancel", "/api/cancel_storage_cleanup_scan"),
         ] {
             send_json(
                 &mut socket,
-                json!({
-                    "method": "Runtime.bindingCalled",
-                    "params": {
-                        "payload": serde_json::to_string(&json!({
-                            "id": id,
-                            "path": path,
-                            "payload": {},
-                        })).unwrap(),
-                    },
-                }),
+                binding_event(
+                    &token,
+                    json!({
+                        "id": id,
+                        "path": path,
+                        "payload": {},
+                    }),
+                ),
             )
             .await;
         }
 
         let mut fast_seen = Vec::new();
-        for _ in 0..7 {
+        for _ in 0..9 {
             let reply = tokio::time::timeout(Duration::from_secs(1), async {
                 recv_json(&mut socket).await
             })
@@ -1427,6 +1386,8 @@ async fn bridge_read_routes_bypass_a_slow_serial_handler() {
             "fast-compaction",
             "fast-overlay",
             "fast-tools",
+            "fast-progress",
+            "fast-cancel",
         ] {
             assert!(
                 fast_seen.iter().any(|expr| expr.contains(id)),
@@ -1493,6 +1454,35 @@ async fn accept_installed_bridge(listener: &TcpListener) -> (TestSocket, String)
     assert_eq!(evaluate["method"], "Runtime.evaluate");
     send_json(&mut socket, json!({ "id": 7, "result": {} })).await;
     (socket, session_token)
+}
+
+const TEST_DOC: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn binding_event(token: &str, mut call: serde_json::Value) -> serde_json::Value {
+    call["sessionId"] = token.into();
+    call["docId"] = TEST_DOC.into();
+    json!({"method":"Runtime.bindingCalled", "params":{
+        "name":BRIDGE_BINDING_NAME, "executionContextId":7, "payload":call.to_string()
+    }})
+}
+
+async fn announce_document(socket: &mut TestSocket, evaluate: &serde_json::Value) -> String {
+    let token = bridge_session_token(evaluate["params"]["expression"].as_str().unwrap());
+    send_json(socket, binding_event(&token, json!({"type":"document"}))).await;
+    token
+}
+
+async fn finish_bridge_install(socket: &mut TestSocket) -> String {
+    for expected_id in 1..=6 {
+        let command = recv_json(socket).await;
+        assert_eq!(command["id"], expected_id);
+        send_json(socket, json!({"id":expected_id,"result":{}})).await;
+    }
+    let evaluate = recv_json(socket).await;
+    assert_eq!(evaluate["id"], 7);
+    let token = announce_document(socket, &evaluate).await;
+    send_json(socket, json!({"id":7,"result":{}})).await;
+    token
 }
 
 fn bridge_session_token(script: &str) -> String {

@@ -27,7 +27,7 @@ import {
 } from "@tabler/icons-react";
 
 import type { Config, OfficialAccount, Profile } from "./App.types";
-import { invoke } from "./api";
+import { CodeyHttpError, invoke } from "./api";
 import { listOfficialAccounts } from "./officialAccountsRequests";
 import { FIRST_CONTENT_LIMITS_MS, TOTAL_DURATION_LIMITS_MS, latencyTone } from "./requestLogLatency";
 import { loadRequestLogModels, type ModelPage } from "./requestLogModels";
@@ -162,9 +162,18 @@ type ClearRouteRequestLogsResult = {
 };
 
 type ActionNotice = {
-  tone: "success" | "error";
+  tone: "success" | "error" | "readonly";
   text: string;
 };
+
+const READ_ONLY_CLEAR_NOTICE =
+  "此页面使用只读访问，不能删除请求日志。请在 Codey 设置控制台的「存储清理」中清理；查询、筛选与详情不受影响。";
+
+// 浏览器日志页拿到的是只读令牌，后端以 403 拒绝删除等写操作。
+function isReadOnlyRejection(error: unknown) {
+  return error instanceof CodeyHttpError &&
+    (error.status === 403 || error.code === "request_log_read_only");
+}
 
 export type RequestLogCatalog = {
   officialAccountAvailable: boolean;
@@ -1600,6 +1609,8 @@ export function RequestLogDialog({
   const [error, setError] = useState("");
   const [clearConfirmationOpened, setClearConfirmationOpened] = useState(false);
   const [clearing, setClearing] = useState(false);
+  // 删除被只读令牌拒绝后停用入口，避免再次走完确认流程才得知不可用。
+  const [clearReadOnly, setClearReadOnly] = useState(false);
   const [actionNotice, setActionNotice] = useState<ActionNotice | null>(null);
   const [copyToastStore] = useState(createCopyToastStore);
   const [selectedItem, setSelectedItem] = useState<RouteRequestLogItem | null>(null);
@@ -1888,10 +1899,15 @@ export function RequestLogDialog({
           : "当前没有需要删除的历史请求日志。",
       });
     } catch (nextError) {
-      setActionNotice({
-        tone: "error",
-        text: errorText(nextError),
-      });
+      if (isReadOnlyRejection(nextError)) {
+        setClearReadOnly(true);
+        setActionNotice({ tone: "readonly", text: READ_ONLY_CLEAR_NOTICE });
+      } else {
+        setActionNotice({
+          tone: "error",
+          text: errorText(nextError),
+        });
+      }
       setClearConfirmationOpened(false);
     } finally {
       clearInFlight.current = false;
@@ -2030,7 +2046,8 @@ export function RequestLogDialog({
       <div className="request-log-page">
         <RequestLogHeader
           health={stats?.recordingHealth} range={timeRangeFilter} from={customFromFilter} to={customToFilter}
-          loading={loading} clearing={clearing} actionNotice={actionNotice} statsError={statsError}
+          loading={loading} clearing={clearing} clearReadOnly={clearReadOnly}
+          actionNotice={actionNotice} statsError={statsError}
           onRefresh={onRefresh} onOpenClear={onOpenClear} onDismissNotice={onDismissNotice}
         />
         <RequestLogSummary stats={stats} statsLoading={statsStale || statsLoading} />
@@ -2119,7 +2136,7 @@ export function RequestLogDialog({
 }
 
 const RequestLogHeader = memo(function RequestLogHeader({
-  health, range, from, to, loading, clearing, actionNotice, statsError, onRefresh, onOpenClear, onDismissNotice,
+  health, range, from, to, loading, clearing, clearReadOnly, actionNotice, statsError, onRefresh, onOpenClear, onDismissNotice,
 }: {
   health: LogAnalytics["recordingHealth"];
   range: LogFilterControl;
@@ -2127,6 +2144,7 @@ const RequestLogHeader = memo(function RequestLogHeader({
   to: LogFilterControl;
   loading: boolean;
   clearing: boolean;
+  clearReadOnly: boolean;
   actionNotice: ActionNotice | null;
   statsError: string;
   onRefresh: () => void;
@@ -2209,7 +2227,8 @@ const RequestLogHeader = memo(function RequestLogHeader({
           </Button>
           <Button
             variant="destructive-light"
-            disabled={loading || clearing}
+            disabled={loading || clearing || clearReadOnly}
+            title={clearReadOnly ? READ_ONLY_CLEAR_NOTICE : undefined}
             onClick={onOpenClear}
           >
             <IconTrash aria-hidden="true" />
@@ -2219,10 +2238,12 @@ const RequestLogHeader = memo(function RequestLogHeader({
       </header>
 
       {actionNotice ? (
-        <Alert status={actionNotice.tone === "success" ? "success" : "danger"}>
+        <Alert status={actionNotice.tone === "success" ? "success" : actionNotice.tone === "readonly" ? "warning" : "danger"}>
           <Alert.Indicator />
           <Alert.Content>
-            <Alert.Title>{actionNotice.tone === "success" ? "删除成功" : "删除失败"}</Alert.Title>
+            <Alert.Title>
+              {actionNotice.tone === "success" ? "删除成功" : actionNotice.tone === "readonly" ? "只读访问" : "删除失败"}
+            </Alert.Title>
             <Alert.Description>{actionNotice.text}</Alert.Description>
           </Alert.Content>
           <CloseButton aria-label="关闭提示" onPress={onDismissNotice} />

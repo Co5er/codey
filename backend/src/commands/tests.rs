@@ -607,7 +607,7 @@ async fn session_metadata_cache_operations_are_serialized_in_blocking_workers() 
 }
 
 #[test]
-fn renderer_settings_keep_editable_credentials_but_clear_clawbot_tokens() {
+fn renderer_settings_redact_secrets_and_preserve_them_on_round_trip() {
     let mut config = CodeyConfig::default();
     config.profiles[0].api_key = "renderer-secret".to_string();
     config.prompt_optimization.api_key = "optimizer-secret".to_string();
@@ -648,56 +648,50 @@ fn renderer_settings_keep_editable_credentials_but_clear_clawbot_tokens() {
         ..NotificationChannelConfig::default()
     });
 
+    for channel in &mut config.webhook.channels {
+        channel.get_updates_buf = format!("{}-cursor-secret", channel.id);
+    }
+    config.user_scripts.push("legacy-secret".into());
+    config.webhook.normalize();
     let public = serde_json::to_value(redacted_config(&config)).unwrap();
-
-    assert_eq!(public["profiles"][0]["apiKey"], "renderer-secret");
+    assert!(!public.to_string().contains("-secret"));
+    assert_eq!(public["profiles"][0]["apiKey"], "");
     assert_eq!(public["profiles"][0]["apiKeyConfigured"], true);
-    assert_eq!(public["promptOptimization"]["apiKey"], "optimizer-secret");
+    assert_eq!(public["promptOptimization"]["apiKey"], "");
     assert_eq!(public["promptOptimization"]["apiKeyConfigured"], true);
     assert!(public["profiles"][0].get("clearApiKey").is_none());
     assert_eq!(public["hideFullAccessWarning"], true);
-    assert!(public["webhook"].get("url").is_none());
-    assert_eq!(
-        public["webhook"]["channels"][0]["url"],
-        config.webhook.channels[0].url
-    );
-    assert_eq!(public["webhook"]["channels"][0]["urlConfigured"], true);
-    assert_eq!(
-        public["webhook"]["channels"][1]["botToken"],
-        "telegram-secret"
-    );
-    assert_eq!(public["webhook"]["channels"][1]["chatId"], "-100123");
-    assert_eq!(public["webhook"]["channels"][3]["chatId"], "user@im.wechat");
-    assert_eq!(public["webhook"]["channels"][1]["botTokenConfigured"], true);
-    assert_eq!(
-        public["webhook"]["channels"][2]["url"],
-        config.webhook.channels[2].url
-    );
-    assert_eq!(public["webhook"]["channels"][2]["urlConfigured"], true);
-    assert_eq!(public["webhook"]["channels"][3]["botToken"], "");
-    assert_eq!(public["webhook"]["channels"][3]["botTokenConfigured"], true);
-    assert_eq!(public["webhook"]["channels"][3]["contextToken"], "");
-    assert_eq!(
-        public["webhook"]["channels"][3]["contextTokenConfigured"],
-        true
-    );
-    assert_eq!(
-        public["webhook"]["channels"][4]["url"],
-        "https://ntfy.example.com"
-    );
-    assert_eq!(public["webhook"]["channels"][4]["urlConfigured"], true);
-    assert_eq!(public["webhook"]["channels"][4]["botToken"], "");
-    assert_eq!(public["webhook"]["channels"][4]["botTokenConfigured"], true);
-    assert_eq!(public["webhook"]["channels"][4]["chatId"], "codey-topic");
-    assert!(public.to_string().contains("renderer-secret"));
-    assert!(public.to_string().contains("optimizer-secret"));
-    assert!(public.to_string().contains("feishu-secret"));
-    assert!(public.to_string().contains("telegram-secret"));
-    assert!(public.to_string().contains("wecom-secret"));
-    assert!(!public.to_string().contains("ntfy-access-secret"));
-    assert!(!public.to_string().contains("wechat-claw-secret"));
-    assert!(!public.to_string().contains("wechat-context-secret"));
-    assert!(!public.to_string().contains("legacy-secret"));
+    for (index, saved) in config.webhook.channels.iter().enumerate() {
+        let channel = &public["webhook"]["channels"][index];
+        assert_eq!(channel["url"], "");
+        assert_eq!(channel["botToken"], "");
+        assert_eq!(channel["contextToken"], "");
+        assert!(channel.get("getUpdatesBuf").is_none());
+        assert_eq!(channel["urlConfigured"], !saved.url.is_empty());
+        assert_eq!(channel["botTokenConfigured"], !saved.bot_token.is_empty());
+        assert_eq!(
+            channel["contextTokenConfigured"],
+            !saved.context_token.is_empty()
+        );
+        assert_eq!(channel["chatId"], saved.chat_id);
+    }
+
+    let mut draft: CodeyConfig = serde_json::from_value(public).unwrap();
+    draft.profiles[0].api_key_configured = false;
+    draft.prompt_optimization.api_key_configured = false;
+    for channel in &mut draft.webhook.channels {
+        channel.url_configured = false;
+        channel.bot_token_configured = false;
+        channel.context_token_configured = false;
+    }
+    draft.profiles[0].merge_redacted_secret(Some(&config.profiles[0]));
+    draft
+        .prompt_optimization
+        .merge_redacted_secrets(&config.prompt_optimization);
+    draft.webhook.merge_redacted_secrets(&config.webhook);
+    assert_eq!(draft.profiles[0].api_key, "renderer-secret");
+    assert_eq!(draft.prompt_optimization.api_key, "optimizer-secret");
+    assert_eq!(draft.webhook, config.webhook);
 }
 
 #[test]
@@ -734,6 +728,56 @@ fn provider_secret_merge_rejects_unknown_protocol_before_normalization() {
     empty_default.upstream_protocol = "unknown".into();
     assert!(merge_profile_secrets(vec![empty_default], &previous).is_err());
     assert_eq!(previous.profiles[0].api_key, "saved-key");
+}
+
+#[tokio::test]
+async fn redacted_settings_save_preserves_disk_secrets_and_honors_explicit_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigStore::new(dir.path().join("config.json"));
+    let mut config = CodeyConfig::default();
+    config.profiles[0].short_name = "线路".into();
+    config.profiles[0].base_url = "https://route.example/v1".into();
+    config.profiles[0].api_key = "route-secret".into();
+    config.prompt_optimization.api_key = "prompt-secret".into();
+    config.user_scripts.push("legacy-secret".into());
+    config.webhook.channels.push(NotificationChannelConfig {
+        kind: crate::notifications::NotificationChannelKind::Ntfy,
+        url: "https://private.example".into(),
+        bot_token: "ntfy-secret".into(),
+        chat_id: "topic".into(),
+        ..Default::default()
+    });
+    let initial = store.persist(config).unwrap();
+    let state = Arc::new(AppState {
+        store,
+        config: RwLock::new(initial.clone()),
+        ..AppState::default()
+    });
+    let mut form = serde_json::to_value(redacted_config(&initial)).unwrap();
+    form["slimCodexPet"] = json!(!initial.slim_codex_pet);
+    form["userScripts"] = json!(["window.injected = true"]);
+    let reply = invoke_api(&state, "save_codey_config", json!({"config": form})).await;
+    assert_eq!(reply["status"], "ok", "{reply}");
+    assert!(!reply.to_string().contains("-secret"));
+    let disk = state.store.load().unwrap();
+    assert_eq!(disk.profiles[0].api_key, "route-secret");
+    assert_eq!(disk.prompt_optimization.api_key, "prompt-secret");
+    assert_eq!(disk.webhook, initial.webhook);
+    assert_eq!(disk.user_scripts, initial.user_scripts);
+
+    let mut edited = reply["config"].clone();
+    edited["profiles"][0]["apiKey"] = json!("replacement-secret");
+    edited["promptOptimization"]["clearApiKey"] = json!(true);
+    edited["webhook"]["channels"][0]["url"] = json!("https://new.example");
+    edited["webhook"]["channels"][0]["clearBotToken"] = json!(true);
+    let reply = invoke_api(&state, "save_codey_config", json!({"config": edited})).await;
+    assert_eq!(reply["status"], "ok", "{reply}");
+    assert!(!reply.to_string().contains("-secret"));
+    let disk = state.store.load().unwrap();
+    assert_eq!(disk.profiles[0].api_key, "replacement-secret");
+    assert!(disk.prompt_optimization.api_key.is_empty());
+    assert_eq!(disk.webhook.channels[0].url, "https://new.example");
+    assert!(disk.webhook.channels[0].bot_token.is_empty());
 }
 
 #[test]
@@ -2162,11 +2206,9 @@ async fn settings_bridge_matches_the_redacted_config_contract() {
         .await;
 
     assert_eq!(actual, expected);
-    assert!(actual.to_string().contains("bridge-provider-secret"));
-    assert_eq!(
-        actual["webhook"]["channels"][0]["url"],
-        "https://open.feishu.cn/open-apis/bot/v2/hook/bridge-secret"
-    );
+    assert!(!actual.to_string().contains("-secret"));
+    assert_eq!(actual["profiles"][0]["apiKeyConfigured"], true);
+    assert_eq!(actual["webhook"]["channels"][0]["urlConfigured"], true);
 }
 
 #[tokio::test]
@@ -2256,6 +2298,7 @@ async fn stale_concurrent_config_saves_are_rejected_without_diverging_disk_and_m
             let barrier = Arc::clone(&barrier);
             let mut input = initial.clone();
             input.user_scripts = vec![format!("// concurrent save {index}")];
+            input.stream_max_retries = index as u32 + 1;
             tokio::spawn(async move {
                 barrier.wait().await;
                 save_codey_config(&state, input).await
@@ -2282,7 +2325,8 @@ async fn stale_concurrent_config_saves_are_rejected_without_diverging_disk_and_m
     let disk = state.store.load().unwrap();
     assert_eq!(disk, memory);
     assert_eq!(memory.settings_revision, 1);
-    assert_eq!(memory.user_scripts.len(), 1);
+    assert!(memory.user_scripts.is_empty());
+    assert!((1..=8).contains(&memory.stream_max_retries));
 }
 
 #[tokio::test]

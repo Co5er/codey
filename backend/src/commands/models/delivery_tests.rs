@@ -115,7 +115,7 @@ async fn background_apply_skips_renderer_for_unchanged_catalog() {
     let state = state_with_runtime(&initial, &renderer).await;
     {
         let _commit = state.config_write_lock.lock().await;
-        state.config.write().await.user_scripts = vec!["// requires restart".into()];
+        state.config.write().await.slim_codex_pet = !initial.slim_codex_pet;
         config_apply::enqueue(&state, false);
     }
     tokio::time::timeout(Duration::from_secs(3), async {

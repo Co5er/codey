@@ -803,6 +803,7 @@ fn runtime_disk_provider_replaces_chatgpt_resume_shim() {
     let endpoint = crate::local_router::RuntimeRouterEndpoint {
         base_url: "http://127.0.0.1:43127/v1".into(),
         token: "launch-only-router-token".into(),
+        request_log_token: "codey-log-test".into(),
         supports_websockets: false,
         supports_remote_compaction: false,
         requires_openai_auth: true,
@@ -844,6 +845,7 @@ wire_api = "responses"
         let endpoint = crate::local_router::RuntimeRouterEndpoint {
             base_url: "http://127.0.0.1:43127/v1".into(),
             token: "launch-only-router-token".into(),
+            request_log_token: "codey-log-test".into(),
             supports_websockets: false,
             supports_remote_compaction: false,
             requires_openai_auth: false,
@@ -877,6 +879,7 @@ fn isolated_runtime_restores_live_disk_provider_to_resume_shim() {
     let endpoint = crate::local_router::RuntimeRouterEndpoint {
         base_url: "http://127.0.0.1:43127/v1".into(),
         token: "launch-only-router-token".into(),
+        request_log_token: "codey-log-test".into(),
         supports_websockets: false,
         supports_remote_compaction: false,
         requires_openai_auth: true,
@@ -941,6 +944,7 @@ fn remote_compaction_runtime_identity_returns_to_a_secret_free_resume_shim() {
     let endpoint = crate::local_router::RuntimeRouterEndpoint {
         base_url: "http://127.0.0.1:43127/v1".into(),
         token: "launch-only-router-token".into(),
+        request_log_token: "codey-log-test".into(),
         supports_websockets: false,
         supports_remote_compaction: true,
         requires_openai_auth: false,
@@ -991,6 +995,7 @@ fn local_router_accepts_a_codey_owned_resume_shim() {
     let endpoint = crate::local_router::RuntimeRouterEndpoint {
         base_url: "http://127.0.0.1:43127/v1".into(),
         token: "launch-only-router-token".into(),
+        request_log_token: "codey-log-test".into(),
         supports_websockets: false,
         supports_remote_compaction: false,
         requires_openai_auth: true,
@@ -1045,6 +1050,7 @@ fn isolated_runtime_config_creates_empty_codex_config_when_missing() {
     let endpoint = crate::local_router::RuntimeRouterEndpoint {
         base_url: "http://127.0.0.1:43127/v1".into(),
         token: "launch-only-router-token".into(),
+        request_log_token: "codey-log-test".into(),
         supports_websockets: false,
         supports_remote_compaction: false,
         requires_openai_auth: false,
@@ -2118,6 +2124,7 @@ fn isolated_runtime_preserves_computer_use_without_adding_an_mcp() {
     let endpoint = RuntimeRouterEndpoint {
         base_url: "http://127.0.0.1:43127/v1".into(),
         token: "test-router-token".into(),
+        request_log_token: "codey-log-test".into(),
         supports_websockets: false,
         supports_remote_compaction: false,
         requires_openai_auth: false,
@@ -2265,6 +2272,7 @@ fn runtime_router_provider_advertises_websockets_only_when_enabled() {
     let endpoint = crate::local_router::RuntimeRouterEndpoint {
         base_url: "http://127.0.0.1:43127/v1".into(),
         token: "test-router-token".into(),
+        request_log_token: "codey-log-test".into(),
         supports_websockets: true,
         supports_remote_compaction: false,
         requires_openai_auth: false,
@@ -2322,6 +2330,7 @@ fn runtime_router_separates_openai_identity_from_auth_shape() {
     let mut endpoint = crate::local_router::RuntimeRouterEndpoint {
         base_url: "http://127.0.0.1:43127/v1".into(),
         token: "test-router-token".into(),
+        request_log_token: "codey-log-test".into(),
         supports_websockets: false,
         supports_remote_compaction: false,
         requires_openai_auth: true,
@@ -2914,6 +2923,7 @@ experimental_bearer_token = "upstream-secret-token"
     let endpoint = crate::local_router::RuntimeRouterEndpoint {
         base_url: "http://127.0.0.1:43127/v1".into(),
         token: "launch-only-router-token".into(),
+        request_log_token: "codey-log-test".into(),
         supports_websockets: false,
         supports_remote_compaction: false,
         requires_openai_auth: false,
@@ -3052,6 +3062,7 @@ fn official_login_uses_the_websocket_router_without_overriding_builtin_openai() 
     let endpoint = crate::local_router::RuntimeRouterEndpoint {
         base_url: "http://127.0.0.1:43127/v1".into(),
         token: "launch-only-router-token".into(),
+        request_log_token: "codey-log-test".into(),
         supports_websockets: true,
         supports_remote_compaction: true,
         requires_openai_auth: true,
@@ -3164,6 +3175,7 @@ wire_api = "responses"
         let endpoint = crate::local_router::RuntimeRouterEndpoint {
             base_url: "http://127.0.0.1:43127/v1".into(),
             token: "launch-only-router-token".into(),
+            request_log_token: "codey-log-test".into(),
             supports_websockets: false,
             supports_remote_compaction: false,
             requires_openai_auth: false,

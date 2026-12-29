@@ -206,6 +206,109 @@ pub(crate) fn atomic_write(destination: &Path, bytes: &[u8]) -> anyhow::Result<(
     Ok(())
 }
 
+#[cfg(windows)]
+mod private_file {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Security::*;
+    use windows::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+    use windows::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    // GetTokenInformation places the SID immediately after TOKEN_USER in the same buffer.
+    #[repr(C)]
+    #[derive(Default)]
+    struct User {
+        info: TOKEN_USER,
+        sid: [u32; SECURITY_MAX_SID_SIZE as usize / 4],
+    }
+
+    fn current_user(user: &mut User) -> windows::core::Result<()> {
+        let mut token = HANDLE::default();
+        let mut needed = 0;
+        // SAFETY: the owned token is closed once. The caller keeps the buffer in
+        // place until the SID has been copied into the ACL.
+        unsafe {
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
+            let token = OwnedHandle::from_raw_handle(token.0);
+            GetTokenInformation(
+                HANDLE(token.as_raw_handle()),
+                TokenUser,
+                Some(std::ptr::from_mut(user).cast()),
+                size_of::<User>() as u32,
+                &mut needed,
+            )
+        }
+    }
+
+    pub(super) fn restrict(file: &std::fs::File) -> windows::core::Result<()> {
+        let mut user = User::default();
+        current_user(&mut user)?;
+        let mut acl_storage = [0u32; 32]; // ACL + one ACCESS_ALLOWED_ACE + maximum SID
+        let acl = acl_storage.as_mut_ptr().cast::<ACL>();
+        let mut descriptor = SECURITY_DESCRIPTOR::default();
+        let sd = PSECURITY_DESCRIPTOR(std::ptr::from_mut(&mut descriptor).cast());
+        // SAFETY: all buffers are aligned and live through the synchronous call.
+        // Set the DACL on the exclusive handle before writing any sensitive data.
+        unsafe {
+            InitializeAcl(acl, size_of_val(&acl_storage) as u32, ACL_REVISION)?;
+            AddAccessAllowedAce(acl, ACL_REVISION, FILE_ALL_ACCESS.0, user.info.User.Sid)?;
+            InitializeSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION)?;
+            SetSecurityDescriptorDacl(sd, true, Some(acl), false)?;
+            SetSecurityDescriptorControl(sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED)?;
+            SetKernelObjectSecurity(
+                HANDLE(file.as_raw_handle()),
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                sd,
+            )
+        }
+    }
+
+    #[test]
+    fn private_writes_replace_inherited_permissions_with_only_the_current_user() {
+        use windows::Win32::Foundation::BOOL;
+        use windows::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("nested/secret");
+        super::atomic_write_private_with_parent(&path, b"old").unwrap();
+        super::atomic_write_private(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        let file = std::fs::File::open(path).unwrap();
+        let mut user = User::default();
+        current_user(&mut user).unwrap();
+        let mut buffer = [0usize; 128];
+        let sd = PSECURITY_DESCRIPTOR(buffer.as_mut_ptr().cast());
+        let (mut len, mut control, mut revision) = (0, 0, 0);
+        let (mut present, mut defaulted) = (BOOL::default(), BOOL::default());
+        let (mut acl, mut ace) = (std::ptr::null_mut(), std::ptr::null_mut());
+        // SAFETY: the descriptor owns the ACL and ACE for the duration of the assertions.
+        unsafe {
+            GetKernelObjectSecurity(
+                HANDLE(file.as_raw_handle()),
+                DACL_SECURITY_INFORMATION.0,
+                sd,
+                size_of_val(&buffer) as u32,
+                &mut len,
+            )
+            .unwrap();
+            GetSecurityDescriptorControl(sd, &mut control, &mut revision).unwrap();
+            assert_ne!(control & SE_DACL_PROTECTED.0, 0);
+            GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted).unwrap();
+            assert!(present.as_bool() && !acl.is_null());
+            assert_eq!((*acl).AceCount, 1);
+            GetAce(acl, 0, &mut ace).unwrap();
+            let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
+            assert_eq!((*ace).Header.AceType as u32, ACCESS_ALLOWED_ACE_TYPE);
+            assert_eq!((*ace).Mask, FILE_ALL_ACCESS.0);
+            EqualSid(
+                PSID(std::ptr::addr_of_mut!((*ace).SidStart).cast()),
+                user.info.User.Sid,
+            )
+            .unwrap();
+        }
+    }
+}
+
 pub(crate) fn atomic_write_private(destination: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     atomic_write_with(destination, |temp| {
         #[cfg(unix)]
@@ -221,7 +324,19 @@ pub(crate) fn atomic_write_private(destination: &Path, bytes: &[u8]) -> anyhow::
         }
         #[cfg(not(unix))]
         {
-            let mut file = OpenOptions::new().write(true).create_new(true).open(temp)?;
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows::Win32::Storage::FileSystem::{FILE_GENERIC_WRITE, WRITE_DAC};
+                options
+                    .access_mode((FILE_GENERIC_WRITE | WRITE_DAC).0)
+                    .share_mode(0);
+            }
+            let mut file = options.open(temp)?;
+            #[cfg(windows)]
+            private_file::restrict(&file)?;
             file.write_all(bytes)?;
             file.sync_all()?;
         }

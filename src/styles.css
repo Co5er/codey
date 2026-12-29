@@ -149,6 +149,32 @@
   --studio-deep: #993b23;
 }
 
+/* 浅色模式：Tailwind 主题层在 [data-theme="light"] 上重新声明了 HeroUI 的默认语义色，
+   嵌入态的主题容器正带有该属性，会盖掉从 :host 继承的映射。这里只把语义变量重新指向
+   --codey-*；--studio-accent 等强调色原值只声明在 :root / :host 上，在此重设会让四色切换失效。 */
+[data-theme="light"] {
+  --accent: var(--codey-accent);
+  --accent-foreground: var(--codey-on-accent);
+  --link: var(--codey-accent);
+  --danger: var(--codey-red);
+  --success: var(--codey-green);
+  --warning: var(--codey-amber);
+  --background: var(--codey-canvas);
+  --foreground: var(--codey-text);
+  --surface: var(--codey-surface);
+  --surface-secondary: var(--codey-surface-muted);
+  --surface-tertiary: var(--codey-surface-sunken);
+  --overlay: var(--codey-surface);
+  --muted: var(--codey-muted);
+  --border: var(--codey-border);
+  --divider: var(--codey-border-subtle);
+  --field-background: var(--codey-surface);
+  --field-foreground: var(--codey-text);
+  --field-border: var(--codey-border);
+  --field-border-focus: var(--codey-accent);
+  --focus: var(--codey-accent);
+}
+
 /* 字号按原层级等比调整，固定字号、表单和 portal 一并生效。 */
 :root[data-codey-appearance],
 :host([data-codey-appearance]) {
@@ -693,70 +719,6 @@ button,
 .settings-modal-header {
   border-bottom: 1px solid var(--codey-border);
   background: var(--codey-surface);
-}
-
-/* 反馈二维码以侧栏底部右侧操作组为定位基准，右对齐展开，避免越过侧栏被裁切；箭头对准反馈按钮。 */
-.config-header-feedback {
-  position: static;
-}
-
-.sidebar-footer-right:has(.config-header-feedback) {
-  position: relative;
-}
-
-.feedback-qr-popover {
-  --feedback-arrow-right: calc(var(--feedback-trailing-width, 52px) + 13px);
-  position: absolute;
-  z-index: 60;
-  right: -2px;
-  bottom: calc(100% + 10px);
-  display: grid;
-  width: 184px;
-  justify-items: center;
-  gap: 8px;
-  padding: 12px 12px 10px;
-  border: 0;
-  border-radius: 14px;
-  background: var(--codey-surface-elevated, #ffffff);
-  box-shadow: var(--codey-popover-shadow);
-  color: var(--codey-text-soft);
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 1.4;
-  opacity: 0;
-  pointer-events: none;
-  transform: translateY(4px);
-  visibility: hidden;
-  transition: opacity 150ms ease, transform 150ms ease, visibility 150ms ease;
-}
-
-.feedback-qr-popover::before {
-  position: absolute;
-  right: calc(var(--feedback-arrow-right) + 2px);
-  bottom: -5px;
-  width: 10px;
-  height: 10px;
-  border-radius: 0 0 2px 0;
-  background: inherit;
-  box-shadow: 1px 1px 0 rgba(0, 0, 0, 0.05);
-  content: "";
-  transform: translateX(50%) rotate(45deg);
-}
-
-.feedback-qr-popover img {
-  display: block;
-  width: 160px;
-  height: auto;
-  max-height: 220px;
-  border-radius: 10px;
-  object-fit: contain;
-}
-
-.config-header-feedback:hover .feedback-qr-popover,
-.config-header-feedback > button:focus-visible + .feedback-qr-popover {
-  opacity: 1;
-  transform: translateY(0);
-  visibility: visible;
 }
 
 /* ==========================================================================

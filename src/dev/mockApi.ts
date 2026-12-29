@@ -934,7 +934,61 @@ if (import.meta.env.DEV) {
     const configHash = async (text: string) => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text))), byte => byte.toString(16).padStart(2, "0")).join("");
     const extensionsPreview = createCodexExtensionsPreview(previewClientPlatform);
     const previewPackageUploads = new Map<string, { name: string; size: number; signature: string }>();
-    window.__codeyInvokeApi = async (command, args) => {
+    // 以下三个函数模拟后端的密钥处理：返回页面的配置不含明文，只带「已配置」标志；
+    // 保存或测试时留空且未要求清除的密钥沿用已保存的值。
+    const previewMergedSecret = (incoming: string | undefined, clear: boolean | undefined, saved: string | undefined) =>
+      clear ? "" : incoming?.trim() ? incoming : saved ?? "";
+    type PreviewChannel = Config["webhook"]["channels"][number];
+    const previewMergedChannel = (channel: PreviewChannel): PreviewChannel => {
+      const saved = previewConfig.webhook.channels.find(
+        (candidate) => candidate.id === channel.id && candidate.kind === channel.kind,
+      );
+      const url = previewMergedSecret(channel.url, channel.clearUrl, saved?.url);
+      const botToken = previewMergedSecret(channel.botToken, channel.clearBotToken, saved?.botToken);
+      const contextToken = previewMergedSecret(channel.contextToken, channel.clearContextToken, saved?.contextToken);
+      return {
+        ...channel,
+        url,
+        // 预览数据里有只带标志、不带明文的渠道，未清除时保留其标志。
+        urlConfigured: Boolean(url.trim()) || (!channel.clearUrl && saved?.urlConfigured === true),
+        clearUrl: false,
+        botToken,
+        botTokenConfigured: Boolean(botToken.trim()) || (!channel.clearBotToken && saved?.botTokenConfigured === true),
+        clearBotToken: false,
+        contextToken,
+        contextTokenConfigured:
+          Boolean(contextToken.trim()) || (!channel.clearContextToken && saved?.contextTokenConfigured === true),
+        clearContextToken: false,
+      };
+    };
+    const redactedPreviewConfig = (config: Config): Config => ({
+      ...config,
+      profiles: config.profiles.map((profile) => ({
+        ...profile,
+        apiKey: "",
+        apiKeyConfigured: profile.apiKeyConfigured || Boolean(profile.apiKey.trim()),
+      })),
+      webhook: {
+        ...config.webhook,
+        channels: config.webhook.channels.map((channel) => ({
+          ...channel,
+          url: "",
+          urlConfigured: channel.urlConfigured || Boolean(channel.url.trim()),
+          botToken: "",
+          botTokenConfigured: channel.botTokenConfigured || Boolean(channel.botToken.trim()),
+          contextToken: "",
+          contextTokenConfigured: channel.contextTokenConfigured || Boolean(channel.contextToken.trim()),
+          getUpdatesBuf: "",
+        })),
+      },
+      promptOptimization: {
+        ...config.promptOptimization,
+        apiKey: "",
+        apiKeyConfigured:
+          config.promptOptimization.apiKeyConfigured || Boolean(config.promptOptimization.apiKey.trim()),
+      },
+    });
+    const respondToPreviewCommand: NonNullable<Window["__codeyInvokeApi"]> = async (command, args) => {
       // Wait a tiny bit to simulate network delay
       await new Promise((resolve) => setTimeout(resolve, 300));
 
@@ -1649,22 +1703,26 @@ if (import.meta.env.DEV) {
             return { status: "failed", message: `线路名最多 ${MAX_ROUTE_NAME_CHARACTERS} 个字符` };
           }
         }
+        const savedProfiles = new Map(previewConfig.profiles.map((profile) => [profile.id, profile]));
+        const promptApiKey = previewMergedSecret(
+          incoming.promptOptimization.apiKey,
+          incoming.promptOptimization.clearApiKey,
+          previewConfig.promptOptimization.apiKey,
+        );
         previewConfig = {
           ...incoming,
-          profiles: incoming.profiles.map((profile) => ({
-            ...profile,
-            apiKey: profile.clearApiKey ? "" : profile.apiKey,
-            apiKeyConfigured: !profile.clearApiKey && Boolean(profile.apiKey.trim()),
-            clearApiKey: false,
-          })),
+          profiles: incoming.profiles.map((profile) => {
+            const apiKey = previewMergedSecret(profile.apiKey, profile.clearApiKey, savedProfiles.get(profile.id)?.apiKey);
+            return { ...profile, apiKey, apiKeyConfigured: Boolean(apiKey.trim()), clearApiKey: false };
+          }),
+          webhook: {
+            ...incoming.webhook,
+            channels: incoming.webhook.channels.map(previewMergedChannel),
+          },
           promptOptimization: {
             ...incoming.promptOptimization,
-            apiKey: incoming.promptOptimization.clearApiKey
-              ? ""
-              : incoming.promptOptimization.apiKey,
-            apiKeyConfigured:
-              !incoming.promptOptimization.clearApiKey &&
-              Boolean(incoming.promptOptimization.apiKey.trim()),
+            apiKey: promptApiKey,
+            apiKeyConfigured: Boolean(promptApiKey.trim()),
             clearApiKey: false,
           },
           settingsRevision: previewConfig.settingsRevision + 1,
@@ -2110,23 +2168,19 @@ if (import.meta.env.DEV) {
         return { status: "installing" };
       }
       if (command === "test_notification_channel") {
-        const channel = args.channel as {
-          kind?: string;
-          url?: string;
-          botToken?: string;
-          contextToken?: string;
-          chatId?: string;
-        } | undefined;
+        // 草稿里留空的地址与令牌沿用已保存的配置，和真实后端的测试发送一致。
+        const draft = args.channel as PreviewChannel | undefined;
+        const channel = draft && previewMergedChannel(draft);
         const configured = channel?.kind === "telegram" || channel?.kind === "wechatClaw"
           ? Boolean(
-            channel.botToken?.trim() &&
+            channel.botTokenConfigured &&
               channel.chatId?.trim() &&
               (channel.kind !== "wechatClaw" ||
-                (channel.url?.trim() && channel.contextToken?.trim())),
+                (channel.urlConfigured && channel.contextTokenConfigured)),
           )
           : channel?.kind === "ntfy"
-            ? Boolean(channel.url?.trim() && channel.chatId?.trim())
-            : Boolean(channel?.url?.trim());
+            ? Boolean(channel.urlConfigured && channel.chatId?.trim())
+            : Boolean(channel?.urlConfigured);
         return configured
           ? { status: "ok", eventId: "preview-notification-test" }
           : { status: "failed", message: "请先完成渠道配置" };
@@ -2159,8 +2213,10 @@ if (import.meta.env.DEV) {
       }
       if (command === "cancel_storage_cleanup_scan") {
         const scanId = typeof args.scanId === "string" ? args.scanId : "";
-        if (scanId) previewStorageCancelledScanIds.add(scanId);
-        return { status: "ok" };
+        // 与后端一致：只有仍在进行的扫描才算被取消。
+        const cancelled = previewStorageScanStarts.has(scanId);
+        if (cancelled) previewStorageCancelledScanIds.add(scanId);
+        return { status: "ok", cancelled };
       }
       if (command === "scan_storage_cleanup") {
         const scanId =
@@ -2634,6 +2690,12 @@ if (import.meta.env.DEV) {
         return { status: "ok" };
       }
       return { status: "ok" };
+    };
+    window.__codeyInvokeApi = async (command, args) => {
+      const result = await respondToPreviewCommand(command, args) as { config?: unknown } | undefined;
+      return result?.config === previewConfig
+        ? { ...result, config: redactedPreviewConfig(previewConfig) }
+        : result;
     };
   }
 }

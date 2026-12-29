@@ -67,7 +67,7 @@ pub use runtime::{
 };
 use updates::current_update_platform;
 #[cfg(test)]
-pub(crate) use updates::{UpdateAssetInfo, UpdateCheck, mark_update_downloading_for_test};
+pub(crate) use updates::{UpdateAssetInfo, UpdateCheck};
 pub(crate) use updates::{
     UpdateCandidate, UpdateDownload, check_for_update_candidate, download_update_candidate,
     is_update_path_actively_downloading, start_downloaded_update,
@@ -185,7 +185,7 @@ pub struct AppState {
     #[cfg(test)]
     restart_operation_pending: Notify,
     shutdown_reason: watch::Sender<Option<AppShutdownReason>>,
-    storage_cleanup_scan: Mutex<Option<storage_cleanup::ActiveStorageScan>>,
+    storage_cleanup_scan: BlockingMutex<Option<storage_cleanup::ActiveStorageScan>>,
     storage_cleanup_snapshot: Mutex<Option<crate::storage_cleanup::ScanSnapshot>>,
 }
 
@@ -345,7 +345,7 @@ impl AppState {
             #[cfg(test)]
             restart_operation_pending: Notify::new(),
             shutdown_reason,
-            storage_cleanup_scan: Mutex::new(None),
+            storage_cleanup_scan: BlockingMutex::new(None),
             storage_cleanup_snapshot: Mutex::new(None),
         }
     }
@@ -2160,7 +2160,7 @@ async fn save_codey_config_locked(
     config_input.prompt_optimization.validate()?;
     config.prompt_optimization = config_input.prompt_optimization;
     config.codex_app_path = config_input.codex_app_path;
-    config.user_scripts = config_input.user_scripts;
+    // Legacy userScripts are inert. Preserve existing data on disk and ignore renderer edits.
     config.slim_codex_pet = config_input.slim_codex_pet;
     config.scope_guard = config_input.scope_guard;
     config.gpu_launch_mode = config_input.gpu_launch_mode;
@@ -2981,29 +2981,23 @@ mod slow_apply_tests;
 
 fn redacted_config(config: &CodeyConfig) -> CodeyConfig {
     let mut public = config.clone();
+    public.user_scripts.clear();
     for profile in &mut public.profiles {
         profile.api_key_configured = !profile.api_key.trim().is_empty();
+        profile.api_key.clear();
     }
     for channel in &mut public.webhook.channels {
         channel.url_configured = !channel.url.trim().is_empty();
-        if !matches!(
-            channel.kind,
-            crate::notifications::NotificationChannelKind::Feishu
-                | crate::notifications::NotificationChannelKind::Wecom
-                | crate::notifications::NotificationChannelKind::Ntfy
-        ) {
-            channel.url.clear();
-        }
+        channel.url.clear();
         channel.bot_token_configured = !channel.bot_token.trim().is_empty();
-        if channel.kind != crate::notifications::NotificationChannelKind::Telegram {
-            channel.bot_token.clear();
-        }
+        channel.bot_token.clear();
         channel.context_token_configured = !channel.context_token.trim().is_empty();
         channel.context_token.clear();
         channel.get_updates_buf.clear();
     }
     public.prompt_optimization.api_key_configured =
         !public.prompt_optimization.api_key.trim().is_empty();
+    public.prompt_optimization.api_key.clear();
     public
 }
 
@@ -3406,7 +3400,6 @@ fn config_requires_restart_with_catalog_status(
 ) -> bool {
     provider_route_restart_required
         || applied.codex_app_path != current.codex_app_path
-        || applied.user_scripts != current.user_scripts
         || (applied.stream_max_retries != current.stream_max_retries
             && (!applied.local_router_enabled || !current.local_router_enabled))
         || applied.slim_codex_pet != current.slim_codex_pet

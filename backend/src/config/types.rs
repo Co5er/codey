@@ -294,12 +294,12 @@ impl ProviderProfile {
             self.api_key_configured = false;
             return;
         }
-        if !self.api_key.trim().is_empty() || !self.api_key_configured {
-            return;
+        if self.api_key.trim().is_empty()
+            && let Some(previous) = previous
+        {
+            self.api_key.clone_from(&previous.api_key);
         }
-        if let Some(previous) = previous {
-            self.api_key = previous.api_key.clone();
-        }
+        self.api_key_configured = !self.api_key.trim().is_empty();
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
@@ -372,8 +372,8 @@ impl ProviderProfile {
     }
 }
 
-/// Prompt-optimization settings. The local renderer receives the API key and
-/// masks it with a password input; clearing still requires an explicit request.
+/// The renderer receives only the configured flag. Empty input keeps the saved key
+/// unless the user explicitly asks to clear it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptOptimizationConfig {
@@ -441,10 +441,10 @@ impl PromptOptimizationConfig {
             self.api_key_configured = false;
             return;
         }
-        if !self.api_key.trim().is_empty() || !self.api_key_configured {
-            return;
+        if self.api_key.trim().is_empty() {
+            self.api_key.clone_from(&previous.api_key);
         }
-        self.api_key = previous.api_key.clone();
+        self.api_key_configured = !self.api_key.trim().is_empty();
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
@@ -604,8 +604,8 @@ impl RouteRequestLogConfig {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum CodeyUpdatePolicy {
-    Off,
     #[default]
+    Off,
     Stable,
     Experimental,
 }
@@ -778,7 +778,7 @@ pub struct CodeyConfig {
     /// preserves whether the preflight was authoritative or inconclusive.
     #[serde(skip)]
     pub official_account_status_this_launch: LaunchOfficialAccountStatus,
-    /// Public HTTPS endpoint for the version manifest published to Cloudflare R2.
+    /// Optional HTTPS endpoint for the standalone build's version manifest.
     /// This is build-time configuration, not a user setting.
     #[serde(
         default = "default_update_manifest_url",
@@ -870,7 +870,7 @@ impl Default for CodeyConfig {
         let profile = ProviderProfile::new("默认配置");
         Self {
             settings_revision: 0,
-            codey_update_policy: CodeyUpdatePolicy::Stable,
+            codey_update_policy: CodeyUpdatePolicy::Off,
             local_router_enabled: true,
             portable_handoff_v2: false,
             portable_handoff_threshold_tokens: default_portable_handoff_threshold_tokens(),
@@ -999,8 +999,7 @@ pub(super) fn default_subagent_reasoning_effort() -> String {
     DEFAULT_SUBAGENT_REASONING_EFFORT.to_string()
 }
 
-pub(super) const DEFAULT_UPDATE_BASE_URL: &str =
-    "https://pub-2d17a6a8bc22426a92e297a59f55ccc3.r2.dev";
+pub(super) const DEFAULT_UPDATE_BASE_URL: &str = "";
 
 pub(super) fn update_manifest_url_from_base(configured_base_url: Option<&str>) -> String {
     let base_url = configured_base_url
@@ -1008,6 +1007,9 @@ pub(super) fn update_manifest_url_from_base(configured_base_url: Option<&str>) -
         .filter(|url| !url.is_empty())
         .unwrap_or(DEFAULT_UPDATE_BASE_URL)
         .trim_end_matches('/');
+    if base_url.is_empty() {
+        return String::new();
+    }
     format!("{base_url}/latest.json")
 }
 
@@ -1039,7 +1041,7 @@ pub fn release_admin_url_for(
     }
 }
 
-// 非正式构建不得向生产发布管理服务登记设备，回退到公开 R2 清单检查。
+// 非正式构建不得向生产发布管理服务登记设备，更新清单地址须由构建时显式指定。
 pub fn default_release_admin_url() -> String {
     release_admin_url_for(
         !cfg!(any(test, debug_assertions)),

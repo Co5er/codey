@@ -597,7 +597,7 @@ fn compact_incremental(connection: &Connection) -> Result<(), String> {
             while rows.next()?.is_some() {}
             Ok(())
         };
-        step().map_err(|error| format!("回收空闲页时数据库正忙，已完成部分保留：{error}"))?;
+        step().map_err(|error| format!("增量回收空闲页失败，已完成部分保留：{error}"))?;
         let _ = connection
             .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
             .optional();
@@ -630,7 +630,7 @@ fn compact_connection(connection: &Connection) -> Result<(), String> {
             .optional();
         connection
             .execute_batch("VACUUM;")
-            .map_err(|error| format!("数据库正忙，已跳过整理：{error}"))?;
+            .map_err(|error| format!("VACUUM 失败：{error}"))?;
         let _ = connection
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
             .optional();
@@ -646,6 +646,8 @@ pub(super) struct DatabaseOutcome {
     pub freed_bytes: u64,
     pub affected: usize,
     pub skipped: usize,
+    // A failed batch rolls back independently. Preserve already committed work.
+    pub failure: Option<String>,
 }
 
 pub(super) fn compact_database(
@@ -668,17 +670,73 @@ pub(super) fn compact_database(
         return Err("空闲空间已在其他清理步骤中回收".to_string());
     }
     let wal_only = free_bytes < MIN_COMPACT_FREE_BYTES;
-    compact_connection(&connection)?;
+    let failure = compact_connection(&connection).err();
     drop(connection);
     let freed_bytes = before.saturating_sub(database_footprint(db));
-    if wal_only && freed_bytes == 0 {
+    if failure.is_none() && wal_only && freed_bytes == 0 {
         return Err("数据库正被读取，WAL 日志暂无法截断".to_string());
     }
     Ok(DatabaseOutcome {
         freed_bytes,
-        affected: 1,
+        affected: usize::from(failure.is_none()),
         skipped: 0,
+        failure,
     })
+}
+
+fn delete_in_batches(
+    codex_home: &Path,
+    db: &Path,
+    identity: &FileFingerprint,
+    mut connection: Connection,
+    thread_ids: &[String],
+    batch_size: usize,
+    delete: impl Fn(&Connection, &[&String]) -> Result<usize, String>,
+) -> DatabaseOutcome {
+    let before = database_footprint(db);
+    let mut affected = 0;
+    let mut skipped = 0;
+    let result = (|| -> Result<(), String> {
+        for (index, batch) in thread_ids.chunks(batch_size).enumerate() {
+            let mut run = || -> Result<usize, String> {
+                verify_database(codex_home, db, identity)?;
+                // Reserve the target writer before checking live sources. Another writer
+                // may make a later batch live between commits, even in this database.
+                let tx = connection
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|error| format!("开启删除事务失败：{error}"))?;
+                let known = KnownThreads::load(codex_home)?;
+                if known.is_empty() {
+                    return Err("未找到任何现存会话记录，已停止清理以免误删".to_string());
+                }
+                let pending: Vec<_> = batch.iter().filter(|id| !known.contains(id)).collect();
+                skipped += batch.len() - pending.len();
+                if pending.is_empty() {
+                    return Ok(0);
+                }
+                let deleted = delete(&tx, &pending)?;
+                tx.commit()
+                    .map_err(|error| format!("提交删除失败：{error}"))?;
+                Ok(deleted)
+            };
+            affected += run().map_err(|reason| format!("第 {} 批清理失败：{reason}", index + 1))?;
+        }
+        if affected > 0 {
+            verify_database(codex_home, db, identity)?;
+            compact_connection(&connection)
+                .map_err(|error| format!("删除后整理数据库失败：{error}"))?;
+        }
+        Ok(())
+    })();
+    drop(connection);
+    DatabaseOutcome {
+        freed_bytes: before.saturating_sub(database_footprint(db)),
+        affected,
+        skipped,
+        failure: result
+            .err()
+            .map(|reason| format!("已提交 {affected} 个会话的删除，{reason}")),
+    }
 }
 
 /// 重新核对会话来源后分批删除 `state_*.sqlite` 与附属库中的僵尸会话/孤立子代理记录，最后整理空间。
@@ -689,22 +747,7 @@ pub(super) fn delete_orphan_state_threads(
     thread_ids: &[String],
 ) -> Result<DatabaseOutcome, String> {
     verify_database(codex_home, db, identity)?;
-    let known = KnownThreads::load(codex_home)?;
-    if known.is_empty() {
-        return Err("未找到任何现存会话记录，已停止清理以免误删".to_string());
-    }
-    let (stale, pending): (Vec<&String>, Vec<&String>) =
-        thread_ids.iter().partition(|id| known.contains(id));
-    if pending.is_empty() {
-        return Ok(DatabaseOutcome {
-            freed_bytes: 0,
-            affected: 0,
-            skipped: stale.len(),
-        });
-    }
-
-    let before = database_footprint(db);
-    let mut connection = open_read_write(db).map_err(|error| format!("无法打开数据库：{error}"))?;
+    let connection = open_read_write(db).map_err(|error| format!("无法打开数据库：{error}"))?;
     connection
         .execute_batch("PRAGMA foreign_keys = ON;")
         .map_err(|error| format!("开启外键约束失败：{error}"))?;
@@ -726,43 +769,41 @@ pub(super) fn delete_orphan_state_threads(
         }
     }
 
-    for batch in pending.chunks(DELETE_STATE_THREADS_PER_TRANSACTION) {
-        let transaction = connection
-            .transaction()
-            .map_err(|error| format!("数据库正忙：{error}"))?;
-        for id in batch {
-            if has_spawn_edges {
-                transaction
-                    .execute(
-                        "DELETE FROM thread_spawn_edges WHERE parent_thread_id = ?1 OR child_thread_id = ?1",
-                        [id],
-                    )
-                    .map_err(|error| format!("删除会话 {id} 的子代理关系失败：{error}"))?;
+    Ok(delete_in_batches(
+        codex_home,
+        db,
+        identity,
+        connection,
+        thread_ids,
+        DELETE_STATE_THREADS_PER_TRANSACTION,
+        |transaction, batch| {
+            let mut deleted = 0;
+            for id in batch {
+                let before = transaction.total_changes();
+                if has_spawn_edges {
+                    transaction
+                        .execute(
+                            "DELETE FROM thread_spawn_edges
+                             WHERE parent_thread_id = ?1 OR child_thread_id = ?1",
+                            [id],
+                        )
+                        .map_err(|error| format!("删除会话 {id} 的子代理关系失败：{error}"))?;
+                }
+                for table in &child_tables {
+                    transaction
+                        .execute(&format!("DELETE FROM {table} WHERE thread_id = ?1"), [id])
+                        .map_err(|error| format!("删除会话 {id} 的附属记录失败：{error}"))?;
+                }
+                if has_threads {
+                    transaction
+                        .execute("DELETE FROM threads WHERE id = ?1", [id])
+                        .map_err(|error| format!("删除僵尸会话 {id} 失败：{error}"))?;
+                }
+                deleted += usize::from(transaction.total_changes() > before);
             }
-            for table in &child_tables {
-                transaction
-                    .execute(&format!("DELETE FROM {table} WHERE thread_id = ?1"), [id])
-                    .map_err(|error| format!("删除会话 {id} 的附属记录失败：{error}"))?;
-            }
-            if has_threads {
-                transaction
-                    .execute("DELETE FROM threads WHERE id = ?1", [id])
-                    .map_err(|error| format!("删除僵尸会话 {id} 失败：{error}"))?;
-            }
-        }
-        transaction
-            .commit()
-            .map_err(|error| format!("提交删除失败：{error}"))?;
-    }
-    let affected = pending.len();
-    let skipped = stale.len();
-    compact_connection(&connection)?;
-    drop(connection);
-    Ok(DatabaseOutcome {
-        freed_bytes: before.saturating_sub(database_footprint(db)),
-        affected,
-        skipped,
-    })
+            Ok(deleted)
+        },
+    ))
 }
 
 /// 重新核对会话来源后分批删除已删除会话的历史记录，最后回收空闲页。
@@ -773,42 +814,71 @@ pub(super) fn delete_orphan_history(
     thread_ids: &[String],
 ) -> Result<DatabaseOutcome, String> {
     verify_database(codex_home, db, identity)?;
-    let known = KnownThreads::load(codex_home)?;
-    if known.is_empty() {
-        return Err("未找到任何现存会话记录，已停止清理以免误删".to_string());
-    }
-    let before = database_footprint(db);
-    let mut connection = open_read_write(db).map_err(|error| format!("无法打开数据库：{error}"))?;
+    let connection = open_read_write(db).map_err(|error| format!("无法打开数据库：{error}"))?;
     let tables = history_tables(&connection).map_err(|error| format!("读取表结构失败：{error}"))?;
-    let (stale, pending): (Vec<&String>, Vec<&String>) =
-        thread_ids.iter().partition(|id| known.contains(id));
-    // 小批量提交：单个事务很短，Codex 的写入可以穿插进行。
-    for batch in pending.chunks(DELETE_THREADS_PER_TRANSACTION) {
-        let transaction = connection
-            .transaction()
-            .map_err(|error| format!("数据库正忙：{error}"))?;
-        let placeholders = std::iter::repeat_n("?", batch.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        for table in &tables {
-            transaction
-                .execute(
-                    &format!("DELETE FROM {table} WHERE thread_id IN ({placeholders})"),
-                    rusqlite::params_from_iter(batch),
-                )
-                .map_err(|error| format!("删除 {table} 中的会话历史失败：{error}"))?;
-        }
-        transaction
-            .commit()
-            .map_err(|error| format!("提交删除失败：{error}"))?;
-    }
-    let affected = pending.len();
-    let skipped = stale.len();
-    compact_connection(&connection)?;
-    drop(connection);
-    Ok(DatabaseOutcome {
-        freed_bytes: before.saturating_sub(database_footprint(db)),
-        affected,
-        skipped,
-    })
+    Ok(delete_in_batches(
+        codex_home,
+        db,
+        identity,
+        connection,
+        thread_ids,
+        DELETE_THREADS_PER_TRANSACTION,
+        |transaction, batch| {
+            let placeholders = std::iter::repeat_n("?", batch.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut deleted = HashSet::new();
+            for table in &tables {
+                let mut remove = || -> rusqlite::Result<()> {
+                    let mut statement = transaction.prepare(&format!(
+                        "DELETE FROM {table} WHERE thread_id IN ({placeholders}) RETURNING thread_id"
+                    ))?;
+                    let mut rows = statement.query(rusqlite::params_from_iter(batch))?;
+                    while let Some(row) = rows.next()? {
+                        deleted.insert(row.get::<_, String>(0)?);
+                    }
+                    Ok(())
+                };
+                remove().map_err(|error| format!("删除 {table} 中的会话历史失败：{error}"))?;
+            }
+            Ok(deleted.len())
+        },
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn failed_vacuum_keeps_the_committed_delete_in_the_outcome() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path();
+    let path = home.join("thread_history_1.sqlite");
+    fs::write(home.join("session_index.jsonl"), r#"{"id":"live"}"#).unwrap();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "PRAGMA auto_vacuum=NONE;
+        CREATE TABLE thread_items(thread_id TEXT, item_json BLOB);
+        INSERT INTO thread_items VALUES ('gone', zeroblob(2097152));",
+    )
+    .unwrap();
+    // SQLite executes VACUUM by attaching a transient database.
+    db.authorizer(Some(|auth: AuthContext<'_>| match auth.action {
+        AuthAction::Attach { .. } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }));
+    let identity = FileFingerprint::from_metadata(&fs::metadata(&path).unwrap());
+    let result = delete_in_batches(home, &path, &identity, db, &["gone".into()], 1, |tx, _| {
+        tx.execute("DELETE FROM thread_items", [])
+            .map_err(|error| error.to_string())
+    });
+    assert_eq!(result.affected, 1);
+    assert_eq!(result.skipped, 0);
+    assert!(result.failure.unwrap().contains("VACUUM 失败"));
+    let db = open_read_only(&path).unwrap();
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM thread_items", [], |row| row
+            .get::<_, usize>(0))
+            .unwrap(),
+        0
+    );
 }

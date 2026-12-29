@@ -1050,6 +1050,7 @@ async fn verify_router_endpoint_diagnoses_loopback_proxy_or_tun_hijack() {
         let endpoint = RuntimeRouterEndpoint {
             base_url: format!("http://{addr}/v1"),
             token: "codey-router-test".into(),
+            request_log_token: "codey-log-test".into(),
             requires_openai_auth: false,
             supports_remote_compaction: false,
             supports_websockets: false,

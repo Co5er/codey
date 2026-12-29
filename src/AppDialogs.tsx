@@ -196,6 +196,8 @@ function ModelPickerDialogComponent({
   const syncedUltrafast = useMemo(() => new Set(
     modelState.syncedUltrafastModels?.map(modelKey),
   ), [modelState.syncedUltrafastModels]);
+  // 等待上游返回模型列表时始终可以取消；保存等其他操作进行中才锁定关闭。
+  const dismissLocked = isBusy && !loading;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -203,10 +205,10 @@ function ModelPickerDialogComponent({
         className="w-[min(560px,calc(100vw-32px))]"
         container={container}
         onEscapeKeyDown={(event) => {
-          if (isBusy) event.preventDefault();
+          if (dismissLocked) event.preventDefault();
         }}
         onPointerDownOutside={(event) => {
-          if (isBusy) event.preventDefault();
+          if (dismissLocked) event.preventDefault();
         }}
       >
         <DialogHeader>
@@ -498,7 +500,7 @@ function ModelPickerDialogComponent({
           )}
         </div>
         <DialogFooter>
-          <Button variant="outline" disabled={isBusy} onClick={() => onOpenChange(false)}>
+          <Button variant="outline" disabled={dismissLocked} onClick={() => onOpenChange(false)}>
             取消
           </Button>
           <Button

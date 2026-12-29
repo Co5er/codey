@@ -88,6 +88,7 @@ export function useDraftConfig() {
     dirty,
     setDirty,
     persistedConfigRef,
+    draftConfigRef,
     setPersistedConfig,
     pendingNativeRouterToggle,
     canSyncCurrentProvider: !dirty || pendingNativeRouterToggle,

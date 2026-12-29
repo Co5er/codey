@@ -8,12 +8,13 @@ import {
   createModuleGraph,
   elementProps,
   elementType,
+  textContent,
 } from "./helpers/jsx-tree.mjs";
 
-const [promptSource, apiSource, backendSource] = await Promise.all([
+const [promptSource, apiSource, modelSectionSource] = await Promise.all([
   readSource("src/PromptOptimizationCard.tsx"),
   readSource("src/api.ts"),
-  readSource("backend/src/commands.rs"),
+  readSource("src/ModelSection.tsx"),
 ]);
 
 // 组件库/图标/HeroUI 按名字生成桩，真实执行组件函数后断言元素树：
@@ -199,10 +200,73 @@ test("已保存的 Key 用占位符提示可替换，不提供查看明文入口
   assert.doesNotMatch(promptSource, /Key 已保存；点击眼睛可查看/);
 });
 
-test("配置接口不提供明文回读或清空 Key 的后端命令", () => {
+test("配置接口不提供明文回读 Key 的命令，表单也不会请求清除已保存的 Key", () => {
   assert.doesNotMatch(apiSource, /reveal_(?:route|prompt_optimization)_api_key/);
-  assert.doesNotMatch(backendSource, /profile\.api_key\.clear\(\)/);
-  assert.doesNotMatch(backendSource, /prompt_optimization\.api_key\.clear\(\)/);
+  // 后端只回传「已配置」标志；留空表示保留原值，页面不应替用户发出清除请求。
+  for (const source of [promptSource, modelSectionSource]) {
+    assert.doesNotMatch(source, /clearApiKey: true/);
+  }
+});
+
+test("后端脱敏后提示词优化的 Key 为空也视为已配置，输入新值时不带清除标志", () => {
+  const changes = [];
+  promptCard.reset();
+  const config = {
+    localRouterEnabled: true,
+    settingsRevision: 1,
+    promptOptimization: {
+      enabled: true, mode: "manual", model: "gpt-5", instruction: "", upstreamProtocol: "openaiResponses",
+      baseUrl: "https://api.example.com/v1", apiKey: "", apiKeyConfigured: true, clearApiKey: false,
+    },
+  };
+  const tree = promptCard.exports.PromptOptimizationCard({
+    config, isBusy: false, subagentModelOptions: [], onNotice: () => {},
+    onConfigChange: (next) => changes.push(next),
+  });
+  const [input] = passwordInputs(tree);
+  assert.equal(elementProps(input).value, "");
+  assert.equal(elementProps(input)["aria-invalid"], false, "已保存的 Key 不应被判为缺失");
+  assert.equal(elementProps(input).placeholder, "已保存（输入新 Key 可替换）");
+  elementProps(input).onChange({ target: { value: "sk-new" } });
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0].promptOptimization.apiKey, "sk-new");
+  assert.equal(changes[0].promptOptimization.clearApiKey, false);
+  assert.equal(changes[0].promptOptimization.apiKeyConfigured, true);
+
+  // 既没有已保存的 Key，也没有输入时才提示必填。
+  promptCard.reset();
+  const missing = promptCard.exports.PromptOptimizationCard({
+    config: { ...config, promptOptimization: { ...config.promptOptimization, apiKeyConfigured: false } },
+    isBusy: false, subagentModelOptions: [], onNotice: () => {}, onConfigChange: () => {},
+  });
+  assert.equal(elementProps(passwordInputs(missing)[0])["aria-invalid"], true);
+});
+
+test("后端脱敏后编辑线路不要求重填 Key，保存时原样带回空 Key 以保留原值", async () => {
+  const saved = [];
+  modelSection.reset();
+  const props = modelSectionProps();
+  props.onSaveRoute = async (route) => { saved.push(route); return true; };
+  Object.assign(props.config.profiles[0], { apiKey: "", apiKeyConfigured: true });
+  elementProps(
+    collectElements(
+      modelSection.exports.ModelSection(props),
+      (element) => elementProps(element)["aria-label"] === "编辑线路 线路 A",
+    )[0],
+  ).onClick();
+  modelSection.restart();
+  const tree = modelSection.exports.ModelSection(props);
+  const [input] = routeKeyInputs(tree);
+  assert.equal(elementProps(input).value, "");
+  assert.equal(elementProps(input).required, false);
+  assert.equal(elementProps(input).placeholder, "已保存（输入新 Key 替换）");
+  const [save] = collectElements(tree, (element) =>
+    typeof elementProps(element).onClick === "function" && textContent(element) === "保存线路");
+  await elementProps(save).onClick();
+  assert.equal(saved.length, 1, "已保存的 Key 不应让校验失败");
+  assert.equal(saved[0].apiKey, "");
+  assert.equal(saved[0].apiKeyConfigured, true);
+  assert.notEqual(saved[0].clearApiKey, true);
 });
 
 test("线路 Key 输入在打开编辑弹窗后渲染为带 autoComplete=new-password 的 PasswordInput", () => {
@@ -260,7 +324,8 @@ test("官方编辑页短名必填并排在线路名之前", () => {
   const props = modelSectionProps();
   Object.assign(props.config.profiles[0], { authMode: "officialAccount", officialAccount: true, shortName: "主", name: "" });
   const initial = modelSection.exports.ModelSection(props);
-  const [edit] = collectElements(initial, (element) => elementProps(element)["aria-label"] === "编辑线路 ");
+  // 线路名留空时，控件标签改用短名称，不再出现空白的线路名。
+  const [edit] = collectElements(initial, (element) => elementProps(element)["aria-label"] === "编辑线路 主");
   elementProps(edit).onClick();
   modelSection.restart();
   const tree = modelSection.exports.ModelSection(props);

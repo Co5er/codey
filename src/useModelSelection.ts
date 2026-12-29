@@ -59,8 +59,12 @@ type UseModelSelectionOptions = {
   officialAccountAvailable: boolean;
   runOperation: (name: string, action: () => Promise<void>) => Promise<void>;
   applyConfigResult: (result: ConfigCommandResult) => boolean;
+  /** 包装模型写操作：修订号冲突时由调用方重载配置并重试一次。 */
+  withRevisionRetry?: <T>(run: () => Promise<T>) => Promise<T>;
   setNotice: Dispatch<SetStateAction<Notice>>;
 };
+
+const runOnce = <T,>(run: () => Promise<T>) => run();
 
 export function useModelSelection({
   config,
@@ -68,6 +72,7 @@ export function useModelSelection({
   officialAccountAvailable,
   runOperation,
   applyConfigResult,
+  withRevisionRetry = runOnce,
   setNotice,
 }: UseModelSelectionOptions) {
   const [modelState, setModelState] = useState<ModelState>({
@@ -81,6 +86,8 @@ export function useModelSelection({
   const [modelPickerVisible, setModelPickerVisible] = useState(false);
   const [modelPickerLoading, setModelPickerLoading] = useState(false);
   const modelPickerSession = useRef(0);
+  // 等待中的加载被放弃时调用，让对应操作不必等到上游返回才结束。
+  const abandonModelPickerLoad = useRef<(() => void) | null>(null);
   const [modelPickerRouteId, setModelPickerRouteId] = useState<string | null>(null);
   const [modelPickerState, setModelPickerState] = useState<ModelState | null>(null);
   const [draftModels, setDraftModels] = useState<string[]>([]);
@@ -295,17 +302,25 @@ export function useModelSelection({
     defaultModel: "",
   }), []);
 
+  const notifyModelPickerLoadAbandoned = useCallback(() => {
+    const abandon = abandonModelPickerLoad.current;
+    abandonModelPickerLoad.current = null;
+    abandon?.();
+  }, []);
+
   const beginModelPickerLoad = useCallback((
     routeId: string | null = null,
     autoReviewSupported = false,
   ) => {
+    notifyModelPickerLoadAbandoned();
     const session = modelPickerSession.current + 1;
     modelPickerSession.current = session;
     setModelPickerLoading(true);
     openModelPicker(emptyModelState(), "", routeId, autoReviewSupported);
     return session;
-  }, [emptyModelState, openModelPicker]);
+  }, [emptyModelState, notifyModelPickerLoadAbandoned, openModelPicker]);
 
+  /** 该次加载的结果仍被弹窗采用时返回 true；已被关闭或取代的加载返回 false。 */
   const completeModelPickerLoad = useCallback((
     session: number,
     state: ModelState,
@@ -313,18 +328,38 @@ export function useModelSelection({
     routeId: string | null = null,
     autoReviewSupported = false,
   ) => {
-    if (modelPickerSession.current !== session) return;
+    if (modelPickerSession.current !== session) return false;
+    abandonModelPickerLoad.current = null;
     setModelPickerLoading(false);
     openModelPicker(state, warning, routeId, autoReviewSupported);
+    return true;
   }, [openModelPicker]);
+
+  /**
+   * 等待该次加载对应的请求；加载被放弃（弹窗关闭或被新的加载取代）时先返回 null，
+   * 请求本身继续执行，由调用方决定如何处理迟到的结果。
+   */
+  const awaitModelPickerLoad = useCallback(<T,>(
+    session: number,
+    request: Promise<T>,
+  ): Promise<{ value: T } | null> => {
+    if (modelPickerSession.current !== session) return Promise.resolve(null);
+    return Promise.race([
+      request.then((value) => ({ value })),
+      new Promise<null>((resolve) => {
+        abandonModelPickerLoad.current = () => resolve(null);
+      }),
+    ]);
+  }, []);
 
   const setModelPickerOpen = useCallback((open: boolean) => {
     if (!open) {
       modelPickerSession.current += 1;
       setModelPickerLoading(false);
+      notifyModelPickerLoadAbandoned();
     }
     setModelPickerVisible(open);
-  }, []);
+  }, [notifyModelPickerLoadAbandoned]);
 
   const toggleDraftModel = useCallback((model: string | readonly string[], checked: boolean) => {
     const models = typeof model === "string" ? [model] : model;
@@ -489,19 +524,14 @@ export function useModelSelection({
     const modelUltrafast = Object.fromEntries(thirdPartyModelOptions
       .filter((model) => canConfigureUltrafast(model) && draftModelUltrafast[modelKey(model)] !== undefined)
       .map((model) => [model, draftModelUltrafast[modelKey(model)]]));
-    const result = officialRoutePicker
-      ? await invoke<{
-          config: Config;
-          modelState: ModelState;
-        } & ModelRuntimeUpdate>("save_official_route_models", {
+    type SelectionResult = { config: Config; modelState: ModelState } & ModelRuntimeUpdate;
+    const result = await withRevisionRetry(() => officialRoutePicker
+      ? invoke<SelectionResult>("save_official_route_models", {
           routeId: modelPickerRouteId,
           models: officialModels,
           ...contextUpdate,
         })
-      : await invoke<{
-          config: Config;
-          modelState: ModelState;
-        } & ModelRuntimeUpdate>("save_selected_models", {
+      : invoke<SelectionResult>("save_selected_models", {
           officialModels,
           thirdPartyModels,
           manualThirdPartyModels,
@@ -512,7 +542,7 @@ export function useModelSelection({
             ? { reasoningEfforts: declaredReasoningEfforts, modelUltrafast }
             : {}),
           ...(modelPickerRouteId == null ? {} : { routeId: modelPickerRouteId }),
-        });
+        }));
     if (!applyConfigResult(result)) return;
     if (closePicker) {
       setModelPickerVisible(false);
@@ -524,6 +554,7 @@ export function useModelSelection({
   }, [
     setNotice,
     applyConfigResult,
+    withRevisionRetry,
     modelPickerRouteId,
     officialRoutePicker,
     config,
@@ -579,6 +610,7 @@ export function useModelSelection({
     setModelPickerVisible: setModelPickerOpen,
     beginModelPickerLoad,
     completeModelPickerLoad,
+    awaitModelPickerLoad,
     customModelInput,
     modelInputError,
     modelSyncWarning,

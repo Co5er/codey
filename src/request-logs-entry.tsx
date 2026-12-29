@@ -3,7 +3,7 @@ import ReactDOM from "react-dom/client";
 import { AppearanceProvider } from "./AppearanceProvider";
 import utilityStyles from "./tailwind-request-logs.css?inline";
 import requestLogStyles from "./styles.request-log.css?inline";
-import { invoke } from "./api";
+import { CodeyHttpError, invoke } from "./api";
 import { errorText } from "./appUtils";
 import { installRequestLogTheme } from "./requestLogTheme";
 import {
@@ -78,18 +78,20 @@ function installBrowserBridge() {
       },
       body: JSON.stringify(args),
     });
-    let value: { error?: { message?: string }; message?: string };
+    let value: { error?: { message?: string; code?: string }; message?: string };
     try {
       value = await response.json();
     } catch {
-      throw new Error(
-        response.ok
-          ? "Codey 返回了无法解析的响应"
-          : `Codey 请求失败（${response.status}）`,
-      );
+      if (response.ok) throw new Error("Codey 返回了无法解析的响应");
+      throw new CodeyHttpError(`Codey 请求失败（${response.status}）`, response.status);
     }
     if (!response.ok) {
-      throw new Error(value?.error?.message || value?.message || `Codey 请求失败（${response.status}）`);
+      // 带上状态码与错误码：只读令牌被拒绝的写操作需要与普通失败区分提示。
+      throw new CodeyHttpError(
+        value?.error?.message || value?.message || `Codey 请求失败（${response.status}）`,
+        response.status,
+        value?.error?.code,
+      );
     }
     return value;
   };

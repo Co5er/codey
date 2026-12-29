@@ -176,7 +176,11 @@ const METER_SEGMENTS: Array<{ key: keyof Omit<StorageBreakdown, "totalBytes">; l
   { key: "otherBytes", label: "其他数据", tone: "other" },
 ];
 
-function ScanProgressLine({ progress, onCancel }: { progress: RunningScanProgress | null; onCancel: () => void }) {
+function ScanProgressLine({ progress, cancelling, onCancel }: {
+  progress: RunningScanProgress | null;
+  cancelling: boolean;
+  onCancel: () => void;
+}) {
   const total = progress?.total ?? 0;
   const completed = progress?.completed ?? 0;
   const ratio = total > 0 ? completed / total : 0;
@@ -186,11 +190,11 @@ function ScanProgressLine({ progress, onCancel }: { progress: RunningScanProgres
       <div className="storage-scan-status-text">
         <IconLoader2 size={14} className="animate-spin text-[var(--codey-blue)]" aria-hidden="true" />
         <span>
-          {total > 0 ? `正在扫描 ${completed}/${total}` : "正在准备扫描"}
-          {running ? <span className="text-[var(--codey-muted)]"> · {running}</span> : null}
+          {cancelling ? "正在取消扫描" : total > 0 ? `正在扫描 ${completed}/${total}` : "正在准备扫描"}
+          {running && !cancelling ? <span className="text-[var(--codey-muted)]"> · {running}</span> : null}
         </span>
-        <Button variant="ghost" size="xs" className="ml-auto" onClick={onCancel}>
-          取消
+        <Button variant="ghost" size="xs" className="ml-auto" disabled={cancelling} onClick={onCancel}>
+          {cancelling ? "正在取消…" : "取消"}
         </Button>
       </div>
       <div
@@ -211,12 +215,14 @@ function StorageSummary({
   report,
   breakdown,
   scanning,
+  cancelling,
   progress,
   onCancel,
 }: {
   report: StorageScanReport | null;
   breakdown: StorageBreakdown;
   scanning: boolean;
+  cancelling: boolean;
   progress: RunningScanProgress | null;
   onCancel: () => void;
 }) {
@@ -277,7 +283,7 @@ function StorageSummary({
         </ul>
       )}
 
-      {scanning && <ScanProgressLine progress={progress} onCancel={onCancel} />}
+      {scanning && <ScanProgressLine progress={progress} cancelling={cancelling} onCancel={onCancel} />}
     </section>
   );
 }
@@ -875,7 +881,7 @@ function ConfirmDialog({ open, busy, selection, container, onCancel, onConfirm }
 
 function StorageCleanupPageComponent({ active = true, container }: { active?: boolean; container?: HTMLElement | null }) {
   const controller = useStorageCleanupController(active);
-  const { phase, report, selection, progress, executionReport, error, notice } = controller;
+  const { phase, cancelling, report, selection, progress, executionReport, error, notice } = controller;
   const [tab, setTab] = useState<TabKey>("cleanup");
 
   const scanning = phase === "scanning";
@@ -898,9 +904,9 @@ function StorageCleanupPageComponent({ active = true, container }: { active?: bo
         description="查看 Codex 与 Codey 数据目录的空间去向，按来源清理不再需要的文件。"
         actions={
           scanning ? (
-            <Button size="sm" variant="outline" onClick={controller.cancelScan}>
+            <Button size="sm" variant="outline" disabled={cancelling} onClick={controller.cancelScan}>
               <IconX size={14} aria-hidden="true" />
-              <span>取消扫描</span>
+              <span>{cancelling ? "正在取消…" : "取消扫描"}</span>
             </Button>
           ) : (
             <Button size="sm" variant="outline" disabled={busy} onClick={() => void controller.startScan()}>
@@ -915,6 +921,7 @@ function StorageCleanupPageComponent({ active = true, container }: { active?: bo
         report={report}
         breakdown={breakdown}
         scanning={scanning}
+        cancelling={cancelling}
         progress={progress}
         onCancel={controller.cancelScan}
       />

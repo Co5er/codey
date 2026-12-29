@@ -248,6 +248,12 @@ function installMockLogServer() {
     if (!url.startsWith(prefix) || options.headers["x-codey-router-token"] !== "smoke token") throw Error("unexpected route or token");
     const command = url.slice(prefix.length), args = JSON.parse(options.body);
     window.logRequests.push({ command, args });
+    // The router answers a read-only log token like this for anything but the query endpoints.
+    if (command === "clear_route_request_logs" && window.rejectClear) {
+      return Response.json({ error: {
+        message: "请求日志页面仅允许只读查询，请在设置控制台执行此操作", type: "codey_route_error", code: "request_log_read_only",
+      } }, { status: 403 });
+    }
     if (command === "clear_route_request_logs") await new Promise(resolve => { window.finishClear = resolve; });
     return Response.json(await mock(command, args));
   };
@@ -341,6 +347,8 @@ async function sampleOverlayFrames(directory, browser, t) {
     });
     if (sample) samples.push(sample);
   }
+  await navigate(browser, url.href + "?sample=console");
+  assert.equal(await evaluate(browser, exerciseConsolePage), "ok");
   assert.equal(samples.length, 5);
   for (const sample of samples) assert.ok(Object.values(sample).every(ms => Number.isFinite(ms) && ms >= 0));
   const p50 = Object.fromEntries(Object.keys(samples[0]).map(field =>
@@ -472,6 +480,83 @@ async function exerciseLogPage() {
   window.finishClear();
   await wait(() => !dialog() && document.body.textContent.includes("删除成功")
     && find(".request-log-pagination-summary")?.textContent.startsWith("共 0 条"), "mock deletion completed");
+
+  // A read-only log token: the router rejects the deletion with 403. The page explains where to
+  // clear logs instead of reporting a failure, retires the entry, and keeps querying.
+  window.rejectClear = true;
+  button("删除请求日志").click();
+  await wait(dialog, "clear dialog for a read-only session");
+  button("确认删除全部日志").click();
+  await wait(() => !dialog() && document.body.textContent.includes("只读访问"), "read-only notice");
+  check(document.body.textContent.includes("Codey 设置控制台"), "read-only guidance");
+  check(!document.body.textContent.includes("删除失败") && !document.body.textContent.includes("删除成功"), "read-only is neither a failure nor a success");
+  check(button("删除请求日志").disabled, "clear entry retired after the rejection");
+  protocol.value = "ws"; protocol.dispatchEvent(new Event("change", { bubbles: true }));
+  await wait(() => queried("query_route_request_logs", "protocol", "ws"), "filters keep querying in a read-only session");
+  check(document.body.textContent.includes("只读访问") && button("删除请求日志").disabled, "the notice and the retired entry persist while filtering");
+  return "ok";
+}
+
+async function exerciseConsolePage() {
+  const check = (value, message) => { if (!value) throw Error(message); };
+  const wait = async (read, message) => {
+    const end = performance.now() + 12000;
+    for (;;) {
+      const value = read();
+      if (value) return value;
+      if (performance.now() > end) throw Error("console did not show " + message);
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  };
+  document.getElementById("codey-settings-button").click();
+  const host = await wait(() => document.getElementById("codey-settings-overlay-host"), "overlay host");
+  const root = host.shadowRoot;
+  await wait(() => root.querySelector(".overview-config .feature-grid"), "overview");
+  const variable = (element, name) => getComputedStyle(element).getPropertyValue(name).trim().toLowerCase();
+
+  // Light theme inside the shadow root: the containers carry data-theme="light", where the Tailwind
+  // theme layer pins HeroUI's default blue. The console mapping must win, for every accent.
+  const themed = [...root.querySelectorAll("[data-theme]")];
+  check(themed.length === 2 && themed.every(element => element.dataset.theme === "light"), "light theme containers");
+  const accents = [["海蓝", "#2561c3"], ["鸢尾", "#5757c6"], ["陶红", "#ae4f32"], ["青玉", "#087f72"]];
+  for (const [label, color] of accents) {
+    root.querySelector('.sidebar-accent-dot[aria-label="切换强调色为' + label + '"]').click();
+    await wait(() => themed.every(element => variable(element, "--accent") === color),
+      label + " accent, got " + variable(themed[0], "--accent"));
+    for (const element of themed) {
+      for (const name of ["--link", "--focus", "--field-border-focus"]) {
+        check(variable(element, name) === color, label + " " + name + ": " + variable(element, name));
+      }
+    }
+  }
+  check(variable(themed[0], "--surface") === "#ffffff" && variable(themed[0], "--background") !== "#f2f2f7", "light surfaces follow the console palette");
+
+  [...root.querySelectorAll(".settings-nav-item")].find(element => element.textContent === "线路与模型").click();
+  const page = ".settings-page:not([hidden]) ";
+  const table = await wait(() => root.querySelector(page + ".route-studio-table"), "route table");
+
+  // The page-header switch is a stock HeroUI control; the row switch is themed by the console.
+  // Both must render the same accent instead of splitting into blue and jade.
+  const headerSwitch = await wait(() => root.querySelector(page + '.route-header-controls .switch[data-selected="true"] .switch__control'), "header switch");
+  const rowSwitch = await wait(() => table.querySelector('.route-status-switch[data-selected="true"] .switch__control'), "row switch");
+  const background = element => getComputedStyle(element).backgroundColor;
+  await wait(() => background(headerSwitch) === "rgb(8, 127, 114)" && background(rowSwitch) === "rgb(8, 127, 114)",
+    "matching switch colors, got " + background(headerSwitch) + " and " + background(rowSwitch));
+
+  // Quota and cooldowns load with the page: the default route table shows them without a visit to
+  // the accounts tab.
+  check(root.querySelector("#route-panel-accounts").hidden, "the accounts tab starts hidden");
+  await wait(() => table.querySelectorAll(".route-quota-row").length >= 2, "quota bars on the route table");
+  await wait(() => [...table.querySelectorAll(".route-status-pill")].some(element => element.textContent.includes("冷却中")), "cooldown status on the route table");
+
+  root.querySelector("#route-tab-accounts").click();
+  const pane = await wait(() => {
+    const element = root.querySelector("#route-panel-accounts");
+    return element && !element.hidden && element.querySelector(".official-accounts-panel") ? element : null;
+  }, "accounts tab");
+  const padding = getComputedStyle(pane);
+  const sides = ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"].map(side => parseFloat(padding[side]));
+  check(sides.every(value => value > 0) && sides[1] === sides[3], "accounts pane padding: " + padding.padding);
   return "ok";
 }
 
