@@ -69,3 +69,36 @@ Topics: [.trellis/spec/standalone/p0-contracts.md](../../spec/standalone/p0-cont
 ### Next Steps
 
 - Execute Stage 2 (P1): complete upstream decoupling, module pruning, and core backend/frontend reliability hardening
+
+
+## Session 3: Stage 2 (P1) upstream decoupling, pruning, and core hardening completed
+<!-- trellis-session: v=3 fp=358dc74d668cb432 -->
+
+**Date**: 2026-12-30
+**Task**: Stage 2 (P1) upstream decoupling, pruning, and core hardening completed
+**Branch**: `master`
+
+### Summary
+
+Completed full upstream decoupling and P1 hardening: removed 26 obsolete files (upstream release platform/device telemetry, portable skydive, portable_handoff_v2 + /mcp/history, cold-start MP4 splash, security-warning-shield, pet-slim), added expectedRevision optimistic locking on all model writes, fixed fetch_route_models lock/pre-write race, ConfigStore atomic persist window, finish_codey_config_save error masking, streaming/aggregated tool truncation parity, whole-asset renderer patch fallback, Tokio worker scaling (2..4), async cooldown persistence, proxy relay teardown, Version::eq/Ord parity, typed request-log UI module, dynamic JS syntax check, sidebar nav visibility preferences, and updated README/INTERNAL_DEVELOPMENT/AGENTS docs.
+Topics: [.trellis/spec/standalone/p1-contracts.md](../../spec/standalone/p1-contracts.md)
+
+### Main Changes
+
+- Backend P1 (GPT-6.3 Astra Max Fast): pruned 26 dead/fragile files + 6 core concurrency/persistence/perf fixes (2,137 Rust tests passed)
+- Frontend P1 (Fable 5.2 Max): standalone Co5er links, expectedRevision on model writes, typed src/components/request-log-ui replacing String.raw, check-js-syntax.mjs, navPreferences.ts, CSS fixes
+- Restored standalone SemVer release helper scripts/release-semver.mjs and synchronized README.md / INTERNAL_DEVELOPMENT.md / AGENTS.md
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `6095e6eab` | refactor(p1): decouple from upstream, prune obsolete modules, and harden concurrency/persistence |
+
+### Testing
+
+- Rust: 185 codey-runtime-core + 1952 targeted codey tests passed; JS: pnpm check, pnpm test:js (1373 pass / 0 fail), pnpm vite:build passed
+
+### Next Steps
+
+- Execute Stage 3 (P2): build redesigned Routes & Models UI in src/features/routes/ via Fable 5.2 Max
