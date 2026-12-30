@@ -102,3 +102,36 @@ Topics: [.trellis/spec/standalone/p1-contracts.md](../../spec/standalone/p1-cont
 ### Next Steps
 
 - Execute Stage 3 (P2): build redesigned Routes & Models UI in src/features/routes/ via Fable 5.2 Max
+
+
+## Session 4: Stage 3 (P2) redesigned Routes & Models UI completed
+<!-- trellis-session: v=3 fp=12e702b8f164a705 -->
+
+**Date**: 2026-12-30
+**Task**: Stage 3 (P2) redesigned Routes & Models UI completed
+**Branch**: `master`
+
+### Summary
+
+Shipped the unified Routes & Models console redesign in src/features/routes/ (built by Fable 5.2 Max) and removed legacy ModelSection.tsx, OfficialAccountsPanel.tsx, and styles.models.css. Unified Official Accounts, Third-Party, Plugin, and Invalidated accounts into one floating master-detail route list with offline-editable inline Model Table, adaptive detail cards, slide-over Route Editor / Model Catalog / Routing Settings drawers, Cross-Route Model Coverage Matrix, direct request-log entry, decoupled optimistic saves with expectedRevision, and 259-line container-query routes.css (routes CSS cut from 57.0KB to 28.4KB). Verified in headless Chrome 158 across light/dark x 4 accents x 18 viewport/zoom matrix cells with 0 horizontal scroll, 0 truncations, and 162px first-row offset.
+Topics: [.trellis/spec/standalone/routes-ui-design.md](../../spec/standalone/routes-ui-design.md), [.trellis/spec/standalone/index.md](../../spec/standalone/index.md)
+
+### Main Changes
+
+- Implemented modular src/features/routes/ (model/, data/, list/, detail/, drawers/, models/, ui/, routes.css) and mounted as default Routes & Models page in App.tsx
+- Deleted obsolete monoliths ModelSection.tsx, OfficialAccountsPanel.tsx, styles.models.css and residual dead route CSS rules in styles.css / styles.responsive.css
+- Updated README.md, INTERNAL_DEVELOPMENT.md, and .trellis standalone specs to reflect shipped Stage 3 UI
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `28b95292c` | feat(routes): redesign Routes & Models console UI in src/features/routes |
+
+### Testing
+
+- pnpm check passed (9 JS scripts + tsc); pnpm test:js passed (1438 pass / 0 fail / 31 env-skipped); pnpm vite:build passed; headless Chrome 158 verified 18-cell matrix + 8 accent combos + 10 real input interactions
+
+### Next Steps
+
+- Optionally run local Windows release build (.build-tools/codey-skill-links-tools-20261004/build-release.ps1) when ready to package an updated Co5er/codey installer
