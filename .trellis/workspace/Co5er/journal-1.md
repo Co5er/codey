@@ -135,3 +135,35 @@ Topics: [.trellis/spec/standalone/routes-ui-design.md](../../spec/standalone/rou
 ### Next Steps
 
 - Optionally run local Windows release build (.build-tools/codey-skill-links-tools-20261004/build-release.ps1) when ready to package an updated Co5er/codey installer
+
+
+## Session 5: Restore portable Skydive and complete multi-model decoupling/rebrand blueprint
+<!-- trellis-session: v=3 fp=1b993cab982f2340 -->
+
+**Date**: 2026-12-30
+**Task**: Restore portable Skydive and complete multi-model decoupling/rebrand blueprint
+**Branch**: `master`
+
+### Summary
+
+Restored Windows portable Skydive support (skydive.rs, skydive.js, cdp.rs, launcher.rs, launcher/platform.rs, tests/skydive-portable.test.mjs; 58 cdp Rust tests + 3 JS tests passed) and completed multi-model audit (Fable 5.2 Max, Opus 5.6 Max, Carbon High, Neon Extra) covering AGPL compliance (BigPizzaV3/CodexPlusPlus attribution & proprietary plugins in openai-curated-remote.zip), dual-root credential/state migration (C:\Users\Administrator\AppData\Roaming\\Codey\\Codey\\config + ~/.codex-session-delete), frozen protocol IDs, collision-checked brand naming finalists, and SemVer 2.0.0 strategy.
+Topics: [.trellis/research/2026-12-30-decoupling-and-rebrand.md](../../research/2026-12-30-decoupling-and-rebrand.md)
+
+### Main Changes
+
+- Restored portable Skydive across 6 backend/test files plus README.md and INTERNAL_DEVELOPMENT.md
+- Archived multi-model decoupling, AGPL compliance, migration, naming, and SemVer blueprint in .trellis/research/2026-12-30-decoupling-and-rebrand.md
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `bb181e4c9` | feat(skydive): restore Windows portable Skydive integration and record decoupling research |
+
+### Testing
+
+- cargo test -p codey --locked --lib -- cdp:: (58 passed, 0 failed); node --test tests/skydive-portable.test.mjs (3 passed); pnpm check passed
+
+### Next Steps
+
+- Await user selection of final brand name, Olem decision, and clean-history repo decision before executing Phase A-C decoupling and rebranding to v1.0.0
