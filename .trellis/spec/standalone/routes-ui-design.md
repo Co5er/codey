@@ -1,6 +1,6 @@
-# 「线路与模型」前端重构设计规范（Stage 3 / P2 目标）
+# 「线路与模型」前端重构设计规范（Stage 3 / P2 已落地）
 
-> 综合 Opus 5.6 Max（真实 Chromium 实测 + 静态交互原型）与 Fable 5.2 Max（令牌体系 + 跨线路覆盖矩阵）并吸收 `zyycn/codex-proxy-rs` 克制视觉设计。
+> 已于 `src/features/routes/` 落地实现，替换原 `ModelSection.tsx`、`OfficialAccountsPanel.tsx` 与 `styles.models.css`。综合 Opus 5.6 Max（真实 Chromium 实测 + 静态交互原型）与 Fable 5.2 Max（令牌体系 + 跨线路覆盖矩阵）并吸收 `zyycn/codex-proxy-rs` 克制视觉设计。
 
 ## 核心架构决策
 

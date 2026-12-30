@@ -7,16 +7,20 @@ import ts from "typescript";
 // 子组件不会被递归执行——JSX 的 children 在构造元素时就已求值，遍历即足够。
 
 const ELEMENT = Symbol("codey-test-element");
+const STUB = Symbol("codey-test-stub");
 
 export const isElement = (value) => Boolean(value && value[ELEMENT]);
 export const elementType = (node) => (isElement(node) ? node.type : undefined);
 export const elementProps = (node) => (isElement(node) ? node.props : undefined);
+/** 桩组件不渲染任何内容；递归渲染时把它当作宿主元素保留，只继续处理它的 children。 */
+export const isStub = (value) => typeof value === "function" && value[STUB] === true;
 
 export function createStub(name) {
   const target = function StubComponent() {
     return null;
   };
   Object.defineProperty(target, "name", { value: name });
+  Object.defineProperty(target, STUB, { value: true });
   const members = new Map();
   // 支持 Tabs.Panel 这类复合组件：属性访问返回同一份缓存桩，便于用引用比较定位。
   return new Proxy(target, {
@@ -49,6 +53,9 @@ function makeElement(type, props, key) {
   if (key !== undefined) next.key = key;
   return { [ELEMENT]: true, type, props: next };
 }
+
+/** 在测试里直接构造元素，例如作为递归渲染的根节点。 */
+export const createElement = (type, props = {}) => makeElement(type, props);
 
 function createReactStub() {
   let cursor = 0;

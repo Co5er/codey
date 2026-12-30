@@ -2,13 +2,6 @@
    Responsive Adaptations
    ========================================================================== */
 
-@media (max-width: 760px) {
-  .route-item-drag-handle {
-    margin-left: -6px;
-    margin-right: -4px;
-  }
-}
-
 @media (max-width: 680px) {
   .prompt-optimization-toolbar {
     align-items: stretch;
@@ -20,19 +13,6 @@
     justify-content: flex-start;
     margin-left: 0;
     flex-wrap: wrap;
-  }
-
-  .route-editor-row-names {
-    grid-template-columns: 1fr;
-  }
-
-  .catalog-aggregate-heading {
-    align-items: flex-start;
-    flex-direction: column;
-  }
-
-  .route-auxiliary-bar {
-    gap: 10px;
   }
 
   .notification-card-header {
@@ -55,29 +35,5 @@
   .notification-dialog-test {
     border-top: 1px solid rgba(var(--codey-ink-rgb, 0, 0, 0), 0.08);
     border-left: 0;
-  }
-
-}
-
-@media (max-width: 520px) {
-  .route-option-grid-row {
-    grid-template-columns: 1fr;
-  }
-
-  .route-option-grid-row .route-option-col + .route-option-col {
-    border-left: 0;
-    border-top: 1px solid rgba(var(--codey-ink-rgb, 0, 0, 0), 0.06);
-  }
-
-  .route-option-item {
-    padding: 8px 10px;
-  }
-
-  .route-option-item .route-field-hint {
-    padding-left: 0;
-  }
-
-  .route-option-subpanel {
-    margin-left: 0;
   }
 }

@@ -5,7 +5,7 @@ import { App } from "./App";
 import "./tailwind.css";
 import "./styles.css";
 import "./styles.operations.css";
-import "./styles.models.css";
+import "./features/routes/routes.css";
 import "./styles.features.css";
 import "./styles.usage-analysis.css";
 import "./styles.responsive.css";

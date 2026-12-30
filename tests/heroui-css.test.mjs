@@ -58,11 +58,13 @@ test("HeroUI CSS builds valid checkbox selectors and preserves reduced motion", 
   );
 });
 
-test("a settings overlay build fails when either split stylesheet is missed", async () => {
+test("a settings overlay build fails when a split or page stylesheet is missed", async () => {
   for (const [input, missingSheet] of [
-    ["", "features"],
-    ['import "./styles.operations.css?inline"', "features"],
-    ['import "./styles.features.css?inline"', "operations"],
+    ["", "styles\\.features"],
+    ['import "./styles.operations.css?inline"', "styles\\.features"],
+    ['import "./styles.features.css?inline"', "styles\\.operations"],
+    // 「线路与模型」页的样式表按需注入 ShadowRoot：入口漏掉它，页面就没有样式。
+    ['import "./styles.operations.css?inline"; import "./styles.features.css?inline"', "features[\\\\/]routes[\\\\/]routes"],
   ]) {
     await assert.rejects(build({
       configFile: fileURLToPath(new URL("../vite.overlay.config.ts", import.meta.url)), logLevel: "silent",
@@ -71,6 +73,6 @@ test("a settings overlay build fails when either split stylesheet is missed", as
         load(id) { if (id.endsWith("/src/overlay.tsx")) return input; },
       }],
       build: { write: false },
-    }), new RegExp(`Overlay CSS split missed:[^\\n]*styles\\.${missingSheet}\\.css`));
+    }), new RegExp(`Overlay CSS split missed:[^\\n]*${missingSheet}\\.css`));
   }
 });

@@ -537,40 +537,60 @@ async function exerciseConsolePage() {
 
   [...root.querySelectorAll(".settings-nav-item")].find(element => element.textContent === "线路与模型").click();
   const page = ".settings-page:not([hidden]) ";
-  const table = await wait(() => root.querySelector(page + ".route-studio-table"), "route table");
+  const list = await wait(() => root.querySelector(page + ".rt-page .rt-list"), "route list");
+  const scroller = list.closest(".page-scroll");
+  const sides = element => {
+    const style = getComputedStyle(element);
+    return ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"].map(side => parseFloat(style[side]));
+  };
 
-  // The page-header switch is a stock HeroUI control; the row switch is themed by the console.
-  // Both must render the same accent instead of splitting into blue and jade.
-  const headerSwitch = await wait(() => root.querySelector(page + '.route-header-controls .switch[data-selected="true"] .switch__control'), "header switch");
-  const rowSwitch = await wait(() => table.querySelector('.route-status-switch[data-selected="true"] .switch__control'), "row switch");
+  // The row switches and the primary action are the page's own controls. They must follow the
+  // console accent like the stock HeroUI controls do, instead of splitting into blue and jade.
+  const rowSwitch = await wait(() => list.querySelector('.rt-switch[aria-checked="true"]'), "row switch");
+  const primary = root.querySelector(page + ".rt-bar .rt-btn.is-primary");
   const background = element => getComputedStyle(element).backgroundColor;
-  await wait(() => background(headerSwitch) === "rgb(8, 127, 114)" && background(rowSwitch) === "rgb(8, 127, 114)",
-    "matching switch colors, got " + background(headerSwitch) + " and " + background(rowSwitch));
+  await wait(() => background(rowSwitch) === "rgb(8, 127, 114)" && background(primary) === "rgb(8, 127, 114)",
+    "matching accent colors, got " + background(rowSwitch) + " and " + background(primary));
 
-  // Quota and cooldowns load with the page: the default route table shows them without a visit to
-  // the accounts tab.
-  check(root.querySelector("#route-panel-accounts").hidden, "the accounts tab starts hidden");
-  await wait(() => table.querySelectorAll(".route-quota-row").length >= 2, "quota bars on the route table");
-  await wait(() => [...table.querySelectorAll(".route-status-pill")].some(element => element.textContent.includes("冷却中")), "cooldown status on the route table");
+  // Quota and cooldowns are part of the unified list: an official route shows them on its row,
+  // without expanding it or visiting another tab.
+  check(root.querySelectorAll(page + '[role="tab"]').length === 0, "the routes page has no tabs");
+  await wait(() => list.querySelectorAll(".rt-row.is-official .rt-quota-item").length >= 2, "quota bars on the route list");
+  await wait(() => [...list.querySelectorAll(".rt-row.is-official .rt-c-status .rt-status")].some(element => element.textContent.includes("冷却")),
+    "cooldown status on the route list");
+  check(scroller && scroller.scrollWidth <= scroller.clientWidth, "the route list scrolls horizontally: " + scroller?.scrollWidth + " > " + scroller?.clientWidth);
 
-  root.querySelector("#route-tab-accounts").click();
-  const pane = await wait(() => {
-    const element = root.querySelector("#route-panel-accounts");
-    return element && !element.hidden && element.querySelector(".official-accounts-panel") ? element : null;
-  }, "accounts tab");
-  const padding = getComputedStyle(pane);
-  const sides = ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"].map(side => parseFloat(padding[side]));
-  check(sides.every(value => value > 0) && sides[1] === sides[3], "accounts pane padding: " + padding.padding);
+  // Expanding a row shows two cards side by side. Each keeps its own padding: no reset zeroes it.
+  const row = list.querySelector(".rt-row.is-official");
+  check(row.querySelector(".rt-tray") === null, "rows start collapsed");
+  row.querySelector(".rt-chevron").click();
+  const panes = await wait(() => {
+    const found = [...row.querySelectorAll(".rt-tray .rt-pane")];
+    return found.length === 2 ? found : null;
+  }, "the expanded cards");
+  for (const pane of panes) check(sides(pane).every(value => value > 0), "card padding: " + getComputedStyle(pane).padding);
+  // The page adapts to the width of the settings content, not of the window: side by side when
+  // there is room, stacked otherwise (this run uses a larger interface font, which narrows it).
+  const [modelsCard, sideCard] = panes.map(pane => pane.getBoundingClientRect());
+  const contentWidth = root.querySelector(".settings-content").clientWidth;
+  check(contentWidth > 940
+    ? Math.abs(modelsCard.top - sideCard.top) < 1 && sideCard.left >= modelsCard.right
+    : sideCard.top >= modelsCard.bottom && Math.abs(sideCard.left - modelsCard.left) < 1,
+    "card layout at a content width of " + contentWidth + "px");
+  check(scroller.scrollWidth <= scroller.clientWidth, "the expanded row scrolls horizontally");
 
-  // The route table keeps a gap below its last row: the generic pane reset must not zero it.
-  root.querySelector("#route-tab-routes").click();
-  const routesPane = await wait(() => {
-    const element = root.querySelector("#route-panel-routes");
-    return element && !element.hidden ? element : null;
-  }, "routes tab");
-  const routesPadding = getComputedStyle(routesPane);
-  check(parseFloat(routesPadding.paddingBottom) > 0 && parseFloat(routesPadding.paddingTop) === 0,
-    "routes pane padding: " + routesPadding.padding);
+  // Drawers mount inside the console shell: focus moves in, Escape closes only the drawer and
+  // hands focus back to the control that opened it.
+  const settingsButton = root.querySelector(page + '[aria-label^="路由设置"]');
+  settingsButton.focus();
+  settingsButton.click();
+  const drawer = await wait(() => root.querySelector('.app-shell .rt-drawer[role="dialog"]'), "routing settings drawer");
+  check(root.querySelector(".app-shell").contains(drawer), "the drawer is portaled into the console shell");
+  await wait(() => drawer.contains(root.activeElement), "focus inside the drawer");
+  check(sides(drawer.querySelector(".rt-drawer-body")).slice(1).every(value => value > 0), "drawer body padding");
+  root.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, composed: true, cancelable: true }));
+  await wait(() => !root.querySelector(".rt-drawer") && root.activeElement === settingsButton, "escape closes the drawer and restores focus");
+  check(root.querySelector(".settings-modal-shell"), "the settings window stays open");
 
   // Peripheral pages can be hidden from the sidebar as a local preference; core pages always stay.
   const hiddenNavKey = "codey-console-hidden-nav-v1";
@@ -610,20 +630,27 @@ async function exerciseConsolePage() {
   check(localStorage.getItem(hiddenNavKey) === "[]" && navItem("系统设置").getAttribute("aria-current") === "page",
     "defaults restored: " + localStorage.getItem(hiddenNavKey));
 
-  // Read-only mode (local routing off) renders no accounts panel: its empty pane must not leave a
-  // padded gap above the routes card.
-  await open("线路与模型", ".route-studio-panel");
-  root.querySelector(page + '[aria-label="启用本地路由"]').click();
-  const readonlyPanel = await wait(() => root.querySelector(page + ".route-studio-panel.is-readonly"), "read-only route panel");
-  const emptyAccounts = readonlyPanel.querySelector(".route-tab-pane-accounts");
-  const routesCard = readonlyPanel.querySelector(".route-tab-pane-routes");
-  check(emptyAccounts && emptyAccounts.childNodes.length === 0 && routesCard, "read-only panes");
-  check(getComputedStyle(emptyAccounts).display === "none", "the empty accounts pane still takes part in the layout");
-  // The pane may still be settling from its enter animation, so poll the measured offset.
-  const gap = () => routesCard.getBoundingClientRect().top - readonlyPanel.querySelector(".route-catalog-pane").getBoundingClientRect().top;
-  await wait(() => Math.abs(gap()) < 0.5, "no blank space above the read-only routes card, got " + gap() + "px");
-  const cardPadding = getComputedStyle(routesCard);
-  check(parseFloat(cardPadding.paddingTop) > 0 && parseFloat(cardPadding.paddingLeft) > 0, "read-only card padding: " + cardPadding.padding);
+  // Read-only mode (local routing off): turning the router off is saved from the routing drawer on
+  // its own, and the page switches to the single read-only route without blank space above it.
+  await open("线路与模型", ".rt-page");
+  root.querySelector(page + '[aria-label^="路由设置"]').click();
+  const routerSwitch = await wait(() => root.querySelector('.rt-drawer [role="switch"][aria-label="启用本地路由"]'), "local router switch");
+  check(routerSwitch.getAttribute("aria-checked") === "true", "local routing starts enabled");
+  const saveSettings = [...root.querySelectorAll(".rt-drawer-foot button")].find(element => element.textContent.trim() === "保存设置");
+  check(saveSettings.disabled, "an unchanged draft cannot be saved");
+  routerSwitch.click();
+  await wait(() => !saveSettings.disabled, "the changed draft can be saved");
+  saveSettings.click();
+  const native = await wait(() => !root.querySelector(".rt-drawer") && root.querySelector(page + ".rt-page .rt-native"), "read-only route view");
+  check(!root.querySelector(page + ".rt-list") && !root.querySelector(page + ".rt-ctx"), "the full list is replaced in read-only mode");
+  const note = native.querySelector(".rt-native-note");
+  // The view may still be settling from its enter animation, so poll the measured offset.
+  const gap = () => note.getBoundingClientRect().top - native.getBoundingClientRect().top;
+  await wait(() => Math.abs(gap()) < 0.5, "no blank space above the read-only view, got " + gap() + "px");
+  const nativePanes = [...native.querySelectorAll(".rt-pane")];
+  check(nativePanes.length === 2 && nativePanes.every(pane => sides(pane).every(value => value > 0)),
+    "read-only card padding: " + nativePanes.map(pane => getComputedStyle(pane).padding));
+  check(native.querySelectorAll('[role="switch"]').length === 0, "the read-only view has no switches");
   return "ok";
 }
 

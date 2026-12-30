@@ -252,7 +252,7 @@ function syncHarness() {
   // acceptResults 为 false 时模拟配置版本检查拒绝了过期响应。
   const state = { busy: null, acceptResults: true };
   const app = loadAppFunctions(
-    ["thirdPartyRouteModelState", "applyRouteResult", "withLatestRevision", "settleAbandonedSync",
+    ["thirdPartyRouteModelState", "savedRouteModelState", "applyRouteResult", "withLatestRevision", "settleAbandonedSync",
       "dismissStaleModelSync", "fetchRouteModels"],
     {
       ...modelRoutes, ...modelIds,

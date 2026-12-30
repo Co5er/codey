@@ -18,7 +18,9 @@ import { SystemSettingsPage } from "./SystemSettingsDialog";
 import { useAppearance } from "./AppearanceProvider";
 import { CONSOLE_ACCENTS } from "./appearance";
 import { FeaturePolicyCard, SubagentPolicyCard } from "./FeaturePolicyCard";
-import { ModelSection } from "./ModelSection";
+import { RoutesPage, type ModelCatalogBinding } from "./features/routes/RoutesPage";
+import { buildRouteModelWrite, type RouteModelPatch } from "./features/routes/model/modelWrites";
+import type { RoutingSettings } from "./features/routes/drawers/RoutingSettingsDrawer";
 import { UsageAnalysisHeader, UsageAnalysisPanel } from "./UsageAnalysisPanel";
 import { OperationsPanel } from "./OperationsPanel";
 import { CodeyPluginsSection } from "./CodeyPluginsSection";
@@ -29,10 +31,11 @@ import {
 } from "./notifications";
 import type { NotificationChannel } from "./notifications";
 import { errorText, withTimeout } from "./appUtils";
-import { includesModelId, modelSetting, uniqueModelIds } from "./modelIds";
+import { includesModelId, modelKey, modelSetting, uniqueModelIds } from "./modelIds";
+import { readHostTheme } from "./overlayTheme";
 import { enabledModelsForRoute, globalDefaultForRoute, routeProviderId, savedOfficialModelState } from "./modelRoutes";
 import { prefixedRouteName } from "./routeShortNames";
-import { customContextRestoredNote, subagentUpdateNote, type ModelRuntimeUpdate } from "./modelSelectionNotice";
+import { customContextRestoredNote, modelSelectionNotice, subagentUpdateNote, type ModelRuntimeUpdate } from "./modelSelectionNotice";
 import { PromptOptimizationCard } from "./PromptOptimizationCard";
 import { PinnedAnnouncementBanner } from "./PinnedAnnouncementBanner";
 import { pinnedAnnouncementFor } from "./pinnedAnnouncement";
@@ -103,6 +106,98 @@ function thirdPartyRouteModelState(
     defaultModel:
       globalDefaultForRoute(config, route, selectedModels) || selectedModels[0] || "",
   };
+}
+
+/**
+ * 线路上次保存的模型目录与勾选：同步失败时回退到它，不联网直接打开模型目录时也用它。
+ * 官方线路还没同步过目录时，以线路当前启用的模型作为目录，保证不联网也能调整它们的设置。
+ */
+function savedRouteModelState(config: Config, route: Profile, catalog: ModelState): ModelState {
+  const providerId = routeProviderId(route);
+  const savedTiers = modelSetting(config.upstreamSpeedTiersByProvider, providerId);
+  const syncedUltrafastModels = route.officialSiwc
+    ? []
+    : savedTiers
+      ? Object.entries(savedTiers).filter(([, tiers]) =>
+        tiers.additional_speed_tiers?.includes("ultrafast") ||
+        tiers.service_tiers?.some((tier) => tier.id === "ultrafast") ||
+        tiers.default_service_tier === "ultrafast").map(([model]) => model)
+      : route.id === config.activeProfileId ? catalog.syncedUltrafastModels : undefined;
+  if (route.authMode !== "officialAccount") {
+    return { ...thirdPartyRouteModelState(config, route, catalog), syncedUltrafastModels };
+  }
+  const saved = savedOfficialModelState(config, providerId, catalog);
+  if (saved.officialModelIds.length > 0) return { ...saved, syncedUltrafastModels };
+  const metadata = new Map(catalog.officialModels.map((model) => [modelKey(model.slug), model]));
+  const enabled = enabledModelsForRoute(config, route, uniqueModelIds([
+    ...catalog.officialModelIds,
+    ...catalog.officialModels.map((model) => model.slug),
+  ]));
+  return {
+    ...saved,
+    officialModelIds: enabled,
+    officialModels: enabled.map((slug) => {
+      const model = metadata.get(modelKey(slug));
+      return {
+        slug,
+        displayName: model?.displayName ?? slug,
+        supported: true,
+        supportedReasoningEfforts: model?.supportedReasoningEfforts ?? [],
+        defaultReasoningEffort: model?.defaultReasoningEffort ?? "low",
+      };
+    }),
+    defaultModel: enabled[0] ?? "",
+    syncedUltrafastModels,
+  };
+}
+
+type SavedSettingsResult = {
+  restartRequired?: boolean;
+  routeRequestLogHealth?: "not_applicable" | "unchanged" | "enabled" | "disabled" | "superseded" | "failed";
+  routeRequestLogHotReloadError?: string;
+} & ModelRuntimeUpdate;
+
+/** 整份设置保存成功后的提示：按请求日志热更新、子代理配置与重启需求给出最贴切的一句。 */
+function savedSettingsNotice(result: SavedSettingsResult, retryCountChanged: boolean): Notice {
+  const subagentHotReloaded = Boolean(result.subagentConfigHotReloaded);
+  const subagentHotReloadFailed = Boolean(result.subagentConfigHotReloadError);
+  const subagentNote = subagentUpdateNote(result);
+  const subagentConfigRepaired = Boolean(result.subagentConfigRepaired);
+  const requestLogHealth = result.routeRequestLogHealth;
+  const requestLogHotReloadFailed = requestLogHealth === "failed";
+  const requestLogSuperseded = requestLogHealth === "superseded";
+  const restartSuffix = result.restartRequired
+    ? "；其他启动参数将在重启 Codex 后生效"
+    : "";
+  let noticeTone: "success" | "info" | "error" =
+    result.restartRequired || subagentHotReloadFailed ? "info" : "success";
+  let noticeText = result.restartRequired && !subagentNote
+    ? "Codey 设置已保存，启动参数将在重启 Codex 后生效"
+    : "Codey 设置已保存";
+  if (subagentConfigRepaired) {
+    noticeText = "Codey 设置已保存；子代理配置已同步";
+  } else if (subagentHotReloaded) {
+    noticeText = "Codey 设置已保存；子代理配置已实时更新";
+  }
+  if (requestLogHotReloadFailed) {
+    noticeTone = "error";
+    noticeText = `Codey 设置已保存；${result.routeRequestLogHotReloadError || "请求日志记录未能实时更新"}`;
+  } else if (requestLogSuperseded) {
+    noticeTone = "info";
+    noticeText = `Codey 设置已保存；${result.routeRequestLogHotReloadError || "请求日志配置被更新的设置取代，请确认当前开关状态"}`;
+  } else if (requestLogHealth === "enabled") {
+    noticeText = `Codey 设置已保存；请求日志记录已实时开启，无需重启${restartSuffix}`;
+  } else if (requestLogHealth === "disabled") {
+    noticeText = `Codey 设置已保存；请求日志记录已实时关闭，无需重启${restartSuffix}`;
+  }
+  if (retryCountChanged && result.restartRequired) {
+    noticeText = "Codey 设置已保存；会话重试次数将在重启 Codex 后生效";
+  }
+  if (subagentNote) {
+    noticeText += `；${subagentNote}`;
+    if (noticeTone === "success") noticeTone = "info";
+  }
+  return { tone: noticeTone, text: noticeText };
 }
 
 function ConfigApplyErrorToastHost(props: {
@@ -360,6 +455,8 @@ export function App({
     resetDraftReasoningEffort,
     draftManualThirdPartyModelKeys,
     thirdPartyModelOptions,
+    modelPickerRouteId,
+    openModelPicker,
     toggleDraftModel,
     deleteDraftThirdPartyModel,
     updateCustomModelInput,
@@ -603,6 +700,21 @@ export function App({
     );
   }
 
+  // 线路与路由设置的独立保存：以已保存的配置为基线提交，不夹带其他页面尚未保存的草稿。
+  // 修订号冲突时重载合并，再从最新的已保存配置重建并重试一次。
+  function persistSaved(build: (saved: Config) => Config) {
+    const saved = persistedConfigRef.current;
+    if (!saved) throw new Error("Codey 设置尚未加载，请稍后重试");
+    return retryOnRevisionConflict(
+      saved,
+      (latest) => persist(build(latest), latest),
+      async () => {
+        const merged = await reloadMergedConfig();
+        return persistedConfigRef.current ?? merged;
+      },
+    );
+  }
+
   async function persistNotificationChannels(
     current: Config,
     update: (channels: NotificationChannel[]) => NotificationChannel[],
@@ -783,7 +895,7 @@ export function App({
     if (!config) return false;
     let saved = false;
     await runOperation("save-route", async () => {
-      const result = await persistLatest(config, (latest) => ({
+      const result = await persistSaved((latest) => ({
         ...latest,
         profiles: latest.profiles.some((profile) => profile.id === route.id)
           ? latest.profiles.map((profile) =>
@@ -808,7 +920,7 @@ export function App({
   }
 
   async function setRouteEnabled(routeId: string, enabled: boolean) {
-    if (!config || dirty || isBusy || !config.localRouterEnabled) return false;
+    if (!config || isBusy || !config.localRouterEnabled) return false;
     const route = config.profiles.find((profile) => profile.id === routeId);
     if (!route) return false;
     let saved = false;
@@ -855,10 +967,10 @@ export function App({
   }
 
   async function reorderRoute(sourceId: string, targetId: string) {
-    if (!config || dirty || isBusy || !config.localRouterEnabled) return;
+    if (!config || isBusy || !config.localRouterEnabled) return;
     if (!reorderedProfiles(config.profiles, sourceId, targetId)) return;
     await runOperation("reorder-routes", async () => {
-      const result = await persistLatest(config, (latest) => {
+      const result = await persistSaved((latest) => {
         const profiles = reorderedProfiles(latest.profiles, sourceId, targetId);
         if (!profiles) throw new Error("线路列表已变化，请重新调整顺序");
         return { ...latest, profiles };
@@ -872,7 +984,7 @@ export function App({
   }
 
   async function reorderRouteModels(routeId: string, models: string[]) {
-    if (!config || dirty || isBusy || !config.localRouterEnabled) return;
+    if (!config || isBusy || !config.localRouterEnabled) return;
     const route = config.profiles.find((profile) => profile.id === routeId);
     if (!route) return;
     await runOperation("reorder-route-models", async () => {
@@ -904,7 +1016,7 @@ export function App({
   }
 
   async function deleteRoute(routeId: string) {
-    if (!config || dirty) return;
+    if (!config) return;
     await runOperation("delete-route", async () => {
       const result = await withLatestRevision(config, (latest) => invoke<{
         config: Config;
@@ -947,10 +1059,6 @@ export function App({
         profiles,
       };
       editConfig(next);
-      return;
-    }
-    if (dirty) {
-      setNotice({ tone: "info", text: "请先保存或放弃当前更改，再删除已保存线路" });
       return;
     }
     const route = config.profiles.find((profile) => profile.id === routeId);
@@ -1016,23 +1124,10 @@ export function App({
         const warning = savedRoute.authMode === "officialAccount"
           ? `自动同步失败：${errorText(error)}。请重试以读取当前账号可用模型。`
           : `自动同步失败：${errorText(error)}。仍可手动录入当前线路支持的模型 ID。`;
-        const providerId = routeProviderId(savedRoute);
-        const savedTiers = modelSetting(savedConfig.upstreamSpeedTiersByProvider, providerId);
-        const syncedUltrafastModels = savedRoute.officialSiwc
-          ? []
-          : savedTiers
-            ? Object.entries(savedTiers).filter(([, tiers]) =>
-              tiers.additional_speed_tiers?.includes("ultrafast") ||
-              tiers.service_tiers?.some((tier) => tier.id === "ultrafast") ||
-              tiers.default_service_tier === "ultrafast").map(([model]) => model)
-            : savedRoute.id === savedConfig.activeProfileId ? modelState.syncedUltrafastModels : undefined;
-        const fallback = savedRoute.authMode === "officialAccount"
-          ? savedOfficialModelState(savedConfig, providerId, modelState)
-          : thirdPartyRouteModelState(savedConfig, savedRoute, modelState);
         // 失败与放弃可能同时发生；弹窗已不再等待这次同步时不打开手动配置，也不提示。
         const shown = completeModelPickerLoad(
           session,
-          { ...fallback, syncedUltrafastModels },
+          savedRouteModelState(savedConfig, savedRoute, modelState),
           warning,
           savedRoute.id,
           savedRoute.supportsAutoReview === true,
@@ -1045,6 +1140,81 @@ export function App({
         }
       }
     });
+  }
+
+  // 不联网直接打开线路的模型目录：内容取自上次保存的目录与勾选，同步上游是目录里的显式动作。
+  function openRouteCatalog(route: Profile) {
+    if (!config || isBusy || !config.localRouterEnabled) return;
+    const savedRoute = config.profiles.find((profile) => profile.id === route.id);
+    if (!savedRoute) return;
+    openModelPicker(
+      savedRouteModelState(config, savedRoute, modelState),
+      "",
+      savedRoute.id,
+      savedRoute.supportsAutoReview === true,
+    );
+  }
+
+  // 不联网提交单项模型改动（启用、移除、上下文预算、思考强度），以最新配置里已保存的目录为基准。
+  async function saveRouteModel(routeId: string, patch: RouteModelPatch, successText: string) {
+    if (!config || !config.localRouterEnabled) return false;
+    let saved = false;
+    await runOperation("save-route-model", async () => {
+      const officialCatalog = uniqueModelIds([
+        ...modelState.officialModelIds,
+        ...modelState.officialModels.map((model) => model.slug),
+      ]);
+      const result = await withLatestRevision(config, (latest) => {
+        // 修订号随 latest 进入请求：冲突重试时按重载后的目录重新展开这项改动。
+        const write = buildRouteModelWrite(latest, routeId, patch, officialCatalog);
+        return invoke<{ config: Config; modelState: ModelState } & ModelRuntimeUpdate>(write.command, write.args);
+      });
+      if (!applyRouteResult(result)) return;
+      saved = true;
+      setNotice(modelSelectionNotice(result, successText));
+    });
+    return saved;
+  }
+
+  // 路由设置抽屉的独立保存：只提交本地路由、请求日志、杂事模型与会话重试四项。
+  async function saveRoutingSettings(settings: RoutingSettings) {
+    const before = persistedConfigRef.current;
+    if (!before) return false;
+    let saved = false;
+    await runOperation("save-routing-settings", async () => {
+      const retryCountChanged = before.streamMaxRetries !== settings.streamMaxRetries;
+      const routerChanged = before.localRouterEnabled !== settings.localRouterEnabled;
+      const result = await persistSaved((latest) => ({
+        ...latest,
+        localRouterEnabled: settings.localRouterEnabled,
+        routeRequestLog: {
+          ...latest.routeRequestLog,
+          enabled: settings.routeRequestLogEnabled,
+          ...(settings.routeRequestLogEnabled ? { backend: "sqlite" as const } : {}),
+        },
+        miscModel: settings.miscModel,
+        streamMaxRetries: settings.streamMaxRetries,
+      }));
+      saved = true;
+      if (result.configApply) {
+        notifyConfigApply(result.configApply);
+        return;
+      }
+      const notice = savedSettingsNotice(result, retryCountChanged);
+      setNotice(routerChanged && notice.tone !== "error"
+        ? { tone: "info", text: `${notice.text}；本地路由将在重启 Codex 后${settings.localRouterEnabled ? "开启" : "关闭"}` }
+        : notice);
+    });
+    return saved;
+  }
+
+  // 请求日志是独立页面，由本地路由提供；在系统浏览器里按宿主当前的明暗主题打开。
+  async function openRequestLogs() {
+    try {
+      await invoke("open_route_request_logs", { theme: readHostTheme() });
+    } catch (error) {
+      setNotice({ tone: "error", text: `无法打开请求日志：${errorText(error)}` });
+    }
   }
 
   async function saveOfficialRouteSettings(
@@ -1165,45 +1335,7 @@ export function App({
           notifyConfigApply(result.configApply);
           return;
         }
-        const subagentHotReloaded = Boolean(result.subagentConfigHotReloaded);
-        const subagentHotReloadFailed = Boolean(result.subagentConfigHotReloadError);
-        const subagentNote = subagentUpdateNote(result);
-        const subagentConfigRepaired = Boolean(result.subagentConfigRepaired);
-        const requestLogHealth = result.routeRequestLogHealth;
-        const requestLogHotReloadFailed = requestLogHealth === "failed";
-        const requestLogSuperseded = requestLogHealth === "superseded";
-        const restartSuffix = result.restartRequired
-          ? "；其他启动参数将在重启 Codex 后生效"
-          : "";
-        let noticeTone: "success" | "info" | "error" =
-          result.restartRequired || subagentHotReloadFailed ? "info" : "success";
-        let noticeText = result.restartRequired && !subagentNote
-          ? "Codey 设置已保存，启动参数将在重启 Codex 后生效"
-          : "Codey 设置已保存";
-        if (subagentConfigRepaired) {
-          noticeText = "Codey 设置已保存；子代理配置已同步";
-        } else if (subagentHotReloaded) {
-          noticeText = "Codey 设置已保存；子代理配置已实时更新";
-        }
-        if (requestLogHotReloadFailed) {
-          noticeTone = "error";
-          noticeText = `Codey 设置已保存；${result.routeRequestLogHotReloadError || "请求日志记录未能实时更新"}`;
-        } else if (requestLogSuperseded) {
-          noticeTone = "info";
-          noticeText = `Codey 设置已保存；${result.routeRequestLogHotReloadError || "请求日志配置被更新的设置取代，请确认当前开关状态"}`;
-        } else if (requestLogHealth === "enabled") {
-          noticeText = `Codey 设置已保存；请求日志记录已实时开启，无需重启${restartSuffix}`;
-        } else if (requestLogHealth === "disabled") {
-          noticeText = `Codey 设置已保存；请求日志记录已实时关闭，无需重启${restartSuffix}`;
-        }
-        if (retryCountChanged && result.restartRequired) {
-          noticeText = "Codey 设置已保存；会话重试次数将在重启 Codex 后生效";
-        }
-        if (subagentNote) {
-          noticeText += `；${subagentNote}`;
-          if (noticeTone === "success") noticeTone = "info";
-        }
-        setNotice({ tone: noticeTone, text: noticeText });
+        setNotice(savedSettingsNotice(result, retryCountChanged));
       });
     } finally {
       saveInFlightRef.current = false;
@@ -1400,6 +1532,10 @@ export function App({
   const handleFetchRouteModels = useStableEvent((route: Profile) => {
     void fetchRouteModels(route);
   });
+  const handleOpenRouteCatalog = useStableEvent(openRouteCatalog);
+  const handleSaveRouteModel = useStableEvent(saveRouteModel);
+  const handleSaveRoutingSettings = useStableEvent(saveRoutingSettings);
+  const handleOpenRequestLogs = useStableEvent(() => void openRequestLogs());
   async function runOlemOperation(
     command: "check_olem_update" | "install_olem",
     args: Record<string, unknown> = {},
@@ -1472,36 +1608,6 @@ export function App({
     await runOlemOperation("install_olem", { version: olemStatus.latestVersion });
   });
 
-  const handleToggleLocalRouter = useStableEvent((checked: boolean) => {
-    if (!config) return;
-    editConfig({
-      ...config,
-      localRouterEnabled: checked,
-    });
-    setNotice({
-      tone: "info",
-      text: checked
-        ? "保存并重启 Codex 后开启本地路由"
-        : "保存并重启 Codex 后关闭本地路由",
-    });
-  });
-  const handleToggleRouteRequestLog = useStableEvent((checked: boolean) => {
-    if (!config) return;
-    editConfig({
-      ...config,
-      routeRequestLog: {
-        ...config.routeRequestLog,
-        enabled: checked,
-        ...(checked ? { backend: "sqlite" as const } : {}),
-      },
-    });
-    setNotice({
-      tone: "info",
-      text: checked
-        ? "保存后开启日志记录，无需重启"
-        : "保存后关闭日志记录，无需重启",
-    });
-  });
   const handleOfficialAccountsChanged = useStableEvent(
     (result: import("./App.types").OfficialAccountsResult) => {
       rememberOfficialAccounts(result);
@@ -1809,7 +1915,40 @@ export function App({
     return children;
   }
   if (usageAnalysisOpen) onEnsureStyleSection?.("usageAnalysis");
-  if (mountModelPicker) onEnsureStyleSection?.("models");
+
+  // 本地路由开启时，模型选择以右侧抽屉的形态出现在「线路与模型」页里。
+  const modelCatalog: ModelCatalogBinding = {
+    routeId: modelPickerRouteId,
+    open: modelPickerVisible && config.localRouterEnabled,
+    officialOnly,
+    isBusy,
+    busy,
+    loading: modelPickerLoading,
+    customModelInput,
+    modelInputError,
+    modelSyncWarning,
+    autoReviewSupported: draftAutoReviewSupported,
+    reasoningEffortCapabilities: modelPickerReasoningCapabilities,
+    thirdPartyModelOptions,
+    modelState: modelEditorState,
+    draftModelSet,
+    draftModelContexts,
+    draftModelUltrafast,
+    draftReasoningEfforts,
+    reasoningEffortAutoByModel,
+    manualThirdPartyModelKeys: draftManualThirdPartyModelKeys,
+    onOpenChange: handleModelPickerOpenChange,
+    onCustomModelInputChange: updateCustomModelInput,
+    onAddCustomModel: addCustomModel,
+    onToggleDraftModel: toggleDraftModel,
+    onDeleteThirdPartyModel: deleteDraftThirdPartyModel,
+    onAutoReviewSupportedChange: setDraftAutoReviewSupported,
+    onUpdateDraftModelContext: updateDraftModelContext,
+    onUpdateDraftReasoningEffort: updateDraftReasoningEffort,
+    onResetDraftReasoningEffort: resetDraftReasoningEffort,
+    onUpdateDraftModelUltrafast: updateDraftModelUltrafast,
+    onSave: saveModelSelection,
+  };
 
   const appContent = (
     <main className={`app-shell${embedded ? " embedded" : ""}`} onKeyDown={handleSaveShortcut}>
@@ -1892,8 +2031,8 @@ export function App({
               </div>
             </>
           ),
-          models: (active) => styled("models",
-            <ModelSection
+          models: (active) => styled("routes",
+            <RoutesPage
               active={active}
               config={config}
               remoteCompaction={status.remoteCompaction}
@@ -1901,26 +2040,26 @@ export function App({
               officialAccountAvailable={status.officialAccountAvailable === true}
               popupContainer={popupContainer}
               modelState={modelState}
-              dirty={dirty}
               canSyncCurrentProvider={canSyncCurrentProvider}
               isBusy={isBusy}
               busy={busy}
-              showAccountUsageInHeader={config.showAccountUsageInHeader}
               subagentModelOptions={subagentModelOptions}
-              onToggleLocalRouter={handleToggleLocalRouter}
-              onToggleRouteRequestLog={handleToggleRouteRequestLog}
+              catalog={modelCatalog}
               onOpenUsageAnalysis={handleOpenUsageAnalysis}
+              onOpenRequestLogs={handleOpenRequestLogs}
               onSaveRoute={handleSaveRoute}
               onSetRouteEnabled={handleSetRouteEnabled}
               onReorderRoute={handleReorderRoute}
               onReorderRouteModels={handleReorderRouteModels}
               onDeleteRoute={handleDeleteRoute}
               onFetchRouteModels={handleFetchRouteModels}
+              onOpenRouteCatalog={handleOpenRouteCatalog}
+              onSaveRouteModel={handleSaveRouteModel}
               onOfficialAccountsChanged={handleOfficialAccountsChanged}
               onNotice={handleNotice}
               onSaveOfficialRouteSettings={handleSaveOfficialRouteSettings}
               onSetDefaultModel={handleSetRouteDefaultModel}
-              onConfigChange={handleConfigChange}
+              onSaveRoutingSettings={handleSaveRoutingSettings}
               onRequestConfirmation={setConfirmation}
             />
           ),
@@ -1990,9 +2129,9 @@ export function App({
         onRetry={handleRetryConfigApply}
       />
 
-      {mountModelPicker && <ModelPickerDialog
+      {mountModelPicker && !config.localRouterEnabled && <ModelPickerDialog
         open={modelPickerVisible}
-        routeConfigReadOnly={config?.localRouterEnabled === false}
+        routeConfigReadOnly
         officialOnly={officialOnly}
         isBusy={isBusy}
         busy={busy}

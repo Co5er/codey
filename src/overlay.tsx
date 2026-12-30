@@ -8,7 +8,7 @@ import { createShadowStyleRegistry, shadowStyleSheet } from "./shadowStyles";
 import { App } from "./App";
 import coreStyles from "./styles.css?inline";
 import operationsStyles from "./styles.operations.css?inline";
-import modelStyles from "./styles.models.css?inline";
+import routeStyles from "./features/routes/routes.css?inline";
 import featureStyles from "./styles.features.css?inline";
 import usageAnalysisStyles from "./styles.usage-analysis.css?inline";
 import responsiveStyles from "./styles.responsive.css?inline";
@@ -118,7 +118,7 @@ if (!window.__codeySettingsOverlay) {
   const stylesStartedAt = now();
   const baseSheets = [coreStyles, operationsStyles];
   const sectionSheets = {
-    models: modelStyles, features: featureStyles, usageAnalysis: usageAnalysisStyles,
+    routes: routeStyles, features: featureStyles, usageAnalysis: usageAnalysisStyles,
   };
   const registry = typeof createShadowStyleRegistry === "function"
     ? createShadowStyleRegistry(shadow, { utilityCss: utilityStyles, baseSheets, sectionSheets, responsiveCss: responsiveStyles })

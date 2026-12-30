@@ -25,7 +25,8 @@ export function shadowStyleSheet(utilityCss: string, ...sheets: string[]): CSSSt
   return sheet;
 }
 
-export type StyleSection = "models" | "features" | "usageAnalysis";
+/** 按页面按需注入的样式分区；routes 是「线路与模型」页连同它的抽屉、菜单与弹窗内容。 */
+export type StyleSection = "routes" | "features" | "usageAnalysis";
 
 export function createShadowStyleRegistry(shadow: ShadowRoot, options: {
   utilityCss: string;

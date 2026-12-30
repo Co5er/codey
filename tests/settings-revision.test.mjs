@@ -173,16 +173,22 @@ const appConfig = (overrides = {}) => ({
 });
 
 // 与 App 相同的操作外壳：操作内抛出的错误变成一条错误提示。
-function appHarness({ config = appConfig(), respond, functions = [], dependencies: extraDependencies = {} }) {
+function appHarness({ config = appConfig(), saved = config, respond, functions = [], dependencies: extraDependencies = {} }) {
   const calls = [], notices = [], events = [], submittedDrafts = [];
+  // 已保存的配置：线路的独立保存以它为基线，重载合并后随之更新。config 是界面上的草稿，可能带着别的页面尚未保存的改动。
+  const persistedConfigRef = { current: saved };
   const dependencies = {
     config, dirty: false, isBusy: false,
-    draftConfigRef: { current: config },
+    draftConfigRef: { current: config }, persistedConfigRef,
     retryOnRevisionConflict, publicConfigSummary, prefixedRouteName,
     errorText: (error) => error.message,
     invoke: async (command, args) => { calls.push({ command, args }); return respond(command, args); },
-    adoptRouteConfig: (incoming) => ({ config: incoming, dirty: false }),
-    adoptSavedConfig: (incoming, submitted) => { submittedDrafts.push(submitted); return { config: incoming, dirty: false }; },
+    adoptRouteConfig: (incoming) => { persistedConfigRef.current = incoming; return { config: incoming, dirty: false }; },
+    adoptSavedConfig: (incoming, submitted) => {
+      submittedDrafts.push(submitted);
+      persistedConfigRef.current = incoming;
+      return { config: incoming, dirty: false };
+    },
     applyCommandResult: (result, adopt) => Boolean(adopt(result.config)),
     setDirty() {}, setProviderStatus() {}, setModelState() {}, setOlemStatus() {},
     UNKNOWN_OLEM_STATUS: {},
@@ -197,12 +203,12 @@ function appHarness({ config = appConfig(), respond, functions = [], dependencie
     ...extraDependencies,
   };
   const app = loadAppFunctions(
-    ["reloadMergedConfig", "persist", "persistLatest", "applyRouteResult", "withLatestRevision",
+    ["reloadMergedConfig", "persist", "persistLatest", "persistSaved", "applyRouteResult", "withLatestRevision",
       "saveRoute", "setRouteEnabled", "reorderedProfiles", "reorderRoute", ...functions],
     dependencies,
   );
   const of = (command) => calls.filter((call) => call.command === command);
-  return { app, calls, notices, events, submittedDrafts, of };
+  return { app, calls, notices, events, submittedDrafts, persistedConfigRef, of };
 }
 
 test("a stale route toggle reloads the latest revision and retries once", async () => {
@@ -348,6 +354,202 @@ test("a reorder retried after a conflict refuses to guess when the route is gone
   await h.app.reorderRoute("route-b", "route-a");
   assert.equal(h.of("save_codey_config").length, 1, "nothing is saved for a list that no longer matches");
   assert.deepEqual(h.notices, [{ tone: "error", text: "线路列表已变化，请重新调整顺序" }]);
+});
+
+// 「线路与模型」页的每项操作独立保存：别的页面留着未保存的草稿时照常提交，并且只提交自己的改动。
+const unsavedElsewhere = (saved) => ({
+  ...saved,
+  codeyUpdatePolicy: "experimental",
+  miscModel: "draft/model",
+  promptOptimization: { ...saved.promptOptimization, enabled: true },
+});
+
+test("a route save, reorder or toggle is based on the saved config, not on another page's unsaved draft", async () => {
+  const other = profile({ id: "route-b", name: "线路 B", shortName: "备" });
+  const saved = appConfig({ settingsRevision: 4, miscModel: "", profiles: [profile(), other] });
+  const h = appHarness({
+    config: unsavedElsewhere(saved),
+    saved,
+    dependencies: { dirty: true },
+    respond(command, args) {
+      if (command === "set_route_enabled") return { config: { ...saved, settingsRevision: 6 }, modelState: {} };
+      return { config: { ...args.config, settingsRevision: args.config.settingsRevision + 1 } };
+    },
+  });
+  const renamed = profile({ name: "改名后的线路" });
+  assert.equal(await h.app.saveRoute(renamed), true, "an unsaved draft elsewhere does not block the save");
+  const [save] = h.of("save_codey_config");
+  assert.deepEqual(save.args.config, { ...saved, profiles: [renamed, other] }, "only the route changed");
+  assert.equal(save.args.config.codeyUpdatePolicy, "stable");
+  assert.equal(save.args.config.promptOptimization.enabled, false);
+  // 合并保存结果时以已保存的配置为基线，其他页面的草稿改动因此得以保留。
+  assert.deepEqual(h.submittedDrafts, [saved]);
+
+  await h.app.reorderRoute("route-b", "route-a");
+  const reorder = h.of("save_codey_config")[1];
+  assert.deepEqual(reorder.args.config.profiles.map((item) => item.id), ["route-b", "route-a"]);
+  assert.equal(reorder.args.config.settingsRevision, 5, "the next save builds on the result of the previous one");
+  assert.equal(reorder.args.config.codeyUpdatePolicy, "stable");
+  assert.equal(reorder.args.config.miscModel, "");
+
+  assert.equal(await h.app.setRouteEnabled("route-a", false), true);
+  assert.deepEqual(h.of("set_route_enabled").map((call) => call.args), [{ routeId: "route-a", enabled: false, expectedRevision: 4 }]);
+  assert.deepEqual(h.notices.map((notice) => notice.tone), ["success", "success", "success"]);
+});
+
+const routingHarness = (options) => appHarness({
+  functions: ["saveRoutingSettings", "savedSettingsNotice"],
+  ...options,
+  dependencies: { subagentUpdateNote: () => "", ...options.dependencies },
+});
+const routingSettings = (overrides = {}) => ({
+  localRouterEnabled: true, routeRequestLogEnabled: false, miscModel: "", streamMaxRetries: 3, ...overrides,
+});
+
+test("the routing settings drawer saves its four settings on top of the saved config", async () => {
+  const saved = appConfig({ settingsRevision: 4, miscModel: "", streamMaxRetries: 3, routeRequestLog: { enabled: false, backend: "ndjson", retentionDays: 7 } });
+  const h = routingHarness({
+    config: unsavedElsewhere(saved),
+    saved,
+    dependencies: { dirty: true },
+    respond: (_command, args) => ({ config: { ...args.config, settingsRevision: 5 }, routeRequestLogHealth: "enabled" }),
+  });
+  assert.equal(await h.app.saveRoutingSettings(routingSettings({ routeRequestLogEnabled: true, miscModel: "route-a/model-a", streamMaxRetries: 8 })), true);
+  assert.deepEqual(h.of("save_codey_config").map((call) => call.args.config), [{
+    ...saved,
+    miscModel: "route-a/model-a",
+    streamMaxRetries: 8,
+    // 开启记录时改用可在线统计的 SQLite，其余日志设置保持不变。
+    routeRequestLog: { enabled: true, backend: "sqlite", retentionDays: 7 },
+  }]);
+  assert.deepEqual(h.submittedDrafts, [saved]);
+  assert.deepEqual(h.notices, [{ tone: "success", text: "Codey 设置已保存；请求日志记录已实时开启，无需重启" }]);
+
+  // 关闭记录时不改动已选的日志格式。
+  await h.app.saveRoutingSettings(routingSettings({ miscModel: "route-a/model-a", streamMaxRetries: 8 }));
+  assert.deepEqual(h.of("save_codey_config")[1].args.config.routeRequestLog, { enabled: false, backend: "sqlite", retentionDays: 7 });
+});
+
+test("routing settings report what takes effect after a restart and keep the drawer open on failure", async () => {
+  const saved = appConfig({ settingsRevision: 2, miscModel: "", streamMaxRetries: 3, routeRequestLog: { enabled: false } });
+  const off = routingHarness({ config: saved, respond: (_command, args) => ({ config: args.config, restartRequired: true }) });
+  assert.equal(await off.app.saveRoutingSettings(routingSettings({ localRouterEnabled: false })), true);
+  assert.deepEqual(off.notices, [{
+    tone: "info", text: "Codey 设置已保存，启动参数将在重启 Codex 后生效；本地路由将在重启 Codex 后关闭",
+  }]);
+  const retries = routingHarness({ config: saved, respond: (_command, args) => ({ config: args.config, restartRequired: true }) });
+  await retries.app.saveRoutingSettings(routingSettings({ streamMaxRetries: 9 }));
+  assert.deepEqual(retries.notices, [{ tone: "info", text: "Codey 设置已保存；会话重试次数将在重启 Codex 后生效" }]);
+
+  // 冲突时在最新的已保存配置上重建这四项，并发改动得以保留。
+  const latest = { ...saved, settingsRevision: 9, codeyUpdatePolicy: "beta" };
+  const conflict = routingHarness({
+    config: saved,
+    respond(command, args) {
+      if (command === "load_codey_config") return { config: latest };
+      if (args.config.settingsRevision !== 9) throw new Error(SAVE_CONFLICT);
+      return { config: { ...args.config, settingsRevision: 10 } };
+    },
+  });
+  assert.equal(await conflict.app.saveRoutingSettings(routingSettings({ streamMaxRetries: 5 })), true);
+  assert.deepEqual(conflict.of("save_codey_config").map((call) => call.args.config.settingsRevision), [2, 9]);
+  assert.deepEqual(conflict.of("save_codey_config")[1].args.config, { ...latest, streamMaxRetries: 5 });
+
+  const failed = routingHarness({ config: saved, respond() { throw new Error("磁盘已满"); } });
+  assert.equal(await failed.app.saveRoutingSettings(routingSettings({ streamMaxRetries: 5 })), false);
+  assert.deepEqual(failed.notices, [{ tone: "error", text: "磁盘已满" }]);
+  const unloaded = routingHarness({ config: saved, respond() { throw new Error("should not be called"); } });
+  unloaded.persistedConfigRef.current = null;
+  assert.equal(await unloaded.app.saveRoutingSettings(routingSettings()), false);
+  assert.deepEqual(unloaded.calls, []);
+});
+
+// 行内的模型改动（启用、移除、上下文预算、思考强度）不联网：以已保存的目录为基准，带修订号直接提交。
+const { buildRouteModelWrite } = await loadTypeScriptModule(new URL("../src/features/routes/model/modelWrites.ts", import.meta.url));
+const { uniqueModelIds } = await loadTypeScriptModule(new URL("../src/modelIds.ts", import.meta.url));
+const modelConfig = (overrides = {}) => appConfig({
+  settingsRevision: 3,
+  profiles: [profile({ authMode: "apiKey" }), officialRoute],
+  selectedModelsByProvider: { "route-a": ["model-a"], "official-a": ["gpt-5.6-sol"] },
+  upstreamModelsByProvider: { "route-a": ["model-a", "model-b"] },
+  manualThirdPartyModelsByProvider: {},
+  modelContextByProvider: { "route-a": { "model-a": { contextWindowTokens: 128_000 } } },
+  modelReasoningEffortsByProvider: {},
+  ...overrides,
+});
+const routeModelHarness = (respond, config = modelConfig()) => appHarness({
+  config,
+  respond,
+  functions: ["saveRouteModel"],
+  dependencies: {
+    buildRouteModelWrite,
+    uniqueModelIds,
+    modelState: { officialModelIds: ["gpt-5.6-sol", "gpt-6-astra"], officialModels: [] },
+    modelSelectionNotice: (_result, text) => ({ tone: "success", text }),
+  },
+});
+
+test("an inline model change is submitted offline with the revision it was based on", async () => {
+  const h = routeModelHarness((command, args) => ({ config: modelConfig({ settingsRevision: 4 }), modelState: {} }));
+  assert.equal(await h.app.saveRouteModel("route-a", { kind: "context", model: "model-b", policy: { contextWindowTokens: 256_000 } }, "已保存 model-b 的上下文预算"), true);
+  assert.deepEqual(h.calls, [{
+    command: "save_selected_models",
+    args: {
+      officialModels: [],
+      thirdPartyModels: ["model-a"],
+      manualThirdPartyModels: [],
+      deletedThirdPartyModels: [],
+      routeId: "route-a",
+      expectedRevision: 3,
+      modelContexts: { "model-a": { contextWindowTokens: 128_000 }, "model-b": { contextWindowTokens: 256_000 } },
+    },
+  }], "one write, no model sync beforehand");
+  assert.deepEqual(h.notices, [{ tone: "success", text: "已保存 model-b 的上下文预算" }]);
+  assert.deepEqual(h.events.map((event) => event.detail.config.settingsRevision), [4]);
+
+  const official = routeModelHarness(() => ({ config: modelConfig({ settingsRevision: 4 }), modelState: {} }));
+  await official.app.saveRouteModel("official-a", { kind: "enable", model: "gpt-6-astra" }, "已启用模型 GPT-6-Astra");
+  assert.deepEqual(official.calls, [{
+    command: "save_official_route_models",
+    args: { routeId: "official-a", models: ["gpt-5.6-sol", "gpt-6-astra"], expectedRevision: 3 },
+  }]);
+});
+
+test("a stale inline model change is re-expanded on the reloaded catalog and retried once", async () => {
+  // 期间另一处操作在这条线路上启用了 model-b，并把修订号推进到 8。
+  const latest = modelConfig({ settingsRevision: 8, selectedModelsByProvider: { "route-a": ["model-a", "model-b"], "official-a": ["gpt-5.6-sol"] } });
+  const h = routeModelHarness((command, args) => {
+    if (command === "load_codey_config") return { config: latest };
+    if (args.expectedRevision !== 8) throw new Error(ROUTE_CONFLICT);
+    return { config: { ...latest, settingsRevision: 9 }, modelState: {} };
+  });
+  assert.equal(await h.app.saveRouteModel("route-a", { kind: "disable", model: "model-a" }, "已从线路移除模型 model-a"), true);
+  assert.deepEqual(h.calls.map((call) => [call.command, call.args?.expectedRevision, call.args?.thirdPartyModels]), [
+    ["save_selected_models", 3, []],
+    ["load_codey_config", undefined, undefined],
+    // 重试时保留并发启用的 model-b，只移除这一个模型。
+    ["save_selected_models", 8, ["model-b"]],
+  ]);
+  assert.deepEqual(h.notices, [{ tone: "success", text: "已从线路移除模型 model-a" }]);
+
+  const stuck = routeModelHarness((command) => {
+    if (command === "load_codey_config") return { config: latest };
+    throw new Error(ROUTE_CONFLICT);
+  });
+  assert.equal(await stuck.app.saveRouteModel("route-a", { kind: "disable", model: "model-a" }, "x"), false);
+  assert.equal(stuck.of("save_selected_models").length, 2);
+  assert.match(stuck.notices[0].text, /已自动读取最新配置并重试一次/);
+});
+
+test("an inline model change that cannot be saved is reported without a request", async () => {
+  const h = routeModelHarness(() => { throw new Error("should not be called"); });
+  assert.equal(await h.app.saveRouteModel("official-a", { kind: "disable", model: "gpt-5.6-sol" }, "x"), false);
+  assert.deepEqual(h.calls, []);
+  assert.deepEqual(h.notices, [{ tone: "error", text: "官方账号线路至少需要保留一个模型" }]);
+  // 本地路由关闭时线路不可编辑。
+  const readOnly = routeModelHarness(() => { throw new Error("should not be called"); }, modelConfig({ localRouterEnabled: false }));
+  assert.equal(await readOnly.app.saveRouteModel("route-a", { kind: "disable", model: "model-a" }, "x"), false);
+  assert.deepEqual(readOnly.calls, []);
 });
 
 test("reopening the settings window reloads and merges the saved config", async () => {

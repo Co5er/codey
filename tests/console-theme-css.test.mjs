@@ -3,9 +3,9 @@ import test from "node:test";
 
 import { readSource } from "./helpers/read-source.mjs";
 
-const [coreStyles, modelStyles, tailwindEntry] = await Promise.all([
+const [coreStyles, routeStyles, tailwindEntry] = await Promise.all([
   readSource("src/styles.css"),
-  readSource("src/styles.models.css"),
+  readSource("src/features/routes/routes.css"),
   readSource("src/tailwind.css"),
 ]);
 
@@ -118,69 +118,123 @@ const outranks = (left, right) => {
 };
 
 test("the specificity helper matches the CSS rules it is used for", () => {
-  assert.deepEqual(specificity(".settings-page .route-catalog-pane > div:not([hidden]):not(:empty)"), [0, 4, 1]);
-  assert.deepEqual(specificity(".settings-page .route-tab-pane-accounts"), [0, 2, 0]);
+  assert.deepEqual(specificity(".rt-row.is-open .rt-chevron"), [0, 3, 0]);
+  assert.deepEqual(specificity(".rt-quota-head b"), [0, 1, 1]);
+  assert.deepEqual(specificity(".rt-switch[aria-checked=\"true\"]::after"), [0, 2, 1]);
+  assert.deepEqual(specificity(".rt-btn:not(:disabled):hover"), [0, 3, 0]);
   assert.equal(outranks(".a.b", ".a div"), true);
   assert.equal(outranks(".a div", ".a.b"), false);
   assert.equal(outranks(".a", ".a"), false);
 });
 
-test("the official accounts pane keeps its padding over the generic pane reset", () => {
-  const rules = cssRules(modelStyles).filter((rule) => rule.parents.length === 0);
-  const reset = rules.find((rule) =>
-    selectorsOf(rule).includes(".settings-page .route-catalog-pane > div:not([hidden]):not(:empty)") &&
-    declarationsOf(rule).get("padding") === "0");
-  assert.ok(reset, "the pane reset that zeroes padding");
-  const accounts = rules.filter((rule) =>
-    rule.selector.includes(".route-tab-pane-accounts") && declarationsOf(rule).has("padding"));
-  assert.equal(accounts.length, 1);
-  assert.equal(declarationsOf(accounts[0]).get("padding"), "16px 20px 14px");
-  const resetSelector = ".settings-page .route-catalog-pane > div:not([hidden]):not(:empty)";
-  for (const selector of selectorsOf(accounts[0])) {
-    assert.equal(outranks(selector, resetSelector), true, `${selector} must outrank the reset`);
+// 「线路与模型」页的样式表。旧样式靠层层加码的选择器互相覆盖，一条重置规则就能把卡片内边距清零；
+// 新样式表的约束是：一个部件一个 rt- 类，状态用 is- 修饰，谁也不需要盖过谁。
+const routeRules = cssRules(routeStyles).filter((rule) =>
+  !rule.selector.startsWith("@") && !rule.parents.some((parent) => parent.startsWith("@keyframes")));
+const routeSelectors = routeRules.flatMap(selectorsOf);
+const routeValues = (property) => routeRules.flatMap((rule) => {
+  const value = declarationsOf(rule).get(property);
+  return value === undefined ? [] : [value];
+});
+
+test("routes.css stays small and scopes every selector to rt- components with is- states", () => {
+  assert.ok(routeStyles.split("\n").length <= 300, "the stylesheet budget is 300 lines");
+  assert.ok(routeSelectors.length > 200);
+  for (const selector of routeSelectors) {
+    const classes = selector.match(/\.[A-Za-z_][\w-]*/g) ?? [];
+    assert.ok(classes.length >= 1, `${selector} is anchored on a class`);
+    for (const name of classes) assert.match(name, /^\.(?:rt|is)-/, `${selector}: ${name}`);
+    // 状态修饰必须挂在部件上，不能单独成为全局选择器。
+    assert.match(selector, /\.rt-/, selector);
+    assert.doesNotMatch(selector, /#[A-Za-z]/, `${selector} must not use an id`);
+    assert.doesNotMatch(selector, /:has\(/, selector);
+    assert.doesNotMatch(selector, /:nth-(?:child|of-type)/, `${selector}: no zebra striping`);
+    assert.ok((selector.match(/\.rt-[\w-]+/g) ?? []).length <= 2, `${selector} chains too many components`);
+    const [ids, classLevel] = specificity(selector);
+    assert.equal(ids, 0);
+    assert.ok(classLevel <= 4, `${selector} is too specific`);
+  }
+  // 绝大多数规则是单个类，层叠顺序只由书写顺序决定。
+  const single = routeSelectors.filter((selector) => specificity(selector).join() === "0,1,0").length;
+  assert.ok(single / routeSelectors.length > 0.5, `${single}/${routeSelectors.length} single-class selectors`);
+});
+
+test("routes.css never zeroes a component's padding through a wildcard or child reset", () => {
+  for (const rule of routeRules) {
+    const reducedMotion = rule.parents.includes("@media (prefers-reduced-motion:reduce)");
+    for (const selector of selectorsOf(rule)) {
+      // 旧样式的故障来源：`.pane > div:not([hidden])` 之类的通配重置把子卡片的内边距清零。
+      assert.doesNotMatch(selector, />\s*(?:div|section|article)\b/, selector);
+      if (!selector.includes("*")) continue;
+      // 唯一的通配规则在「减少动效」里，只用来关掉动画与过渡。
+      assert.equal(reducedMotion, true, selector);
+      assert.deepEqual([...declarationsOf(rule).keys()].sort(), ["animation", "transition"]);
+    }
+  }
+  // 卡片与面板各自声明内边距，且不为 0。
+  for (const name of [".rt-pane", ".rt-drawer-body", ".rt-drawer-head", ".rt-drawer-foot", ".rt-pop-panel", ".rt-tray"]) {
+    const owners = routeRules.filter((rule) => rule.parents.length === 0 && selectorsOf(rule).includes(name) && declarationsOf(rule).has("padding"));
+    assert.equal(owners.length, 1, `${name} declares its padding exactly once`);
+    assert.doesNotMatch(declarationsOf(owners[0]).get("padding"), /^0(?:px)?$/, name);
   }
 });
 
-const READONLY_CARD_SELECTOR =
-  ".settings-page .route-studio-panel.is-readonly .route-catalog-pane > div:not([hidden]):not(:empty)";
+test("routes.css adapts with container queries only and draws type, weight, radius and motion from its tokens", () => {
+  const atRules = cssRules(routeStyles).map((rule) => rule.selector).filter((selector) => selector.startsWith("@") && !selector.startsWith("@keyframes"));
+  assert.deepEqual([...new Set(atRules)].sort(), [
+    "@container settings-content (max-width:780px)",
+    "@container settings-content (max-width:940px)",
+    "@media (prefers-reduced-motion:reduce)",
+  ]);
 
-test("the routes pane keeps its bottom gap over the generic pane reset, while read-only cards keep theirs", () => {
-  const rules = cssRules(modelStyles).filter((rule) => rule.parents.length === 0);
-  const resetSelector = ".settings-page .route-catalog-pane > div:not([hidden]):not(:empty)";
-  const routes = rules.filter((rule) =>
-    rule.selector.includes(".route-tab-pane-routes") && declarationsOf(rule).has("padding"));
-  assert.equal(routes.length, 1, "exactly one rule owns the routes pane padding");
-  assert.equal(declarationsOf(routes[0]).get("padding"), "0 0 6px");
-  for (const selector of selectorsOf(routes[0])) {
-    assert.equal(outranks(selector, resetSelector), true, `${selector} must outrank the reset`);
-    // 只读模式下每个面板是一张带内边距的卡片，那条规则必须继续盖过这里的底部间距。
-    assert.equal(outranks(READONLY_CARD_SELECTOR, selector), true, `${selector} must yield to the read-only card padding`);
+  const [scope] = routeRules.filter((rule) => rule.parents.length === 0 && rule.selector === ".rt-scope");
+  const tokens = declarationsOf(scope);
+  // 五档字号、三档字重、四档圆角、两档动效。
+  assert.deepEqual(["t1", "t2", "t3", "t4", "t5"].map((name) => tokens.get(`--rt-${name}`)), ["11px", "12px", "13px", "14px", "16px"]);
+  assert.deepEqual(["w1", "w2", "w3"].map((name) => tokens.get(`--rt-${name}`)), ["400", "500", "600"]);
+  assert.deepEqual(["r1", "r2", "r3", "r4"].map((name) => tokens.get(`--rt-${name}`)), ["6px", "8px", "10px", "12px"]);
+  assert.deepEqual(["fast", "slow"].map((name) => tokens.get(`--rt-${name}`)), ["140ms", "220ms"]);
+
+  for (const value of routeValues("font-size")) assert.match(value, /^(?:var\(--rt-t[1-5]\)|inherit)$/, `font-size: ${value}`);
+  for (const value of routeValues("font-weight")) assert.match(value, /^var\(--rt-w[1-3]\)$/, `font-weight: ${value}`);
+  assert.equal(routeValues("font").length, 0, "no font shorthand that bypasses the scale");
+  // 圆角只取四档令牌；整圆与胶囊形用 --rt-pill，细条顶部按最小档等比缩小。
+  for (const value of routeValues("border-radius")) {
+    assert.match(value, /^(?:(?:var\(--rt-(?:r[1-4]|pill)\)|calc\(var\(--rt-r1\)\/3\)|0)\s*)+$/, `border-radius: ${value}`);
   }
-  const readonlyCard = rules.find((rule) => selectorsOf(rule).includes(READONLY_CARD_SELECTOR));
-  assert.equal(declarationsOf(readonlyCard).get("padding"), "16px 18px");
-  // 低特异性的旧写法会被重置规则盖掉，等于没写。
-  assert.equal(outranks(".settings-page .route-tab-pane-routes", resetSelector), false);
+  for (const value of [...routeValues("transition"), ...routeValues("animation")]) {
+    // 加载转圈是持续动画，不属于两档过渡。
+    if (value.startsWith("rt-spin ")) continue;
+    assert.match(value, /var\(--rt-(?:fast|slow)\)|^none/, `motion: ${value}`);
+  }
+  // 没有厚边框：分隔只用 1px 的弱边线。
+  for (const rule of routeRules) {
+    // 伪元素里用边框画出来的对勾是图形，不是分隔线。
+    if (selectorsOf(rule).every((selector) => /::(?:after|before)$/.test(selector))) continue;
+    for (const property of ["border", "border-top", "border-bottom", "border-left", "border-right"]) {
+      const value = declarationsOf(rule).get(property);
+      if (value !== undefined) assert.match(value, /^(?:1px solid var\(--codey-border-subtle\)|0|none)$/, `${rule.selector} ${property}: ${value}`);
+    }
+  }
 });
 
-test("an empty tab pane is taken out of the layout instead of leaving padded blank space", async () => {
-  const rules = cssRules(modelStyles).filter((rule) => rule.parents.length === 0);
-  const empty = rules.filter((rule) => selectorsOf(rule).some((selector) => selector.endsWith(".route-tab-pane:empty")));
-  assert.equal(empty.length, 1);
-  assert.deepEqual(selectorsOf(empty[0]), [".settings-page .route-catalog-pane > .route-tab-pane:empty"]);
-  assert.deepEqual([...declarationsOf(empty[0])], [["display", "none"]]);
-
-  // 这条规则存在的原因：只读模式不渲染账号面板，而账号页的内边距规则并不排除空容器。
-  const accounts = rules.find((rule) =>
-    rule.selector.includes(".route-tab-pane-accounts") && declarationsOf(rule).has("padding"));
-  assert.ok(selectorsOf(accounts).every((selector) => !selector.includes(":empty")));
-  const modelSection = await readSource("src/ModelSection.tsx");
-  assert.match(
-    modelSection,
-    /className="route-tab-pane route-tab-pane-accounts">\s*\{\/\*[^*]*\*\/\}\s*\{!routeConfigReadOnly && \(\s*<OfficialAccountsPanel/,
-    "the accounts pane has no children in read-only mode",
-  );
-  // 两个页签容器都带 route-tab-pane 类，隐藏规则才对得上。
-  for (const pane of ["accounts", "routes"]) {
-    assert.match(modelSection, new RegExp(`routePanelProps\\("${pane}"\\)\\} className="route-tab-pane route-tab-pane-${pane}"`));
+test("routes.css takes its colors from the console palette, so both themes and all accents follow along", () => {
+  const text = routeStyles.replace(/\/\*[\s\S]*?\*\//g, "");
+  assert.doesNotMatch(text, /--mac-/, "the legacy token namespace is gone");
+  const external = [...new Set([...text.matchAll(/var\((--(?!rt-)[\w-]+)/g)].map((match) => match[1]))];
+  for (const name of external) {
+    assert.match(name, /^--(?:codey-[a-z-]+|accent|accent-foreground|page-pad-inline)$/, name);
   }
+  // 强调色只经由语义变量取得，样式表里不写死任何带色相的颜色。
+  for (const color of text.match(/#[0-9a-fA-F]{3,8}\b/g) ?? []) assert.equal(color.toLowerCase(), "#fff", color);
+  for (const color of text.match(/rgba?\((?:[^()]|\([^()]*\))*\)/g) ?? []) {
+    assert.match(color, /^rgba\((?:var\(--codey-ink-rgb\)|0,0,0|12,20,26),/, `${color} is a neutral overlay`);
+  }
+  // 深色主题只调整少数派生量，其余颜色随 --codey-* 自动切换。
+  const dark = routeRules.filter((rule) => selectorsOf(rule).some((selector) => selector.startsWith('[data-theme="dark"]')));
+  assert.ok(dark.length >= 1);
+  for (const rule of dark) {
+    for (const selector of selectorsOf(rule)) assert.match(selector, /^\[data-theme="dark"\] \.rt-[\w-]+/, selector);
+  }
+  assert.doesNotMatch(text, /data-codey-accent/, "accent switching needs no rules here");
 });

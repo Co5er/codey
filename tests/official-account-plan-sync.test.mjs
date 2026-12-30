@@ -1,23 +1,20 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import ts from "typescript";
 
-const panel = await readFile(new URL("../src/OfficialAccountsPanel.tsx", import.meta.url), "utf8");
+import { loadTypeScriptModule } from "./helpers/load-typescript-module.mjs";
+import { account, config, officialRoute } from "./helpers/routes-harness.mjs";
+
 const store = await readFile(new URL("../backend/src/official_accounts.rs", import.meta.url), "utf8");
 const commands = await readFile(new URL("../backend/src/commands.rs", import.meta.url), "utf8");
 
-// 从实际组件提取纯函数并执行，避免只验证源码里存在套餐字符串。
-const helperNames = ["normalizePlan", "isProPlan", "formatPlan", "planTagClass"];
-const parsedPanel = ts.createSourceFile("OfficialAccountsPanel.tsx", panel, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const helpers = parsedPanel.statements.filter((statement) =>
-  ts.isFunctionDeclaration(statement) && helperNames.includes(statement.name?.text),
+// 直接执行线路页使用的套餐格式化函数，避免只验证源码里存在套餐字符串。
+const { formatPlan, isProPlan, planTagClass } = await loadTypeScriptModule(
+  new URL("../src/features/routes/model/formatters.ts", import.meta.url),
 );
-assert.equal(helpers.length, helperNames.length);
-const compiledHelpers = ts.transpileModule(helpers.map((statement) => statement.getText(parsedPanel)).join("\n"), {
-  compilerOptions: { target: ts.ScriptTarget.ES2020 },
-}).outputText;
-const { formatPlan, isProPlan, planTagClass } = new Function(`${compiledHelpers}\nreturn { formatPlan, isProPlan, planTagClass };`)();
+const { buildRouteRows } = await loadTypeScriptModule(
+  new URL("../src/features/routes/model/routeRows.ts", import.meta.url),
+);
 
 test("官方 Pro 套餐与明确数字别名显示对应档位与分档徽标", () => {
   for (const [value, expected] of [
@@ -28,7 +25,7 @@ test("官方 Pro 套餐与明确数字别名显示对应档位与分档徽标", 
   ]) {
     assert.equal(formatPlan(value), expected, value);
     assert.equal(isProPlan(value), true, value);
-    assert.equal(planTagClass(value), `official-account-plan-badge is-pro is-pro-${expected.slice(4)}`, value);
+    assert.equal(planTagClass(value), `rt-plan is-pro is-pro-${expected.slice(4)}`, value);
   }
 });
 
@@ -46,7 +43,7 @@ test("其它套餐保持原有名称与徽标，未知值不会被推断成 Pro 
   ]) {
     assert.equal(formatPlan(value), expected, value);
     assert.equal(isProPlan(value), false, value);
-    assert.equal(planTagClass(value), `official-account-plan-badge is-${tone}`, value);
+    assert.equal(planTagClass(value), `rt-plan is-${tone}`, value);
   }
 });
 
@@ -85,11 +82,25 @@ test("额度接口返回的实时套餐回写到账号记录", () => {
   assert.match(entry, /query_stored_official_account_usage\(state, force_refresh, account_id, false\)/);
 });
 
-test("账号卡片优先显示额度接口的当前套餐", () => {
-  assert.match(panel, /const snapshotPlan = usages\[account\.id\]\?\.status === "ok"/);
-  assert.match(panel, /const planType = snapshotPlan \|\| account\.planType;/);
-  assert.match(panel, /const plan = formatPlan\(planType\);/);
-  assert.match(panel, /planTagClass\(planType\)/);
-  assert.match(panel, /isProPlan\(planType\) \? \([\s\S]*?<IconSparkles/);
-  assert.doesNotMatch(panel, /planTagClass\(account\.planType\)/);
+test("线路行优先显示额度接口的当前套餐，读不到时回退到账号记录", () => {
+  const profile = officialRoute();
+  const rowFor = (usage) => buildRouteRows({
+    config: config([profile]),
+    profiles: [profile],
+    accounts: [account({ planType: "plus" })],
+    usages: { "account-a": usage },
+    failover: { mode: "off", groups: {}, disabledAccountIds: [] },
+    stats: null,
+    officialCatalog: [],
+    officialDisplayNames: new Map(),
+    maskSensitive: false,
+  })[0];
+  const plan = (usage) => [rowFor(usage).planLabel, rowFor(usage).planClass];
+  // 账号记录里的套餐是添加时的快照；升级后的套餐以额度接口为准。
+  assert.deepEqual(plan({ status: "ok", planType: "promax" }), ["Pro 500", "rt-plan is-pro is-pro-500"]);
+  assert.deepEqual(plan({ status: "ok", planType: "team" }), ["Team", "rt-plan is-team"]);
+  // 额度还没读到、读取失败或接口没带套餐时用账号记录。
+  for (const usage of [undefined, null, { status: "ok" }, { status: "error", planType: "pro", message: "超时" }]) {
+    assert.deepEqual(plan(usage), ["Plus", "rt-plan is-plus"]);
+  }
 });

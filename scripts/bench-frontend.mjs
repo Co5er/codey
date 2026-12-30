@@ -9,6 +9,8 @@ import {
   createModuleGraph,
   elementProps,
 } from "../tests/helpers/jsx-tree.mjs";
+import { route } from "../tests/helpers/routes-harness.mjs";
+import { mountRoutesPage, officialRoutesFor } from "../tests/helpers/routes-page.mjs";
 
 const samples = 100;
 const percentile = (values, p) => [...values].sort((a, b) => a - b)[Math.ceil(values.length * p) - 1];
@@ -120,42 +122,51 @@ async function benchmarkRequestLogs() {
     full_element_tree: { scope: "dialog plus all row functions", p50_ms: percentile(fullTree, .5), p95_ms: percentile(fullTree, .95) } }));
 }
 
-function benchmarkOfficialAccounts() {
-  const accounts = Array.from({ length: 6 }, (_, i) => ({
-    id: `bench-${i}`, routeName: `Bench ${i}`, planType: "plus", isDefault: i === 0,
+// 「线路与模型」页：真实页面连同子组件整棵渲染，统计首次渲染、搜索输入与展开线路的耗时。
+async function benchmarkRoutesPage() {
+  const accounts = Array.from({ length: 6 }, (_, i) => ({ id: `bench-${i}`, planType: "plus", isDefault: i === 0 }));
+  const custom = Array.from({ length: 18 }, (_, i) => route({
+    id: `route-${i}`, name: `Bench ${i}`, shortName: `B${i}`, baseUrl: `https://bench-${i}.example.com/v1`,
   }));
-  const ui = autoStubModule("ui");
-  const graph = createModuleGraph(new URL("../src/OfficialAccountsPanel.tsx", import.meta.url), {
-    autoStub: true, stubs: { "./components/ui": ui, "./api": autoStubModule("api"),
-      "./useOfficialAccounts": { useOfficialAccounts: () => ({ accounts }) } },
+  const profiles = [...officialRoutesFor(accounts), ...custom];
+  const models = Object.fromEntries(profiles.map((profile, i) => [profile.id, Array.from({ length: 6 }, (_, j) => `model-${i}-${j}`)]));
+  const cleanups = [];
+  const mount = () => mountRoutesPage({ after: (cleanup) => cleanups.push(cleanup) }, {
+    accounts, profiles, configOverrides: { selectedModelsByProvider: models, upstreamModelsByProvider: models },
   });
-  const props = { active: true, officialAccountAvailable: true, isBusy: false, popupContainer: null };
-  const render = () => { graph.restart(); return graph.exports.OfficialAccountsPanel(props); };
-  const started = performance.now();
-  let tree = render();
-  const firstRenderMs = performance.now() - started;
-  const elements = collectElements(tree).length;
-  const closed = collectElements(tree, (node) => node.type === ui.Dialog && node.props.open === false);
-  const target = { closest: () => null };
-  const times = [];
-  for (let i = 0; i < samples; i++) {
-    const cards = collectElements(tree, (node) => node.type === "li" && node.props.onPointerOverCapture);
-    assert.equal(cards.length, accounts.length - 1);
-    const begin = performance.now();
-    cards[i % cards.length].props.onPointerOverCapture({ pointerType: "mouse", target, currentTarget: target });
-    tree = render();
-    times.push(performance.now() - begin);
+  try {
+    // 先挂载一次完成模块编译，计时从第二次挂载开始。
+    (await mount()).unmount();
+    const started = performance.now();
+    const page = await mount();
+    const firstRenderMs = performance.now() - started;
+    assert.equal(page.rows().length, profiles.length);
+    const elements = page.find().length;
+    const search = [], expand = [];
+    for (let i = 0; i < samples; i++) {
+      const [input] = page.byLabel("搜索线路或模型");
+      let begin = performance.now();
+      page.type(input, "model-1".slice(0, i % 7 + 1));
+      search.push(performance.now() - begin);
+      page.type(page.byLabel("搜索线路或模型")[0], "");
+      begin = performance.now();
+      page.toggleRow(`Bench ${i % custom.length}`);
+      expand.push(performance.now() - begin);
+      page.toggleRow(`Bench ${i % custom.length}`);
+    }
+    console.log(JSON.stringify({ scenario: "routes_page_element_tree", routes: profiles.length, accounts: accounts.length,
+      first_render_ms: firstRenderMs, elements,
+      search_p50_ms: percentile(search, .5), search_p95_ms: percentile(search, .95),
+      expand_p50_ms: percentile(expand, .5), expand_p95_ms: percentile(expand, .95) }));
+  } finally {
+    for (const cleanup of cleanups) cleanup();
   }
-  console.log(JSON.stringify({ scenario: "official_accounts_panel_element_tree", accounts: accounts.length,
-    first_render_ms: firstRenderMs, elements, closed_dialogs: closed.length,
-    closed_dialog_elements: collectElements(closed).length,
-    hover_p50_ms: percentile(times, .5), hover_p95_ms: percentile(times, .95) }));
 }
 
 try {
   for (const count of [24, 168]) benchmarkTimeline(count);
   await benchmarkRequestLogs();
-  benchmarkOfficialAccounts();
+  await benchmarkRoutesPage();
 } catch {
   console.error(JSON.stringify({ error: "component_benchmark_failed" }));
   process.exitCode = 1;

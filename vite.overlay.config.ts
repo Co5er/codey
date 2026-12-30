@@ -8,6 +8,8 @@ import tailwindcss from "@tailwindcss/vite";
 const KEEP_REACT_ARIA_LOCALES = new Set(["zh-CN", "en-US"]);
 const operationsFile = fileURLToPath(new URL("./src/styles.operations.css", import.meta.url));
 const featuresFile = fileURLToPath(new URL("./src/styles.features.css", import.meta.url));
+// 「线路与模型」页的独立样式表，按需注入 ShadowRoot；控制台入口缺了它页面就没有样式。
+const routesFile = fileURLToPath(new URL("./src/features/routes/routes.css", import.meta.url));
 const overlayEntry = fileURLToPath(new URL("./src/overlay.tsx", import.meta.url));
 const processedSheets = new Set<string>();
 // Prompt and subagent pages share the module shell. The overview uses subagent-role-help too.
@@ -46,7 +48,7 @@ export default defineConfig({
         const isOverlay = Object.values(bundle).some(chunk => chunk.type === "chunk" && chunk.isEntry &&
           chunk.facadeModuleId && modulePath(chunk.facadeModuleId) === modulePath(overlayEntry));
         if (!isOverlay) return;
-        const missing = [operationsFile, featuresFile].filter(file => !processedSheets.has(modulePath(file)));
+        const missing = [operationsFile, featuresFile, routesFile].filter(file => !processedSheets.has(modulePath(file)));
         if (missing.length) this.error("Overlay CSS split missed: " + missing.join(", "));
       },
     },
@@ -57,6 +59,10 @@ export default defineConfig({
         postcssPlugin: "codey-overlay-feature-sheets",
         async Once(root, { result, postcss }) {
           const file = modulePath(root.source?.input.file ?? "");
+          if (file === modulePath(routesFile)) {
+            processedSheets.add(file);
+            return;
+          }
           const overview = file === modulePath(operationsFile);
           if (!overview && file !== modulePath(featuresFile)) return;
           const features = overview ? postcss.parse(await readFile(featuresFile, "utf8"), { from: featuresFile }) : root;

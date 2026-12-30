@@ -34,14 +34,14 @@ test("overlay parses only requested sheets, preserving responsive priority and u
   const { createShadowStyleRegistry, shadowStyleSheet } = await loadTypeScriptModule(new URL("../src/shadowStyles.ts", import.meta.url));
   const shadow = {};
   const registry = createShadowStyleRegistry(shadow, { utilityCss: ":root{}", baseSheets: ["core", "ops"],
-    sectionSheets: { models: "models", features: "features", diagnostics: "diagnostics", usageAnalysis: "usage" },
+    sectionSheets: { routes: "routes", features: "features", diagnostics: "diagnostics", usageAnalysis: "usage" },
     responsiveCss: "responsive" });
   assert.deepEqual(parsed, [":host{}", "core\nops", "responsive"]);
   const original = [...shadow.adoptedStyleSheets];
   assert.match(original[0].defaults, /@layer properties.*--tw-test/);
-  for (const name of ["usageAnalysis", "features", "models", "diagnostics", "models", "features"]) registry.ensureSection(name);
-  assert.deepEqual(parsed.slice(3), ["usage", "features", "models", "diagnostics"]);
-  assert.deepEqual(shadow.adoptedStyleSheets.map(sheet => sheet.css), [":host{}", "core\nops", "models", "features", "diagnostics", "usage", "responsive"]);
+  for (const name of ["usageAnalysis", "features", "routes", "diagnostics", "routes", "features"]) registry.ensureSection(name);
+  assert.deepEqual(parsed.slice(3), ["usage", "features", "routes", "diagnostics"]);
+  assert.deepEqual(shadow.adoptedStyleSheets.map(sheet => sheet.css), [":host{}", "core\nops", "routes", "features", "diagnostics", "usage", "responsive"]);
   assert.equal(shadow.adoptedStyleSheets[0], original[0]);
   assert.equal(shadow.adoptedStyleSheets.at(-1), original.at(-1));
   assert.match(shadowStyleSheet(":root{}", "other").css, /^:host\{\}\nother\n@layer properties/);
@@ -56,8 +56,10 @@ test("overlay startup gives App the same lazy section registry it installed", t 
   globalThis.window = { clearTimeout() {} };
   globalThis.document = { body: new Element("body"), createElement: tag => new Element(tag) };
   t.after(() => { delete globalThis.window; delete globalThis.document; });
-  const css = Object.fromEntries(["tailwind", "styles", ...["operations", "models", "features", "diagnostics", "usage-analysis", "responsive"]
+  const css = Object.fromEntries(["tailwind", "styles", ...["operations", "features", "diagnostics", "usage-analysis", "responsive"]
     .map(name => "styles." + name)].map(name => ["./" + name + ".css?inline", name]));
+  // 「线路与模型」页的样式表放在它自己的目录里，同样以内联文本进入按需分区。
+  css["./features/routes/routes.css?inline"] = "routes";
   createModuleGraph(new URL("../src/overlay.tsx", import.meta.url), { autoStub: true, stubs: {
     ...css, "./App": app, "./UiProvider": autoStubModule(), "./api": autoStubModule(), "./useRuntimeStatus": autoStubModule(),
     "./shadowStyles": { createShadowStyleRegistry(shadow, opts) { options = opts; return { ensureSection }; } },
@@ -67,7 +69,7 @@ test("overlay startup gives App the same lazy section registry it installed", t 
   assert.deepEqual(options.baseSheets, ["styles", "styles.operations"]);
   assert.equal(options.utilityCss, "tailwind");
   assert.equal(options.responsiveCss, "styles.responsive");
-  assert.deepEqual(options.sectionSheets, { models: "styles.models", features: "styles.features",
+  assert.deepEqual(options.sectionSheets, { routes: "routes", features: "styles.features",
     usageAnalysis: "styles.usage-analysis" });
   assert.equal(tree, undefined);
   window.__codeySettingsOverlay.open();

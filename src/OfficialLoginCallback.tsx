@@ -50,9 +50,9 @@ export function OfficialLoginCallback({ loginId, command, disabled = false, warn
   }
 
   return (
-    <div className="official-login-body border-t border-border pt-3">
+    <div className="rt-scope rt-auth-body is-callback">
       <strong className="text-sm">手动提交回执</strong>
-      <small className="official-login-waiting">
+      <small className="rt-auth-waiting">
         在浏览器完成授权后，如果返回页面无法访问，请复制地址栏中的完整回执链接粘贴到这里。
       </small>
       {warning ? <small role="status">{warning}</small> : null}
@@ -70,7 +70,7 @@ export function OfficialLoginCallback({ loginId, command, disabled = false, warn
           setError("");
         }}
       />
-      {error ? <small className="official-accounts-error" role="alert">{error}</small> : null}
+      {error ? <small className="rt-field-error" role="alert">{error}</small> : null}
       {accepted ? <small role="status">回执已接收，正在验证授权…</small> : null}
       <Button
         variant="outline"

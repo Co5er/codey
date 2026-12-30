@@ -447,6 +447,56 @@ if (import.meta.env.DEV) {
       miscModel: "",
       showAccountUsageInHeader: true,
     };
+    // ?routes=rich 追加插件线路、未命名线路与已停用线路，用来预览「线路与模型」页在更多线路下的排布。
+    const previewRichRoutes = new URLSearchParams(window.location.search).get("routes") === "rich";
+    const previewRichRouteModels: Record<string, string[]> = {
+      "plugin-excel": ["gpt-5.6-sol", "gpt-5.6-terra"],
+      siliconflow: [
+        "Qwen/Qwen3-Coder-480B-A35B-Instruct", "deepseek-ai/DeepSeek-V4.1", "moonshotai/Kimi-K3", "zai-org/GLM-5.2", "MiniMaxAI/MiniMax-M3",
+      ],
+      deepseek: ["deepseek-v4.1-flash", "deepseek-v4.1-pro"],
+      anthropic: ["claude-opus-5", "claude-sonnet-5"],
+    };
+    if (previewRichRoutes) {
+      const thirdParty = (
+        id: string, name: string, shortName: string, host: string, upstreamProtocol: Profile["upstreamProtocol"], enabled = true,
+      ): Profile => ({
+        id, enabled, name, shortName, baseUrl: `https://${host}`, apiKey: `preview-route-${id}-key`, upstreamProtocol,
+        authMode: "apiKey", apiKeyConfigured: true, clearApiKey: false, sourceProviderId: id, officialAccount: false,
+        supportsRemoteCompaction: false, supportsNativeWebSearch: false, supportsAutoReview: false,
+      });
+      const pluginSpec = {
+        name: "Excel Bridge", baseUrl: "https://plugin.example.invalid/excel", upstreamProtocol: "openaiResponses",
+        models: previewRichRouteModels["plugin-excel"], headers: { "x-excel-channel": "stable" }, shortName: "表",
+        transport: { accountEmail: "preview@example.com" },
+      };
+      previewConfig.profiles.push(
+        {
+          ...thirdParty("plugin-excel", pluginSpec.name, pluginSpec.shortName, "plugin.example.invalid/excel", "openaiResponses"),
+          apiKey: "", apiKeyConfigured: false, modelRequestHeaders: pluginSpec.headers,
+          pluginOwnerId: "dev.codey.excel-shield", pluginRouteSpec: pluginSpec,
+        },
+        thirdParty("siliconflow", "", "硅基", "siliconflow.example.invalid/v1", "openaiChatCompletions"),
+        thirdParty("deepseek", "DeepSeek 直连", "深", "deepseek.example.invalid/v1", "openaiChatCompletions"),
+        thirdParty("anthropic", "Anthropic 官方", "A", "anthropic.example.invalid", "anthropicMessages", false),
+      );
+      Object.assign(previewConfig.selectedModelsByProvider, previewRichRouteModels);
+      Object.assign(previewConfig.upstreamModelsByProvider, {
+        ...previewRichRouteModels,
+        siliconflow: [...previewRichRouteModels.siliconflow, "Qwen/Qwen3-Max", "deepseek-ai/DeepSeek-R2", "THUDM/GLM-5.2-Flash"],
+        deepseek: [...previewRichRouteModels.deepseek, "deepseek-reasoner-r2"],
+      });
+      previewConfig.modelContextByProvider = {
+        ...previewConfig.modelContextByProvider,
+        siliconflow: { "deepseek-ai/DeepSeek-V4.1": { contextWindowTokens: 1_000_000 } },
+      };
+      previewConfig.modelReasoningEffortsByProvider = {
+        ...previewConfig.modelReasoningEffortsByProvider,
+        siliconflow: {
+          "deepseek-ai/DeepSeek-V4.1": ["low", "medium", "high"].map((level) => ({ level, value: level })),
+        },
+      };
+    }
     let previewOfficialAccounts: OfficialAccount[] = [
       { id: "acct_preview_1", email: "preview@example.com", planType: "pro", accountId: "acct_preview_1", addedAt: 1_757_000_000, isDefault: true, siwcStatus: "active" },
       { id: "acct_preview_2", email: "backup@example.com", planType: "plus", accountId: "acct_preview_2", addedAt: 1_757_100_000, isDefault: false, routeName: "备用官方线路", routeShortName: "备2", siwcStatus: "invalid", siwcInvalidReason: "官方直连授权已被撤销，需要重新授权" },
@@ -875,6 +925,34 @@ if (import.meta.env.DEV) {
         subagent: index % 6 === 0,
       };
     });
+    if (previewRichRoutes) {
+      // 这些线路的请求铺满最近 22 小时，线路行的近 24 小时统计与展开卡的小时分布才有形状可看。
+      const richProviders = ["siliconflow", "siliconflow", "deepseek", "siliconflow", "plugin-excel", "primary", "backup"];
+      const base = previewRouteRequestLogs.slice();
+      for (let index = 0; index < 168; index += 1) {
+        const provider = richProviders[index % richProviders.length];
+        const profile = previewConfig.profiles.find((candidate) => candidate.id === provider);
+        const model = (previewConfig.selectedModelsByProvider[provider] ?? ["provider-fast-coder"])[index % 2];
+        const failed = index % 19 === 7;
+        const sample = base[(index % 3) * 3 + 1];
+        previewRouteRequestLogs.push({
+          ...sample,
+          requestId: `preview-rich-${String(index + 1).padStart(4, "0")}`,
+          traceId: `preview-rich-trace-${String(index + 1).padStart(4, "0")}`,
+          codexSessionId: `preview-rich-session-${String(index % 12).padStart(2, "0")}`,
+          timestampUnixMs: Date.now() - (index * 8 + 2) * 60_000 - (index % 5) * 9_000,
+          provider,
+          providerName: profile?.name || profile?.shortName || provider,
+          officialAccountId: undefined,
+          requestedModel: model,
+          model,
+          status: failed ? "failed" : "succeeded",
+          statusCode: failed ? 502 : 200,
+          ttftMs: failed ? undefined : 420 + (index % 9) * 130,
+          downstreamFirstContentMs: failed ? undefined : 460 + (index % 9) * 140,
+        });
+      }
+    }
 
     const pluginPreviewMode = new URLSearchParams(window.location.search).get("plugins");
     const previewPlugins: CodeyPlugin[] = ["installed", "config-error", "config-invalid", "config-conflict", "config-values"].includes(pluginPreviewMode ?? "") ? [{
@@ -1922,10 +2000,13 @@ if (import.meta.env.DEV) {
             ...previewConfig.declaredOfficialModelsByProvider,
             [providerId]: previewConfig.localRouterEnabled ? officialModels : [],
           },
+          // 与后端一致：保存勾选不会清空已同步的目录，只移除明确删除的手动模型。
           upstreamModelsByProvider: {
             ...previewConfig.upstreamModelsByProvider,
-            [providerId]: previewConfig.localRouterEnabled ? supportedModels : uniqueModelIds([
-              ...(previewConfig.upstreamModelsByProvider[providerId] || []),
+            [providerId]: uniqueModelIds([
+              ...(previewConfig.upstreamModelsByProvider[providerId] || []).filter(
+                (model) => !includesModelId((args.deletedThirdPartyModels as string[] | undefined) ?? [], model),
+              ),
               ...supportedModels,
             ]),
           },

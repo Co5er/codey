@@ -1716,16 +1716,12 @@ button,
  * 让整行被轻轻托起；选中、拖放等状态复用同一层底色。
  */
 .extension-feed > .extension-feed-item,
-.provider-model-group,
-.settings-page .official-account-item,
 .overview-config .notification-channel-list > li:not(.notification-empty-card) {
   position: relative;
   isolation: isolate;
 }
 
 .extension-feed > .extension-feed-item::before,
-.provider-model-group::before,
-.settings-page .official-account-item::before,
 .overview-config .notification-channel-list > li:not(.notification-empty-card)::before {
   position: absolute;
   z-index: -1;
@@ -1738,15 +1734,11 @@ button,
 }
 
 .extension-feed > .extension-feed-item:hover::before,
-.provider-model-group:hover::before,
-.settings-page .official-account-item:hover::before,
 .overview-config .notification-channel-list > li:not(.notification-empty-card):hover::before {
   background: var(--codey-row-hover);
 }
 
-.extension-feed > .extension-feed-item:hover + .extension-feed-item,
-.provider-model-group:hover + .provider-model-group,
-.settings-page .official-account-item:hover + .official-account-item {
+.extension-feed > .extension-feed-item:hover + .extension-feed-item {
   border-top-color: transparent;
 }
 

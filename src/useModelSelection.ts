@@ -623,6 +623,8 @@ export function useModelSelection({
     setModelState,
     modelPickerVisible,
     modelPickerLoading,
+    /** 模型选择当前针对的线路；null 表示 Codex 当前线路。 */
+    modelPickerRouteId,
     setModelPickerVisible: setModelPickerOpen,
     beginModelPickerLoad,
     completeModelPickerLoad,

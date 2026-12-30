@@ -179,11 +179,12 @@ test("suggests route names from the connection url", () => {
   });
 });
 
-test("the new-route dialog wires the quick import affordance", async () => {
-  const source = await readSource("src/ModelSection.tsx");
+test("the new-route drawer wires the quick import affordance", async () => {
+  const source = await readSource("src/features/routes/drawers/RouteEditorDrawer.tsx");
   assert.match(source, /parseNewApiConnectionInfo/);
   assert.match(source, /快速导入/);
   assert.match(source, /navigator\.clipboard\.readText\(\)/);
-  assert.match(source, /route-import-panel/);
-  assert.match(source, /isNewRouteDraft && routeImportOpen &&/);
+  assert.match(source, /className="rt-import"/);
+  // 粘贴面板只在新增第三方线路时出现。
+  assert.match(source, /isNew && importOpen &&/);
 });
