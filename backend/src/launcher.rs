@@ -2060,7 +2060,7 @@ async fn spawn_and_inject_runtime(
     home: &std::path::Path,
     config: &CodeyConfig,
     handler: &codey_runtime_core::bridge::BridgeHandler,
-    injection_scripts: &cdp::PreparedInjectionScripts,
+    injection_scripts: &mut cdp::PreparedInjectionScripts,
     mut storage: StartupStorageState,
     patch: &StartupPatchState,
     runtime_config_overrides: &[String],
@@ -2115,6 +2115,14 @@ async fn spawn_and_inject_runtime(
         startup_injection_mode: spawned.startup_injection_mode.clone(),
     };
     let child = Arc::new(Mutex::new(spawned.child.take()));
+    #[cfg(windows)]
+    if spawned
+        .startup_process
+        .as_ref()
+        .is_some_and(WindowsStartupProcess::is_unpackaged)
+    {
+        injection_scripts.enable_portable_skydive(&storage.app_dir);
+    }
     let injected_target = inject_initial_renderer(
         patch.debug_port,
         handler.clone(),
@@ -2842,7 +2850,7 @@ impl CodeyRuntime {
         patch.native_resume_url = local_router
             .as_ref()
             .map(|router| router.native_resume_url.clone());
-        let injection_scripts = match injection_scripts_task.join().await {
+        let mut injection_scripts = match injection_scripts_task.join().await {
             Ok(scripts) => scripts,
             Err(error) => {
                 stop_local_router_after_failed_start(local_router.as_ref()).await;
@@ -2870,7 +2878,7 @@ impl CodeyRuntime {
             home,
             config,
             &handler,
-            &injection_scripts,
+            &mut injection_scripts,
             storage,
             &patch,
             &runtime_config_overrides,

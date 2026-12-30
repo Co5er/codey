@@ -47,6 +47,20 @@ struct WindowsDesktopProcessIdentity {
 
 #[cfg(windows)]
 impl WindowsStartupProcess {
+    pub(super) fn is_unpackaged(&self) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::{APPMODEL_ERROR_NO_PACKAGE, HANDLE};
+        use windows::Win32::Storage::Packaging::Appx::GetPackageFullName;
+        use windows::core::PWSTR;
+
+        // 只有明确无包标识时才使用便携入口，不能把查询失败当成便携版。
+        let mut len = 0;
+        unsafe {
+            GetPackageFullName(HANDLE(self.0.as_raw_handle()), &mut len, PWSTR::null())
+                == APPMODEL_ERROR_NO_PACKAGE
+        }
+    }
+
     pub(super) fn package_full_name(&self) -> Result<String> {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::Foundation::HANDLE;

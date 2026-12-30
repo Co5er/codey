@@ -219,8 +219,13 @@ pub struct InjectionScriptStatus {
     pub error: Option<String>,
 }
 
+#[cfg(windows)]
+mod skydive;
+
 #[derive(Clone)]
 pub struct PreparedInjectionScripts {
+    #[cfg(windows)]
+    portable_skydive: Option<std::path::PathBuf>,
     scripts: Arc<[String]>,
     descriptors: Arc<[InjectionScriptDescriptor]>,
 }
@@ -482,6 +487,8 @@ fn build_builtin_injection_scripts(local_router_enabled: bool) -> PreparedInject
 
     core_bundle.push_str("\n//# sourceURL=codey/inject/core-bundle.js");
     PreparedInjectionScripts {
+        #[cfg(windows)]
+        portable_skydive: None,
         scripts: Arc::new([core_bundle]),
         descriptors: Arc::from(descriptors),
     }
@@ -1471,6 +1478,11 @@ async fn establish_injection(
     );
     drop(wait);
     let handler = with_lazy_loaders(handler, websocket_url.clone());
+    #[cfg(windows)]
+    let handler = match &scripts.portable_skydive {
+        Some(app) => skydive::bridge(handler, websocket_url.clone(), app.clone()),
+        None => handler,
+    };
     phase.store(InjectionPhase::InstallBridge as u8, Ordering::Release);
     let (pump, install_probe) = install_bridge_with_timings(
         &websocket_url,
@@ -1555,6 +1567,16 @@ async fn probe_readiness(
 }
 
 impl PreparedInjectionScripts {
+    #[cfg(windows)]
+    pub(crate) fn enable_portable_skydive(&mut self, app: &std::path::Path) {
+        if self.portable_skydive.is_none() && app.join(skydive::EXE).is_file() {
+            self.portable_skydive = Some(app.to_owned());
+            let mut scripts = self.scripts.to_vec();
+            scripts.push(include_str!("cdp/skydive.js").to_owned());
+            self.scripts = Arc::from(scripts);
+        }
+    }
+
     pub fn statuses_with_error(&self, error: impl Into<String>) -> Arc<[InjectionScriptStatus]> {
         let error: String = error.into();
         let error = truncate_chars(&error, MAX_INJECTION_ERROR_CHARS);
